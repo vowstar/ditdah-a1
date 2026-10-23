@@ -3139,22 +3139,33 @@ def arbiter_case(parameters):
 
 def fabric_case(parameters):
     count = 2 * parameters['hartCount']
+    depth = parameters.get('fabricReadSlots') or 2
+    owner_bits = (count - 1).bit_length()
     vector = lambda suffix: '{' + ', '.join(f'{"instruction" if i % 2 == 0 else "data"}_{i//2}_{suffix}' for i in reversed(range(count))) + '}'
     body = f'''
   reg fabric_past = 0, fabric_writer_bypassed;
-  reg [{count-1}:0] fabric_owned, fabric_exclusive;
+  (* anyconst *) reg [5:0] fabric_bit;
+  reg [{depth-1}:0] fabric_live, fabric_kind;
+  reg [{owner_bits-1}:0] fabric_owner [0:{depth-1}];
+  reg [7:0] fabric_tags [0:{depth-1}];
+  wire [{count-1}:0] fabric_owned = {' | '.join(f"(fabric_live[{n}] ? ({count}'d1 << fabric_owner[{n}]) : 0)" for n in range(depth))};
+  wire [{count-1}:0] fabric_exclusive = {' | '.join(f"((fabric_live[{n}] && fabric_kind[{n}]) ? ({count}'d1 << fabric_owner[{n}]) : 0)" for n in range(depth))};
   wire [{count-1}:0] fabric_accepted = {vector('request_valid')} & {vector('request_ready')};
   wire [{count-1}:0] fabric_replied = {vector('response_valid')};
+  wire [{count-1}:0] fabric_completed = fabric_replied & {vector('response_ready')} & {vector('response_bits_last')};
   wire fabric_single = |fabric_exclusive;
   always @(posedge clock) begin
     fabric_past <= 1;
     if (!fabric_past) assume(reset); else assume(!reset);
     if (!reset) begin
       assert($onehot0(fabric_accepted));
-      assert($countones(fabric_owned) <= 2);
+      if (|fabric_accepted) assert(!(&fabric_live));
+      {''.join(f'if (fabric_live[{n}] && fabric_live[{m}]) assert((fabric_owner[{n}] >> 1) != (fabric_owner[{m}] >> 1));' for n in range(depth) for m in range(n))}
+      assert($countones(fabric_owned) <= {depth});
       assert((fabric_owned & ~fabric_exclusive) == formal_queue_live);
       assert(fabric_exclusive == formal_single_live);
       assert(active == fabric_single);
+      assert(!fabric_writer_bypassed || (!preferRead && !active));
       assert(!fabric_single || $onehot(fabric_owned));
       assert(!active || _readers_empty);
       assert(axi_ar_valid == (active ? _axi_axi_ar_valid : _readers_ar_valid));
@@ -3163,7 +3174,7 @@ def fabric_case(parameters):
       if (axi_ar_valid) assert(|fabric_owned);
       if (active) assert(!_readers_ar_valid);
       if (!active) assert(!_axi_axi_ar_valid && !axi_aw_valid && !axi_w_valid);
-      cover($countones(fabric_owned) == 2);
+      cover($countones(fabric_owned) == {depth});
       cover(fabric_single && axi_w_valid && !axi_w_ready);
       cover(fabric_single && |fabric_replied && !(|({vector('response_ready')} & fabric_replied)));
     end
@@ -3175,29 +3186,41 @@ def fabric_case(parameters):
         device = ' || '.join(f"({req}_bits_address >= 64'h{int(r['base']):x} && {req}_bits_address < 64'h{int(r['base'])+int(r['size']):x})"
                             for r in parameters['memoryRegions'] if r['device']) or "1'b0"
         body += f'''
-  reg [7:0] fabric_tag_{i};
-  wire fabric_special_{i} = {req}_bits_write || {req}_bits_atomic || {req}_bits_size > 3 || ({device});
-  always @(posedge clock) if (reset) begin
-    fabric_owned[{i}] <= 0; fabric_exclusive[{i}] <= 0;
-  end else begin
+  wire [7:0] fabric_tag_{i} = {' | '.join(f'(fabric_live[{n}] && fabric_owner[{n}] == {i} ? fabric_tags[{n}] : 0)' for n in range(depth))};
+  wire fabric_special_{i} = {req}_bits_write || {req}_bits_atomic ||
+    ({req}_bits_size > 3 && !({req}_bits_size == 6 &&
+      ({req}_bits_fetch ? {int(bool(parameters.get('enableBurstRefill')))} : {int(parameters.get('dCacheRefillBytes') == 64)}))) || ({device});
+  always @(posedge clock) if (!reset) begin
     assert(!(fabric_owned[{i}] && fabric_owned[{i ^ 1}]));
     if ({resp}_valid) begin
-      assert(fabric_owned[{i}] && {resp}_bits_tag == fabric_tag_{i});
-      if ({resp}_ready && {resp}_bits_last) begin fabric_owned[{i}] <= 0; fabric_exclusive[{i}] <= 0; end
+      assert(fabric_owned[{i}]);
+      assert({resp}_bits_tag == fabric_tag_{i});
     end
     if (fabric_accepted[{i}]) begin
       assert(!fabric_owned[{i}] && !fabric_owned[{i ^ 1}] && !fabric_single);
       if (fabric_special_{i}) assert(fabric_owned == 0);
-      fabric_owned[{i}] <= 1;
-      fabric_exclusive[{i}] <= fabric_special_{i};
-      fabric_tag_{i} <= {req}_bits_tag;
     end
     if ($past(!reset && {resp}_valid && !{resp}_ready)) begin
       assert({resp}_valid);
-      assert($stable({resp}_bits_data)); assert($stable({{{resp}_bits_tag, {resp}_bits_fault, {resp}_bits_last}}));
+      assert($stable({resp}_bits_data[fabric_bit])); assert($stable({resp}_bits_tag));
+      assert($stable({{{resp}_bits_fault, {resp}_bits_last}}));
     end
   end
 '''
+    for slot in range(depth):
+        free = ' && '.join([f'!fabric_live[{slot}]', *(f'fabric_live[{n}]' for n in range(slot))])
+        body += f'''  always @(posedge clock) if (reset) fabric_live[{slot}] <= 0; else begin
+    if (fabric_live[{slot}]) assert(fabric_owner[{slot}] < {count});
+    if (fabric_live[{slot}] && fabric_completed[fabric_owner[{slot}]]) fabric_live[{slot}] <= 0;
+'''
+        for i in range(count):
+            port = f'{"instruction" if i % 2 == 0 else "data"}_{i//2}'
+            body += f'''    if (fabric_accepted[{i}] && ({free})) begin
+      fabric_live[{slot}] <= 1; fabric_owner[{slot}] <= {i};
+      fabric_kind[{slot}] <= fabric_special_{i}; fabric_tags[{slot}] <= {port}_request_bits_tag;
+    end
+'''
+        body += '  end\n'
     special = '{' + ', '.join(f'fabric_special_{i}' for i in reversed(range(count))) + '}'
     body += f'''
   wire [{count-1}:0] fabric_special = {special};
@@ -3207,7 +3230,7 @@ def fabric_case(parameters):
     else if (|(fabric_accepted & ~fabric_special)) begin
       assert(!fabric_writer_bypassed); fabric_writer_bypassed <= 1;
     end
-    if (!reset) cover(fabric_writer_waiting && $countones(fabric_owned) == 2);
+    if (!reset) cover(fabric_writer_waiting && $countones(fabric_owned) == {depth});
   end
 '''
     body += '''
@@ -3539,6 +3562,11 @@ def axi_case(parameters):
             body += '  always @(posedge clock) if (!reset) cover(line_owned && !line_protection[2] && memory_response_valid && memory_response_ready && memory_response_bits_last && !line_fault);\n'
         for token, value in (('BEATS', 512 // width), ('SLICES', width // 64), ('BUSSIZE', lane_bits)):
             body = body.replace(token, str(value))
+    if parameters.get('enableBurstRefill') or parameters.get('dCacheRefillBytes') == 64:
+        body = re.sub(r'\bline\b', 'axi_request_line', body)
+        body = f'''  wire axi_request_line = !request_write && !request_atomic && request_size == 6 &&
+    (request_fetch ? {int(bool(parameters.get('enableBurstRefill')))} : {int(parameters.get('dCacheRefillBytes') == 64)});
+''' + body
     for channel, fields in (('ar', ('addr', 'id', 'len', 'size', 'burst', 'lock', 'cache', 'prot', 'qos')),
                             ('aw', ('addr', 'id', 'len', 'size', 'burst', 'lock', 'cache', 'prot', 'qos')),
                             ('w', ('data', 'strb', 'last'))):
@@ -3560,182 +3588,262 @@ def axi_case(parameters):
     return ('Axi', body, 'request_atomic <= memory_request_bits_atomic;', 'request_atomic <= 0;')
 
 
+def read_schedule_case(depth):
+    suffixes = tuple('' if n == 0 else f'_{n-1}' for n in range(depth))
+    states = ' '.join(f'assign schedule_state[{n}] = state{suffix};' for n, suffix in enumerate(suffixes))
+    return f'''
+  reg schedule_past = 0;
+  (* anyconst *) reg [{(depth-1).bit_length()-1}:0] watched_slot;
+  reg [{depth.bit_length()-1}:0] bypassed = 0;
+  wire [2:0] schedule_state [0:{depth-1}];
+  {states}
+  wire waiting_slot = schedule_state[watched_slot] == 1 || schedule_state[watched_slot] == 2;
+  wire own_grant = schedule_state[watched_slot] == 2 && ar_valid && ar_ready;
+  wire [{depth-1}:0] schedule_allowed = {{{', '.join(f'rq_dut_permission_{n}' for n in reversed(range(depth)))}}};
+  wire [{depth.bit_length()}:0] distance = watched_slot >= addressNext ? watched_slot - addressNext : {depth} + watched_slot - addressNext;
+  integer selected_slot, selected_distance, active_slot;
+  wire [{depth.bit_length()}:0] following = active_slot == {depth-1} ? 0 : active_slot + 1;
+  wire [{depth.bit_length()}:0] remaining = watched_slot >= following ? watched_slot - following : {depth} + watched_slot - following;
+  always @* begin
+    selected_slot = 0; selected_distance = {depth}; active_slot = 0;
+    for (integer n = 0; n < {depth}; n++) begin
+      if (schedule_state[n] == 2) active_slot = n;
+      if (schedule_state[n] == 1 && ((n >= addressNext ? n - addressNext : {depth} + n - addressNext) < selected_distance)) begin
+        selected_slot = n; selected_distance = n >= addressNext ? n - addressNext : {depth} + n - addressNext;
+      end
+    end
+  end
+  always @(posedge clock) begin
+    schedule_past <= 1;
+    assume(watched_slot < {depth});
+    if (!schedule_past) assume(reset); else assume(!reset);
+    if (reset || !waiting_slot || own_grant) bypassed <= 0;
+    else if (ar_valid && ar_ready) bypassed <= bypassed + 1;
+    if (!reset) begin
+      assert(addressNext < {depth});
+      assert($onehot0({{{', '.join(f'state{suffix} == 2' for suffix in suffixes)}}}));
+      if (schedule_past && !poisoned && $past(!reset && !poisoned && !ar_valid && selected_distance < {depth} && schedule_allowed[selected_slot]))
+        assert(schedule_state[$past(selected_slot)] == 2);
+      assert(bypassed < {depth});
+      if (waiting_slot) assert(bypassed + distance < {depth});
+      if (waiting_slot && ar_valid && schedule_state[watched_slot] != 2) assert(bypassed + remaining < {depth-1});
+      cover(own_grant && watched_slot == {depth-1} && bypassed == {depth-1});
+    end
+  end
+'''
+
+
 def read_queue_case(parameters):
-    harts = parameters['hartCount']
-    lane_bits = (parameters['axiDataBits'] // 8 - 1).bit_length()
-    owner_bits = (2 * harts - 1).bit_length()
-    watched = lambda index: f'({index}) == rq_watch' if harts > 2 else "1'b1"
-    accepted = []
-    body = (f'  (* anyconst *) reg [{owner_bits-2}:0] rq_watch;\n' if harts > 2 else '') + f'''
+    harts, width = parameters['hartCount'], parameters['axiDataBits']
+    depth = parameters.get('fabricReadSlots') or 2
+    suffixes = tuple('' if n == 0 else f'_{n-1}' for n in range(depth))
+    states = tuple('state' + suffix for suffix in suffixes)
+    lane_bits, owner_bits = (width // 8 - 1).bit_length(), (2 * harts - 1).bit_length()
+    slices, beats = width // 64, 512 // width
+    burst = parameters.get('enableBurstRefill') or parameters.get('dCacheRefillBytes') == 64
+    instruction_line, data_line = int(bool(parameters.get('enableBurstRefill'))), int(parameters.get('dCacheRefillBytes') == 64)
+    body = f'''
   (* anyconst *) reg [5:0] rq_bit;
-  reg rq_past = 0;
-  reg [{harts-1}:0] rq_owned = 0, rq_checked = 0, rq_sent = 0, rq_done = 0;
-  reg [{harts-1}:0] rq_allowed, rq_fault, rq_port, rq_fetch, rq_privileged, rq_write, rq_atomic;
-  reg rq_address [0:{harts-1}], rq_data [0:{harts-1}];
-  reg [{lane_bits-1}:0] rq_offset [0:{harts-1}];
-  reg [2:0] rq_size [0:{harts-1}];
-  reg [7:0] rq_tag [0:{harts-1}];
-  wire [{harts-1}:0] rq_waiting = rq_owned & rq_sent & ~rq_done;
-  wire [{owner_bits-1}:0] rq_reply_owner = responseSlot ? owner_0 : owner;
-  wire [{owner_bits-2}:0] rq_reply_hart = rq_reply_owner >> 1;
-  reg [{owner_bits-2}:0] rq_first_id;
-  reg rq_reordered = 0, rq_bad_beat = 0;
-  wire [63:0] rq_word_0 = READ_QUEUE_DATA_0;
-  wire [63:0] rq_word_1 = READ_QUEUE_DATA_1;
-  wire rq_loaded = responseSlot ? rq_word_1[rq_bit] : rq_word_0[rq_bit];
-  wire [{harts.bit_length()-1}:0] rq_count = {' + '.join(f"{{{harts.bit_length()-1}'b0, rq_owned[{h}]}}" for h in range(harts))};
-  wire [{harts.bit_length()-1}:0] rq_wait_count = {' + '.join(f"{{{harts.bit_length()-1}'b0, rq_waiting[{h}]}}" for h in range(harts))};
+  reg rq_past = 0, rq_poison = 0, rq_reordered = 0, rq_interleaved = 0, rq_previous = 0;
+  reg [{depth-1}:0] rq_owned = 0, rq_checked = 0, rq_sent = 0, rq_terminal = 0;
+  reg [{depth-1}:0] rq_allowed, rq_fault, rq_fetch, rq_privileged, rq_write, rq_atomic, rq_line;
+  reg [{owner_bits-1}:0] rq_owner [0:{depth-1}];
+  reg rq_address [0:{depth-1}];
+  reg [{lane_bits-1}:0] rq_offset [0:{depth-1}];
+  reg [2:0] rq_size [0:{depth-1}];
+  reg [7:0] rq_tag [0:{depth-1}];
+  reg [{slices-1}:0] rq_data [0:{depth-1}];
+  reg [3:0] rq_count [0:{depth-1}], rq_beats [0:{depth-1}];
+  reg [{owner_bits-2}:0] rq_first_id, rq_previous_id;
+  wire [{depth-1}:0] rq_waiting = rq_owned & rq_sent & ~rq_terminal;
+  wire [{depth-1}:0] rq_matches = {{{', '.join(f'rq_waiting[{n}] && r_bits_id == (rq_owner[{n}] >> 1)' for n in reversed(range(depth)))}}};
+  wire rq_known = |rq_matches;
+  wire [{depth.bit_length()-1}:0] rq_wait_count = $countones(rq_waiting);
 '''
     def permission(suffix):
         field = lambda name: 'request_' + name + suffix
         address, size = field('address'), field('size')
         ranges = []
-        for amount in range(4):
+        for amount in (*range(4), *((6,) if burst else ())):
             terms = []
             for region in parameters['memoryRegions']:
                 if region['device'] or int(region['size']) < 1 << amount:
                     continue
-                access = (f"{field('fetch')} ? 1'b{int(region['executable'])} : "
-                          f"1'b{int(region['readable'])}")
-                terms.append(f"({address} >= 64'h{int(region['base']):x} && "
-                             f"{address} <= 64'h{int(region['base'])+int(region['size'])-(1<<amount):x} && ({access}))")
-            region_match = ' || '.join(terms) or "1'b0"
-            ranges.append(f"({size} == 3'd{amount} && ({address} & 64'd{(1<<amount)-1}) == 0 && ({region_match}))")
+                execute = region['executable'] and (amount != 6 or parameters.get('enableBurstRefill'))
+                read = region['readable'] and (amount != 6 or parameters.get('dCacheRefillBytes') == 64 and region.get('dataCacheable'))
+                terms.append(f"({address} >= 64'h{int(region['base']):x} && {address} <= 64'h{int(region['base'])+int(region['size'])-(1<<amount):x} && ({field('fetch')} ? 1'b{int(bool(execute))} : 1'b{int(bool(read))}))")
+            ranges.append(f"({size} == 3'd{amount} && ({address} & 64'd{(1<<amount)-1}) == 0 && ({' || '.join(terms) or '0'}))")
         return f"!{field('write')} && !{field('atomic')} && (" + ' || '.join(ranges) + ')'
-    for slot, suffix in enumerate(('', '_0')):
-        body += f"  wire rq_permission_{slot} = {permission(suffix)};\n"
+    for slot, suffix in enumerate(suffixes):
+        ready = ' || '.join(f'(rq_owner[{slot}] == {port} && ports_{port}_response_ready)' for port in range(2 * harts))
+        body += f'''  wire rq_permission_{slot} = {permission(suffix)};
+  wire [63:0] rq_word_{slot} = READ_QUEUE_DATA_{slot};
+  wire rq_take_{slot} = rq_owned[{slot}] && rq_count[{slot}] != 0 && ({ready});
+'''
     for port in range(2 * harts):
-        accepted.append(f"{{{(2*harts).bit_length()-1}'b0, rq_accept_{port}}}")
-        body += f"  wire rq_accept_{port} = ports_{port}_request_valid && ports_{port}_request_ready;\n"
-    body += f'''
-  wire [{(2*harts).bit_length()-1}:0] rq_accept_count = {' + '.join(accepted)};
+        body += f'  wire rq_accept_{port} = ports_{port}_request_valid && ports_{port}_request_ready;\n'
+    body += f'''  wire [{2*harts-1}:0] rq_accepted = {{{', '.join(f'rq_accept_{port}' for port in reversed(range(2*harts)))}}};
   always @(posedge clock) begin
     rq_past <= 1;
     if (!rq_past) assume(reset); else assume(!reset);
     if (reset) begin
-      rq_owned <= 0; rq_checked <= 0; rq_sent <= 0; rq_done <= 0;
-      rq_reordered <= 0; rq_bad_beat <= 0;
+      rq_owned <= 0; rq_checked <= 0; rq_sent <= 0; rq_terminal <= 0;
+      rq_poison <= 0; rq_reordered <= 0; rq_interleaved <= 0; rq_previous <= 0;
     end else begin
       assume(!r_valid || |rq_waiting);
-      assert(rq_count <= 2 && rq_accept_count <= 1);
-      assert(empty == (rq_count == 0));
-      assert(r_ready == (|rq_waiting));
-      assert(state <= 4 && state_0 <= 4);
-      assert(rq_count == {{31'b0, state != 0}} + {{31'b0, state_0 != 0}});
-      if (state != 0 && state_0 != 0) assert((owner >> 1) != (owner_0 >> 1));
+      assert((rq_accepted & (rq_accepted - {2*harts}'d1)) == 0);
+      assert(empty == (!(|rq_owned) && !rq_poison));
+      assert(poisoned == rq_poison);
+      assert({' && '.join(f'{state} <= {6 if burst else 4}' for state in states)});
+      assert($onehot0({{{', '.join(state + ' == 2' for state in states)}}}));
+      {''.join(f'if (rq_owned[{n}] && rq_owned[{m}]) assert((rq_owner[{n}] >> 1) != (rq_owner[{m}] >> 1));' for n in range(depth) for m in range(n))}
+      if (rq_poison) assert(rq_accepted == 0);
       if (ar_valid) begin
-        assert(ar_bits_id < {harts});
-        assert(rq_owned[ar_bits_id] && rq_checked[ar_bits_id] && rq_allowed[ar_bits_id]);
-        assert(!rq_sent[ar_bits_id] && !rq_done[ar_bits_id]);
-        if ({watched('ar_bits_id')}) begin
-          if (rq_bit < {parameters['physicalAddressBits']}) assert(ar_bits_addr[rq_bit] == rq_address[ar_bits_id]);
-          assert(ar_bits_size == rq_size[ar_bits_id]);
-        end
-        assert(ar_bits_len == 0 && ar_bits_burst == 1);
-        assert(!ar_bits_lock && ar_bits_cache == 0 && ar_bits_qos == 0);
-        assert(ar_bits_prot == {{rq_fetch[ar_bits_id], 1'b0, rq_privileged[ar_bits_id]}});
+        assert({' || '.join(f'(rq_owned[{n}] && ar_bits_id == (rq_owner[{n}] >> 1))' for n in range(depth))});
+        assert(ar_bits_burst == 1 && !ar_bits_lock && ar_bits_cache == 0 && ar_bits_qos == 0);
         if (ar_ready && rq_wait_count == 0) rq_first_id <= ar_bits_id;
       end
       if (r_valid && r_ready) begin
-        assert(rq_reply_hart < {harts} && rq_waiting[rq_reply_hart]);
-        if (r_bits_id < {harts} && rq_waiting[r_bits_id]) assert(rq_reply_hart == r_bits_id);
-        if (!r_bits_last) rq_bad_beat <= 1;
-        if (rq_wait_count == 2 && r_bits_last && r_bits_id != rq_first_id && r_bits_id == rq_reply_hart)
-          rq_reordered <= 1;
+        if (!rq_known) rq_poison <= 1;
+        else begin
+          if (rq_wait_count > 1 && r_bits_last && r_bits_id != rq_first_id) rq_reordered <= 1;
+          if (rq_previous && rq_wait_count > 1 && r_bits_id != rq_previous_id) rq_interleaved <= 1;
+          rq_previous <= 1; rq_previous_id <= r_bits_id;
+        end
       end
       if ($past(!reset && ar_valid && !ar_ready)) begin
         assert(ar_valid);
         assert($stable({{ar_bits_id, ar_bits_len, ar_bits_size, ar_bits_burst, ar_bits_lock, ar_bits_cache, ar_bits_prot, ar_bits_qos}}));
-        if ({watched('ar_bits_id')} && rq_bit < {parameters['physicalAddressBits']}) assert($stable(ar_bits_addr[rq_bit]));
+        if (rq_bit < {parameters['physicalAddressBits']}) assert($stable(ar_bits_addr[rq_bit]));
       end
+      if ($past(!reset && rq_poison && !ar_valid)) assert(!ar_valid);
       if ($past(!reset && r_valid && !r_ready)) begin
         assume(r_valid); assume($stable({{r_bits_data, r_bits_id, r_bits_resp, r_bits_last}}));
       end
-      cover(rq_wait_count == 2);
-      cover(rq_reordered && rq_count == 0);
-      cover(ar_valid && !ar_ready && rq_count == 2);
+      cover(&rq_waiting);
+      {'cover(rq_reordered && !(|rq_owned));' if depth > 1 else ''}
+      cover(ar_valid && !ar_ready && &rq_owned);
+      cover(rq_poison && !(|rq_owned));
 '''
-    for hart in range(harts):
-        permission = f'(state != 0 && (owner >> 1) == {hart} ? rq_permission_0 : rq_permission_1)'
+    if burst:
+        body += '      cover(&(rq_waiting & rq_line));\n'
+        if depth > 1:
+            body += '      cover(rq_interleaved && !(|rq_owned));\n'
+        if width > 64:
+            body += '      assert($onehot0({' + ', '.join(state + ' == 5' for state in states) + '}));\n'
+    for n, suffix in enumerate(suffixes):
         body += f'''
-      assert(rq_owned[{hart}] == ((state != 0 && (owner >> 1) == {hart}) || (state_0 != 0 && (owner_0 >> 1) == {hart})));
-      if (rq_owned[{hart}] && !rq_checked[{hart}]) begin
-        rq_checked[{hart}] <= 1; rq_allowed[{hart}] <= {permission};
-        if (!{permission}) begin rq_done[{hart}] <= 1; if ({watched(hart)}) rq_data[{hart}] <= 0; rq_fault[{hart}] <= 1; end
+      if (rq_owned[{n}] && !rq_checked[{n}]) begin
+        rq_checked[{n}] <= 1; rq_allowed[{n}] <= rq_permission_{n};
+        if (!rq_permission_{n}) begin rq_count[{n}] <= 1; rq_terminal[{n}] <= 1; rq_fault[{n}] <= 1; rq_data[{n}] <= 0; end
       end
-      if (ar_valid && ar_ready && ar_bits_id == {hart}) rq_sent[{hart}] <= 1;
-      if (r_valid && r_ready && rq_reply_hart == {hart}) begin
-        if ({watched(hart)}) rq_data[{hart}] <= rq_loaded;
-        rq_fault[{hart}] <= rq_fault[{hart}] || r_bits_resp != 0 || r_bits_id != {hart} || !r_bits_last;
-        if (r_bits_last) rq_done[{hart}] <= 1;
+      if (ar_valid && ar_bits_id == (rq_owner[{n}] >> 1) && rq_owned[{n}]) begin
+        assert(rq_checked[{n}] && rq_allowed[{n}] && !rq_sent[{n}] && !rq_terminal[{n}]);
+        assert(ar_bits_len == (rq_line[{n}] ? {beats-1} : 0));
+        assert(ar_bits_size == (rq_line[{n}] ? {lane_bits} : rq_size[{n}]));
+        assert(ar_bits_prot == {{rq_fetch[{n}], 1'b0, rq_privileged[{n}]}});
+        if (rq_bit < {parameters['physicalAddressBits']}) assert(ar_bits_addr[rq_bit] == rq_address[{n}]);
+        if (ar_ready) rq_sent[{n}] <= 1;
       end
-'''
-        for subport in range(2):
-            port = 2 * hart + subport
-            prefix = f'ports_{port}'
-            request = prefix + '_request_bits_'
-            response = prefix + '_response_bits_'
-            privilege = request + 'privileged' if parameters.get('enableUserMode') else "1'b1"
-            body += f'''
-      if (rq_accept_{port}) begin
-        assert(!rq_owned[{hart}]);
-        rq_owned[{hart}] <= 1; rq_checked[{hart}] <= 0; rq_sent[{hart}] <= 0; rq_done[{hart}] <= 0;
-        rq_fault[{hart}] <= 0; rq_port[{hart}] <= {subport};
-        if ({watched(hart)}) begin
-          rq_address[{hart}] <= {request}address[rq_bit]; rq_offset[{hart}] <= {request}address[{lane_bits-1}:0]; rq_size[{hart}] <= {request}size; rq_tag[{hart}] <= {request}tag;
+      if (r_valid && r_ready && rq_matches[{n}]) begin
+        assert(rq_count[{n}] == 0);
+        rq_terminal[{n}] <= r_bits_last;
+        rq_fault[{n}] <= rq_fault[{n}] || rq_poison || r_bits_resp != 0 ||
+          (rq_line[{n}] ? r_bits_last != (rq_beats[{n}] == {beats-1}) : !r_bits_last);
+        if (rq_line[{n}] && rq_beats[{n}] < {beats}) begin
+          rq_count[{n}] <= {slices}; rq_beats[{n}] <= rq_beats[{n}] + 1;
+          for (integer part = 0; part < {slices}; part++) rq_data[{n}][part] <= r_bits_data[64 * part + rq_bit];
+        end else if (r_bits_last) begin
+          rq_count[{n}] <= 1;
+          rq_data[{n}] <= !rq_line[{n}] && rq_size[{n}] <= 3 && rq_bit < (7'd8 << rq_size[{n}]) && rq_offset[{n}] * 8 + rq_bit < {width} && r_bits_data[rq_offset[{n}] * 8 + rq_bit];
         end
-        rq_fetch[{hart}] <= {request}fetch; rq_privileged[{hart}] <= {privilege};
-        rq_write[{hart}] <= {request}write; rq_atomic[{hart}] <= {request}atomic;
       end
-      assert({prefix}_response_valid == (rq_owned[{hart}] && rq_done[{hart}] && rq_port[{hart}] == {subport}));
-      if ({prefix}_response_valid) begin
-        if ({watched(hart)}) assert({response}data[rq_bit] == rq_data[{hart}] && {response}tag == rq_tag[{hart}]);
-        assert({response}fault == rq_fault[{hart}] && {response}last);
-        if ({prefix}_response_ready) rq_owned[{hart}] <= 0;
-      end
-      if ($past(!reset && {prefix}_response_valid && !{prefix}_response_ready)) begin
-        assert({prefix}_response_valid);
-        assert($stable({{{response}fault, {response}last}}));
-        if ({watched(hart)}) assert($stable({{{response}data[rq_bit], {response}tag}}));
+      if (rq_take_{n}) begin
+        rq_count[{n}] <= rq_count[{n}] - 1; rq_data[{n}] <= rq_data[{n}] >> 1;
+        if (rq_terminal[{n}] && rq_count[{n}] == 1) rq_owned[{n}] <= 0;
       end
 '''
-        body += f'''
-      cover(rq_owned[{hart}] && rq_done[{hart}] && !rq_allowed[{hart}] && !rq_sent[{hart}]);
-      cover(({watched(hart)}) && rq_owned[{hart}] && rq_done[{hart}] && rq_sent[{hart}] && !rq_fault[{hart}] && rq_size[{hart}] < 3);
-      cover(rq_owned[{hart}] && rq_done[{hart}] && rq_fault[{hart}] && rq_bad_beat && rq_sent[{hart}]);
-      cover(rq_owned[{hart}] && rq_done[{hart}] && rq_wait_count == 1);
+        for port in range(2 * harts):
+            req = f'ports_{port}_request_bits_'
+            privilege = req + 'privileged' if parameters.get('enableUserMode') else "1'b1"
+            select = ' && '.join([f'!rq_owned[{n}]', *(f'rq_owned[{m}]' for m in range(n))])
+            body += f'''      if (rq_accept_{port} && ({select})) begin
+        rq_owned[{n}] <= 1; rq_checked[{n}] <= 0; rq_sent[{n}] <= 0; rq_terminal[{n}] <= 0;
+        rq_owner[{n}] <= {port}; rq_count[{n}] <= 0; rq_beats[{n}] <= 0; rq_fault[{n}] <= 0;
+        rq_size[{n}] <= {req}size; rq_address[{n}] <= {req}address[rq_bit]; rq_offset[{n}] <= {req}address[{lane_bits-1}:0]; rq_tag[{n}] <= {req}tag;
+        rq_fetch[{n}] <= {req}fetch; rq_privileged[{n}] <= {privilege}; rq_write[{n}] <= {req}write; rq_atomic[{n}] <= {req}atomic;
+        rq_line[{n}] <= !{req}write && !{req}atomic && {req}size == 6 && ({req}fetch ? {instruction_line} : {data_line});
+      end
 '''
-    for slot, suffix in enumerate(('', '_0')):
         state, owner = 'state' + suffix, 'owner' + suffix
-        body += f'''
-      if ({state} != 0) begin
-        assert({owner} < {2*harts} && rq_owned[{owner} >> 1] && rq_port[{owner} >> 1] == {owner}[0]);
-        if ({watched(owner + " >> 1")}) begin
-          assert(request_address{suffix}[rq_bit] == rq_address[{owner} >> 1] && request_size{suffix} == rq_size[{owner} >> 1]);
-          assert(request_address{suffix}[{lane_bits-1}:0] == rq_offset[{owner} >> 1]);
-          assert(request_tag{suffix} == rq_tag[{owner} >> 1]);
+        body += f'''      assert(rq_owned[{n}] == ({state} != 0));
+      if (rq_owned[{n}]) begin
+        if ({state} != 1) assert(rq_checked[{n}]);
+        assert(rq_sent[{n}] == ({state} >= 3 && ({state} != 4 || rq_allowed[{n}])));
+        assert(rq_owner[{n}] < {2*harts} && {owner} == rq_owner[{n}]);
+        assert(request_size{suffix} == rq_size[{n}] && request_fetch{suffix} == rq_fetch[{n}] && request_write{suffix} == rq_write[{n}] && request_atomic{suffix} == rq_atomic[{n}]);
+        assert(request_address{suffix}[rq_bit] == rq_address[{n}] && request_address{suffix}[{lane_bits-1}:0] == rq_offset[{n}] && request_tag{suffix} == rq_tag[{n}]);
+        assert(rq_line[{n}] == (!rq_write[{n}] && !rq_atomic[{n}] && rq_size[{n}] == 6 && (rq_fetch[{n}] ? {instruction_line} : {data_line})));
+        if (rq_checked[{n}]) assert(rq_permission_{n} == rq_allowed[{n}]);
+        if ({state} >= 2 && {state} != 4) assert(rq_allowed[{n}] && rq_checked[{n}]);
+        assert(fault{suffix} == rq_fault[{n}]);
+        if ({state} == 1 || {state} == 2 || {state} == 3 || {state} == 6) assert(rq_count[{n}] == 0);
+        if ({state} == 3 || {state} == 6) assert(rq_waiting[{n}]);
+        if ({state} == 1 || {state} == 2) assert(!rq_sent[{n}] && !rq_terminal[{n}]);
+        if ({state} == 4) begin
+          assert(rq_count[{n}] == 1 && rq_terminal[{n}]);
+          assert(data{suffix}[rq_bit] == rq_data[{n}][0]);
         end
-        assert(request_fetch{suffix} == rq_fetch[{owner} >> 1]);
-        assert(request_write{suffix} == rq_write[{owner} >> 1] && request_atomic{suffix} == rq_atomic[{owner} >> 1]);
-        assert(permitted{suffix} == rq_permission_{slot});
-        if (rq_checked[{owner} >> 1]) assert(permitted{suffix} == rq_allowed[{owner} >> 1]);
-        if ({state} == 2 || {state} == 3 || ({state} == 1 && rq_checked[{owner} >> 1])) assert(rq_allowed[{owner} >> 1]);
-        assert(fault{suffix} == rq_fault[{owner} >> 1]);
-        assert(rq_done[{owner} >> 1] == ({state} == 4));
-        assert(rq_sent[{owner} >> 1] == ({state} == 3 || ({state} == 4 && rq_allowed[{owner} >> 1])));
-        if ({state} >= 2) assert(rq_checked[{owner} >> 1]);
-        if ({state} == 4 && ({watched(owner + " >> 1")})) assert(data{suffix}[rq_bit] == rq_data[{owner} >> 1]);
+'''
+        if burst:
+            body += f'''        if ({state} == 5) begin
+          assert(rq_line[{n}] && rq_sent[{n}] && rq_count[{n}] >= 1 && rq_count[{n}] <= {slices});
+          assert(terminal{suffix} == rq_terminal[{n}] && beat{suffix} + 1 == rq_beats[{n}] && beat{suffix} < {beats});
+          if ((beat{suffix} == {beats-1}) != rq_terminal[{n}]) assert(rq_fault[{n}]);
+'''
+            if width > 64:
+                body += f'''          assert(slice == {slices} - rq_count[{n}]);
+          for (integer part = 0; part < {slices}; part++)
+            if (part < rq_count[{n}]) assert(block[(slice + part) * 64 + rq_bit] == rq_data[{n}][part]);
+'''
+            else:
+                body += f'          assert(data{suffix}[rq_bit] == rq_data[{n}][0]);\n'
+            body += f'''        end
+        if ({state} == 1 || {state} == 2) assert(beat{suffix} == 0 && rq_beats[{n}] == 0);
+        if ({state} == 3) assert(beat{suffix} == rq_beats[{n}] && beat{suffix} < {beats});
+        if ({state} == 6) assert(rq_line[{n}] && beat{suffix} == {beats-1} && rq_beats[{n}] == {beats} && rq_fault[{n}]);
+'''
+        body += f'        assert(request_privileged{suffix} == rq_privileged[{n}]);\n' if parameters.get('enableUserMode') else f'        assert(rq_privileged[{n}]);\n'
+        body += '      end\n'
+    for port in range(2 * harts):
+        prefix = f'ports_{port}'
+        body += f'''      if (rq_accept_{port}) begin
+        assert(!(&rq_owned));
+        assert({' && '.join(f'(!rq_owned[{n}] || (rq_owner[{n}] >> 1) != {port//2})' for n in range(depth))});
+      end
+      assert({prefix}_response_valid == ({' || '.join(f'(rq_owned[{n}] && rq_owner[{n}] == {port} && rq_count[{n}] != 0)' for n in range(depth))}));
+'''
+        for n in range(depth):
+            body += f'''      if ({prefix}_response_valid && rq_owner[{n}] == {port} && rq_owned[{n}]) begin
+        assert({prefix}_response_bits_fault == rq_fault[{n}] && {prefix}_response_bits_last == (rq_terminal[{n}] && rq_count[{n}] == 1));
+        assert({prefix}_response_bits_tag == rq_tag[{n}] && {prefix}_response_bits_data[rq_bit] == rq_data[{n}][0]);
       end
 '''
-        if not parameters.get('enableUserMode'):
-            body += f'      if ({state} != 0) assert(rq_privileged[{owner} >> 1]);\n'
-        if parameters.get('enableUserMode'):
-            body += f'      if ({state} != 0) assert(request_privileged{suffix} == rq_privileged[{owner} >> 1]);\n'
+        body += f'''      if ($past(!reset && {prefix}_response_valid && !{prefix}_response_ready)) begin
+        assert({prefix}_response_valid); assert($stable({{{prefix}_response_bits_fault, {prefix}_response_bits_last}}));
+        assert($stable({{{prefix}_response_bits_data[rq_bit], {prefix}_response_bits_tag}}));
+      end
+'''
     body += '    end\n  end\n'
-    if harts > 2:
-        body = body.replace(f'[0:{harts-1}]', '[0:0]')
-        body = re.sub(r'(rq_(?:address|offset|data|size|tag))\[[^\]]+\]', r'\1[0]', body)
-    return ('ReadQueue', body, 'assign ar_bits_len = 8\'h0;', 'assign ar_bits_len = 8\'h1;')
+    for hart in range(harts):
+        for kind, condition in (
+            ('denied', 'rq_checked[N] && !rq_allowed[N] && rq_count[N] == 1'),
+            ('short', 'rq_sent[N] && rq_count[N] == 1 && !rq_fault[N] && rq_size[N] < 3'),
+            ('fault', 'rq_sent[N] && rq_count[N] == 1 && rq_fault[N] && !rq_poison'),
+            ('terminal', f'rq_terminal[N] && rq_count[N] != 0 && rq_wait_count == {int(depth > 1)}')):
+            expression = ' || '.join(f'(rq_owned[{n}] && (rq_owner[{n}] >> 1) == {hart} && {condition.replace("N", str(n))})' for n in range(depth))
+            body += f'  wire rq_hart_{hart}_{kind} = {expression};\n  always @(posedge clock) if (!reset) begin\n    cover(rq_hart_{hart}_{kind});\n  end\n'
+    return ('ReadQueue', body, 'assign ar_bits_len =', "assign ar_bits_len = 8'h80 |")
 
 
 def verify(rtl, directory, modules=None):
@@ -3743,6 +3851,9 @@ def verify(rtl, directory, modules=None):
     summary = directory / 'summary.json'
     summary.unlink(missing_ok=True)
     manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
+    read_slots = manifest['parameters'].get('fabricReadSlots') or 2
+    read_bit_step = 4 if read_slots > 2 and manifest['parameters']['hartCount'] == 16 else 8
+    read_suffixes = tuple('' if n == 0 else f'_{n-1}' for n in range(read_slots))
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in manifest['sourceHashes'].items())
     sources = {p.name: p.read_text() for p in rtl.glob('*.sv') if 'DV' not in p.name and not p.name.startswith('ref_')}
     backend_dv = rtl / 'DitDahA1Backend_DV.sv'
@@ -3927,15 +4038,68 @@ def verify(rtl, directory, modules=None):
             files = dict(sources) if unit in ('Backend', 'Frontend', 'InstructionCache', 'DataCache', 'MemoryFabric') or unit == 'Fetch' and manifest['parameters'].get('iCacheBytes') else {module + '.sv': sources[module + '.sv']}
         if unit == 'MemoryFabric':
             count = 2 * manifest['parameters']['hartCount']
-            for child, signal, expression in (
-                ('ReadQueue', 'formal_queue_live', f"((state != 0) ? ({count}'d1 << owner) : 0) | ((state_0 != 0) ? ({count}'d1 << owner_0) : 0)"),
-                ('MemoryArbiter', 'formal_single_live', f"(state != 0) ? ({count}'d1 << owner) : 0")):
+            slot_bits = (count - 1).bit_length() + 1
+            observed = [
+                ('ReadQueue', 'formal_queue_live', count, ' | '.join(f"((state{suffix} != 0) ? ({count}'d1 << owner{suffix}) : 0)" for suffix in read_suffixes)),
+                ('ReadQueue', 'formal_queue_slots', read_slots * slot_bits, '{' + ', '.join('{(state' + suffix + ' != 0), owner' + suffix + '}' for suffix in reversed(read_suffixes)) + '}'),
+                ('ReadQueue', 'formal_queue_slot_tags', 8 * read_slots, '{' + ', '.join('request_tag' + suffix for suffix in reversed(read_suffixes)) + '}'),
+                ('ReadQueue', 'formal_queue_tags', 8 * count, ' | '.join(f"((state{suffix} != 0) ? ({{{8*count-8}'b0, request_tag{suffix}}} << (8 * owner{suffix})) : 0)" for suffix in read_suffixes)),
+                ('MemoryArbiter', 'formal_single_live', count, f"(state != 0) ? ({count}'d1 << owner) : 0"),
+                ('MemoryArbiter', 'formal_single_sent', 1, 'state == 2'),
+                ('MemoryArbiter', 'formal_arbiter_tag', 8, 'request_tag'),
+                ('Axi', 'formal_axi_live', 1, 'state != 0'), ('Memory', 'formal_memory_live', 1, 'pending'),
+                ('Memory', 'formal_memory_fault', 1, 'pending && localFault'),
+                ('Axi', 'formal_axi_tag', 8, 'request_tag'), ('Memory', 'formal_memory_tag', 8, 'tag')]
+            if manifest['parameters'].get('dCacheBytes'):
+                observed.append(('Coherence', 'formal_coherence_live', 1, 'busy'))
+            if manifest['parameters'].get('localInterruptBase') is not None:
+                observed.append(('LocalInterrupts', 'formal_local_live', 1, 'pending'))
+                observed.append(('LocalInterrupts', 'formal_local_tag', 8, 'response_tag'))
+            for child, signal, bits, expression in observed:
                 child_file = 'DitDahA1' + child + '.sv'
-                files[child_file] = files[child_file].replace(');', f', output [{count-1}:0] formal_live);', 1)
-                files[child_file] = files[child_file].replace('endmodule', f'assign formal_live = {expression};\nendmodule', 1)
-                files[module + '.sv'], connected = re.subn(rf'(DitDahA1{child}\s+\w+\s*\()', rf'\1\n.formal_live({signal}),', files[module + '.sv'])
+                files[child_file] = files[child_file].replace(');', f', output [{bits-1}:0] {signal});', 1)
+                files[child_file] = files[child_file].replace('endmodule', f'assign {signal} = {expression};\nendmodule', 1)
+                files[module + '.sv'], connected = re.subn(rf'(DitDahA1{child}\s+\w+\s*\()', rf'\1\n.{signal}({signal}),', files[module + '.sv'])
                 assert connected == 1
-                body += f'\n  wire [{count-1}:0] {signal};\n'
+                body += f'\n  wire [{bits-1}:0] {signal};\n'
+                if bits == 1:
+                    body += f'  always @(posedge clock) if (!reset) assert(!{signal} || active);\n'
+            if manifest['parameters'].get('dCacheBytes'):
+                body += '  always @(posedge clock) if (!reset) assert(!(formal_coherence_live && formal_memory_live));\n'
+            for n in range(read_slots):
+                body += f'''  always @(posedge clock) if (!reset) begin
+    assert(formal_queue_slots[{n*slot_bits+slot_bits-1}] == (fabric_live[{n}] && !fabric_kind[{n}]));
+    if (fabric_live[{n}] && !fabric_kind[{n}]) assert(formal_queue_slots[{n*slot_bits}+:{slot_bits-1}] == fabric_owner[{n}]);
+    if (fabric_live[{n}] && !fabric_kind[{n}]) assert(formal_queue_slot_tags[{8*n}+:8] == fabric_tags[{n}]);
+  end
+'''
+            body += '  wire [7:0] fabric_single_tag = ' + ' | '.join(
+                f'(fabric_live[{n}] && fabric_kind[{n}] ? fabric_tags[{n}] : 0)' for n in range(read_slots)) + ';\n'
+            body += '''  always @(posedge clock) if (!reset) begin
+    assert(!formal_memory_live || formal_single_sent);
+    assert(!formal_axi_live || (formal_memory_live && !formal_memory_fault));
+  end
+  always @(posedge clock) if (!reset) begin
+    if (active) assert(formal_arbiter_tag == fabric_single_tag);
+    if (formal_memory_live) assert(formal_memory_tag == fabric_single_tag);
+    if (formal_axi_live) assert(formal_axi_tag == fabric_single_tag);
+  end
+'''
+            for i in range(count):
+                body += f'  always @(posedge clock) if (!reset && fabric_owned[{i}] && !fabric_exclusive[{i}]) assert(formal_queue_tags[{8*i}+:8] == fabric_tag_{i});\n'
+            if manifest['parameters'].get('localInterruptBase') is not None:
+                body += '''  always @(posedge clock) if (!reset) begin
+    assert(!formal_local_live || (formal_memory_live && !formal_memory_fault));
+    assert(!(formal_local_live && formal_axi_live));
+    if (formal_local_live) assert(formal_local_tag == fabric_single_tag);
+  end
+'''
+            queue_invariants = ''.join(f'assert(!(state{a} != 0 && state{b} != 0) || (owner{a} >> 1) != (owner{b} >> 1));\n' for n, a in enumerate(read_suffixes) for b in read_suffixes[:n])
+            queue_invariants += 'assert($onehot0({' + ', '.join('state' + suffix + ' == 2' for suffix in read_suffixes) + '}));\n'
+            if manifest['parameters']['axiDataBits'] > 64 and (manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes') == 64):
+                queue_invariants += 'assert($onehot0({' + ', '.join('state' + suffix + ' == 5' for suffix in read_suffixes) + '}));\n'
+            files['DitDahA1ReadQueue.sv'] = files['DitDahA1ReadQueue.sv'].replace('endmodule',
+                'always @(posedge clock) if (!reset) begin\n' + queue_invariants + 'end\nendmodule')
         if unit == 'Backend':
             body = backend_names(body, sources[module + '.sv'])
             if name == 'InterruptBackend':
@@ -4009,11 +4173,16 @@ def verify(rtl, directory, modules=None):
                 files[module + '.sv'] = re.sub(pattern, f'.{port}(formal_pmp_{port})', files[module + '.sv'])
                 body += f'\n  wire [{width-1}:0] formal_pmp_{port} = {connections[0]};\n  always @(posedge clock) if (!reset && memory_request_valid && !offered) assert($past(formal_pmp_{port} == ({expected})));\n'
         if unit == 'ReadQueue':
-            for slot, suffix in enumerate(('', '_0')):
+            for slot, suffix in enumerate(read_suffixes):
                 update = re.search(r'\bdata' + suffix + r' <=\s*([^;]+);', files[module + '.sv'])
                 assert update and 'shifted' in update[1]
                 body = body.replace(f'READ_QUEUE_DATA_{slot}', update[1])
                 files[module + '.sv'] = files[module + '.sv'].replace(update[0], f'data{suffix} <= rq_word_{slot};', 1)
+                candidates = [name for name, expression in re.findall(r'wire\s+(\w+)\s*=\s*([^;]+);', sources[module + '.sv'])
+                              if re.match(rf'~request_write{suffix}\s*&\s*~request_atomic{suffix}\s*&', expression)
+                              and f'request_address{suffix} ' in expression]
+                assert len(candidates) == 1, 'Ambiguous read authorization driver'
+                body += f'\n  wire rq_dut_permission_{slot} = {candidates[0]};\n'
         if unit in ('Backend', 'Frontend', 'Gpr', 'Multiply', 'Csr', 'MemoryArbiter', 'ReadQueue', 'MemoryFabric', 'Memory', 'Axi', 'InstructionCache', 'DataCache', 'Coherence', 'Lsu', 'LocalInterrupts', 'Translation') or (enabled and unit not in ('Decode', 'Execute')) or unit == 'Fetch' and manifest['parameters'].get('iCacheBytes'):
             if unit == 'Backend':
                 files['DitDahA1Lsu.sv'] = files['DitDahA1Lsu.sv'].replace(');', ', output formal_owned);', 1).replace('endmodule', 'assign formal_owned = state != 0;\nendmodule', 1)
@@ -4075,10 +4244,11 @@ def verify(rtl, directory, modules=None):
         checks = [('prove', before, after), ('cover', before, after), ('mutation', before, after)]
         if unit == 'MemoryFabric':
             original = sources[module + '.sv']
-            if manifest['parameters']['axiDataBits'] == 512 and (manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes', 8) == 64):
-                checks[:1] = [(mode, before, after) for mode in ('prove-control', *(f'prove-stability-{i}' for i in range(2 * manifest['parameters']['hartCount'])))]
-                payload = re.search(r'assign\s+instruction_0_response_bits_data\s*=[^;]+;', original).group()
-                checks += [('mutation-data', payload, payload.replace('=', '= axi_r_bits_data[63:0] ^ (', 1).replace(';', ');'))]
+            tag_modes = [f'prove-tags-{bit}' for bit in range(8)] if read_slots > 2 else ['prove-tags']
+            port_modes = [f'prove-ports-{port}' for port in range(0, 32, 8)] if read_slots > 2 and manifest['parameters']['hartCount'] == 16 else []
+            checks[:1] = [(mode, before, after) for mode in ('prove-control', *port_modes, *tag_modes, *(f'prove-stability-{i}' for i in range(2 * manifest['parameters']['hartCount'])))]
+            payload = re.search(r'assign\s+instruction_0_response_bits_data\s*=[^;]+;', original).group()
+            checks += [('mutation-data', payload, payload.replace('=', '= axi_r_bits_data[63:0] ^ (', 1).replace(';', ');'))]
             drain = re.search(r'wire\s+allowExclusive\s*=[^;]+;', original).group()
             isolate = re.search(r'wire\s+allowRead\s*=[^;]+;', original).group()
             checks += [('mutation-drain', drain, drain.replace('_readers_empty', "1'h1")),
@@ -4283,7 +4453,7 @@ def verify(rtl, directory, modules=None):
         if unit == 'Axi' and (manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes', 8) == 64):
             last = re.search(r'assign memory_response_bits_last\s*=\s*[^;]+;', original).group()
             checks += [('mutation-line-last', last, 'assign memory_response_bits_last = 1;'),
-                       ('mutation-line-data', response_data, response_data.replace('=', '= line ? 0 :', 1))]
+                       ('mutation-line-data', response_data, response_data.replace('=', '= axi_request_line ? 0 :', 1))]
             if manifest['parameters']['axiDataBits'] > 64:
                 step = re.search(r"slice <= slice \+ \d+'h1;", original).group()
                 checks += [('mutation-line-order', step, step.replace("'h1", "'h0"))]
@@ -4392,21 +4562,46 @@ def verify(rtl, directory, modules=None):
                            ('mutation-line-address', write_address, write_address.replace('beat}', "3'h0}")),
                            ('mutation-line-retry', line_update, line_update.replace('<=', '<= fault |', 1))]
         if unit == 'ReadQueue':
-            payload_modes = [f'prove-payload-bits-{bit}' for bit in range(0, 64, 8)] if manifest['parameters']['hartCount'] > 2 else ['prove-payload']
-            checks[:1] = [(mode, before, after) for mode in ('prove-permission', 'prove-read-data', 'prove-control', *payload_modes)]
+            payload_modes = [f'prove-payload-bits-{bit}' for bit in range(0, 64, read_bit_step)] if manifest['parameters']['hartCount'] > 2 or manifest['parameters']['axiDataBits'] > 64 else ['prove-payload']
+            storage_modes = [mode.replace('payload', 'storage') for mode in payload_modes]
+            if read_bit_step == 4:
+                payload_modes = [f'{mode}-ports-{port}' for mode in payload_modes for port in range(0, 32, 8)]
+            response_modes = [f'prove-response-{port}' for port in range(0, 32, 8)] if read_slots > 2 and manifest['parameters']['hartCount'] == 16 else []
+            checks[:1] = [(mode, before, after) for mode in ('prove-permission', 'prove-permission-hold', 'prove-read-data', 'prove-control', *response_modes, *storage_modes, *payload_modes)]
+            if read_slots > 1:
+                checks += [('prove-schedule', before, after), ('cover-schedule', before, after)]
             if manifest['parameters']['hartCount'] > 2:
                 cover_index = next(i for i, check in enumerate(checks) if check[0] == 'cover')
                 checks[cover_index:cover_index+1] = [('cover-global', before, after)] + [(f'cover-harts-{hart}', before, after) for hart in range(0, manifest['parameters']['hartCount'], 4)]
             original = sources[module + '.sv']
+            if read_slots > 1:
+                selected = re.findall(r'addressNext <=[^;]+;', original)[-1]
+                checks.append(('mutation-schedule', selected, 'addressNext <= 0;'))
             shifted = re.search(r'wire\s+\[[^]]+\]\s+shifted\s*=[^;]+;', original).group()
             offset = re.search(r'request_address\[[^]]+\]', shifted).group()
             checks.append(('mutation-lane', shifted, shifted.replace(offset, "6'h0")))
-            for mode, signal, replacement in (('permission', 'permitted', "1'h1"), ('route', 'responseSlot', "1'h0")):
-                update = re.search(r'wire\s+' + signal + r'\s*=[^;]+;', original).group()
-                checks.append(('mutation-' + mode, update, update.split('=', 1)[0] + '= ' + replacement + ';'))
+            permission = re.search(r'wire rq_dut_permission_0 = (\w+);', body)[1]
+            update = re.search(r'wire\s+' + permission + r'\s*=[^;]+;', original).group()
+            checks.append(('mutation-permission', update, update.split('=', 1)[0] + "= 1'h1;"))
+            update = re.search(r'assign ports_2_response_valid\s*=[^;]+;', original).group()
+            checks.append(('mutation-route', update, 'assign ports_2_response_valid = ports_0_response_valid;'))
             for mode, signal in (('tag', 'ports_0_response_bits_tag'), ('data', 'ports_0_response_bits_data'), ('id', 'ar_bits_id')):
                 update = re.search(r'assign ' + signal + r'\s*=[^;]+;', original).group()
                 checks.append(('mutation-' + mode, update, 'assign ' + signal + " = 0;"))
+            if manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes') == 64:
+                update = re.search(r'assign ports_0_response_bits_last\s*=[^;]+;', original).group()
+                checks.append(('mutation-line-last', update, 'assign ports_0_response_bits_last = 1;'))
+                if manifest['parameters']['axiDataBits'] < 512:
+                    update = re.search(r'ports_0_response_ready[^;]*?beat\s*<=\s*beat \+ 3\x27h1;', original).group()
+                    checks.append(('mutation-line-count', update, update.replace("+ 3'h1", "+ 3'h0")))
+                if manifest['parameters']['axiDataBits'] > 64:
+                    update = re.findall(r'(?:else if \([^;]*?\)\s*)?slice <=[^;]+;', original)[-1]
+                    checks.append(('mutation-line-order', update, re.sub(r'slice <=[^;]+;', 'slice <= 0;', update)))
+            checks.append(('mutation-sticky-fault', 'fault | poisoned', 'poisoned'))
+            update = re.search(r'assign empty\s*=[^;]+;', original).group()
+            checks.append(('mutation-fault-release', update, update.replace('~poisoned', "1'h1")))
+            if read_slots > 2:
+                checks.append(('mutation-capacity', 'assign empty =', f'assign empty = (state{read_suffixes[-1]} != 0) |'))
         if unit == 'Coherence':
             checks += [('mutation-acknowledgement', 'assign invalidate_0_valid =',
                         "assign invalidate_0_valid = 1'h0 &"),
@@ -4429,15 +4624,63 @@ def verify(rtl, directory, modules=None):
             work = directory / f'{name.lower()}-{mode}'
             work.mkdir(exist_ok=True)
             for filename, text in files.items():
+                if unit == 'MemoryFabric' and filename == 'DitDahA1ReadQueue.sv' and mode.startswith(('prove-ports-', 'prove-tags', 'prove-stability-')):
+                    text = text.replace('assert(', 'assume(')
                 if unit == 'MemoryFabric' and filename == module + '.sv' and mode.startswith('prove-'):
                     def partition_fabric(match):
                         expression = match[0]
-                        port = re.search(r'assert\(\$stable\(((?:instruction|data)_\d+)_response_bits_data\)\)', expression)
-                        if mode == 'prove-control': return 'assert(1);' if port else expression
+                        port = re.search(r'\b((?:instruction|data)_\d+)_response_bits_data\b', expression)
+                        endpoint = re.search(r'\b(instruction|data)_(\d+)_', expression)
+                        tag = 'tag' in expression
+                        if mode == 'prove-control': return 'assert(1);' if port or tag or port_modes and endpoint else expression
+                        if mode.startswith('prove-ports-'):
+                            if port or tag: return 'assert(1);'
+                            if not endpoint: return expression.replace('assert(', 'assume(', 1)
+                            first = int(mode.rsplit('-', 1)[1])
+                            index = 2 * int(endpoint[2]) + int(endpoint[1] == 'data')
+                            return expression if first <= index < first + 8 else 'assert(1);'
+                        if mode.startswith('prove-tags'):
+                            if port: return 'assert(1);'
+                            if not tag: return expression.replace('assert(', 'assume(', 1)
+                            if mode != 'prove-tags':
+                                bit = int(mode.rsplit('-', 1)[1])
+                                expression = re.sub(r'(formal_queue(?:_slot)?_tags)\[(\d+)\+:8\]', lambda m: f'{m[1]}[{int(m[2])+bit}]', expression)
+                                expression = re.sub(r'fabric_tags\[(\d+)\]', rf'fabric_tags[\1][{bit}]', expression)
+                                expression = re.sub(r'\b(\w*(?:_tag|_tag_\d+))\b', rf'\1[{bit}]', expression)
+                            return expression
                         if not port: return expression.replace('assert(', 'assume(', 1)
                         i = int(mode.rsplit('-', 1)[1])
                         return expression if port[1] == f"{'instruction' if i % 2 == 0 else 'data'}_{i//2}" else 'assert(1);'
                     text = re.sub(r'\bassert\([^;]+;', partition_fabric, text)
+                if unit == 'MemoryFabric' and filename == module + '.sv' and mode in ('cover', 'mutation', 'mutation-drain', 'mutation-isolation', 'mutation-fairness') and manifest['parameters']['hartCount'] == 16:
+                    base = next((int(r['base']) + 7) & ~7 for r in manifest['parameters']['memoryRegions'] if r['executable'] and r['writable'] and not r['device'] and
+                                (mode != 'mutation' or r['atomic']) and
+                                ((int(r['base']) + 7) & ~7) + 8 <= int(r['base']) + int(r['size']))
+                    guidance = '  (* anyconst *) reg fabric_read_scenario;\n  always @* begin\n    assume(fabric_read_scenario || data_15_request_valid);\n    assume(axi_ar_ready && axi_r_bits_data == 0 && axi_r_bits_resp == 0 && axi_r_bits_last);\n'
+                    if mutating:
+                        guidance += f'    assume(fabric_read_scenario == {int(mode != "mutation")});\n'
+                    for port in range(32):
+                        prefix = f'{"instruction" if port % 2 == 0 else "data"}_{port//2}_request'
+                        if port != 31:
+                            guidance += f'    assume({prefix}_valid == {"fabric_read_scenario" if port % 2 == 0 and port // 2 < read_slots else "0"});\n'
+                        guidance += f"    assume({prefix}_bits_address == 64'd{base} && {prefix}_bits_size == {3 if port == 31 else 2} && {prefix}_bits_tag == 0 && {prefix}_bits_data == 0 && {prefix}_bits_mask == 255);\n"
+                        guidance += f'    assume({prefix}_bits_atomic == {int(port == 31 and mode == "mutation")} && {prefix}_bits_atomicOperation == 0 && {prefix}_bits_write == {int(port == 31)} && {prefix}_bits_fetch == {int(port != 31)});\n'
+                    text = text.replace('\nendmodule', '\n' + guidance + '  end\nendmodule')
+                if unit == 'MemoryFabric' and filename == module + '.sv' and mode == 'mutation-data' and manifest['parameters']['hartCount'] > 2:
+                    region = next(r for r in manifest['parameters']['memoryRegions'] if r['executable'] and not r['device'] and int(r['size']) >= 4)
+                    guidance = f'''  reg fabric_witness_pending = 0;
+  always @(posedge clock) if (reset) fabric_witness_pending <= 0;
+    else if (axi_ar_valid && axi_ar_ready) fabric_witness_pending <= 1;
+    else if (axi_r_valid && axi_r_ready) fabric_witness_pending <= 0;
+  always @* begin
+    assume(instruction_0_request_valid && !instruction_0_response_ready && axi_ar_ready && fabric_bit == 0);
+    assume(!instruction_0_request_bits_write && !instruction_0_request_bits_atomic && instruction_0_request_bits_fetch);
+    assume(instruction_0_request_bits_size == 2 && instruction_0_request_bits_address == 64'd{(int(region['base']) + 3) & ~3});
+    assume(axi_r_valid == fabric_witness_pending && axi_r_bits_id == 0 && axi_r_bits_last && axi_r_bits_resp == 0);
+'''
+                    for port in range(1, 2 * manifest['parameters']['hartCount']):
+                        guidance += f'    assume(!{"instruction" if port % 2 == 0 else "data"}_{port//2}_request_valid);\n'
+                    text = text.replace('\nendmodule', '\n' + guidance + '  end\nendmodule')
                 if unit == 'Axi' and filename == module + '.sv' and mode in ('prove-control', 'prove-payload'):
                     def partition_axi(match):
                         expression = match.group()
@@ -4448,60 +4691,140 @@ def verify(rtl, directory, modules=None):
                     text = re.sub(r'\bassert\([^;]+;', partition_axi, text)
                 if unit == 'ReadQueue' and filename == module + '.sv':
                     read_body = "  (* anyconst *) reg [5:0] rq_bit;\n"
-                    for slot, suffix in enumerate(('', '_0')):
+                    for slot, suffix in enumerate(read_suffixes):
                         expression = re.search(r'wire \[63:0\] rq_word_' + str(slot) + r' =[^;]+;', body).group()
                         read_body += expression + '\n'
                         lane_bits = (manifest['parameters']['axiDataBits'] // 8 - 1).bit_length()
                         offset = f'(request_address{suffix}[{lane_bits-1}:0] * 8 + rq_bit)'
-                        read_body += (f"  always @* assert(rq_word_{slot}[rq_bit] == (request_size{suffix} <= 3 && "
-                                      f"rq_bit < (7'd8 << request_size{suffix}) && {offset} < {manifest['parameters']['axiDataBits']} && r_bits_data[{offset}]));\n")
-                    permission_body = '\n'.join(line for line in body.splitlines() if 'wire rq_permission_' in line)
-                    permission_body += '\n  always @* begin assert(permitted == rq_permission_0); assert(permitted_0 == rq_permission_1); end\n'
-                    if mode in ('prove-permission', 'mutation-permission'):
+                        expected = f"(request_size{suffix} <= 3 && rq_bit < (7'd8 << request_size{suffix}) && {offset} < {manifest['parameters']['axiDataBits']} && r_bits_data[{offset}])"
+                        if manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes') == 64:
+                            line = f"!request_write{suffix} && !request_atomic{suffix} && request_size{suffix} == 6 && (request_fetch{suffix} ? {int(bool(manifest['parameters'].get('enableBurstRefill')))} : {int(manifest['parameters'].get('dCacheRefillBytes') == 64)})"
+                            expected = f"(state{suffix} == 6 ? 1'b0 : (state{suffix} == 3 && {line}) ? r_bits_data[rq_bit] : {expected})"
+                        read_body += f'  always @* assert(rq_word_{slot}[rq_bit] == {expected});\n'
+                    permission_body = '\n'.join(line for line in body.splitlines() if 'wire rq_permission_' in line or 'wire rq_dut_permission_' in line)
+                    permission_body += '\n  always @* begin ' + ' '.join(f'assert(rq_dut_permission_{n} == rq_permission_{n});' for n in range(read_slots)) + ' end\n'
+                    if mode in ('prove-schedule', 'cover-schedule', 'mutation-schedule'):
+                        text = text.replace(body, read_schedule_case(read_slots) + '\n'.join(re.findall(r'wire (?:rq_dut_permission_\d|\[63:0\] rq_word_\d) =[^;]+;', body)))
+                    elif mode in ('prove-permission', 'mutation-permission'):
                         text = text.replace(body, permission_body + '\n'.join(re.findall(r'wire \[63:0\] rq_word_\d =[^;]+;', body)))
+                    elif mode == 'prove-permission-hold':
+                        hold = '\n'.join(re.findall(r'wire (?:rq_dut_permission_\d|\[63:0\] rq_word_\d) =[^;]+;', body))
+                        hold += '\n  reg permission_past = 0;\n  always @(posedge clock) begin\n    permission_past <= 1;\n    if (!permission_past) assume(reset); else assume(!reset);\n'
+                        for slot, suffix in enumerate(read_suffixes):
+                            hold += f'    if (permission_past && $past(!reset && state{suffix} != 0)) assert($stable(rq_dut_permission_{slot}));\n'
+                        text = text.replace(body, hold + '  end\n')
                     elif mode in ('prove-read-data', 'mutation-lane'):
                         text = text.replace(body, read_body)
                     else:
-                        for slot, suffix in enumerate(('', '_0')):
+                        for slot, suffix in enumerate(read_suffixes):
                             text = re.sub(r'wire rq_permission_' + str(slot) + r' =[^;]+;',
-                                          'wire rq_permission_' + str(slot) + ' = permitted' + suffix + ';', text)
-                            text = text.replace(f'        assert(permitted{suffix} == rq_permission_{slot});', '')
-                        if mode == 'prove-control' or mode.startswith('prove-payload'):
+                                          f'wire rq_permission_{slot} = rq_dut_permission_{slot};', text)
+                        if mode == 'prove-control' or mode.startswith(('prove-response', 'prove-storage', 'prove-payload')):
+                            for slot, suffix in enumerate(read_suffixes):
+                                driver = re.search(r'wire rq_dut_permission_' + str(slot) + r' = (\w+);', body)[1]
+                                shape = f'!request_write{suffix} && !request_atomic{suffix} && (request_size{suffix} <= 3 || (request_size{suffix} == 6 && (request_fetch{suffix} ? {int(bool(manifest["parameters"].get("enableBurstRefill")))} : {int(manifest["parameters"].get("dCacheRefillBytes") == 64)})))'
+                                text, changed = re.subn(r'wire\s+' + driver + r'\s*=[^;]+;',
+                                    f'(* anyseq *) reg rq_grant_{slot}; wire {driver} = rq_grant_{slot} && {shape};', text)
+                                assert changed == 1
+                                text = text.replace('\nendmodule', f'\n  always @(posedge clock) if (rq_past && $past(!reset && state{suffix} != 0)) assume($stable(rq_dut_permission_{slot}));\nendmodule')
                             def partition(match):
                                 expression = match.group()
-                                payload = any(token in expression for token in ('rq_address', 'rq_offset', 'rq_size', 'rq_tag', 'rq_data', 'rq_bit'))
+                                payload = any(token in expression for token in ('rq_address', 'rq_offset', 'rq_tag', 'rq_data', 'rq_bit'))
+                                port = re.search(r'ports_(\d+)_', expression)
                                 if mode == 'prove-control':
-                                    return 'assert(1);' if payload else expression
-                                return expression if payload else expression.replace('assert(', 'assume(', 1)
+                                    return 'assert(1);' if payload or response_modes and port else expression
+                                if mode.startswith('prove-response-'):
+                                    if payload: return 'assert(1);'
+                                    if not port: return expression.replace('assert(', 'assume(', 1)
+                                    first = int(mode.rsplit('-', 1)[1])
+                                    return expression if first <= int(port[1]) < first + 8 else 'assert(1);'
+                                if not payload: return expression.replace('assert(', 'assume(', 1)
+                                if mode.startswith('prove-storage'):
+                                    return 'assert(1);' if 'ports_' in expression else expression
+                                if port and '-ports-' in mode:
+                                    first = int(mode.rsplit('-', 1)[1])
+                                    if not first <= int(port[1]) < first + 8: return 'assert(1);'
+                                return expression if 'ports_' in expression else expression.replace('assert(', 'assume(', 1)
                             text = re.sub(r'\bassert\([^;]+;', partition, text)
-                        if mode.startswith('prove-payload-bits-'):
+                        if mode.startswith(('prove-storage-bits-', 'prove-payload-bits-')):
                             declaration = '(* anyconst *) reg [5:0] rq_bit;'
                             assert text.count(declaration) == 1
-                            text = text.replace(declaration, "(* anyconst *) reg [2:0] rq_bit_offset; "
-                                                f"wire [5:0] rq_bit = {{3'b0, rq_bit_offset}} + 6'd{mode.rsplit('-', 1)[1]};")
-                if unit == 'ReadQueue' and filename == module + '.sv' and mode.startswith('cover-'):
+                            bits = (read_bit_step - 1).bit_length()
+                            text = text.replace(declaration, f"(* anyconst *) reg [{bits-1}:0] rq_bit_offset; "
+                                                f"wire [5:0] rq_bit = {{{6-bits}'b0, rq_bit_offset}} + 6'd{mode.split('-bits-', 1)[1].split('-')[0]};")
+                if unit == 'ReadQueue' and filename == module + '.sv' and mode.startswith('cover-') and mode != 'cover-schedule':
                     first_hart = None if mode == 'cover-global' else int(mode.rsplit('-', 1)[1])
                     def select_cover(match):
-                        hart = re.search(r'rq_owned\[(\d+)\]', match[0])
+                        hart = re.search(r'rq_hart_(\d+)_', match[0])
                         selected = first_hart is not None and first_hart <= int(hart[1]) < first_hart + 4 if hart else first_hart is None
                         return match[0] if selected else ''
                     text = re.sub(r'^\s*cover\([^;\n]+;\n', select_cover, text, flags=re.M)
-                if unit == 'ReadQueue' and filename == module + '.sv' and manifest['parameters']['hartCount'] > 2 and mode in ('mutation-route', 'mutation-data'):
+                    if read_slots > 2 and manifest['parameters']['hartCount'] == 16:
+                        harts = [0, 1, 2, 15] if first_hart is None else range(first_hart, first_hart + 4)
+                        region = next(r for r in manifest['parameters']['memoryRegions'] if not r['device'] and r['executable'] and
+                                      ((int(r['base']) + 63) & ~63) + 64 <= int(r['base']) + int(r['size']))
+                        guidance = '  always @* begin\n    assume(r_bits_data == 0 && rq_bit == 0);\n'
+                        witnesses = ''
+                        if first_hart is None:
+                            witnesses = '  reg rq_full_seen = 0;\n  always @(posedge clock) if (reset) rq_full_seen <= 0; else if (&rq_waiting) rq_full_seen <= 1;\n'
+                            guidance += '    assume(!r_valid || rq_full_seen);\n'
+                        for port in range(32):
+                            prefix = f'ports_{port}_request'
+                            if port % 2 or port // 2 not in harts:
+                                guidance += f'    assume(!{prefix}_valid);\n'
+                            else:
+                                witnesses += f'  reg rq_cover_sent_{port} = 0;\n  always @(posedge clock) if (reset) rq_cover_sent_{port} <= 0; else if (rq_accept_{port}) rq_cover_sent_{port} <= 1;\n'
+                                guidance += f'    assume({prefix}_valid == !rq_cover_sent_{port} && ports_{port}_response_ready);\n'
+                                guidance += f'    assume(!{prefix}_bits_write && !{prefix}_bits_atomic && {prefix}_bits_fetch);\n'
+                                guidance += f"    assume({prefix}_bits_address == 64'd{(int(region['base']) + 63) & ~63} && {prefix}_bits_tag == 0);\n"
+                                if first_hart is None:
+                                    guidance += f'    assume({prefix}_bits_size == 2 || {prefix}_bits_size == 6);\n'
+                        text = text.replace('\nendmodule', '\n' + witnesses + guidance + '  end\nendmodule')
+                if unit == 'ReadQueue' and filename == module + '.sv' and mode in ('mutation', 'mutation-capacity'):
+                    base = next((int(r['base']) + 3) & ~3 for r in manifest['parameters']['memoryRegions'] if r['executable'] and not r['device'] and
+                                ((int(r['base']) + 3) & ~3) + 4 <= int(r['base']) + int(r['size']))
+                    readers = read_slots if mode == 'mutation-capacity' else 1
+                    guidance = f'  always @* begin\n    assume(ar_ready == {int(mode == "mutation")} && !r_valid);\n'
+                    for port in range(2 * manifest['parameters']['hartCount']):
+                        prefix = f'ports_{port}_request'
+                        guidance += f'    assume({prefix}_valid == {int(port % 2 == 0 and port // 2 < readers)} && !ports_{port}_response_ready);\n'
+                        guidance += f"    assume(!{prefix}_bits_write && !{prefix}_bits_atomic && {prefix}_bits_fetch && {prefix}_bits_size == 2 && {prefix}_bits_address == 64'd{base});\n"
+                    text = text.replace('\nendmodule', '\n' + guidance + '  end\nendmodule')
+                if unit == 'ReadQueue' and filename == module + '.sv' and (mode.startswith('mutation-line-') or mode in ('mutation-sticky-fault', 'mutation-fault-release')):
+                    line = mode.startswith('mutation-line-')
+                    fetch = line and bool(manifest['parameters'].get('enableBurstRefill'))
+                    region = next(r for r in manifest['parameters']['memoryRegions'] if not r['device'] and
+                                  (r['executable'] if fetch else r['readable'] and (not line or r.get('dataCacheable'))) and int(r['size']) >= 128)
+                    base = (int(region['base']) + 63) & ~63
+                    size, identity = (6 if line else 2), ('(rq_poison ? 0 : 1)' if mode == 'mutation-fault-release' else '0')
+                    last = f'(rq_beats[0] == {512 // manifest["parameters"]["axiDataBits"] - 1})' if line else 'rq_fault[0]' if mode == 'mutation-sticky-fault' else '1'
+                    words = sum((part + 1) << (64 * part) for part in range(manifest['parameters']['axiDataBits'] // 64))
+                    guidance = f'''  always @* begin
+    assume(ports_0_request_valid && ports_0_response_ready && ar_ready);
+    assume(!ports_0_request_bits_write && !ports_0_request_bits_atomic && ports_0_request_bits_fetch == {int(fetch)});
+    assume(ports_0_request_bits_size == {size} && ports_0_request_bits_address == 64'h{base:x});
+    assume(r_valid == (rq_waiting[0] && rq_count[0] == 0));
+    assume(r_bits_id == {identity} && r_bits_last == {last} && r_bits_resp == 0);
+    assume(r_bits_data == {manifest['parameters']['axiDataBits']}'h{words:x});
+'''
+                    for port in range(1, 2 * manifest['parameters']['hartCount']):
+                        guidance += f'    assume(!ports_{port}_request_valid);\n'
+                    text = text.replace('\nendmodule', '\n' + guidance + '  end\nendmodule')
+                if unit == 'ReadQueue' and filename == module + '.sv' and mode in ('mutation-route', 'mutation-data', 'mutation-tag', 'mutation-id'):
                     region = next((r for r in manifest['parameters']['memoryRegions'] if r['readable'] and r['executable'] and not r['device'] and int(r['size']) >= 8 and int(r['base']) % 4 == 0), None)
                     if region is not None:
-                        response = ' && r_bits_resp == 0 && r_bits_last' if mode == 'mutation-data' else ''
-                        constraints = [f'assume(!r_valid || (rq_wait_count == 2 && r_bits_id < 2{response}));']
-                        if mode == 'mutation-data':
-                            constraints.append('assume(ports_0_response_ready);')
-                            constraints.append('assume(rq_watch == 0 && rq_bit == 0);')
+                        constraints = [f'assume(r_valid == ($countones(rq_waiting) == {min(2, read_slots)}) && r_bits_id == (rq_owner[0] >> 1) && r_bits_resp == 0 && r_bits_last);',
+                                       'assume(ar_ready && ports_0_response_ready && ports_2_response_ready && rq_bit == 0);',
+                                       f"assume(r_bits_data == {manifest['parameters']['axiDataBits']}'h{(1 << manifest['parameters']['axiDataBits']) - 1:x});"]
                         for port in range(2 * manifest['parameters']['hartCount']):
                             if port in (0, 2):
+                                constraints.append(f'assume(ports_{port}_request_valid && ports_{port}_request_bits_tag == {37+port});')
                                 constraints.append(f"assume(!ports_{port}_request_bits_write && !ports_{port}_request_bits_atomic && ports_{port}_request_bits_fetch && ports_{port}_request_bits_size == 2 && ports_{port}_request_bits_address == {manifest['parameters']['physicalAddressBits']}'d{int(region['base']) + 4});")
                             else:
                                 constraints.append(f'assume(!ports_{port}_request_valid);')
                         guidance = '  always @* begin\n    ' + '\n    '.join(constraints) + '\n  end\n'
                         guidance += ('  always @(posedge clock) if (!reset && r_valid && r_ready)\n'
-                                     '    assert(rq_owned[0] && rq_owned[1] && rq_sent[0] && rq_sent[1] && (owner >> 1) != (owner_0 >> 1));\n')
+                                     f'    assert(rq_owned[0] && rq_sent[0]{" && rq_owned[1] && rq_sent[1] && (owner >> 1) != (owner_0 >> 1)" if read_slots > 1 else ""});\n')
                         text = text.replace('\nendmodule', '\n' + guidance + 'endmodule')
                 if unit == 'Backend' and proving and filename == 'DitDahA1Gpr.sv':
                     text = license + header(text)
@@ -4804,6 +5127,12 @@ def verify(rtl, directory, modules=None):
             engine = 'abc pdr' if task == 'prove' and unit not in ('Gpr', 'Multiply', 'Pmp', 'PmpDecode', 'PmpInterval', 'PmpSubset', 'Csr', 'Memory', 'Axi', 'InstructionCache', 'DataCache', 'Coherence', 'Decode', 'Execute', 'LocalInterrupts', 'Translation') and name not in ('SynchronizationBackend', 'WfiBackend') else 'smtbmc z3'
             if unit == 'ReadQueue':
                 engine = 'smtbmc z3'
+                if (mode == 'prove-control' or mode.startswith('prove-response-') or read_bit_step == 4 and mode.startswith('prove-storage-')) and manifest['parameters']['hartCount'] > 2:
+                    engine = 'smtbmc --syn --unroll z3'
+            if unit == 'MemoryFabric' and (mode == 'prove-control' or mode.startswith(('prove-ports-', 'prove-tags', 'prove-stability-'))):
+                engine = 'smtbmc z3'
+            if unit == 'MemoryFabric' and (mode == 'prove-control' or mode.startswith(('prove-ports-', 'prove-tags'))) and manifest['parameters']['hartCount'] > 2:
+                engine = 'smtbmc --syn --unroll z3'
             if name in ('WideFetch', 'WfiFrontend', 'Gpr', 'PipelineBackend'):
                 engine = 'smtbmc z3' if name == 'WideFetch' else 'smtbmc --unroll z3'
             if name in ('Gpr', 'PipelineBackend'):
@@ -4827,9 +5156,17 @@ def verify(rtl, directory, modules=None):
                 timeout = 180
             if unit == 'DataCache' and task == 'prove':
                 timeout = 180
-            if unit == 'ReadQueue' and mode.startswith('prove-payload-bits-'):
+            if unit == 'ReadQueue' and mode.startswith(('prove-storage-bits-', 'prove-payload-bits-')):
                 timeout = 180
+            if unit == 'ReadQueue' and mode == 'cover-global' and read_slots > 2:
+                timeout = 120
+            if unit == 'ReadQueue' and mode == 'prove-control' and read_slots > 2 and manifest['parameters']['hartCount'] == 16:
+                timeout = 300
             if unit == 'Axi' and task == 'prove' and manifest['parameters']['axiDataBits'] == 512:
+                timeout = 120
+            if unit == 'MemoryFabric' and (mode == 'prove-control' or mode.startswith(('prove-ports-', 'prove-tags'))) and manifest['parameters']['hartCount'] > 2:
+                timeout = 300 if port_modes else 120
+            if unit == 'MemoryFabric' and mode.startswith('prove-stability-') and port_modes:
                 timeout = 120
             witness_option = 'aigsmt z3\n' if engine == 'abc pdr' else ''
             preparation = (f'hierarchy -check -top {top}\nproc\nflatten\nopt_expr -keepdc\nopt_clean\nwreduce\nopt_clean\ncheck'
@@ -4839,6 +5176,8 @@ def verify(rtl, directory, modules=None):
                 depth = 40
             if unit == 'ReadQueue' and task == 'prove':
                 depth = 1 if mode in ('prove-permission', 'prove-read-data') else 4
+            if unit == 'MemoryFabric' and (mode == 'prove-control' or mode.startswith(('prove-ports-', 'prove-tags', 'prove-stability-'))):
+                depth = 4
             if unit == 'Translation' and task == 'prove':
                 depth = 6
             if name in ('WideFetch', 'WfiFrontend', 'PipelineBackend') and task == 'prove':
@@ -4882,24 +5221,43 @@ read -formal -sv {' '.join(files)}
     if 'PipelineBackend' in proved and manifest['parameters']['issueWidth'] > 1:
         assert {f'prove-bits-{bit}' for bit in range(0, 97 if manifest['parameters'].get('enableBranchPrediction') else 96, 4 if manifest['parameters']['issueWidth'] == 3 else 8)} <= {report['mode'] for report in reports}, 'Incomplete identity proof'
     if 'ReadQueue' in proved:
-        expected = {'prove-permission', 'prove-read-data', 'prove-control'} | ({f'prove-payload-bits-{bit}' for bit in range(0, 64, 8)} if manifest['parameters']['hartCount'] > 2 else {'prove-payload'})
+        payload_modes = {f'prove-payload-bits-{bit}' for bit in range(0, 64, read_bit_step)} if manifest['parameters']['hartCount'] > 2 or manifest['parameters']['axiDataBits'] > 64 else {'prove-payload'}
+        expected = {'prove-permission', 'prove-permission-hold', 'prove-read-data', 'prove-control'} | {mode.replace('payload', 'storage') for mode in payload_modes}
+        expected |= {f'{mode}-ports-{port}' for mode in payload_modes for port in range(0, 32, 8)} if read_bit_step == 4 else payload_modes
         cover_modes = {'cover-global'} | {f'cover-harts-{hart}' for hart in range(0, manifest['parameters']['hartCount'], 4)} if manifest['parameters']['hartCount'] > 2 else {'cover'}
-        expected |= cover_modes | {'mutation', 'mutation-lane', 'mutation-permission', 'mutation-route', 'mutation-tag', 'mutation-data', 'mutation-id'}
-        assert sum(r['covers'] for r in reports if r['propertyGroup'] == 'ReadQueue' and r['mode'] in cover_modes) == 4 * manifest['parameters']['hartCount'] + 3, 'Incomplete read queue covers'
+        expected |= cover_modes | {'mutation', 'mutation-lane', 'mutation-permission', 'mutation-route', 'mutation-tag', 'mutation-data', 'mutation-id', 'mutation-fault-release', 'mutation-sticky-fault'}
+        line = manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes') == 64
+        if line:
+            expected.add('mutation-line-last')
+            if manifest['parameters']['axiDataBits'] < 512:
+                expected.add('mutation-line-count')
+            if manifest['parameters']['axiDataBits'] > 64:
+                expected.add('mutation-line-order')
+        if read_slots > 1:
+            expected |= {'prove-schedule', 'cover-schedule', 'mutation-schedule'}
+        if read_slots > 2:
+            expected.add('mutation-capacity')
+            if manifest['parameters']['hartCount'] == 16:
+                expected |= {f'prove-response-{port}' for port in range(0, 32, 8)}
+        assert sum(r['covers'] for r in reports if r['propertyGroup'] == 'ReadQueue' and r['mode'] in cover_modes) == 4 * manifest['parameters']['hartCount'] + (4 if line else 3) + (2 if line else 1) * (read_slots > 1), 'Incomplete read queue covers'
         assert expected <= {r['mode'] for r in reports if r['propertyGroup'] == 'ReadQueue'}, 'Incomplete read queue proof'
     if 'Pmp' in proved:
         assert {'PmpInterval', 'PmpDecode'} <= proved, 'Missing PMP composition prerequisites'
         if manifest['parameters'].get('dCacheRefillBytes', 8) == 64:
             assert 'PmpSubset' in proved, 'Missing PMP containment proof'
     if any(r['propertyGroup'] == 'MemoryFabric' and r['mode'] == 'prove-control' for r in reports):
-        assert {'prove-control', 'cover', 'mutation-data', *(f'prove-stability-{i}' for i in range(2 * manifest['parameters']['hartCount']))} <= {r['mode'] for r in reports if r['propertyGroup'] == 'MemoryFabric'}, 'Incomplete fabric proof'
+        tag_modes = {f'prove-tags-{bit}' for bit in range(8)} if read_slots > 2 else {'prove-tags'}
+        port_modes = {f'prove-ports-{port}' for port in range(0, 32, 8)} if read_slots > 2 and manifest['parameters']['hartCount'] == 16 else set()
+        assert {'prove-control', *port_modes, *tag_modes, 'cover', 'mutation-data', *(f'prove-stability-{i}' for i in range(2 * manifest['parameters']['hartCount']))} <= {r['mode'] for r in reports if r['propertyGroup'] == 'MemoryFabric'}, 'Incomplete fabric proof'
     if 'Axi' in proved and manifest['parameters']['axiDataBits'] == 512:
         assert {'prove-control', 'prove-payload', 'cover'} <= {r['mode'] for r in reports if r['propertyGroup'] == 'Axi'}, 'Incomplete AXI proof'
     summary.write_text(json.dumps(dict(
         scope='module-level safety, cover reachability and mutation detection', propertyGroups=sorted(proved),
         assumptions='initial reset, then no reset except CSR proofs; Fetch responses require accepted requests and stable blocked payloads; enabled control proofs abstract combinational authorization',
-        fabricComposition='512-bit line configurations prove control, ownership, tags, faults and last first; each port then proves its full 64-bit stalled data assuming exactly the proved control assertions, with other ports data assertions removed and all input data unrestricted' if any(r['propertyGroup'] == 'MemoryFabric' and r['mode'] == 'prove-control' for r in reports) else None,
-        readQueueComposition='unrestricted captured-request PMA and actual read-data driver identities; all-hart control proved without payload assumptions; payload consumes exactly proved control assertions, with an arbitrary immutable hart and exhaustive eight-bit data/address domains for larger configurations; no request-value restrictions' if 'ReadQueue' in proved else None,
+        fabricComposition='independent ownership ledger at configured capacity; control and exclusive-path/buffer invariants, then captured tags across the queue and exclusive path, then arbitrary-bit stalled data per port; each partition assumes only earlier proved assertions; input data and arbitration unrestricted' if any(r['propertyGroup'] == 'MemoryFabric' and r['mode'] == 'prove-control' for r in reports) else None,
+        readQueueComposition='PMA expressions and busy-slot permission stability proved first; arbitrary permission outcomes retain the proved shape and hold conditions; independent ledger at configured capacity tracks accepted requests, RID, RDATA, beats and faults; control, stored values/address and port payload proofs consume only previously proved assertions; exhaustive data/address bit partitions for wide configurations; safety has no request-value restrictions' if 'ReadQueue' in proved else None,
+        readQueueWitnessGuidance='For 16 harts and more than two slots, covers drive four selected harts once; global covers wait for all slots before R. Negative controls fix relevant traffic. These witness constraints are absent from safety proofs.' if 'ReadQueue' in proved else None,
+        fabricWitnessGuidance='For 16 harts, covers select read pressure or one writer; negative controls direct exclusive reads, held replies, early drain, isolation and bypass faults. These witness constraints are absent from safety proofs.' if 'MemoryFabric' in proved else None,
         pmpComposition='Pmp uses independently proved PmpInterval identities and PmpDecode request spans; no table-value restrictions; data-line configurations also prove that one arbitrary priority-fold entry preserves whole-range permission implying contained-demand permission, assuming only the prior-fold implication whose initial M-mode defaults are equal' if 'Pmp' in proved else None,
         registerFile='arbitrary nonzero architectural register and immutable data bit, exact reset and ordered multiport writes, zero-register isolation and every asynchronous read port; unrestricted addresses, data and same-address writes' if 'Gpr' in proved else None,
         backendAbstraction='arbitrary multiply result and completion delay; safety overapproximates nonzero GPR reads, with actual GPR retained for covers/mutations; resource and register contracts are separately proved',

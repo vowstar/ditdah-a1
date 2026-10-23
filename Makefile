@@ -3,7 +3,7 @@
 
 .PHONY: config check rtl software verify-software verify-data-software verify-supervisor-software zephyr verify-zephyr verify-zephyr-long verify-signoff verify-simulation verify-production verify-cache verify-platform verify-user verify-data-cache verify-supervisor verify-formal verify-scalar-formal verify-user-formal verify-data-formal verify-supervisor-formal verify-translation verify-translation-formal verify-translation-software verify-translation-cache verify-translation-cache-formal verify-translation-cache-software clean
 .PHONY: verify-burst verify-burst-formal verify-burst-software verify-widths verify-width-software
-.PHONY: verify-data-line verify-data-line-software
+.PHONY: verify-data-line verify-data-line-software verify-read-capacity verify-read-software
 
 HART_COUNTS ?= 2 3 15 16
 ICACHE_CASES := pipeline_reuse pipeline_integer_stream pipeline_dependency_stream pipeline_dependency_chain cache_replacement fence_ordering fence_i_prefetch synchronization atomic_ordering atomic_denied atomic_retry bus_fetch pipeline_redirect pmp_fetch pmp_update interrupt_fence interrupt_fence_i interrupt_fetch_fault
@@ -69,6 +69,18 @@ verify-zephyr-long:
 verify-signoff: verify-formal
 	$(MAKE) verify-widths
 	$(MAKE) verify-data-line
+	$(MAKE) verify-read-capacity
+
+verify-read-capacity:
+	for profile in 2:1:64:1 2:2:64:1 3:3:128:2 16:4:256:2 16:4:512:3; do \
+		count=$${profile%%:*}; rest=$${profile#*:}; slots=$${rest%%:*}; rest=$${rest#*:}; bus=$${rest%%:*}; width=$${rest#*:}; \
+		python3 test/verify.py --multicore-only --harts $$count --fabric-read-slots $$slots --width $$bus --issue-width $$width --pmp-entries 16 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/read-slots-$$slots-$$bus --case data_coherence --case synchronization --case atomic_lrsc_shared --case atomic_interrupt || exit $$?; \
+		python3 test/formal.py --rtl result/read-slots-$$slots-$$bus/harts$$count-axi$$bus/rtl --output result/formal/read-slots-$$slots-$$bus --modules ReadQueue MemoryFabric || exit $$?; \
+	done
+	$(MAKE) verify-read-software
+
+verify-read-software:
+	python3 test/verify.py --software-read-matrix --config $(SOFTWARE_CONFIG) --harts 16 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output $(SOFTWARE_OUTPUT)/read-slots --jobs $(SOFTWARE_JOBS)
 
 verify-data-line:
 	for span in 8 64; do \
@@ -80,16 +92,19 @@ verify-data-line:
 		entries=$${profile%%:*}; rest=$${profile#*:}; bus=$${rest%%:*}; width=$${rest#*:}; \
 		python3 test/verify.py --sv39 --tlb-entries $$entries --width $$bus --pmp-entries 16 --issue-width $$width --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/data-line-translation-$$entries --case sv39_reuse --case sv39_protection --case sv39_sum --case sv39_mxr --case sv39_context || exit $$?; \
 	done
-	for profile in 2:512:2 16:512:3; do \
+	for profile in 2:64:1 2:128:2 2:256:3 2:512:2 16:512:3; do \
 		count=$${profile%%:*}; rest=$${profile#*:}; bus=$${rest%%:*}; width=$${rest#*:}; \
-		python3 test/verify.py --multicore-only --harts $$count --width $$bus --pmp-entries 16 --issue-width $$width --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/data-line-harts$$count --case data_coherence --case synchronization --case atomic_lrsc_shared --case atomic_lrsc_private --case atomic_interrupt || exit $$?; \
+		python3 test/verify.py --multicore-only --harts $$count --width $$bus --pmp-entries 16 --issue-width $$width --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/data-line-harts$$count-axi$$bus --case data_coherence --case synchronization --case atomic_lrsc_shared --case atomic_lrsc_private --case atomic_interrupt || exit $$?; \
 	done
 	python3 test/formal.py --rtl result/data-line-work-64/irq-axi64/rtl --output result/formal/data-line --modules DataCache Memory Axi
 	python3 test/formal.py --rtl result/data-line-protected/irq-pmp16-axi512/rtl --output result/formal/data-line-protected --modules Pmp Lsu DataCache Memory Axi
 	python3 test/formal.py --rtl result/data-line-translation-4/irq-pmp16-axi512/rtl --output result/formal/data-line-translation --modules Translation Lsu Coherence WfiFrontend
-	python3 test/formal.py --rtl result/data-line-harts2/harts2-axi512/rtl --output result/formal/data-line-fabric --modules MemoryFabric
+	for profile in 2:64 2:512 16:512; do \
+		count=$${profile%:*}; bus=$${profile#*:}; \
+		python3 test/formal.py --rtl result/data-line-harts$$count-axi$$bus/harts$$count-axi$$bus/rtl --output result/formal/data-line-fabric-$$count-$$bus --modules ReadQueue MemoryFabric || exit $$?; \
+	done
 	build-ditdah-a1 --no-trace --config result/data-line-protected/irq-pmp16-axi512/input.json --output result/production-data-line
-	build-ditdah-a1 --no-trace --config result/data-line-harts16/harts16-axi512/input.json --output result/production-data-line-burst
+	build-ditdah-a1 --no-trace --config result/data-line-harts16-axi512/harts16-axi512/input.json --output result/production-data-line-burst
 	python3 test/check_production.py --dcache-refill-bytes 64
 	$(MAKE) verify-data-line-software
 

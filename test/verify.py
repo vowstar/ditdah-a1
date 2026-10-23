@@ -97,6 +97,7 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
   task automatic observe_metrics;
     integer retired;
     metric_cycles++;
+    {'observe_read_metrics();' if top == 'core_tb' and harts > 1 else ''}
     for (integer h = 0; h < {harts}; h++) begin
       if (work_metrics && retired_pc(h, work_begin_pc)) $display("WORK_CYCLE %0d 0 %0d", h, metric_cycles);
       if (work_metrics && retired_pc(h, work_end_pc)) $display("WORK_CYCLE %0d 1 %0d", h, metric_cycles);
@@ -118,6 +119,23 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
     bindings, ports, platform = [], [], []
     local_base = local_interrupt_base(parameters) if top == 'core_tb' else None
     observers = [f'  wire [{harts - 1}:0] architectural_fetch_busy;\n  wire [63:0] architectural_fetch_pc[{harts}];']
+    read_slots = parameters.get('fabricReadSlots') or 2
+    read_suffixes = tuple('' if n == 0 else f'_{n-1}' for n in range(read_slots))
+    if top == 'core_tb' and harts > 1:
+        occupancy = ' + '.join(f"integer'(dut.fabric.readers.state{suffix} != 0)" for suffix in read_suffixes)
+        buffered = '(' + ' || '.join(f'dut.fabric.readers.state{suffix} == 5' for suffix in read_suffixes) + ')' if parameters['axiDataBits'] > 64 and (parameters.get('enableBurstRefill') or parameters.get('dCacheRefillBytes') == 64) else "1'b0"
+        observers.append(f'''  longint unsigned read_occupancy[0:{read_slots}];
+  longint unsigned read_drain_wait = 0, read_buffer_wait = 0;
+  initial for (integer n = 0; n <= {read_slots}; n++) read_occupancy[n] = 0;
+  task automatic observe_read_metrics;
+    read_occupancy[{occupancy}]++;
+    if (!dut.fabric.active && !dut.fabric.allowRead && !dut.fabric.readers.empty) read_drain_wait++;
+    if ({buffered} && rvalid && !rready) read_buffer_wait++;
+  endtask
+  final begin
+    for (integer n = 0; n <= {read_slots}; n++) $display("READ_OCCUPANCY %0d %0d", n, read_occupancy[n]);
+    $display("READ_STALL %0d %0d", read_drain_wait, read_buffer_wait);
+  end''')
     for hart in range(harts if top == 'core_tb' else 1):
         fetch = f'dut.core_{hart}.frontend.fetch' if top == 'core_tb' else 'dut.frontend.fetch'
         order = fetch.replace('.frontend.fetch', '.backend.dV.traceOrder')
@@ -215,17 +233,30 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
   end''')
         if top == 'core_tb' and parameters.get('dCacheRefillBytes', 8) == 64:
             port = f'dut.fabric.data_{hart}_request'
+            blocked = '!dut.fabric.allowRead' if harts > 1 else "1'b1"
+            full = '(' + ' && '.join(f'dut.fabric.readers.state{suffix} != 0' for suffix in read_suffixes) + ')' if harts > 1 else "1'b0"
+            owner = '(' + ' || '.join(f'(dut.fabric.readers.state{suffix} != 0 && (dut.fabric.readers.owner{suffix} >> 1) == {hart})' for suffix in read_suffixes) + ')' if harts > 1 else "1'b0"
             observers.append(f'''  longint unsigned data_line_wait_{hart} = 0;
-  always @(posedge clock) if (!reset && {port}_valid && !{port}_ready && {port}_bits_size == 6)
+  longint unsigned line_serial_wait_{hart} = 0, line_owner_wait_{hart} = 0, line_full_wait_{hart} = 0, line_arbiter_wait_{hart} = 0;
+  always @(posedge clock) if (!reset && {port}_valid && !{port}_ready && {port}_bits_size == 6) begin
     data_line_wait_{hart}++;
-  final $display("REFILL_WAIT {hart} %0d", data_line_wait_{hart});''')
+    if ({blocked}) line_serial_wait_{hart}++;
+    else if ({owner}) line_owner_wait_{hart}++;
+    else if ({full}) line_full_wait_{hart}++;
+    else line_arbiter_wait_{hart}++;
+  end
+  final begin
+    $display("REFILL_WAIT {hart} %0d", data_line_wait_{hart});
+    $display("REFILL_STALL {hart} %0d %0d %0d %0d", line_serial_wait_{hart}, line_owner_wait_{hart}, line_full_wait_{hart}, line_arbiter_wait_{hart});
+  end''')
     (directory / 'fetch_observers.svh').write_text('\n'.join(observers) + '\n')
     (directory / 'retire_bindings.svh').write_text('\n'.join(retirement) + '\n')
     if top == 'core_tb':
         devices = ' || '.join(f"(request.address >= 64'd{int(region['base'])} && request.address < 64'd{int(region['base']) + int(region['size'])})"
                              for region in parameters['memoryRegions'] if region['device']) or "1'b0"
         bindings.append(f'''function automatic bit exclusive_request(input core_request_t request);
-    return request.write || request.atomic || request.size > 3 || {devices};
+    return request.write || request.atomic || (request.size > 3 && !(request.size == 6 &&
+      (request.fetch ? {int(parameters.get('enableBurstRefill', False))} : {int(parameters.get('dCacheRefillBytes') == 64)}))) || {devices};
   endfunction''')
         names = re.findall(r'\bDitDahA1Core\s+(\w+)\s*\(', (rtl / 'DitDahA1.sv').read_text())
         assert names == [f'core_{h}' for h in range(harts)], names
@@ -277,7 +308,9 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
         extra_files = [*extra_files, Path('test/core_tb.sv').resolve()]
     command = ['verilator', '--binary', '--timing', '--assert', '-j', '2', '--top-module', top,
          '-Wno-TIMESCALEMOD', '-Wno-WIDTHTRUNC', '-Wno-WIDTHEXPAND',
-         f'-DAXI_BITS={width}', f'-DPA_BITS={pa}', f'-DHARTS={harts}', '-I' + str(directory.resolve()), *(['-DENABLE_INTERRUPTS'] if interrupts else []), '-I' + str(rtl.resolve()),
+         f'-DAXI_BITS={width}', f'-DPA_BITS={pa}', f'-DHARTS={harts}',
+         f'-DFABRIC_READ_SLOTS={parameters.get("fabricReadSlots") or (2 if harts > 1 else 0)}',
+         '-I' + str(directory.resolve()), *(['-DENABLE_INTERRUPTS'] if interrupts else []), '-I' + str(rtl.resolve()),
          *(['-DICACHE'] if parameters['iCacheBytes'] else []),
          *(['-DLOCAL_INTERRUPTS'] if local_base is not None else []),
          *(['-DSOFTWARE'] if software else []),
@@ -312,7 +345,8 @@ def log_lines(source):
 def performance_metrics(lines, config):
     harts, width = config.get('hartCount', 1), config.get('issueWidth', 1)
     samples, histograms, retired, traps = {}, {}, Counter(), Counter()
-    elapsed, refill_wait = None, {}
+    elapsed, refill_wait, refill_stall = None, {}, {}
+    read_occupancy, read_stalls = {}, None
     for line in log_lines(lines):
         fields, hart = line.split(), 0
         if fields[:1] == ['HART']:
@@ -334,11 +368,28 @@ def performance_metrics(lines, config):
             hart, cycles = map(int, fields[1:])
             assert hart not in refill_wait and cycles >= 0, 'Invalid refill wait sample'
             refill_wait[hart] = cycles
+        elif fields[:1] == ['REFILL_STALL']:
+            hart, *counts = map(int, fields[1:])
+            assert hart not in refill_stall and len(counts) == 4 and min(counts) >= 0, 'Invalid refill stall classification'
+            refill_stall[hart] = counts
+        elif fields[:1] == ['READ_OCCUPANCY']:
+            occupied, count = map(int, fields[1:])
+            assert occupied not in read_occupancy and count >= 0, 'Invalid read occupancy sample'
+            read_occupancy[occupied] = count
+        elif fields[:1] == ['READ_STALL']:
+            assert read_stalls is None and len(fields) == 3, 'Invalid read stall sample'
+            read_stalls = list(map(int, fields[1:]))
     assert set(samples) == set(range(harts)), 'Missing per-hart pipeline metrics'
     assert set(refill_wait) == (set(range(harts)) if config.get('dCacheBytes') and config.get('dCacheRefillBytes', 8) == 64 else set()), 'Missing or unexpected data line wait samples'
+    assert set(refill_stall) == set(refill_wait) and all(sum(v) == refill_wait[h] for h, v in refill_stall.items()), 'Refill wait classification does not partition total wait'
     assert set(histograms) == {(hart, lanes) for hart in range(harts) for lanes in range(width + 1)}, 'Missing pipeline histogram'
     cycles = samples[0][0]
     assert elapsed is not None and cycles == elapsed + 1 and cycles > 0, 'Hardware cycles were not sampled exactly once'
+    if harts > 1:
+        assert set(read_occupancy) == set(range((config.get('fabricReadSlots') or 2) + 1)) and sum(read_occupancy.values()) == cycles, 'Read occupancy cycle mismatch'
+        assert read_stalls is not None and all(0 <= n <= cycles for n in read_stalls), 'Invalid read stall cycles'
+    else:
+        assert not read_occupancy and read_stalls is None, 'Single hart has no shared read queue'
     reports = []
     for hart, (sampled, stalls, occupancy, peak) in sorted(samples.items()):
         issued, completed = (list(values) for values in zip(*(histograms[hart, lanes] for lanes in range(width + 1))))
@@ -348,10 +399,12 @@ def performance_metrics(lines, config):
         assert all(value >= 0 for value in (*issued, *completed)), 'Negative pipeline histogram'
         reports.append(dict(hart=hart, retiredInstructions=retired[hart], trapEvents=traps[hart],
                             dataLineWaitCycles=refill_wait.get(hart, 0),
+                            dataLineWait=dict(zip(('serialization', 'owner', 'capacity', 'arbitration'), refill_stall.get(hart, (0, 0, 0, 0)))),
                             issueCycles=issued, retireCycles=completed, dependencyStallCycles=stalls,
                             occupancySum=occupancy, maxOccupancy=peak))
     return dict(sampledCycles=cycles, retiredInstructions=sum(retired.values()),
-                instructionsPerCycle=sum(retired.values()) / cycles, harts=reports)
+                instructionsPerCycle=sum(retired.values()) / cycles, harts=reports,
+                readOccupancy=read_occupancy, readStallCycles=read_stalls)
 
 
 def control_offset(instruction):
@@ -1008,6 +1061,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
     memory, active = dict(program.memory), None
     owners = [None] * harts
     read_order, read_peak, read_serial, read_reordered, read_observed = {}, 0, 0, 0, None
+    line_ids, line_peak, line_observed = set(), 0, None
     failures = getattr(program, 'exclusive_failures', 0)
     models = [Model(config, {}, program.faults, hart_id=h) for h in range(harts)]
     local_base = local_interrupt_base(config)
@@ -1050,22 +1104,27 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         model.external_access = no_service
 
     def ordinary(event):
-        return event[0] in ('read', 'fetch') and event[2] <= 8 and not any(
+        line = event[2] == 64 and (config.get('enableBurstRefill') if event[0] == 'fetch' else config.get('dCacheRefillBytes') == 64)
+        return event[0] in ('read', 'fetch') and (event[2] <= 8 or line) and not any(
             region['device'] and int(region['base']) <= event[1] < int(region['base']) + int(region['size'])
             for region in config['memoryRegions'])
 
     def read_started(hart):
-        nonlocal read_peak, read_serial
+        nonlocal read_peak, read_serial, line_peak
         assert hart not in read_order, 'Repeated AXI read before terminal response'
         read_order[hart] = read_serial
         read_serial += 1
         read_peak = max(read_peak, len(read_order))
+        if owners[hart]['event'][2] == 64:
+            line_ids.add(hart)
+            line_peak = max(line_peak, len(line_ids))
 
     def read_completed(hart):
         nonlocal read_reordered
         assert hart in read_order, 'Read data lacks an accepted AXI address'
         read_reordered += int(read_order[hart] != min(read_order.values()))
         del read_order[hart]
+        line_ids.discard(hart)
 
     def service(hart, event, atomic_fault=False, local=False, read_value=None):
         nonlocal interrupt_dirty
@@ -1247,6 +1306,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             assert read_observed is None, 'Duplicate read-concurrency summary'
             read_observed = tuple(map(int, fields[1:]))
             continue
+        if fields[:1] == ['LINE_CONCURRENCY']:
+            assert line_observed is None, 'Duplicate line-concurrency summary'
+            line_observed = tuple(map(int, fields[1:]))
+            assert len(line_observed) == 2 and min(line_observed) >= 0
+            continue
         if fields[:1] == ['HART']:
             hart, fields = int(fields[1]), fields[2:]
         elif harts == 1 and fields and fields[0] in ('REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE'):
@@ -1347,7 +1411,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             assert active is None, 'Overlapping source ownership'
             event = fields[1], int(fields[2], 16), int(fields[3]), int(fields[4], 16)
             peers = [owner for owner in owners if owner is not None]
-            assert not peers or harts > 1 and len(peers) < 2 and ordinary(event) and all(ordinary(owner['event']) for owner in peers), 'Exclusive request overlapped physical service or exceeded read slots'
+            assert not peers or harts > 1 and len(peers) < (config.get('fabricReadSlots') or 2) and ordinary(event) and all(ordinary(owner['event']) for owner in peers), 'Exclusive request overlapped physical service or exceeded read slots'
             tag = int(fields[5], 16)
             previous = architectural[hart]
             if previous and 'lineValue' in previous and event[0] != 'fetch':
@@ -1746,11 +1810,13 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                        for hart in range(harts) for index, value in enumerate(job['values'])), 'Coherence publication witness'
     assert not console_events, 'Console service was not printed'
     assert read_observed is None or read_observed == (read_peak, read_reordered), 'Read-concurrency counters differ from independent bus events'
+    assert line_observed is None or line_observed[0] == line_peak, 'Line concurrency differs from independent accepted addresses'
     if getattr(program, 'parallel_reads', False):
         assert read_peak == 2 and read_reordered > 0, 'Missing simultaneous addresses or reordered read completion'
     return dict(**(dict(results=results) if software_output else {}), **(dict(dataCache=[dict(count) for count in cache_counts]) if data_cache else {}), **(dict(translation=dict(translation_counts)) if translated else {}), events=events, activeHarts=len(finished), sources=sorted(sources),
                 cycles=elapsed_cycles, transactions=transactions, axiTransactions=axi_transactions, lineReadBeats=line_beats,
                 readConcurrency=dict(maxOutstanding=read_peak, reorderedResponses=read_reordered),
+                lineConcurrency=dict(maxOutstanding=line_peak, overlapCycles=line_observed[1] if line_observed else 0),
                 collidingTags=len(collisions), readsBeforePeerRetirement=overtaken, concurrency=dict(concurrent),
                 platformCycles=device.cycle + 1 if device is not None else 0,
                 sleepCycles=sleep_cycles,
@@ -2211,15 +2277,16 @@ def verify_software_matrix(args):
     profiles = []
     for harts in args.harts or (1, 2, 16):
         expected = None
-        for selection in ((8, 64) if args.software_refill_matrix else (1, 2, 3)):
-            width = args.issue_width if args.software_refill_matrix else selection
+        for selection in ((2, 4) if args.software_read_matrix else (8, 64) if args.software_refill_matrix else (1, 2, 3)):
+            width = args.issue_width if args.software_refill_matrix or args.software_read_matrix else selection
             refill = selection if args.software_refill_matrix else args.dcache_refill_bytes
-            directory = args.output / (f'r{refill}-h{harts}' if args.software_refill_matrix else f'w{width}-h{harts}')
+            directory = args.output / (f'd{selection}-h{harts}' if args.software_read_matrix else f'r{refill}-h{harts}' if args.software_refill_matrix else f'w{width}-h{harts}')
             directory.mkdir(parents=True, exist_ok=True)
             config_path = directory / 'input.json'
             config_path.write_text(json.dumps(dict(template, hartCount=harts, issueWidth=width, enableBranchPrediction=args.branch_prediction,
                 axiDataBits=512 if harts == 16 else 64, iCacheBytes=args.icache_bytes,
-                dCacheBytes=args.dcache_bytes, dCacheRefillBytes=refill, enableBurstRefill=args.burst_refill), indent=2) + '\n')
+                dCacheBytes=args.dcache_bytes, dCacheRefillBytes=refill, enableBurstRefill=args.burst_refill,
+                **(dict(fabricReadSlots=selection) if args.software_read_matrix else {})), indent=2) + '\n')
             software = directory / 'software'
             run(['python3', 'scripts/build_software.py', '--config', config_path,
                  '--program', 'software/tests/integer.c', '--stack-bytes', '512',
@@ -2229,8 +2296,12 @@ def verify_software_matrix(args):
             summary = verify_software(run_args)
             payload = hashlib.sha256((run_args.output / 'software.hex').read_bytes()).hexdigest()
             for report in summary['cases']:
+                if args.software_read_matrix:
+                    assert report['readConcurrency']['maxOutstanding'] == selection, 'Software did not exercise the configured read capacity'
                 if args.software_refill_matrix:
                     assert all(bool(count.get('lineReads')) == (refill == 64) and count['hits'] > 0 for count in report['dataCache']), 'Software did not consume the selected refill mode and cache hits'
+                    if harts == 16 and refill == 64:
+                        assert report['lineConcurrency']['maxOutstanding'] == 2 and report['lineConcurrency']['overlapCycles'] > 0, 'Software did not exercise simultaneous line reads'
                 observed = payload, report['results'], report['console']
                 if expected is None:
                     expected = observed
@@ -2243,7 +2314,7 @@ def verify_software_matrix(args):
                                  summaryHash=hashlib.sha256(report_path.read_bytes()).hexdigest(),
                                  loadedMemoryHash=payload))
     assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest for path, digest in hashes.items()), 'Matrix sources changed'
-    dimension = 'Refills' if args.software_refill_matrix else 'Widths'
+    dimension = 'ReadSlots' if args.software_read_matrix else 'Refills' if args.software_refill_matrix else 'Widths'
     summary_path.write_text(json.dumps(dict(scope=f'same software across {dimension.lower()} for each hart count',
         sourceHashes=hashes, configurations=profiles, busSchedules=len(profiles) * len(args.seeds),
         **{key + dimension: True for key in ('loadedBytesEqualAcross', 'resultsEqualAcross', 'consoleEqualAcross')}), indent=2) + '\n')
@@ -2254,10 +2325,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--width', type=int, choices=(64, 128, 256, 512), action='append')
     parser.add_argument('--issue-width', type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument('--fabric-read-slots', type=int, choices=(1, 2, 3, 4))
     parser.add_argument('--use-generated', action='store_true')
     parser.add_argument('--elf', type=Path)
     parser.add_argument('--software-matrix', action='store_true')
     parser.add_argument('--software-refill-matrix', action='store_true')
+    parser.add_argument('--software-read-matrix', action='store_true')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--poison-bss', action='store_true')
     parser.add_argument('--software-transactions', type=int)
@@ -2282,12 +2355,17 @@ def main():
     parser.add_argument('--case', dest='selected', action='append', default=[])
     parser.add_argument('--traffic-baseline', type=Path)
     args = parser.parse_args()
+    if args.fabric_read_slots is not None and not args.multicore_only:
+        parser.error('--fabric-read-slots requires --multicore-only; software uses its configuration')
     if args.burst_refill and not args.icache_bytes and not args.elf:
         parser.error('--burst-refill requires --icache-bytes')
     if (args.dcache_refill_bytes == 64 or args.software_refill_matrix) and not args.dcache_bytes and not args.elf:
         parser.error('Data line refill requires --dcache-bytes')
-    if args.software_matrix and args.software_refill_matrix:
+    matrix = args.software_matrix or args.software_refill_matrix or args.software_read_matrix
+    if sum((args.software_matrix, args.software_refill_matrix, args.software_read_matrix)) > 1:
         parser.error('Select one software matrix dimension')
+    if args.software_read_matrix and args.harts != [16]:
+        parser.error('Read capacity software requires --harts 16')
     if args.tlb_entries and not args.sv39:
         parser.error('--tlb-entries requires --sv39')
     if args.sv39:
@@ -2296,11 +2374,11 @@ def main():
         args.user_mode = args.interrupts = True
     if len(set(args.seeds)) != len(args.seeds) or any(not 0 < seed < 1 << 32 for seed in args.seeds):
         parser.error('--seeds requires distinct nonzero 32-bit integers')
-    if not (args.elf or args.software_matrix or args.software_refill_matrix) and (args.jobs != 1 or tuple(args.seeds) != (1, 17, 2026)):
+    if not (args.elf or matrix) and (args.jobs != 1 or tuple(args.seeds) != (1, 17, 2026)):
         parser.error('--seeds and --jobs require --elf')
-    if args.software_timeout is not None and (not (args.elf or args.software_matrix or args.software_refill_matrix) or args.software_timeout <= 0):
+    if args.software_timeout is not None and (not (args.elf or matrix) or args.software_timeout <= 0):
         parser.error('--software-timeout requires --elf and a positive integer')
-    if args.software_matrix or args.software_refill_matrix:
+    if matrix:
         if args.elf or not args.config or args.harts and (len(set(args.harts)) != len(args.harts) or any(hart not in (1, 2, 16) for hart in args.harts)):
             parser.error('Software matrix requires --config, no --elf, and distinct hart counts from 1, 2, 16')
         verify_software_matrix(args)
@@ -2395,6 +2473,9 @@ def main():
     if args.multicore_only or args.platform_only:
         shared_profiles = ((1, 64, 0, True), (2, 64, 0, True), (3, 128, 16, True), (16, 512, 16, True)) if args.platform_only else (
             (2, 64, 0, False), (2, 512, 16, True), (3, 64, 16, True), (16, 512, 16, True))
+        if args.multicore_only and args.harts and args.width and args.pmp_entries is not None:
+            shared_profiles = tuple((h, w, args.pmp_entries, bool(args.interrupts or args.pmp_entries))
+                                    for h in args.harts for w in args.width)
         for harts, width, entries, interrupts in shared_profiles:
             if (args.harts and harts not in args.harts) or (args.width and width not in args.width):
                 continue
@@ -2403,6 +2484,8 @@ def main():
             directory = args.output / f'harts{harts}-axi{width}'
             directory.mkdir(parents=True, exist_ok=True)
             config = dict(configuration(width), issueWidth=args.issue_width, hartCount=harts, pmpEntries=entries, enableInterrupts=interrupts, iCacheBytes=args.icache_bytes, dCacheBytes=args.dcache_bytes, dCacheRefillBytes=args.dcache_refill_bytes, tlbEntries=args.tlb_entries, enableBurstRefill=args.burst_refill, enableBranchPrediction=args.branch_prediction)
+            if args.fabric_read_slots is not None:
+                config['fabricReadSlots'] = args.fabric_read_slots
             config['memoryRegions'][0]['dataCacheable'] = bool(args.dcache_bytes)
             if args.user_mode:
                 config['enableUserMode'] = True
