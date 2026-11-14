@@ -18,35 +18,6 @@ class Decoupled[T <: Data](gen: T) extends Bundle:
   val valid = Aligned(Bool())
   val bits = Aligned(gen)
 
-class AxiAddress(parameter: DitDahA1Parameter) extends Bundle:
-  val addr = Aligned(UInt(parameter.physicalAddressBits))
-  val id = Aligned(UInt(parameter.axiIdBits))
-  val len = Aligned(UInt(8))
-  val size = Aligned(UInt(3))
-  val burst = Aligned(UInt(2))
-  val lock = Aligned(Bool())
-  val cache = Aligned(UInt(4))
-  val prot = Aligned(UInt(3))
-  val qos = Aligned(UInt(4))
-class AxiWrite(parameter: DitDahA1Parameter) extends Bundle:
-  val data = Aligned(UInt(parameter.axiDataBits))
-  val strb = Aligned(UInt(parameter.axiDataBits / 8))
-  val last = Aligned(Bool())
-class AxiRead(parameter: DitDahA1Parameter) extends Bundle:
-  val data = Aligned(UInt(parameter.axiDataBits))
-  val resp = Aligned(UInt(2))
-  val id = Aligned(UInt(parameter.axiIdBits))
-  val last = Aligned(Bool())
-class AxiResponse(parameter: DitDahA1Parameter) extends Bundle:
-  val resp = Aligned(UInt(2))
-  val id = Aligned(UInt(parameter.axiIdBits))
-class AxiBundle(parameter: DitDahA1Parameter) extends Bundle:
-  val aw = Aligned(new Decoupled(new AxiAddress(parameter)))
-  val w = Aligned(new Decoupled(new AxiWrite(parameter)))
-  val b = Flipped(new Decoupled(new AxiResponse(parameter)))
-  val ar = Aligned(new Decoupled(new AxiAddress(parameter)))
-  val r = Flipped(new Decoupled(new AxiRead(parameter)))
-
 class MemoryRequest(parameter: DitDahA1Parameter) extends Bundle:
   val pbmt = Option.when(parameter.enableSvpbmt)(Aligned(UInt(2)))
   val debug = Option.when(parameter.enableDebugMemory)(Aligned(Bool()))
@@ -231,7 +202,7 @@ class DitDahA1IO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(parameter.hartCount, new InterruptBundle)))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val axi = Aligned(new AxiBundle(parameter))
+  val axi = Aligned(new AxiBundle(parameter.axiParameter))
   val status = Aligned(new StatusBundle)
 class DitDahA1SystemProbe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1Layers](parameter)
 class DitDahA1Probe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1Layers](parameter):
@@ -295,7 +266,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
   val reset = Flipped(Reset())
   val instruction = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
   val data = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
-  val axi = Aligned(new AxiBundle(parameter))
+  val axi = Aligned(new AxiBundle(parameter.axiParameter))
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))

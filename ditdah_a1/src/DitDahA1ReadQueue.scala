@@ -11,8 +11,8 @@ class DitDahA1ReadQueueIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val ports = Flipped(Vec(2 * parameter.hartCount, new MemoryPort(parameter)))
-  val ar = Aligned(new Decoupled(new AxiAddress(parameter)))
-  val r = Flipped(new Decoupled(new AxiRead(parameter)))
+  val ar = Aligned(new Decoupled(new AxiAddress(parameter.axiParameter)))
+  val r = Flipped(new Decoupled(new AxiRead(parameter.axiParameter)))
   val empty = Aligned(Bool())
 
 @generator

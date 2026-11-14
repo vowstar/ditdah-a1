@@ -11,10 +11,17 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context, LocationApi, OperationApi
 import org.llvm.circt.scalalib.dialect.firrtl.operation.{ConnectApi, SubfieldApi, given}
 
 object StorageArray:
+  def addressBits(depth: Int, width: Int): Int =
+    require(depth > 1 && (depth & (depth - 1)) == 0, "Storage depth must be a power of two greater than one")
+    require(width > 0, "Storage width must be positive")
+    Integer.numberOfTrailingZeros(depth)
+
   def apply(name: String, depth: Int, width: Int, readAddress: Referable[UInt],
             writeAddress: Referable[UInt], writeData: Referable[UInt], writeEnable: Referable[Bool],
             readEnable: Referable[Bool], clock: Referable[Clock])(using Arena, Context, Block, InstanceContext): Wire[UInt] =
-      val addressBits = Integer.numberOfTrailingZeros(depth)
+      val addressBits = StorageArray.addressBits(depth, width)
+      require(readAddress.width == addressBits && writeAddress.width == addressBits, "Storage address width must match its depth")
+      require(writeData.width == width, "Storage write data width must match its width")
       val output = Wire(UInt(width))
       // The native verifier requires a containing module while parsing a memory.
       val container = summon[OperationApi].operationCreateParse(

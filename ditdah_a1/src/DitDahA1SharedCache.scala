@@ -11,8 +11,8 @@ class DitDahA1SharedCacheIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val maintenance = Option.when(parameter.enableZicbom)(Flipped(new Decoupled(UInt(64))))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val upstream = Flipped(new AxiBundle(parameter))
-  val downstream = Aligned(new AxiBundle(parameter))
+  val upstream = Flipped(new AxiBundle(parameter.axiParameter))
+  val downstream = Aligned(new AxiBundle(parameter.axiParameter))
 
 @generator
 object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1SharedCacheIO, DitDahA1UnitProbe]:
@@ -31,7 +31,7 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val rows = parameter.l2CacheBytes / (parameter.axiDataBits / 8)
     val sectors = 64 / (parameter.axiDataBits / 8)
     val state = RegInit(0.U(3))
-    val address = Reg(new AxiAddress(parameter))
+    val address = Reg(new AxiAddress(parameter.axiParameter))
     val beat = RegInit(0.U(8))
     val failed = RegInit(false.B)
     val valid = RegInit(0.B(rows))

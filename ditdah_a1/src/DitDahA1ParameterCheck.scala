@@ -117,6 +117,15 @@ object DitDahA1ParameterCheck:
     rejects { baseline.copy(pmpEntries = 65); () }
     rejects { DitDahA1Config.parameter(ujson.Obj("unused" -> 1)); () }
     val rtl = DitDahA1Parameter.uncached
+    for address <- Seq(32, 56); data <- Seq(64, 128, 256, 512); count <- 1 to 16; slots <- 0 to 4 do
+      val selected = rtl.copy(physicalAddressBits = address, axiDataBits = data, hartCount = count, fabricReadSlots = Some(slots))
+      val ids = math.max(1, BigInt(math.max(count, slots) - 1).bitLength)
+      assert(selected.axiParameter == AxiParameter(address, data, ids))
+      assert(!upickle.default.writeJs(selected).obj.contains("axiParameter"))
+    for (depth, width, bits) <- Seq((64, 8, 6), (128, 19, 7), (512, 32, 9), (1024, 64, 10), (16384, 64, 14)) do
+      assert(StorageArray.addressBits(depth, width) == bits)
+    for (depth, width) <- Seq((0, 64), (1, 64), (-2, 64), (96, 64), (64, 0), (64, -1)) do
+      rejects { StorageArray.addressBits(depth, width); () }
     for enabled <- Seq(false, true); count <- Seq(0, 1, 2, 29); supervisor <- Seq(false, true); timer <- Seq(false, true) if !timer || (enabled && supervisor) do
       val selected = rtl.copy(enableCounters = enabled, hpmCounters = count, enableInterrupts = true,
         enableUserMode = supervisor, enableSupervisorMode = supervisor, enableSstc = timer)

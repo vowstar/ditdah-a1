@@ -15,7 +15,7 @@ class DitDahA1AxiIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val reset = Flipped(Reset())
   val hartId = Flipped(UInt(4))
   val memory = Flipped(new MemoryPort(parameter))
-  val axi = Aligned(new AxiBundle(parameter))
+  val axi = Aligned(new AxiBundle(parameter.axiParameter))
 
 @generator
 object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1AxiIO, DitDahA1UnitProbe]:
