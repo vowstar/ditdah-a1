@@ -8,6 +8,7 @@ import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 
 class DitDahA1FetchIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val virtualMode = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
   val allowNonIdempotent = Option.when(parameter.enableSvpbmt)(Flipped(Bool()))
   val debugMode = Option.when(parameter.enableDebugMemory)(Flipped(Bool()))
   val pmp = Option.when(parameter.pmpEntries != 0)(Flipped(new PmpState(parameter)))
@@ -15,7 +16,7 @@ class DitDahA1FetchIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val reset = Flipped(Reset())
   val privilege = Flipped(UInt(2))
   val request = Flipped(new Decoupled(new FetchRequest))
-  val output = Aligned(new Decoupled(new FetchPacket(parameter.fetchWords)))
+  val output = Aligned(new Decoupled(new FetchPacket(parameter.fetchWords, hypervisor = parameter.enableHypervisorMode)))
   val cancel = Flipped(Bool())
   val invalidate = Option.when(parameter.iCacheBytes != 0)(Flipped(Bool()))
   val translation = Option.when(parameter.enableTranslation)(Aligned(new TranslationPort(parameter)))
@@ -32,7 +33,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val bankBits = Integer.numberOfTrailingZeros(parameter.fetchWords)
     val stateBits = if parameter.enableTranslation || wide || parameter.enableC then 3 else 2
     val state = RegInit(0.U(stateBits))
-    val packet = Reg(new FetchPacket)
+    val packet = Reg(new FetchPacket(hypervisor = parameter.enableHypervisorMode))
     val second = Option.when(parameter.enableC)(RegInit(false.B))
     val parcelAddress = second.map(value => (packet.pc + value.?(2.U(64), 0.U(64))).asBits.bits(63, 0).asUInt).getOrElse(packet.pc)
     val parcelCheck = if parameter.enableC then state === 4.U(stateBits) else false.B
@@ -45,6 +46,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val demandSize = wordSnapshot.?(2.U(3), 1.U(3))
     val wholeBlock = Option.when(wide)(Reg(Bool()))
     val privilege = Option.when(parameter.enableUserMode)(Reg(UInt(2)))
+    val virtualMode = Option.when(parameter.enableHypervisorMode)(Reg(Bool()))
     val debugOrigin = Option.when(parameter.enableDebugMemory)(Reg(Bool()))
     val debugging = accepting.?(io.debugMode.getOrElse(false.B), debugOrigin.getOrElse(false.B))
     val physicalAddress = Option.when(parameter.enableTranslation)(Reg(UInt(64)))
@@ -70,6 +72,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       pmp.io.size := cache.map(c => checkingDemand.?(checkedSize, c.io.checkSize)).getOrElse(checkedSize)
       pmp.io.write := false.B
       pmp.io.fetch := true.B
+      pmp.io.executeRead.foreach(_ := false.B)
       pmp.io.atomic := false.B
       pmp.io.management.foreach(_ := false.B)
       pmp.io.privilege := accepting.?(io.privilege, privilege.getOrElse(3.U(2)))
@@ -104,6 +107,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     for field <- Seq("pc", "tag", "instruction", "length", "cause", "tval") do
       io.output.bits.asRecord.field[UInt](field) := packet.asRecord.field[UInt](field)
     io.output.bits.fault := packet.fault
+    io.output.bits.guestValue.foreach(_ := packet.guestValue.get)
+    io.output.bits.implicitRead.foreach(_ := packet.implicitRead.get)
+    io.output.bits.gva.foreach(_ := packet.gva.get)
     io.output.bits.predictedTaken := false.B
     io.output.bits.predictedPc.get := 0.U(64)
     io.output.bits.count.foreach(_ := 1.U(parameter.fetchCountBits))
@@ -115,6 +121,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         io.output.bits.fault := failed
         io.output.bits.cause := failed.?(1.U(64), 0.U(64))
         io.output.bits.tval := failed.?(packet.pc, 0.U(64))
+        io.output.bits.gva.foreach(_ := failed & virtualMode.get)
         io.output.bits.count.foreach(_ := failed.?(1.U(parameter.fetchCountBits), response.bits.count.get))
         io.output.bits.following.foreach { words =>
           for i <- 0 until parameter.fetchWords - 1 do
@@ -148,7 +155,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       t.request.valid := ((accepting & io.request.valid & aligned) | (parcelCheck & !killed)) & !flush
       t.request.bits.address := accepting.?(io.request.bits.pc, parcelAddress)
       t.request.bits.privilege := accepting.?(io.privilege, privilege.getOrElse(3.U(2)))
+      t.request.bits.virtualMode.foreach(_ := accepting.?(io.virtualMode.get, virtualMode.get))
       t.request.bits.fetch := true.B
+      t.request.bits.executeRead.foreach(_ := false.B)
       t.request.bits.write := false.B
       t.request.bits.atomic := false.B
       t.request.bits.management.foreach(_ := false.B)
@@ -163,6 +172,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           packet.fault := true.B
           packet.cause := 1.U(64)
           packet.tval := packet.pc
+          packet.gva.foreach(_ := virtualMode.get)
           state := 3.U(stateBits)
         }
         when(killed | flush) { state := 0.U(stateBits) }
@@ -170,7 +180,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     if parameter.enableC && !parameter.enableTranslation then
       when(parcelCheck) {
         state := 1.U(stateBits)
-        when(!demandPermitted) { packet.instruction := 0.U(32); packet.fault := true.B; packet.cause := 1.U(64); packet.tval := parcelAddress; state := 3.U(stateBits) }
+        when(!demandPermitted) { packet.instruction := 0.U(32); packet.fault := true.B; packet.cause := 1.U(64); packet.tval := parcelAddress; packet.gva.foreach(_ := virtualMode.get); state := 3.U(stateBits) }
         when(killed | flush) { state := 0.U(stateBits) }
       }
     if parameter.enableC && parameter.enableTranslation then
@@ -184,6 +194,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         packet.fault := fault
         packet.cause := fault.?(1.U(64), 0.U(64))
         packet.tval := fault.?(parcelAddress, 0.U(64))
+        packet.gva.foreach(_ := fault & virtualMode.get)
         state := 3.U(stateBits)
         when(!second.get & !fault & (response.bits.data.asBits.bits(1, 0) === 3.B(2))) {
           second.get := !wordSnapshot
@@ -199,12 +210,14 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           packet.fault := fault
           packet.cause := fault.?(1.U(64), 0.U(64))
           packet.tval := fault.?(packet.pc, 0.U(64))
+          packet.gva.foreach(_ := fault & virtualMode.get)
         state := (if cached then 0 else 3).U(stateBits)
     }
     when(flush & (state =/= 0.U(stateBits))) { killed := true.B }
     when((state === 3.U(stateBits)) & (killed | flush | io.output.ready)) { state := 0.U(stateBits) }
     when(io.request.valid & io.request.ready) {
       privilege.foreach(_ := io.privilege)
+      virtualMode.foreach(_ := io.virtualMode.get)
       debugOrigin.foreach(_ := io.debugMode.get)
       packet.pc := io.request.bits.pc
       packet.tag := io.request.bits.tag
@@ -213,6 +226,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       packet.fault := false.B
       packet.cause := 0.U(64)
       packet.tval := 0.U(64)
+      packet.guestValue.foreach(_ := 0.U(62))
+      packet.implicitRead.foreach(_ := false.B)
+      packet.gva.foreach(_ := false.B)
       killed := false.B
       second.foreach(_ := false.B)
       wholeBlock.foreach(_ := true.B)
@@ -226,12 +242,14 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
             packet.fault := true.B
             packet.cause := 1.U(64)
             packet.tval := io.request.bits.pc
+            packet.gva.foreach(_ := io.virtualMode.get)
             state := 3.U(stateBits)
         }
       when(!aligned) {
         packet.fault := true.B
         packet.cause := 0.U(64)
         packet.tval := io.request.bits.pc
+        packet.gva.foreach(_ := io.virtualMode.get)
         state := 3.U(stateBits)
       }
     }
@@ -244,6 +262,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         packet.fault := t.response.bits.fault
         packet.cause := t.response.bits.fault.?(t.response.bits.cause, 0.U(64))
         packet.tval := t.response.bits.fault.?(va, 0.U(64))
+        packet.guestValue.foreach(_ := t.response.bits.fault.?(t.response.bits.guestValue.get, 0.U(62)))
+        packet.implicitRead.foreach(_ := t.response.bits.fault & t.response.bits.implicitRead.get)
+        packet.gva.foreach(_ := accepting.?(io.virtualMode.get, virtualMode.get) & (t.response.bits.fault | !demandPermitted))
         if parameter.enableC then when(t.response.bits.fault | !demandPermitted) { packet.instruction := 0.U(32) }
         state := (request.valid & request.ready).?(2.U(stateBits), 1.U(stateBits))
         when(!t.response.bits.fault & !demandPermitted) {

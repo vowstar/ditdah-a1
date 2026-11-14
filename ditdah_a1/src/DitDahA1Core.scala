@@ -40,6 +40,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     frontend.io.halt := backend.io.status.sleep
     if parameter.enableJtag then frontend.io.halt := backend.io.status.sleep | (io.debug.get.haltReq & !backend.io.debug.get.mode)
     frontend.io.privilege := backend.io.privilege
+    frontend.io.virtualMode.foreach(_ := backend.io.virtualMode.get)
     frontend.io.debugMode.foreach(_ := backend.io.debug.get.mode)
     io.instruction :<>= frontend.io.memory
     if !parameter.enableTranslation then io.data :<>= backend.io.data

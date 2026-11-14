@@ -24,6 +24,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     fetch.io.clock := io.clock
     fetch.io.reset := io.reset
     fetch.io.privilege := io.privilege
+    fetch.io.virtualMode.foreach(_ := io.virtualMode.get)
     fetch.io.debugMode.foreach(_ := io.debugMode.get)
     if parameter.enableTranslation then io.translation.get :<>= fetch.io.translation.get
     fetch.io.request.valid := !io.redirect & !io.halt
@@ -37,7 +38,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val capacity = parameter.frontendCapacity
     val countBits = 32 - Integer.numberOfLeadingZeros(capacity + words)
     val queued = RegInit(0.U(countBits))
-    val buffer = Reg(Vec(capacity, new FetchPacket))
+    val buffer = Reg(Vec(capacity, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     val held = RegInit(0.U(32 - Integer.numberOfLeadingZeros(width)))
     fetch.io.allowNonIdempotent.foreach(_ := io.backendIdle.get & (queued === 0.U) & (held === 0.U) & !fetch.io.output.valid)
     val pending = RegInit(false.B)
@@ -72,7 +73,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     }
     val returned = fetch.io.output.valid & !flush
     val fetched = fetch.io.output.bits
-    val incoming = Wire(Vec(words, new FetchPacket))
+    val incoming = Wire(Vec(words, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     for i <- 0 until words do
       incoming(i).pc := (fetched.pc + (4 * i).U(64)).asBits.bits(63, 0).asUInt
       incoming(i).tag := (fetched.tag + i.U(8)).asBits.bits(7, 0).asUInt
@@ -83,6 +84,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       incoming(i).fault := (if i == 0 then fetched.fault else false.B)
       incoming(i).cause := (if i == 0 then fetched.cause else 0.U(64))
       incoming(i).tval := (if i == 0 then fetched.tval else 0.U(64))
+      incoming(i).guestValue.foreach(_ := (if i == 0 then fetched.guestValue.get else 0.U(62)))
+      incoming(i).implicitRead.foreach(_ := (if i == 0 then fetched.implicitRead.get else false.B))
+      incoming(i).gva.foreach(_ := (if i == 0 then fetched.gva.get else false.B))
     val returnedCount = Wire(UInt(parameter.fetchCountBits))
     returnedCount := returned.?(fetched.count.getOrElse(1.U(1)), 0.U(parameter.fetchCountBits))
     val predicted = Wire(Bool())
@@ -121,7 +125,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           requestPc := target
         }
     val available = (queued + returnedCount).asBits.bits(countBits - 1, 0).asUInt
-    val view = Wire(Vec(capacity + words, new FetchPacket))
+    val view = Wire(Vec(capacity + words, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     for i <- 0 until capacity + words do
       view(i) :<= incoming.ref((i.U(countBits) - queued).asBits.bits(countBits - 1, 0).asUInt)
       if i < capacity then when(i.U(countBits) < queued) { view(i) :<= buffer(i) }

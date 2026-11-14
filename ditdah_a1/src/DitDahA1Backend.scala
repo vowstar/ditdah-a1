@@ -19,7 +19,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val width = parameter.issueWidth
     val countBits = parameter.issueCountBits
     val instructionCount = RegInit(0.U(countBits))
-    val instructionPackets = Reg(Vec(width, new FetchPacket))
+    val instructionPackets = Reg(Vec(width, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     val decodedCount = RegInit(0.U(countBits))
     val decodedValid = decodedCount =/= 0.U
     val decodedPackets = Reg(Vec(width, new DecodedPacket(parameter)))
@@ -104,19 +104,33 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     execute.io.csrValue := csr.io.readData
     execute.io.csrLegal := csr.io.legal
     execute.io.privilege := csr.io.privilege
+    execute.io.virtualMode.foreach(_ := csr.io.virtualMode.get)
+    execute.io.csrVirtual.foreach(_ := csr.io.virtualInstruction.get)
+    execute.io.wfiVirtual.foreach(_ := csr.io.wfiVirtual.get)
+    execute.io.sretVirtual.foreach(_ := csr.io.sretVirtual.get)
+    execute.io.sfenceVirtual.foreach(_ := csr.io.sfenceVirtual.get)
+    execute.io.guestAccessLegal.foreach(_ := csr.io.guestAccessLegal.get)
     execute.io.wfiLegal := csr.io.wfiLegal
     execute.io.zeroLegal.foreach(_ := csr.io.zeroLegal.get)
+    execute.io.zeroVirtual.foreach(_ := csr.io.zeroVirtual.get)
     execute.io.cleanLegal.foreach(_ := csr.io.cleanLegal.get)
+    execute.io.cleanVirtual.foreach(_ := csr.io.cleanVirtual.get)
     execute.io.invalidateLegal.foreach(_ := csr.io.invalidateLegal.get)
+    execute.io.invalidateVirtual.foreach(_ := csr.io.invalidateVirtual.get)
     execute.io.sretLegal := csr.io.sretLegal
     execute.io.sfenceLegal := csr.io.sfenceLegal
     if parameter.enableTranslation then
       io.translationState.get :<= csr.io.translationState.get
       io.translation.get :<>= lsu.io.translation.get
     io.privilege := csr.io.privilege
-    lsu.io.privilege := csr.io.dataPrivilege
-    lsu.io.pointerMask.foreach(_ := csr.io.pointerMask.get)
-    lsu.io.virtualPointers.foreach(_ := csr.io.translationState.get.satp.asBits.bits(63, 60) =/= 0.B(4))
+    io.virtualMode.foreach(_ := csr.io.virtualMode.get)
+    val guestAccess = parameter.enableHypervisorMode.B & (lsu.io.input.bits.load | lsu.io.input.bits.store) &
+      (lsu.io.input.bits.instruction.instruction.asBits.bits(6, 0) === 0x73.B(7))
+    lsu.io.privilege := guestAccess.?(csr.io.guestPrivilege.getOrElse(0.U(2)), csr.io.dataPrivilege)
+    lsu.io.virtualMode.foreach(_ := guestAccess | csr.io.dataVirtualMode.get)
+    lsu.io.pointerMask.foreach(_ := guestAccess.?(csr.io.guestPointerMask.getOrElse(false.B), csr.io.pointerMask.get))
+    lsu.io.virtualPointers.foreach(_ := (guestAccess | csr.io.dataVirtualMode.getOrElse(false.B)).?(
+      csr.io.translationState.get.vsatp.getOrElse(0.U(64)), csr.io.translationState.get.satp).asBits.bits(63, 60) =/= 0.B(4))
     csr.io.readAddress := commitCsr.?(commitPacket.csrAddress, execute.io.csrAddress)
     // Completed data operations keep ownership until their architectural event.
     val interruptEligible = if parameter.enableInterrupts then
@@ -193,10 +207,13 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val pmpUpdate = if parameter.pmpEntries == 0 then false.B else
       retire.bits.csrWrite & (((retire.bits.csrAddress >= 0x3a0.U(12)) & (retire.bits.csrAddress <= 0x3ae.U(12))) |
         ((retire.bits.csrAddress >= 0x3b0.U(12)) & (retire.bits.csrAddress <= 0x3ef.U(12))))
+    val guestRootUpdate = parameter.enableHypervisorMode.B & retire.bits.csrWrite &
+      Seq(0x180, 0x280, 0x680).map(address => retire.bits.csrAddress === address.U(12)).reduce(_ | _)
     val translationUpdate = if parameter.enableTranslation then
-      retire.bits.sfenceVma | (retire.bits.csrWrite & (retire.bits.csrAddress === 0x180.U(12))) else false.B
+      retire.bits.sfenceVma | guestRootUpdate | (retire.bits.csrWrite & (retire.bits.csrAddress === 0x180.U(12))) else false.B
     val satpUpdate = retire.bits.csrWrite & (retire.bits.csrAddress === 0x180.U(12))
-    io.invalidateTranslation.foreach(_ := retired & (pmpUpdate | (if parameter.preciseTranslationMaintenance then
+    io.invalidateTranslation.foreach(_ := retired & (pmpUpdate | guestRootUpdate |
+      (parameter.enableHypervisorMode.B & retire.bits.sfenceVma) | (if parameter.preciseTranslationMaintenance then
       (if parameter.asidBits == 0 then satpUpdate else false.B) else translationUpdate)))
     io.translationMaintenance.foreach { maintenance =>
       maintenance.valid := retired & !retire.bits.instruction.fault & (retire.bits.sfenceVma | (parameter.asidBits != 0).B & satpUpdate)
@@ -318,7 +335,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       !decodedPackets(lane).instruction.fault & Seq(Lui, Auipc, Addi, Add, AluImmediate, AluRegister,
         AluWordImmediate, AluWordRegister).map(op => decodedPackets(lane).operation === op.U(operationBits)).reduce(_ | _)
     }
-    val groupedHead = simple(0) | (!decodedPackets(0).floating.getOrElse(false.B) & !decodedPackets(0).instruction.fault &
+    val groupedHead = simple(0) | (!decodedPackets(0).serializing & !decodedPackets(0).floating.getOrElse(false.B) & !decodedPackets(0).instruction.fault &
       Seq(DitDahA1Isa.Ld, DitDahA1Isa.Lw, DitDahA1Isa.Lwu, DitDahA1Isa.Load, DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store)
         .map(op => decodedPackets(0).operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _))
     val dependencies = (0 until width).map { lane =>
@@ -394,6 +411,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.trapPc := retire.bits.instruction.pc
     csr.io.trapCause := retire.bits.instruction.cause
     csr.io.trapValue := retire.bits.instruction.tval
+    csr.io.trapGuestValue.foreach(_ := retire.bits.instruction.guestValue.get)
+    csr.io.trapImplicitRead.foreach(_ := retire.bits.instruction.implicitRead.get)
+    csr.io.trapGva.foreach(_ := retire.bits.instruction.gva.get)
     csr.io.mret := retired & retire.bits.mret & !debugReturn
     csr.io.sret := retired & retire.bits.sret
     if parameter.enableInterrupts || parameter.enableJtag then
@@ -412,6 +432,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         csr.io.trapPc := resumePc.get
         csr.io.trapCause := interruptCause
         csr.io.trapValue := 0.U(64)
+        csr.io.trapGuestValue.foreach(_ := 0.U(62))
+        csr.io.trapImplicitRead.foreach(_ := false.B)
+        csr.io.trapGva.foreach(_ := false.B)
       }
     io.status.trap := csr.io.trap
     io.status.busy := true.B

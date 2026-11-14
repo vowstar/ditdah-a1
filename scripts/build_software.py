@@ -84,7 +84,7 @@ def main():
     for name in ('i-tlb-entries', 'd-tlb-entries', 'asid-bits'):
         parser.add_argument('--' + name, type=int, choices=(0, 4) if name == 'asid-bits' else (0, 2, 4))
     parser.add_argument('--burst-refill', action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument('--expected-interrupt', type=int, choices=(1, 3, 5, 7, 9, 11, 13), action='append', default=[])
+    parser.add_argument('--expected-interrupt', type=int, choices=(1, 2, 3, 5, 6, 7, 9, 10, 11, 13), action='append', default=[])
     args = parser.parse_args()
     assert 0 < args.timebase_hz <= args.clock_hz <= 1000000000 and args.clock_hz % args.timebase_hz == 0
     args.output.mkdir(parents=True, exist_ok=True)
@@ -118,6 +118,11 @@ def main():
     required_extensions += counter_extensions + (['Sscounterenw'] if counter_extensions and config.get('enableSupervisorMode') else [])
     required_extensions += (['Sscofpmf'] if counter_extensions and config.get('hpmCounters', 0) > 0 and config.get('enableInterrupts') else []) + (['Sstc'] if config.get('enableSstc') else [])
     counter_program = args.program.resolve() == Path('software/tests/counters.S').resolve()
+    hypervisor_program = args.program.resolve() == Path('software/tests/hypervisor.S').resolve()
+    assert not hypervisor_program or config.get('enableHypervisorMode'), 'Guest software requires hypervisor mode'
+    required_extensions += ['H'] if hypervisor_program else []
+    required_extensions += ['Ssnpm', 'Supm'] if hypervisor_program and config.get('enableSsnpm') else []
+    assert not set(args.expected_interrupt) & {2, 6, 10} or config.get('enableHypervisorMode'), 'Virtual interrupts require hypervisor mode'
     supervisor_memory = args.program.resolve() == Path('software/tests/virtual_memory.S').resolve() and all(config.get('enable' + name) for name in ('Svinval', 'Svpbmt', 'Svnapot', 'Ssnpm'))
     if supervisor_memory:
         assert config.get('virtualAddressBits') == 39 and 'Zicbom' in args.scalar, 'Supervisor memory software requires Sv39 and cache-block management'
@@ -130,6 +135,8 @@ def main():
                f'-DDITDAH_RAM_BASE={base}', f'-DDITDAH_RAM_BYTES={int(ram["size"])}',
                f'-DDITDAH_ASID_BITS={config.get("asidBits", 0)}',
                f'-DDITDAH_PMP_ENTRIES={config.get("pmpEntries", 0)}',
+               f'-DDITDAH_HPM_COUNTERS={config.get("hpmCounters", 0)}', f'-DDITDAH_SSTC={int(bool(config.get("enableSstc")))}',
+               f'-DDITDAH_SSNPM={int(bool(config.get("enableSsnpm")))}', f'-DDITDAH_MISALIGNED={int(bool(config.get("enableMisaligned")))}',
                f'-DDITDAH_CONSOLE_BASE={console}', '-mabi=lp64', '-mcmodel=medany',
                '-Os', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-msmall-data-limit=0',
                '-nostdlib', '-nostartfiles', '-Wl,--no-relax', '-T', str(runtime / 'link.ld'),
@@ -163,8 +170,9 @@ def main():
                     imageHash=hashlib.sha256(image.read_bytes()).hexdigest(), symbols=symbols, commands=[command],
                     toolVersions=tool_versions, requiredExtensions=required_extensions, requiredInstructions=required_instructions,
                     target=subprocess.check_output([args.tool_prefix + 'gcc', '-dumpmachine'], text=True).strip(),
-                    expectedInterruptCauses=args.expected_interrupt, entryAddress=base,
-                    requiredCsrs=[0x320, 0xb00, 0xb02, 0xc00, 0xc02, 0x306, 0x106, 0x30a, 0x323, 0xb03, 0x14d, 0xc01, 0xda0, 0x144] if counter_program else [0x30a, 0x10a, 0x180, 0x300] if supervisor_memory else [],
+                    expectedInterruptCauses=args.expected_interrupt or ([cause for cause, count in ((2, 28), (6, 28 + 4 * bool(config.get('enableSstc'))), (10, 28), (13, 2 * bool(config.get('hpmCounters')))) for _ in range(count)] if hypervisor_program else []), entryAddress=base,
+                    requiredCsrs=[0x320, 0xb00, 0xb02, 0xc00, 0xc02, 0x306, 0x106, 0x30a, 0x323, 0xb03, 0x14d, 0xc01, 0xda0, 0x144] if counter_program else [0x30a, 0x10a, 0x180, 0x300] if supervisor_memory else
+                        [0x600, 0x602, 0x603, 0x604, 0x644, 0x645, 0x205, 0x240, 0x280, 0x680, 0x100, 0x104, 0x144, 0x140, 0x141, 0x142, 0x143, 0x643, 0x64a, 0x300, 0x302, 0x341] if hypervisor_program else [],
                     requiredWaitingHarts=list(range(harts)) if 'Zawrs' in args.scalar and args.program.resolve() in
                         [Path('software/tests/' + name).resolve() for name in ('atomic.c', 'virtual_memory.S', 'reservation.S')] else [],
                     clockHz=args.clock_hz, timebaseHz=args.timebase_hz)

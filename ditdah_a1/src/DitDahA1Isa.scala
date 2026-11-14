@@ -16,6 +16,9 @@ object DitDahA1Isa:
     (if p.enableZicboz then Seq("cbo.zero") else Seq.empty) ++
     (if p.enableZicbom then Seq("cbo.clean", "cbo.inval", "cbo.flush") else Seq.empty) ++
     (if p.enableZawrs then Seq("wrs.nto", "wrs.sto") else Seq.empty) ++
+    (if p.enableHypervisorMode then Seq("hlv.b", "hlv.bu", "hlv.h", "hlv.hu", "hlv.w", "hlv.wu", "hlv.d", "hlvx.hu", "hlvx.wu",
+      "hsv.b", "hsv.h", "hsv.w", "hsv.d", "hfence.vvma", "hfence.gvma") ++
+      (if p.enableSvinval then Seq("hinval.vvma", "hinval.gvma") else Seq.empty) else Seq.empty) ++
     (if p.enableC then Seq("c.ntl.p1", "c.ntl.pall", "c.ntl.s1", "c.ntl.all") else Seq.empty) ++
     (if p.enableZimop then (0 until 32).map(n => s"mop.r.$n") ++ (0 until 8).map(n => s"mop.rr.$n") else Seq.empty) ++
     (if p.enableZcmop then (1 to 15 by 2).map(n => s"c.mop.$n") else Seq.empty) ++

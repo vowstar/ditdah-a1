@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from contracts import verify as verify_contracts, verify_storage, backend_control_signals, axi_cache_attributes, atomic_translation_entries
 from floating import FLOATING_FEATURES, FLOATING_ENCODINGS, floating_decode
-from model import SCALAR_ENCODINGS, is_mop, BITMANIP_ENCODINGS, ATOMIC_OPERATIONS, ExclusiveMonitor, Fault, LocalInterrupts, Model, MASK, atomic_value, cache_block_allowed, compressed_instruction, integer_value, pmp_allowed, pointer_address, sv39_walk, fragment_ranges, signed
+from model import SCALAR_ENCODINGS, is_mop, BITMANIP_ENCODINGS, ATOMIC_OPERATIONS, HYPERVISOR_MEMORY, ExclusiveMonitor, Fault, LocalInterrupts, Model, MASK, atomic_value, cache_block_allowed, compressed_instruction, integer_value, pmp_allowed, pointer_address, sv39_walk, two_stage_walk, fragment_ranges, signed
 from programs import cases, multicore_cases, platform_program, load_fault_program, store_buffering_program
 
 
@@ -32,7 +32,7 @@ def run(command, log, cwd=None, timeout=600):
 
 
 def fragmented_accesses(config):
-    return any(config.get(name) for name in ('enableMisaligned', 'enableZicboz', 'enableZicbom'))
+    return any(config.get(name) for name in ('enableMisaligned', 'enableZicboz', 'enableZicbom', 'enableHypervisorMode'))
 
 
 def configuration(width):
@@ -307,16 +307,27 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
         if translated:
             unit = f'dut.core_{hart}' if top == 'core_tb' else 'dut'
             translation = unit + '.translation'
+            hypervisor = parameters.get('enableHypervisorMode')
+            if hypervisor:
+                observers.append(f'''  always @(posedge clock) if (!reset && {backend}.csr.trap) begin
+    {prefix}$display("TRAP_CONTEXT %016h %016h %016h %01h %016h %01h", {backend}.csr.trapPc,
+      {backend}.csr.trapCause, {backend}.csr.trapValue, {backend}.csr.trapGva,
+      {backend}.csr.trapGuestValue, {backend}.csr.trapImplicitRead);
+  end''')
             for port in range(2):
+                context_format = ' %01h %016h %016h %01h %01h %01h %01h' if hypervisor else ''
+                context_values = (f', {translation}.ports_{port}_request_bits_virtualMode, {translation}.state_vsatp, {translation}.state_hgatp, {translation}.state_vsSum, {translation}.state_vsMxr, ' +
+                    (f'{translation}.state_vsPbmte' if parameters.get('enableSvpbmt') else "1'b0") + f', {translation}.ports_{port}_request_bits_executeRead') if hypervisor else ''
+                fault_values = f', {translation}.ports_{port}_response_bits_guestValue, {translation}.ports_{port}_response_bits_implicitRead' if hypervisor else ''
                 observers.append(f'''  always @(posedge clock) if (!reset) begin
     if ({translation}.ports_{port}_request_valid && {translation}.ports_{port}_request_ready) begin
-      {prefix}$display("TRANSLATE_REQUEST {port} %016h %01h %01h %01h %016h %01h %01h %01h{ ' %01h' if parameters.get('enableZicbom') else ''}{' %01h' if parameters.get('enableSvpbmt') else ''}", {translation}.ports_{port}_request_bits_address,
+      {prefix}$display("TRANSLATE_REQUEST {port} %016h %01h %01h %01h %016h %01h %01h %01h{ ' %01h' if parameters.get('enableZicbom') else ''}{' %01h' if parameters.get('enableSvpbmt') else ''}{context_format}", {translation}.ports_{port}_request_bits_address,
         {translation}.ports_{port}_request_bits_privilege, {translation}.ports_{port}_request_bits_fetch, {translation}.ports_{port}_request_bits_write,
-        {translation}.state_satp, {translation}.state_sum, {translation}.state_mxr, {translation}.ports_{port}_request_bits_atomic{f', {translation}.ports_{port}_request_bits_management' if parameters.get('enableZicbom') else ''}{f', {translation}.state_pbmte' if parameters.get('enableSvpbmt') else ''});
+        {translation}.state_satp, {translation}.state_sum, {translation}.state_mxr, {translation}.ports_{port}_request_bits_atomic{f', {translation}.ports_{port}_request_bits_management' if parameters.get('enableZicbom') else ''}{f', {translation}.state_pbmte' if parameters.get('enableSvpbmt') else ''}{context_values});
     end
     if ({translation}.ports_{port}_response_valid && {translation}.ports_{port}_response_ready) begin
-      {prefix}$display("TRANSLATE_RESPONSE {port} %016h %01h %016h{' %01h' if parameters.get('enableSvpbmt') else ''}", {translation}.ports_{port}_response_bits_address,
-        {translation}.ports_{port}_response_bits_fault, {translation}.ports_{port}_response_bits_cause{f', {translation}.ports_{port}_response_bits_pbmt' if parameters.get('enableSvpbmt') else ''});
+      {prefix}$display("TRANSLATE_RESPONSE {port} %016h %01h %016h{' %01h' if parameters.get('enableSvpbmt') else ''}{' %016h %01h' if hypervisor else ''}", {translation}.ports_{port}_response_bits_address,
+        {translation}.ports_{port}_response_bits_fault, {translation}.ports_{port}_response_bits_cause{f', {translation}.ports_{port}_response_bits_pbmt' if parameters.get('enableSvpbmt') else ''}{fault_values});
     end
   end''')
             observers.append(f'''  always @(posedge clock) if (!reset) begin
@@ -953,7 +964,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             assert not trap or group is None or group[1] - group[0] == 1 and group[2] == 0, 'Fault retirement included younger lanes'
             if trap and cause >> 63:
                 pass
-            elif trap and cause in (1, 12):
+            elif trap and cause in (1, 12, 20):
                 if architectural or (trace[0] not in local_faults and allowed(pc, align)):
                     tag = consume(1, (pc,), tag)
                 if cause == 1 and architectural and not config['iCacheBytes'] and trace[0] not in local_faults and allowed(pc, align):
@@ -1196,14 +1207,17 @@ def translation_maintenance(trace):
     instruction = trace[2]
     funct3, address = (instruction >> 12) & 7, instruction >> 20
     write = instruction & 127 == 0x73 and funct3 in (1, 2, 3, 5, 6, 7) and (funct3 & 3 == 1 or (instruction >> 15) & 31)
-    return not trace[7] and (instruction & 0xfe007fff in (0x12000073, 0x16000073) or write and
-        (address == 0x180 or 0x3a0 <= address <= 0x3ae or 0x3b0 <= address <= 0x3ef))
+    return not trace[7] and (instruction & 0xfe007fff in (0x12000073, 0x16000073, 0x22000073, 0x62000073, 0x26000073, 0x66000073) or write and
+        (address in (0x180, 0x280, 0x680) or 0x3a0 <= address <= 0x3ae or 0x3b0 <= address <= 0x3ef))
 
 
 
 def maintain_translation_history(trace, config, model, history):
     if not translation_maintenance(trace):
         return False
+    if config.get('enableHypervisorMode'):
+        history.clear()
+        return True
     instruction = trace[2]
     cached = any(config.get(key) for key in ('tlbEntries', 'iTlbEntries', 'dTlbEntries'))
     precise = cached and any(config.get(key) for key in ('asidBits', 'iTlbEntries', 'dTlbEntries'))
@@ -1232,7 +1246,90 @@ def permitted_table_read(config, model, address):
         [model.csrs[0x3b0+i] for i in range(config['pmpEntries'])], address, 8, 'read', config['physicalAddressBits'], 1)
 
 
+def hypervisor_context(fields, config):
+    if not config.get('enableHypervisorMode'):
+        return ()
+    offset = 10 + bool(config.get('enableZicbom')) + bool(config.get('enableSvpbmt'))
+    assert len(fields) == offset + 7, 'Missing H translation request context'
+    return tuple(int(value, 16) for value in fields[offset:])
+
+
+def guest_fault_context(fields, config):
+    return tuple(int(value, 16) for value in fields[5 + bool(config.get('enableSvpbmt')):]) if config.get('enableHypervisorMode') else ()
+
+
+def check_guest_translation_result(walk, result, config, model, history):
+    guest, vsatp, hgatp, vs_sum, vs_mxr, vs_pbmte, execute_read = walk['hcontext']
+    paged = walk['privilege'] != 3 and (vsatp if guest else walk['satp']) >> 60 == 8 or guest and hgatp >> 60 == 8
+    key = (walk['satp'], guest, vsatp, hgatp)
+    cached = [entry for entry in walk.get('acceptedHistory', history) if entry['key'] == key and
+              walk['address'] >> entry['bits'] == entry['vpn'] and (config.get('tlbEntries') or entry['port'] == walk['port'])]
+    candidates = [None] if walk['reads'] or not paged else cached or [None]
+    matches = bool(walk.get('cancelled'))
+    for candidate in candidates:
+        reads, leaves = iter(walk['reads']), {}
+        def leaf(phase, pte, level): leaves[phase] = (pte, level)
+        def read_pte(address, memory_type=0):
+            if memory_type == 2:
+                raise Fault(5, address)
+            entry = next(reads, None)
+            if entry is None:
+                if result is None or walk.get('cancelled'):
+                    raise StopIteration
+                assert not permitted_table_read(config, model, address), 'Permitted guest PTE omitted physical service'
+                raise Fault(5, address)
+            assert entry[0] == address, 'Guest PTE address differs from independent walk'
+            if entry[2]:
+                raise Fault(5, address)
+            return entry[1]
+        options = dict(svpbmt=config.get('enableSvpbmt', False), svnapot=config.get('enableSvnapot', False))
+        expected, fault, cause, memory_type, guest_value, implicit_read = walk['address'], False, 0, 0, 0, False
+        kind = 'execute' if execute_read else walk['kind']
+        def cached_leaf(phase, address, privilege, status, is_guest, pbmte):
+            pte, level = candidate['leaves'][phase]
+            nodes = iter([1] * (2 - level) + [pte])
+            return sv39_walk(address, kind, privilege, 8 << 60, status, lambda _: next(nodes),
+                             guest=is_guest, pbmte=pbmte, **options)
+        try:
+            if candidate is not None:
+                root = vsatp if guest else walk['satp']
+                gpa = cached_leaf('vs', walk['address'], walk['privilege'],
+                    (vs_sum << 18) | ((bool(walk['status'] & (1 << 19)) or vs_mxr) << 19) if guest else walk['status'],
+                    False, bool(walk.get('pbmte')) and (not guest or bool(vs_pbmte))) if root >> 60 else walk['address']
+                try:
+                    expected = cached_leaf('g', gpa, 0, walk['status'] & (1 << 19), True, bool(walk.get('pbmte'))) if guest and hgatp >> 60 else gpa
+                except Fault as error:
+                    raise Fault(error.cause, walk['address'], guest_value=gpa >> 2 if error.cause in (20, 21, 23) else 0) from None
+                memory_type = (candidate['leaves'].get('vs', (0,))[0] >> 61 & 3) or (candidate['leaves'].get('g', (0,))[0] >> 61 & 3)
+            elif guest:
+                expected, memory_type = two_stage_walk(walk['address'], kind, walk['privilege'], vsatp, hgatp, walk['status'],
+                    (vs_sum << 18) | (vs_mxr << 19), read_pte, pbmte=bool(walk.get('pbmte')), vs_pbmte=bool(vs_pbmte), leaf=leaf, **options)
+            else:
+                expected = sv39_walk(walk['address'], kind, walk['privilege'], walk['satp'], walk['status'], read_pte,
+                    pbmte=bool(walk.get('pbmte')), leaf=lambda pte, level: leaf('vs', pte, level), **options)
+                memory_type = leaves.get('vs', (0,))[0] >> 61 & 3
+        except StopIteration:
+            continue
+        except Fault as error:
+            fault, cause, guest_value, implicit_read = True, error.cause, error.guest_value, error.implicit_read
+        if candidate is None:
+            assert next(reads, None) is None, 'Unexpected guest PTE service after walk termination'
+        wanted = (expected, fault, cause) + ((memory_type,) if config.get('enableSvpbmt') else ()) + (guest_value, int(implicit_read))
+        matches |= result == wanted
+        admitted = config.get('tlbEntries') or config.get('iTlbEntries' if walk['port'] == 0 else 'dTlbEntries') or walk['port'] == 1 and atomic_translation_entries(config) and walk.get('atomic')
+        if admitted and candidate is None and paged and not fault and not (walk.get('stale') or walk.get('cancelled')):
+            bits = min(16 if pte >> 63 else 12 + 9 * level for phase, (pte, level) in leaves.items() if phase != 'implicit')
+            entry = dict(key=key, vpn=walk['address'] >> bits, bits=bits,
+                         reads=tuple(walk['reads']), leaves=leaves, port=walk['port'])
+            if entry not in history:
+                history.append(entry)
+    assert result is None or matches, 'Guest translation result lacks matching ownership, permissions or fault metadata'
+    return paged and not walk['reads'] and bool(cached)
+
+
 def check_translation_result(walk, result, config, model, history):
+    if config.get('enableHypervisorMode'):
+        return check_guest_translation_result(walk, result, config, model, history)
     def read_pte(address, reads):
         entry = next(reads, None)
         if entry is None:
@@ -1300,7 +1397,7 @@ def check_core_translations(lines, config, program, expected_requests):
                 candidates = [raw for virtual, raw in parents.values() if virtual == address]
                 assert candidates and all(bool(atomic) == (raw & 127 == 47) for raw in candidates), 'Translation atomic class differs from live parent'
             walks[port] = dict(port=port, address=address, privilege=privilege, kind='management' if management else 'fetch' if fetch else 'write' if write else 'read',
-                        satp=satp, status=(sum_enabled << 18) | (mxr << 19), pbmte=pbmte, atomic=atomic, reads=[], acceptedHistory=tuple(history))
+                        satp=satp, status=(sum_enabled << 18) | (mxr << 19), pbmte=pbmte, atomic=atomic, hcontext=hypervisor_context(fields, config), reads=[], acceptedHistory=tuple(history))
         elif fields[:1] == ['ARCH_CANCEL'] and walks[0]:
             walks[0]['cancelled'] = True
         elif fields[:1] == ['WALK_REQUEST']:
@@ -1321,7 +1418,7 @@ def check_core_translations(lines, config, program, expected_requests):
             port, physical, fault, cause = (int(value, 16) for value in fields[1:5])
             assert port in (0, 1) and walks[port] and (request is None or request[2] != port), 'Unowned Core translation response'
             walk = walks[port]
-            result = (physical, fault, cause) + ((int(fields[5], 16),) if config.get('enableSvpbmt') else ())
+            result = (physical, fault, cause) + ((int(fields[5], 16),) if config.get('enableSvpbmt') else ()) + guest_fault_context(fields, config)
             check_translation_result(walk, result, config, model, history)
             memory_types[port] = int(fields[5], 16) if config.get('enableSvpbmt') else 0
             walks[port] = None
@@ -1770,6 +1867,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
     translation_history = [[] for _ in range(harts)]
     translation_counts = Counter()
     fetch_privileges, retired_privileges = [3] * harts, [3] * harts
+    retired_virtual_modes = [False] * harts
+    observed_traps, expected_traps = ([deque() for _ in range(harts)] for _ in range(2))
+    def check_trap_context(hart):
+        while observed_traps[hart] and expected_traps[hart]:
+            assert observed_traps[hart].popleft() == expected_traps[hart].popleft(), 'Consuming CSR trap metadata differs from its architectural owner'
     fetch_protection = [None] * harts
     fetch_checks = [fetch_checker(config, program.faults, model.local_fetch_faults) for model in models]
     for checker in fetch_checks:
@@ -1972,12 +2074,15 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         def translate(address, kind, privilege):
             assert translations, 'Missing sampled child translation'
             sample = translations.popleft()
-            assert sample[:5] == (address, 'write' if kind == 'atomic' else kind, privilege,
+            assert sample[:5] == (address, 'write' if kind == 'atomic' else 'read' if kind == 'execute' else kind, privilege,
                                   models[hart].csrs[0x180], models[hart].csrs[0x300] & ((1 << 18) | (1 << 19))), 'Translation sampling context differs'
             physical, fault, cause = sample[5:8]
             models[hart].translation_pbmt = sample[8]
+            if config.get('enableHypervisorMode'):
+                assert sample[11:] == models[hart].translation_context(), 'Guest translation sampling context differs'
             if fault:
-                raise Fault(cause, address)
+                raise Fault(cause, address, guest_value=sample[9] if config.get('enableHypervisorMode') else 0,
+                            implicit_read=bool(sample[10]) if config.get('enableHypervisorMode') else False)
             return physical
         assert protection(hart) == parent['protection'], 'PMP changed across an accepted data parent'
         remaining = deque(part for part in parts if part.get('serviced'))
@@ -2043,21 +2148,21 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                    and int(region['base']) <= address and address + size <= int(region['base']) + int(region['size'])
                    for region in config['memoryRegions'])
 
-    def protected_read(hart, address, size):
+    def protected_read(hart, address, size, owner=None):
         return address % size == 0 and 0 <= address <= (1 << config['physicalAddressBits']) - size and pmp_allowed(
             [models[hart].pmp_config(i) for i in range(config['pmpEntries'])],
-            [models[hart].csrs[0x3b0+i] for i in range(config['pmpEntries'])], address, size, 'read',
-            config['physicalAddressBits'], models[hart].data_privilege())
+            [models[hart].csrs[0x3b0+i] for i in range(config['pmpEntries'])], address, size, 'execute' if owner and owner.get('executeRead') else 'read',
+            config['physicalAddressBits'], owner['privilege'] if owner and 'privilege' in owner else models[hart].data_privilege())
 
     def invalidating_write(owner):
         return owner and (owner['event'][0] == 'management' or cacheable(owner['event'][1], 1) and
             (owner['event'][0] == 'write' or owner['event'][0] == 'atomic' and owner['operation'] != 2))
 
-    def data_owner(hart, event, tag, expanded=False):
+    def data_owner(hart, event, tag, expanded=False, release=False):
         candidates = [access for access in ([implicit[hart], *lsu_slots[hart].values()] if tracked_lsu else (implicit[hart], architectural[hart]))
                       if access and access['tag'] == tag and 'expected' not in access and
                       'event' in access and
-                      (access['event'] == event or expanded and event[2] in (8, 64) and
+                      (release or access['event'] == event or expanded and event[2] in (8, 64) and
                        event[2] <= 1 << access.get('refillSize', 0) and
                        event == ('read', access['event'][1] & -event[2], event[2], 0))]
         assert len(candidates) == 1, 'Physical data service lacks unique LSU or page-table owner'
@@ -2183,7 +2288,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             continue
         if fields[:1] == ['HART']:
             hart, fields = int(fields[1]), fields[2:]
-        elif harts == 1 and fields and fields[0] in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
+        elif harts == 1 and fields and fields[0] in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
             hart = 0
         else:
             continue
@@ -2223,7 +2328,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             recent_source[hart] = physical_source
         if tracked_lsu:
             tag = (int(fields[5], 16) if kind in ('ARCH_DATA_REQUEST', 'REQUEST') else int(fields[3], 16) if kind in ('ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE') else
-                   active['tag'] if active and physical_source % 2 else None)
+                   active['tag'] if active and physical_source % 2 and not active.get('walk') else None)
             architectural[hart] = lsu_slots[hart].get(tag)
         if kind != 'TRACE':
             fetch_checks[hart].send((line, fields))
@@ -2263,7 +2368,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 concurrent['instructionCancelDuringDataService'] += int(any(owner['event'][0] == 'fetch' for owner in local) and
                     any(owner['event'][0] != 'fetch' for owner in local))
             continue
-        assert kind in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE'), 'Unknown hart event'
+        assert kind in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE'), 'Unknown hart event'
         if kind == 'ATOMIC_ACCEPT':
             pc, word, address, size, fault, tag, slot = [int(value, 10 if index == 3 else 16) for index, value in enumerate(fields[1:])]
             assert config.get('enableA', True) and not fault and word & 127 == 47 and size in (4, 8), 'Invalid accepted atomic instruction'
@@ -2276,8 +2381,8 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             if fragmented or atomic_context:
                 address, input_fault = (int(value, 16) for value in fields[5:])
                 raw_address = address
-                mask_enabled = models[hart].pointer_mask()
-                mask_virtual = bool(models[hart].csrs.get(0x180, 0) >> 60)
+                mask_enabled = models[hart].pointer_mask(instruction)
+                mask_virtual = bool(models[hart].csrs.get(0x280 if models[hart].data_virtual_mode(instruction) else 0x180, 0) >> 60)
                 address = pointer_address(address, mask_enabled, mask_virtual)
                 access.update(address=address, rawAddress=raw_address, maskEnabled=mask_enabled,
                               maskVirtual=mask_virtual, inputFault=input_fault)
@@ -2285,10 +2390,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 packet = instruction_packets[hart].get(fetch_tag)
                 assert packet == (pc, instruction) or packet == (pc, None) and input_fault and instruction == 0, 'LSU parent lacks its sampled instruction'
                 word = (compressed_instruction(instruction, config.get('floatingPointBits') == 64, config) if instruction & 3 != 3 else instruction) or 0
+                guest = models[hart].guest_memory(word)
                 block = ('zero' if word >> 20 == 4 else 'management') if word & 0x7fff == 0x200f and word >> 20 in (0, 1, 2, 4) else None
                 access.update(address=address, inputFault=input_fault, word=word, block=block,
-                              width=64 if block == 'zero' else 8 if block else 1 << (word >> 12 & 3),
-                              privilege=models[hart].data_privilege(), protection=protection(hart), translations=[])
+                              width=64 if block == 'zero' else 8 if block else 1 << (guest[1] if guest else word >> 12 & 3),
+                              privilege=models[hart].data_privilege(word), executeRead=bool(guest and guest[0] == 'execute'), protection=protection(hart), translations=[])
                 if fault_pair and pc in fault_pair[:2]:
                     role = fault_pair[:2].index(pc)
                     assert not input_fault and word & 0x707f == 0x3003 and word >> 15 & 31 == 10 and word >> 7 & 31 == 6 + role and address == ((models[hart].registers[10] + signed(word >> 20, 12)) & MASK) == fault_pair[2] + 64 * role, 'Fault-pair effective address'
@@ -2323,16 +2429,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             port, address, privilege, fetch, write, satp, sum_enabled, mxr, atomic = (int(value, 16) for value in fields[1:10])
             management = int(fields[10], 16) if config.get('enableZicbom') else 0
             pbmte = int(fields[10 + bool(config.get('enableZicbom'))], 16) if config.get('enableSvpbmt') else 0
-            assert translated and port in (0, 1) and walks[hart][port] is None, 'Overlapping translation port ownership'
-            assert port != 0 or fetch and not write and not atomic and not management, 'Instruction translation changed its access class'
-            assert privilege == (retired_privileges[hart] if port == 0 else models[hart].data_privilege()), 'Translation effective privilege'
-            assert (satp, sum_enabled, mxr) == (models[hart].csrs[0x180], bool(models[hart].csrs[0x300] & (1 << 18)), bool(models[hart].csrs[0x300] & (1 << 19))), 'Translation context snapshot'
-            assert pbmte == bool(config.get('enableSvpbmt') and models[hart].csrs[0x30a] >> 62 & 1), 'Translation PBMTE differs from architectural control'
-            walks[hart][port] = dict(port=port, address=address, privilege=privilege, kind='management' if management else 'fetch' if fetch else 'write' if write else 'read',
-                               satp=satp, status=(sum_enabled << 18) | (mxr << 19), pbmte=pbmte, atomic=atomic, reads=[], acceptedHistory=tuple(translation_history[hart]))
-            if atomic_context and port == 1 and not fragmented:
-                candidates = [parent for parent in lsu_order[hart] if not parent.get('done') and not parent['inputFault'] and 'event' not in parent and parent['address'] == address]
-                assert candidates and all(bool(atomic) == (parent['instruction'] & 127 == 47) for parent in candidates), 'Translation atomic class differs from live parent'
+            parent = next((owner for owner in lsu_order[hart] if not owner.get('done') and 'event' not in owner), None) if port == 1 else None
             if fragmented and port == 1:
                 candidates = [parent for parent in lsu_order[hart] if not parent.get('done') and 'event' not in parent and
                               not parent['inputFault'] and sum(part['event'][2] for part in parent.get('parts', [])) < parent['width'] and
@@ -2342,10 +2439,28 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                               not any(part['expected'][1] for part in parent.get('parts', []))]
                 assert len(candidates) == 1, 'Translation lacks a unique live child parent'
                 parent = candidates[0]
-                word = parent['word']
+            word = parent.get('word', parent['instruction']) if parent else 0
+            assert translated and port in (0, 1) and walks[hart][port] is None, 'Overlapping translation port ownership'
+            assert port != 0 or fetch and not write and not atomic and not management, 'Instruction translation changed its access class'
+            assert privilege == (retired_privileges[hart] if port == 0 else models[hart].data_privilege(word)), 'Translation effective privilege'
+            assert (satp, sum_enabled, mxr) == (models[hart].csrs[0x180], bool(models[hart].csrs[0x300] & (1 << 18)), bool(models[hart].csrs[0x300] & (1 << 19))), 'Translation context snapshot'
+            assert pbmte == bool(config.get('enableSvpbmt') and models[hart].csrs[0x30a] >> 62 & 1), 'Translation PBMTE differs from architectural control'
+            hcontext = hypervisor_context(fields, config)
+            if config.get('enableHypervisorMode'):
+                expected_context = models[hart].translation_context(bool(fetch), word)
+                if fetch:
+                    expected_context = (int(retired_virtual_modes[hart]), *expected_context[1:])
+                assert hcontext == expected_context, 'H translation context snapshot differs from its accepted owner'
+            walks[hart][port] = dict(port=port, address=address, privilege=privilege, kind='management' if management else 'fetch' if fetch else 'write' if write else 'read',
+                               satp=satp, status=(sum_enabled << 18) | (mxr << 19), pbmte=pbmte, atomic=atomic, hcontext=hcontext, reads=[], acceptedHistory=tuple(translation_history[hart]))
+            if atomic_context and port == 1 and not fragmented:
+                candidates = [parent for parent in lsu_order[hart] if not parent.get('done') and not parent['inputFault'] and 'event' not in parent and parent['address'] == address]
+                assert candidates and all(bool(atomic) == (parent['instruction'] & 127 == 47) for parent in candidates), 'Translation atomic class differs from live parent'
+            if fragmented and port == 1:
+                guest = models[hart].guest_memory(word)
                 assert bool(management) == (parent.get('block') == 'management'), 'Translation management class differs from its parent'
-                assert not fetch and bool(atomic) == (word & 127 == 47) and bool(write) == bool(parent.get('block') or word & 127 in (35, 39) or word & 127 == 47 and word >> 27 != 2), 'Data translation changed its parent access class'
-                walks[hart][port]['parent'] = candidates[0]
+                assert not fetch and bool(atomic) == (word & 127 == 47) and bool(write) == bool(parent.get('block') or guest and guest[0] == 'write' or word & 127 in (35, 39) or word & 127 == 47 and word >> 27 != 2), 'Data translation changed its parent access class'
+                walks[hart][port]['parent'] = parent
             translation_counts['requests'] += 1
         elif kind == 'TRANSLATE_RESPONSE':
             port, physical, fault, cause = (int(value, 16) for value in fields[1:5])
@@ -2353,14 +2468,14 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             walk = walks[hart][port]
             assert translated and walk and (implicit[hart] is None or implicit[hart]['port'] != port), 'Unowned translation response'
             memory_type = int(fields[5], 16) if config.get('enableSvpbmt') else 0
-            result = (physical, fault, cause) + ((memory_type,) if config.get('enableSvpbmt') else ())
+            result = (physical, fault, cause) + ((memory_type,) if config.get('enableSvpbmt') else ()) + guest_fault_context(fields, config)
             translation_counts['hits'] += check_translation_result(walk, result, config, models[hart], translation_history[hart])
             memory_types[hart][port] = memory_type
             if fragmented and port == 0 and not fault and not walk.get('cancelled'):
                 instruction_pages[hart][walk['address'] >> 12] = physical & ~4095
             if fragmented and port == 1:
                 walk['parent']['translations'].append((walk['address'], walk['kind'], walk['privilege'], walk['satp'],
-                    walk['status'], physical, fault, cause, memory_type))
+                    walk['status'], physical, fault, cause, memory_type) + guest_fault_context(fields, config) + walk['hcontext'])
             translation_counts['responsesDuringPeerWalk'] += int(walkers[hart] is not None and walkers[hart] != port)
             walks[hart][port] = None
             if walkers[hart] == port:
@@ -2386,10 +2501,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 assert access and not access['inputFault'], 'Faulted parent published a child'
                 kind, address, size, _ = event
                 word, privilege = access['word'], access['privilege']
+                guest = models[hart].guest_memory(word)
                 opcode, operation = word & 127, word >> 27
                 block = access.get('block')
-                expected_kind = 'management' if block == 'management' else 'write' if block else 'atomic' if opcode == 47 else 'write' if opcode in (35, 39) else 'read'
-                assert (bool(block) or opcode in (3, 7, 35, 39, 47)) and kind == expected_kind and size in (1, 2, 4, 8) and address % size == 0 and size <= access['width'], 'Child kind or shape differs from parent'
+                expected_kind = 'management' if block == 'management' else 'write' if block or guest and guest[0] == 'write' else 'atomic' if opcode == 47 else 'write' if opcode in (35, 39) else 'read'
+                assert (bool(block) or guest or opcode in (3, 7, 35, 39, 47)) and kind == expected_kind and size in (1, 2, 4, 8) and address % size == 0 and size <= access['width'], 'Child kind or shape differs from parent'
                 pieces = tuple((offset, 8) for offset in range(0, access['width'], 8)) if block else tuple(fragment_ranges(access['address'], access['width']))
                 index = len(access.get('parts', []))
                 assert index < len(pieces) and not any(part['expected'][1] for part in access.get('parts', [])), 'Child followed terminal fragment'
@@ -2399,11 +2515,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 physical = access['translations'][-1][5] if translated else virtual
                 assert size == expected_size and address == ((physical & -64) + offset if block else physical), 'Child range differs from parent'
                 assert kind != 'atomic' or size == access['width'], 'Atomic access was split'
-                permission_kind = {2: 'read', 3: 'write'}.get(operation, 'atomic') if kind == 'atomic' else kind
+                permission_kind = 'execute' if access['executeRead'] else {2: 'read', 3: 'write'}.get(operation, 'atomic') if kind == 'atomic' else kind
                 assert protection(hart) == access['protection'], 'PMP changed before child authorization'
                 assert not config['pmpEntries'] or pmp_allowed(*access['protection'], address, size, permission_kind, config['physicalAddressBits'], privilege), 'Child escaped sampled PMP permission'
                 permission = {'read': 'readable', 'write': 'writable', 'atomic': 'atomic', 'management': 'readable'}[kind]
-                access['pma'] = any(int(r['base']) <= address and address + size <= int(r['base']) + int(r['size']) and r[permission] and
+                access['pma'] = any(int(r['base']) <= address and address + size <= int(r['base']) + int(r['size']) and r[permission] and (not access['executeRead'] or r['executable']) and
                                     (kind != 'atomic' or r['readable'] and r['writable'] and not r['device']) for r in config['memoryRegions'])
                 if block:
                     assert cache_block_allowed(config, access['protection'], physical, block == 'zero', privilege), 'Block service escaped whole-block authorization'
@@ -2421,7 +2537,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 size = 1 << certificate
                 assert data_cache and event[0] == 'read' and event[2] in (1, 2, 4, 8) and cacheable(event[1] & -size, size), 'Refill certificate has no cacheable demand'
                 assert size <= config.get('dCacheRefillBytes', 8), 'Refill certificate exceeds configured span'
-                assert protected_read(hart, event[1], event[2]) and protected_read(hart, event[1] & -size, size), 'Refill certificate escaped PMP authorization'
+                assert not (fragmented and access['executeRead']) and protected_read(hart, event[1], event[2], access) and protected_read(hart, event[1] & -size, size, access), 'Refill certificate escaped PMP authorization'
             if tracked_lsu:
                 access.update(event=event, refillSize=certificate, memoryType=memory_type)
                 if memory_type == 2 or memory_type == 0 and any(region['device'] and int(region['base']) <= event[1] < int(region['base']) + int(region['size']) for region in config['memoryRegions']):
@@ -2440,7 +2556,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             assert data_cache and access and not access.get('physical') and 'expected' not in access, 'Unowned, duplicate or physically serviced cache sample'
             assert access.get('memoryType', 0) == 0, 'Non-cacheable access was served by private storage'
             assert size in (1, 2, 4, 8) and address % size == 0 and cacheable(address & ~7), 'Cache sample outside permitted cacheable RAM'
-            assert store or access.get('walk') or protected_read(hart, address, size), 'Cache sample bypassed demand protection'
+            assert store or access.get('walk') or protected_read(hart, address, size, access), 'Cache sample bypassed demand protection'
             reserved = sum(address < base + length and base < address + size for base, length in monitor.reservations.values()) if store else 0
             expected = (sum(memory.get(address + byte, 0) << (8 * byte) for byte in range(size)), 0) if access.get('walk') else service(hart, access['event'])
             if store:
@@ -2524,13 +2640,13 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 del previous['lineValue']
                 previous['physical'], previous['retry'] = False, True
                 cache_counts[hart]['refillRetries'] += 1
-            access = data_owner(hart, event, tag, expanded=True) if observed_data and event[0] != 'fetch' and cache_operation != 2 else None
-            expected_type = memory_types[hart][0] if event[0] == 'fetch' else access.get('memoryType', 0) if access else 0
+            access = data_owner(hart, event, tag, expanded=True, release=cache_operation == 2) if observed_data and event[0] != 'fetch' else None
+            expected_type = memory_types[hart][0] if event[0] == 'fetch' else access.get('memoryType', 0) if access and cache_operation != 2 else 0
             assert memory_type == expected_type and (not memory_type or event[2] <= 8), 'Physical service lost its leaf type or widened a non-cacheable access'
             if event[0] == 'fetch' and memory_type == 2:
                 pcs = (models[hart].pc, (models[hart].pc + 2) & MASK) if config.get('enableC') else (models[hart].pc,)
                 assert event[1] in [models[hart].translate(pc, 'fetch') for pc in pcs] and event[2] <= 4, 'IO fetch preceded architectural authorization'
-            privilege = 3 if cache_operation == 2 else 1 if access and access.get('walk') else fetch_privileges[hart] if event[0] == 'fetch' else models[hart].data_privilege() if hasattr(models[hart], 'data_privilege') else 3
+            privilege = 1 if access and access.get('walk') else fetch_privileges[hart] if event[0] == 'fetch' else access['privilege'] if access and 'privilege' in access else models[hart].data_privilege()
             active = dict(hart=hart, event=event, tag=tag, cacheOperation=cache_operation, memoryType=memory_type, bus=False, response=None, expectedPrivileged=privilege != 0)
             owners[source] = active
             if fragmented and event[0] == 'fetch':
@@ -2556,7 +2672,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                     assert not expanded and not access.get('retried'), 'Refill fault did not retry the exact demand once'
                     access['retried'] = True
                 if expanded:
-                    assert cacheable(event[1], event[2]) and protected_read(hart, event[1], event[2]), 'Expanded read lacks complete physical authorization'
+                    assert not access.get('executeRead') and cacheable(event[1], event[2]) and protected_read(hart, event[1], event[2], access), 'Expanded read lacks complete physical authorization'
                 access['physical'] = True
                 active['walk'] = access.get('walk', False)
                 active['expanded'] = expanded
@@ -2823,6 +2939,10 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             else:
                 assert int(fields[1], 16) == sum((bool(models[hart].csrs[0x344] & (1 << bit)) << index)
                                                for index, bit in enumerate((3, 7, 11))), 'Retirement IRQ disagrees with cycle sample'
+        elif kind == 'TRAP_CONTEXT':
+            assert config.get('enableHypervisorMode') and len(fields) == 7, 'Invalid H trap observation'
+            observed_traps[hart].append(tuple(int(value, 16) for value in fields[1:]))
+            check_trap_context(hart)
         elif kind == 'TRACE':
             assert not waiting[hart], 'Architectural event while waiting without a wakeup'
             observed = tuple(int(v, 16) for v in fields[1:])
@@ -2861,7 +2981,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                         walk['stale'] = True
             eligible, owned = models[hart].interrupt_cause(), pending[hart] is not None
             if pending[hart] is not None:
-                assert dual or active is None or active['hart'] != hart or active['event'][0] == 'fetch', 'Memory operation retired before its response'
+                assert dual or active is None or active['hart'] != hart or active['event'][0] == 'fetch' or active.get('walk') and active['access']['port'] == 0, 'Memory operation retired before its response'
                 assert dual or not observed_data or architectural[hart] is None, 'Memory operation retired before architectural response'
                 wanted, pending[hart] = pending[hart], None
             elif observed[8] >> 63:
@@ -2882,8 +3002,12 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             if hasattr(models[hart], 'request_privileges'):
                 models[hart].request_privileges.clear()
             retired_privileges[hart] = getattr(models[hart], 'privilege', 3)
+            retired_virtual_modes[hart] = models[hart].virtual_mode
             assert observed == wanted, f'{name} hart {hart}:\nactual {observed}\nexpected {wanted}'
-            if config.get('enableA', True) and wanted[2] & 127 == 47 and (not wanted[7] or wanted[8] in (4, 5, 6, 7, 13, 15)):
+            if config.get('enableHypervisorMode') and wanted[7]:
+                expected_traps[hart].append(models[hart].trap_metadata)
+                check_trap_context(hart)
+            if config.get('enableA', True) and wanted[2] & 127 == 47 and (not wanted[7] or wanted[8] in (4, 5, 6, 7, 13, 15, 21, 23)):
                 assert atomic_parents[hart] and atomic_parents[hart]['pc'] == wanted[1], 'Atomic retirement lacks accepted parent'
             if atomic_parents[hart] and atomic_parents[hart]['pc'] == wanted[1]: atomic_parents[hart] = None
             if fragmented and not wanted[7] and wanted[2] & 0x707f == 0x100f:
@@ -2934,6 +3058,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             if waiting[hart]:
                 sleep_cycles[hart] += (device.cycle if device is not None else models[hart].counter_cycle) - wait_started[hart] + 1
     assert finished == set(range(harts)) and all(record is None for record in pending)
+    assert all(not queue for queue in (*observed_traps, *expected_traps)), 'Missing or unowned H trap metadata'
     assert all(owner is None or owner['event'][0] == 'fetch' for owner in owners.values()), 'Unretired data access at completion'
     assert all(not slots for slots in lsu_slots) if tracked_lsu else all(access is None for access in architectural), 'Uncompleted architectural data access'
     assert not reservation_changes and not any(atomic_parents), 'Incomplete atomic observation cycle or parent'
@@ -3080,7 +3205,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 sleepCycles=sleep_cycles, reservationWaits=reservation_waits,
                 exclusiveReservations=reservation_max, reservationWindows=reservation_windows,
                 conditionalStores={str(hart): dict(success=sc_results[hart, True], failure=sc_results[hart, False]) for hart in range(harts)},
-                interrupts={str(hart): {str(bit): causes[hart, bit] for bit in (1, 3, 5, 7, 9, 11, *((13,) if config.get('hpmCounters') else ()))} for hart in range(harts)},
+                interrupts={str(hart): {str(bit): causes[hart, bit] for bit in (1, 3, 5, 7, 9, 11, *((2, 6, 10) if config.get('enableHypervisorMode') else ()), *((13,) if config.get('hpmCounters') else ()))} for hart in range(harts)},
                 console=[text.decode('ascii') for text in console] if software else [],
                 busCoverage=dict(zip(('awBeforeW', 'wBeforeAw', 'awWithW', 'arStall', 'awStall', 'wStall'), covers[0])))
 
@@ -3325,6 +3450,7 @@ def load_software(image, config_path):
         Sscofpmf=config.get('enableCounters') and config.get('hpmCounters', 0) > 0 and config.get('enableInterrupts'),
         Sstc=config.get('enableSstc') and config.get('enableCounters') and config.get('enableSupervisorMode') and config.get('enableInterrupts'))
     counter_features.update({name: config.get('enable' + ('Ssnpm' if name == 'Supm' else name)) for name in ('Svinval', 'Svpbmt', 'Svnapot', 'Ssnpm', 'Supm')})
+    counter_features['H'] = config.get('enableHypervisorMode')
     assert len(instructions) == len(set(instructions)) and set(instructions) <= SCALAR_ENCODINGS.keys() | FLOATING_ENCODINGS.keys(), 'Unsupported required instruction witnesses'
     assert set(required) <= {'M', 'A', 'C', 'F', 'D', 'Zba', 'Zbb', 'Zbs', 'Zicond', 'Zimop', 'Zcb', 'Zcmop', 'Zfa', 'Zfhmin', 'Zawrs', 'Zicbom', 'Zicboz', 'Zihintpause', 'Zihintntl'} | counter_features.keys() and all((counter_features[name] if name in counter_features else config.get('floatingPointBits', 0) >= (64 if name == 'D' else 32) if name in ('F', 'D') else name in ('Zihintpause', 'Zihintntl') or config.get('enable' + name, name in ('M', 'A'))) for name in required), 'Software requires disabled extensions'
     counter_csrs = manifest.get('requiredCsrs', [])
@@ -3484,7 +3610,7 @@ def check_software_output(lines, config, program, console):
         required.discard('F')
     required_instructions = set(program.software.get('requiredInstructions', []))
     observed, exercised, witnessed, csr_witnesses = set(), set(), set(), set()
-    maintenance = set()
+    maintenance, guest_memory = set(), set()
     for line in log_lines(lines):
         fields = line.split()
         hart = int(fields[1]) if fields[:1] == ['HART'] else 0
@@ -3497,6 +3623,10 @@ def check_software_output(lines, config, program, console):
         if instruction & 3 != 3:
             observed.add((hart, 'C'))
         canonical = compressed_instruction(instruction, config.get('floatingPointBits') == 64, config) if instruction & 3 != 3 else instruction
+        if 'H' in program.software.get('requiredExtensions', []):
+            encoding = canonical & (0xfe007fff if canonical >> 25 & 1 else 0xfff0707f)
+            if encoding in HYPERVISOR_MEMORY:
+                guest_memory.add((hart, encoding))
         if canonical & 127 == 0x73 and (canonical >> 12) & 7 in (1, 2, 3, 5, 6, 7):
             csr_witnesses.add((hart, canonical >> 20))
             for name, addresses in (('Zicntr', range(0xc00, 0xc03)), ('Zihpm', (*range(0xb03, 0xb20), *range(0xc03, 0xc20))),
@@ -3530,6 +3660,8 @@ def check_software_output(lines, config, program, console):
             observed.add((hart, 'F' if floating[-1] == 32 else 'D'))
     assert {(hart, name) for hart in range(config['hartCount']) for name in required_instructions} <= witnessed, 'Software instruction target did not retire on every hart'
     assert {(hart, address) for hart in range(config['hartCount']) for address in program.software.get('requiredCsrs', [])} <= csr_witnesses, 'Software CSR target did not retire on every hart'
+    if 'H' in program.software.get('requiredExtensions', []):
+        assert config.get('enableHypervisorMode') and {(hart, encoding) for hart in range(config['hartCount']) for encoding in HYPERVISOR_MEMORY} <= guest_memory, 'Guest memory instruction did not retire on every hart'
     if 'Svinval' in program.software.get('requiredExtensions', []):
         assert {(hart, word) for hart in range(config['hartCount']) for word in (0x16000073, 0x18000073, 0x18100073)} <= maintenance, 'Supervisor maintenance did not retire on every hart'
     assert target not in SCALAR_ENCODINGS or exercised == set(range(config['hartCount'])), 'Architecture test did not retire its scalar target'
@@ -3537,6 +3669,8 @@ def check_software_output(lines, config, program, console):
     assert {(hart, name) for hart in range(config['hartCount']) for name in required} <= observed, 'Software profile lacks extension retirement on every hart'
     report['instructionWitnesses'] = {str(hart): sorted(name for owner, name in witnessed if owner == hart) for hart in range(config['hartCount'])}
     report['csrWitnesses'] = {str(hart): sorted(address for owner, address in csr_witnesses if owner == hart) for hart in range(config['hartCount'])} if program.software.get('requiredCsrs') else {}
+    if 'H' in program.software.get('requiredExtensions', []):
+        report['guestMemoryEncodings'] = {str(hart): sorted(f'{encoding:08x}' for owner, encoding in guest_memory if owner == hart) for hart in range(config['hartCount'])}
     return report
 
 
@@ -3562,6 +3696,14 @@ def check_counter_guards(lines, config, program):
 
 def check_translation_guards(lines, config, program):
     cached_response, contexts = None, {}
+    def paged_request(fields):
+        if fields[:1] != ['TRANSLATE_REQUEST']:
+            return False
+        hcontext = hypervisor_context(fields, config)
+        guest = bool(hcontext and hcontext[0])
+        root = hcontext[1] if guest else int(fields[6], 16)
+        return int(fields[3], 16) != 3 and root >> 60 == 8 or guest and hcontext[2] >> 60 == 8
+    paged = any(paged_request(fields) for fields in map(event_fields, lines))
     for index, line in enumerate(lines):
         fields = line.split()
         if not fields:
@@ -3570,7 +3712,7 @@ def check_translation_guards(lines, config, program):
         if fields[0] == 'HART':
             fields = fields[2:]
         if fields[0] == 'TRANSLATE_REQUEST':
-            contexts[hart, int(fields[1])] = dict(paged=int(fields[3], 16) != 3 and int(fields[6], 16) >> 60 == 8)
+            contexts[hart, int(fields[1])] = dict(paged=paged_request(fields))
         elif fields[0] == 'WALK_REQUEST':
             contexts[hart, int(fields[3])]['walked'] = True
         elif fields[0] == 'ARCH_CANCEL' and (hart, 0) in contexts:
@@ -3583,15 +3725,17 @@ def check_translation_guards(lines, config, program):
     mutations = (('contextPrivilege', 'TRANSLATE_REQUEST', 3, 1),
                  ('contextRoot', 'TRANSLATE_REQUEST', 6, 1),
                  ('physicalResult', 'TRANSLATE_RESPONSE', 2, 0x1000),
-                 ('pteAddress', 'WALK_REQUEST', 1, 8),
-                 ('pteOwner', 'WALK_REQUEST', 3, 1),
-                 ('pteData', 'WALK_RESPONSE', 1, 1),
                  ('lsuAddress', 'ARCH_DATA_REQUEST', 2, 8))
+    if any(event_fields(line)[:1] == ['WALK_REQUEST'] for line in lines):
+        mutations += (('pteAddress', 'WALK_REQUEST', 1, 8),
+                      ('pteOwner', 'WALK_REQUEST', 3, 1), ('pteData', 'WALK_RESPONSE', 1, 1))
+    else:
+        assert not paged, 'Paged translation omitted page-table service'
     if atomic_translation_entries(config):
         mutations += (('atomicClass', 'TRANSLATE_REQUEST', 9, 1),)
     if config.get('enableSvpbmt'):
         mutations += (('pbmteControl', 'TRANSLATE_REQUEST', 10 + bool(config.get('enableZicbom')), 1),)
-    if config.get('tlbEntries'):
+    if config.get('tlbEntries') and paged:
         assert cached_response is not None, 'Translation cache was not exercised'
         mutations += (('cachedResult', 'TRANSLATE_RESPONSE', 2, 8),)
     for name, event, field, mask in mutations:
@@ -3607,15 +3751,37 @@ def check_translation_guards(lines, config, program):
             continue
         raise AssertionError(f'Translation oracle accepted {name}')
     guards = [item[0] for item in mutations]
-    if config.get('tlbEntries'):
+    if config.get('enableHypervisorMode'):
+        events = [event_fields(line) for line in lines]
+        request = next(i for i, fields in enumerate(events) if fields[:1] == ['TRANSLATE_REQUEST'] and hypervisor_context(fields, config)[0])
+        offset = 10 + bool(config.get('enableZicbom')) + bool(config.get('enableSvpbmt'))
+        message = 'H translation context snapshot differs from its accepted owner'
+        hguards = [(label, request, offset + field, 1, message) for field, label in enumerate(
+            ('guestMode', 'vsRoot', 'gRoot', 'vsSum', 'vsMxr', 'vsPbmte', 'executeRead'))]
+        response = next((i for i, fields in enumerate(events) if fields[:1] == ['TRANSLATE_RESPONSE'] and int(fields[4], 16) == 20), None)
+        if response is not None:
+            offset = 5 + bool(config.get('enableSvpbmt'))
+            message = 'Guest translation result lacks matching ownership, permissions or fault metadata'
+            hguards += [(label, response, offset + field, 1, message) for field, label in enumerate(('guestFaultValue', 'implicitRead'))]
+        trap = next((i for i, fields in enumerate(events) if fields[:1] == ['TRAP_CONTEXT'] and int(fields[2], 16) == 20), None)
+        if trap is not None:
+            message = 'Consuming CSR trap metadata differs from its architectural owner'
+            hguards += [(label, trap, field + 1, 1, message) for field, label in enumerate(
+                ('trapPc', 'trapCause', 'trapValue', 'trapGva', 'trapGuestValue', 'trapImplicitRead'))]
+        last = max(i for i, fields in enumerate(events) if fields[:1] == ['TRAP_CONTEXT'])
+        hguards.append(('missingTrapContext', last, None, 0, 'Missing or unowned H trap metadata'))
+        guards += check_event_guards(lines, config, program, 'software', hguards)
+    if config.get('tlbEntries') and paged:
         fields = next(line.split()[2:] if line.startswith('HART ') else line.split() for line in lines
-                      if 'TRANSLATE_REQUEST' in line and int(event_fields(line)[6], 16) >> 60 == 8 and int(event_fields(line)[3], 16) != 3)
+                      if paged_request(event_fields(line)))
         context = dict(port=int(fields[1]), address=int(fields[2], 16), privilege=int(fields[3], 16),
                        kind='fetch' if int(fields[4]) else 'write' if int(fields[5]) else 'read',
-                       satp=int(fields[6], 16), status=(int(fields[7]) << 18) | (int(fields[8]) << 19), reads=[])
+                       satp=int(fields[6], 16), status=(int(fields[7]) << 18) | (int(fields[8]) << 19),
+                       hcontext=hypervisor_context(fields, config), reads=[])
         permitted = dict(config, pmpEntries=0)
         try:
-            check_translation_result(context, (context['address'], False, 0), permitted, Model(permitted, {}, {}), [])
+            check_translation_result(context, (context['address'], False, 0) + ((0,) if config.get('enableSvpbmt') else ()) +
+                ((0, 0) if config.get('enableHypervisorMode') else ()), permitted, Model(permitted, {}, {}), [])
         except AssertionError:
             guards.append('fabricatedHit')
         else:
@@ -3680,6 +3846,9 @@ def verify_software(args):
     assert transaction_limit > 0
     cycle_limit = transaction_limit * 128 + profile['idleCycles'] if args.software_transactions else (50000 if config['hartCount'] == 1 else transaction_limit * 128)
     assert cycle_limit < 1 << 31, 'Software budget exceeds simulator counter width'
+    unit_contracts = (verify_contracts(rtl, args.output.parent / 'contracts',
+                      ['DitDahA1Decode', 'DitDahA1Execute', 'DitDahA1Csr', 'DitDahA1Lsu', 'DitDahA1Translation', 'DitDahA1Pmp'])
+                      if getattr(args, 'software_hypervisor_matrix', False) else None)
     binary = compile_tb(rtl, args.output, config['axiDataBits'], config['physicalAddressBits'], software=profile)
     base, harts = int(config['resetVector']), config['hartCount']
     image = args.output / 'software.hex'
@@ -3703,7 +3872,8 @@ def verify_software(args):
         software=software, poisonBss=args.poison_bss, zeroLoadedBssBytes=program.software['bss'][1] - program.software['bss'][0],
         issueWidth=config.get('issueWidth', 1), hartCount=harts, axiDataBits=config['axiDataBits'], clockHz=100000000, timebaseHz=profile['timebaseHz'],
         cyclesPerTimeTick=profile['timeTickCycles'], transactionLimit=transaction_limit, cycleLimit=cycle_limit,
-        idleCycles=profile['idleCycles'], wallSecondsPerSchedule=software_timeout, translationOracleGuards=guards, writebackOracleGuards=writeback_guards, counterOracleGuards=counter_guards, cacheBlockOracleGuards=block_guards, cases=reports)
+        idleCycles=profile['idleCycles'], wallSecondsPerSchedule=software_timeout, translationOracleGuards=guards, writebackOracleGuards=writeback_guards, counterOracleGuards=counter_guards, cacheBlockOracleGuards=block_guards, cases=reports,
+        **(dict(unitContracts=unit_contracts) if unit_contracts is not None else {}))
     summary_path.write_text(json.dumps(summary, indent=2) + '\n')
     print(f'{harts}-hart ELF software and console passed {len(reports)} bus schedules', flush=True)
     return summary
@@ -3719,13 +3889,13 @@ def verify_software_matrix(args):
         template = dict(template, l2CacheBytes=args.l2_cache_bytes)
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in (args.config, Path('Makefile'))}
     profiles = []
-    memory = args.software_memory_matrix
+    memory, hypervisor = args.software_memory_matrix, getattr(args, 'software_hypervisor_matrix', False)
     for harts in args.harts or (1, 2, 16):
         expected = None
-        for selection in ((False, True) if memory else (2, 4) if args.software_read_matrix else (8, 64) if args.software_refill_matrix else (1, 2, 3)):
-            width = (3 if selection or harts == 16 else harts) if memory else args.issue_width if args.software_refill_matrix or args.software_read_matrix else selection
-            refill = (8 if harts == 1 and not selection else 64) if memory else selection if args.software_refill_matrix else args.dcache_refill_bytes
-            directory = args.output / (f'{"sv39" if selection else "bare"}-h{harts}' if memory else f'd{selection}-h{harts}' if args.software_read_matrix else f'r{refill}-h{harts}' if args.software_refill_matrix else f'w{width}-h{harts}')
+        for selection in ((0,) if hypervisor else (False, True) if memory else (2, 4) if args.software_read_matrix else (8, 64) if args.software_refill_matrix else (1, 2, 3)):
+            width = min(harts, 3) if hypervisor else (3 if selection or harts == 16 else harts) if memory else args.issue_width if args.software_refill_matrix or args.software_read_matrix else selection
+            refill = (8 if harts == 1 else 64) if hypervisor else (8 if harts == 1 and not selection else 64) if memory else selection if args.software_refill_matrix else args.dcache_refill_bytes
+            directory = args.output / (f'h{harts}' if hypervisor else f'{"sv39" if selection else "bare"}-h{harts}' if memory else f'd{selection}-h{harts}' if args.software_read_matrix else f'r{refill}-h{harts}' if args.software_refill_matrix else f'w{width}-h{harts}')
             directory.mkdir(parents=True, exist_ok=True)
             config_path = directory / 'input.json'
             config = dict(template, hartCount=harts, issueWidth=width, enableBranchPrediction=args.branch_prediction, branchPredictorEntries=args.branch_predictor_entries,
@@ -3743,17 +3913,31 @@ def verify_software_matrix(args):
                     iCacheBytes=8192 if selection or harts == 16 else 0, enableBurstRefill=bool(selection or harts == 16),
                     dCacheBytes=8192 if cached else 0, dCacheWays=2 if writeback else 1, dCacheWriteback=bool(writeback),
                     loadQueueEntries=2 if cached else 1, l2CacheBytes=131072 if selection else 0)
+            if hypervisor:
+                entries = 0 if harts == 1 else 2 if harts == 2 else 4
+                config.update(physicalAddressBits=32, axiDataBits=64, pmpEntries=16, enableM=False, enableA=True, enableC=False,
+                    enableUserMode=True, enableSupervisorMode=True, enableHypervisorMode=True, enableInterrupts=True,
+                    enableCounters=True, hpmCounters=1, enableSstc=True, floatingPointBits=64, enableJtag=False,
+                    enableSvinval=True, enableSvpbmt=True, enableSvnapot=True, enableSsnpm=True,
+                    enableZicbom=True, enableZicboz=True, enableMisaligned=True, virtualAddressBits=39,
+                    tlbEntries=entries, iTlbEntries=entries, dTlbEntries=entries, asidBits=4 if entries else 0,
+                    iCacheBytes=8192 if entries else 0, dCacheBytes=8192 if entries else 0, dCacheWays=2 if harts == 2 else 1,
+                    dCacheWriteback=bool(entries), enableBurstRefill=bool(entries), loadQueueEntries=2 if entries else 1,
+                    fabricReadSlots=2, l2CacheBytes=131072 if harts == 16 else 0,
+                    memoryRegions=[dict(r) for r in template['memoryRegions']])
+                ram = next(r for r in config['memoryRegions'] if int(r['base']) == int(config['resetVector']) and r['writable'] and r['executable'])
+                ram['size'] = str(max(int(ram['size']), 1048576 if harts == 16 else 524288))
             config_path.write_text(json.dumps(config, indent=2) + '\n')
             software = directory / 'software'
-            program = 'virtual_memory.S' if memory and selection else 'atomic.c' if memory else 'integer.c'
+            program = 'hypervisor.S' if hypervisor else 'virtual_memory.S' if memory and selection else 'atomic.c' if memory else 'integer.c'
             run(['python3', 'scripts/build_software.py', '--config', config_path,
                  '--program', 'software/tests/' + program, '--stack-bytes', '512',
                  '--console-base', '0x10000000', '--output', software] +
-                (['--isa', 'rv64imac', '--bitmanip', 'Zba', 'Zbb', 'Zbs', '--scalar', 'Zawrs', 'Zicbom', 'Zicboz'] +
+                (['--isa', 'rv64iafd', '--scalar', 'Zicbom', 'Zicboz'] if hypervisor else ['--isa', 'rv64imac', '--bitmanip', 'Zba', 'Zbb', 'Zbs', '--scalar', 'Zawrs', 'Zicbom', 'Zicboz'] +
                  (['--expected-interrupt', '3'] if selection else []) if memory else []), directory / 'software-build.log')
             run_args = SimpleNamespace(**{**vars(args), 'elf': software / 'software.elf',
                                          'config': config_path, 'output': directory / 'verification', 'dcache_refill_bytes': refill,
-                                         'software_transactions': args.software_transactions or 2048 * harts if memory else args.software_transactions})
+                                         'software_transactions': args.software_transactions or (524288 if harts == 1 else 200000 * harts) if hypervisor else args.software_transactions or 2048 * harts if memory else args.software_transactions})
             summary = verify_software(run_args)
             payload = hashlib.sha256((run_args.output / 'software.hex').read_bytes()).hexdigest()
             for report in summary['cases']:
@@ -3765,7 +3949,7 @@ def verify_software_matrix(args):
                         assert report['lineConcurrency']['maxOutstanding'] == 2 and report['lineConcurrency']['overlapCycles'] > 0, 'Software did not exercise simultaneous line reads'
                 if args.dcache_writeback:
                     assert sum(count.get('cachedStores', 0) for count in report['dataCache']) > 0, 'Software did not exercise cached stores'
-                observed = None if memory else payload, report['results'], report['console']
+                observed = None if memory or hypervisor else payload, report['results'], report['console']
                 if expected is None:
                     expected = observed
                 assert observed == expected, 'Loaded software, per-hart results or console differ across paired configurations or schedules'
@@ -3775,12 +3959,27 @@ def verify_software_matrix(args):
             report_path = run_args.output / 'summary.json'
             profiles.append(dict(issueWidth=width, dCacheRefillBytes=refill, hartCount=harts, summary=str(report_path),
                                  summaryHash=hashlib.sha256(report_path.read_bytes()).hexdigest(),
-                                 loadedMemoryHash=payload))
+                                 loadedMemoryHash=payload, **(dict(unitContracts=summary['unitContracts']) if hypervisor else {})))
     assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest for path, digest in hashes.items()), 'Matrix sources changed'
-    dimension = 'Memory' if memory else 'ReadSlots' if args.software_read_matrix else 'Refills' if args.software_refill_matrix else 'Widths'
-    summary_path.write_text(json.dumps(dict(scope='software memory contracts at each hart count' if memory else f'same software across {dimension.lower()} for each hart count',
+    if hypervisor:
+        disabled = args.output / 'disabled'
+        disabled.mkdir(exist_ok=True)
+        off = disabled / 'input.json'
+        off.write_text(json.dumps(dict(config, enableHypervisorMode=False), indent=2) + '\n')
+        run(['build-ditdah-a1', '--top', 'DitDahA1Backend', '--config', off, '--output', disabled / 'rtl'], disabled / 'build.log')
+        disabled_contracts = verify_contracts(disabled / 'rtl', disabled / 'contracts', ['DitDahA1Decode'])
+        debug = args.output / 'debug'
+        debug.mkdir(exist_ok=True)
+        debug_config = debug / 'input.json'
+        debug_config.write_text(json.dumps(dict(config, enableJtag=True, jtagIdcode=0xa1000000 | (0x13579b << 1) | 1,
+                                               debugBase='1048576'), indent=2) + '\n')
+        run(['build-ditdah-a1', '--top', 'DitDahA1Backend', '--config', debug_config, '--output', debug / 'rtl'], debug / 'build.log')
+        debug_contracts = verify_contracts(debug / 'rtl', debug / 'contracts', ['DitDahA1Csr'])
+    dimension = 'Hypervisor' if hypervisor else 'Memory' if memory else 'ReadSlots' if args.software_read_matrix else 'Refills' if args.software_refill_matrix else 'Widths'
+    summary_path.write_text(json.dumps(dict(scope='guest execution, effective controls and console at each hart count' if hypervisor else 'software memory contracts at each hart count' if memory else f'same software across {dimension.lower()} for each hart count',
         sourceHashes=hashes, configurations=profiles, busSchedules=len(profiles) * len(args.seeds),
-        **{key + dimension: True for key in (('resultsEqualAcross', 'consoleEqualAcross') if memory else ('loadedBytesEqualAcross', 'resultsEqualAcross', 'consoleEqualAcross'))}), indent=2) + '\n')
+        **(dict(resultsEqualAcrossSchedules=True, consoleEqualAcrossSchedules=True, disabledContracts=disabled_contracts, debugContracts=debug_contracts) if hypervisor else
+           {key + dimension: True for key in (('resultsEqualAcross', 'consoleEqualAcross') if memory else ('loadedBytesEqualAcross', 'resultsEqualAcross', 'consoleEqualAcross'))})), indent=2) + '\n')
     print(f'Software matrix passed {len(profiles)} configurations and {len(profiles) * len(args.seeds)} schedules', flush=True)
 
 
@@ -3894,6 +4093,7 @@ def main():
     parser.add_argument('--software-refill-matrix', action='store_true')
     parser.add_argument('--software-read-matrix', action='store_true')
     parser.add_argument('--software-memory-matrix', action='store_true')
+    parser.add_argument('--software-hypervisor-matrix', action='store_true')
     parser.add_argument('--cache-matrix', action='store_true')
     parser.add_argument('--shared-cache-arrays', action='store_true')
     parser.add_argument('--config', type=Path)
@@ -3958,8 +4158,8 @@ def main():
         parser.error('Data line refill requires --dcache-bytes')
     if args.dcache_writeback and not args.dcache_bytes and not args.elf:
         parser.error('Writeback requires --dcache-bytes')
-    matrix = args.software_matrix or args.software_refill_matrix or args.software_read_matrix or args.software_memory_matrix
-    if sum((args.software_matrix, args.software_refill_matrix, args.software_read_matrix, args.software_memory_matrix)) > 1:
+    matrix = args.software_matrix or args.software_refill_matrix or args.software_read_matrix or args.software_memory_matrix or args.software_hypervisor_matrix
+    if sum((args.software_matrix, args.software_refill_matrix, args.software_read_matrix, args.software_memory_matrix, args.software_hypervisor_matrix)) > 1:
         parser.error('Select one software matrix dimension')
     if args.software_read_matrix and args.harts != [16]:
         parser.error('Read capacity software requires --harts 16')

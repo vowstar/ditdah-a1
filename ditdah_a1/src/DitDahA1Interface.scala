@@ -99,6 +99,11 @@ class InstructionCachePort(parameter: DitDahA1Parameter) extends Bundle:
 
 class TranslationState(parameter: DitDahA1Parameter) extends Bundle:
   val pbmte = Option.when(parameter.enableSvpbmt)(Aligned(Bool()))
+  val vsatp = Option.when(parameter.enableHypervisorMode)(Aligned(UInt(64)))
+  val hgatp = Option.when(parameter.enableHypervisorMode)(Aligned(UInt(64)))
+  val vsSum = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
+  val vsMxr = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
+  val vsPbmte = Option.when(parameter.enableHypervisorMode && parameter.enableSvpbmt)(Aligned(Bool()))
   val satp = Aligned(UInt(64))
   val sum = Aligned(Bool())
   val mxr = Aligned(Bool())
@@ -110,6 +115,8 @@ class TranslationMaintenance(parameter: DitDahA1Parameter) extends Bundle:
   val asidValid = Aligned(Bool())
   val asid = Aligned(UInt(parameter.asidBits.max(1)))
 class TranslationRequest(parameter: DitDahA1Parameter) extends Bundle:
+  val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
+  val executeRead = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val management = Option.when(parameter.enableZicbom)(Aligned(Bool()))
   val address = Aligned(UInt(64))
   val privilege = Aligned(UInt(2))
@@ -117,6 +124,8 @@ class TranslationRequest(parameter: DitDahA1Parameter) extends Bundle:
   val write = Aligned(Bool())
   val atomic = Aligned(Bool())
 class TranslationResponse(parameter: DitDahA1Parameter) extends Bundle:
+  val guestValue = Option.when(parameter.enableHypervisorMode)(Aligned(UInt(62)))
+  val implicitRead = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val pbmt = Option.when(parameter.enableSvpbmt)(Aligned(UInt(2)))
   val address = Aligned(UInt(64))
   val fault = Aligned(Bool())
@@ -132,7 +141,10 @@ class PmpState(parameter: DitDahA1Parameter) extends Bundle:
 class FetchRequest extends Bundle:
   val pc = Aligned(UInt(64))
   val tag = Aligned(UInt(8))
-class FetchPacket(words: Int = 1, predictionTarget: Boolean = true) extends Bundle:
+class FetchPacket(words: Int = 1, predictionTarget: Boolean = true, hypervisor: Boolean = false) extends Bundle:
+  val guestValue = Option.when(hypervisor)(Aligned(UInt(62)))
+  val implicitRead = Option.when(hypervisor)(Aligned(Bool()))
+  val gva = Option.when(hypervisor)(Aligned(Bool()))
   val pc = Aligned(UInt(64))
   val tag = Aligned(UInt(8))
   val predictedTaken = Aligned(Bool())
@@ -151,14 +163,14 @@ class BranchUpdate extends Bundle:
   val nextPc = Aligned(UInt(64))
   val conditional = Aligned(Bool())
   val taken = Aligned(Bool())
-class InstructionGroup(width: Int) extends Bundle:
+class InstructionGroup(width: Int, hypervisor: Boolean = false) extends Bundle:
   val count = Aligned(UInt(32 - Integer.numberOfLeadingZeros(width)))
-  val packets = Aligned(Vec(width, new FetchPacket))
+  val packets = Aligned(Vec(width, new FetchPacket(hypervisor = hypervisor)))
 class DecodedPacket(parameter: DitDahA1Parameter) extends Bundle:
   val floating = Option.when(parameter.floatingPointBits != 0)(Aligned(Bool()))
   val fpWrite = Option.when(parameter.floatingPointBits != 0)(Aligned(Bool()))
   val functionCode = Option.when(parameter.enableC)(Aligned(UInt(4)))
-  val instruction = Aligned(new FetchPacket)
+  val instruction = Aligned(new FetchPacket(hypervisor = parameter.enableHypervisorMode))
   val operation = Aligned(UInt(DitDahA1Isa.operationBits))
   val rs1 = Aligned(UInt(5))
   val rs2 = Aligned(UInt(5))
@@ -176,7 +188,7 @@ class IssuedPacket(parameter: DitDahA1Parameter) extends Bundle:
 class ResultPacket(parameter: DitDahA1Parameter) extends Bundle:
   val fpWrite = Option.when(parameter.floatingPointBits != 0)(Aligned(Bool()))
   val fpFlags = Option.when(parameter.floatingPointBits != 0)(Aligned(UInt(5)))
-  val instruction = Aligned(new FetchPacket(predictionTarget = false))
+  val instruction = Aligned(new FetchPacket(predictionTarget = false, hypervisor = parameter.enableHypervisorMode))
   val rd = Aligned(UInt(5))
   val rdWrite = Aligned(Bool())
   val value = Aligned(UInt(64))
@@ -254,6 +266,7 @@ class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val status = Aligned(new StatusBundle)
 
 class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val virtualMode = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
   val backendIdle = Option.when(parameter.enableSvpbmt)(Flipped(Bool()))
   val debugMode = Option.when(parameter.enableDebugMemory)(Flipped(Bool()))
   val prediction = Option.when(parameter.branchPredictorEntries != 0)(Flipped(new BranchUpdate))
@@ -266,7 +279,7 @@ class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(paramete
   val redirect = Flipped(Bool())
   val halt = Flipped(Bool())
   val redirectPc = Flipped(UInt(64))
-  val output = Aligned(new Decoupled(new InstructionGroup(parameter.issueWidth)))
+  val output = Aligned(new Decoupled(new InstructionGroup(parameter.issueWidth, parameter.enableHypervisorMode)))
   val memory = Aligned(new MemoryPort(parameter))
 
 class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
@@ -285,6 +298,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
   val axi = Aligned(new AxiBundle(parameter))
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val idle = Option.when(parameter.enableSvpbmt)(Aligned(Bool()))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
@@ -301,7 +315,7 @@ class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val invalidate = Option.when(parameter.iCacheBytes != 0)(Aligned(Bool()))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val instruction = Flipped(new Decoupled(new InstructionGroup(parameter.issueWidth)))
+  val instruction = Flipped(new Decoupled(new InstructionGroup(parameter.issueWidth, parameter.enableHypervisorMode)))
   val redirect = Aligned(Bool())
   val redirectPc = Aligned(UInt(64))
   val data = Aligned(new MemoryPort(parameter))

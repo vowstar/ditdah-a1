@@ -9,15 +9,15 @@ It uses an eight-stage, in-order pipeline with one to three issue lanes.
 | --- | --- |
 | ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D and standard scalar extensions |
 | Execution | Independent integer ALUs can follow one ordinary load/store; instructions using other resources issue alone |
-| Privilege | M, optional M/U or M/S/U; Bare or Sv39/Svade |
+| Privilege | M, optional M/U or M/S/U and H with HS/VS/VU; Bare, Sv39/Svade and Sv39x4 |
 | Protection | Zero or sixteen PMP entries per hart, including internal memory and device paths |
 | Memory | Private instruction/data caches, CPU data coherence, optional 128 KiB shared cache |
 | Interfaces | AXI4 with 64/128/256/512-bit data; optional system-level JTAG Debug 1.0 subset |
 
 The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no caches, PMP, interrupts or JTAG.
 Atomic accesses require a qualified memory region and end-to-end exclusive monitoring.
-Optional Svnapot, Svpbmt, Svinval and host U-mode pointer masking extend the supervisor memory system.
-Sv48, H and vector execution are not implemented. RVA23S64 remains a target.
+Optional Svnapot, Svpbmt, Svinval and host/guest pointer masking extend the supervisor memory system.
+Sv48 and vector execution are not implemented. RVA23S64 remains a target.
 Linux and FPGA operation have not been validated.
 
 Module hierarchy:

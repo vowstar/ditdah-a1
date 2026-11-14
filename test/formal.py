@@ -13,7 +13,7 @@ import subprocess
 
 import click
 from contracts import axi_cache_attributes, backend_control_signals, translation_banks, atomic_translation_entries, __file__ as binding_helper_file
-from model import BITMANIP_ENCODINGS, SCALAR_ENCODINGS, Model, __file__ as model_file
+from model import BITMANIP_ENCODINGS, SCALAR_ENCODINGS, HYPERVISOR_MEMORY, Model, __file__ as model_file
 from programs import amo, sd
 
 
@@ -653,7 +653,7 @@ def pipeline_case(source, parameters):
             for stage, packet in (('decoded', d), ('issued', 'issuedPackets_0_decoded')):
                 memory = ' || '.join(f'{packet}_operation == {op}' for op in (8, 9, 18, 19, 20, 26, 27))
                 floating = f'!{packet}_floating && ' if parameters.get('floatingPointBits') else ''
-                body += f'  wire pipeline_head_{stage} = pipeline_simple_{stage}_0 || (!{packet}_instruction_fault && {floating}({memory}));\n'
+                body += f'  wire pipeline_head_{stage} = pipeline_simple_{stage}_0 || (!{packet}_instruction_fault && !{packet}_serializing && {floating}({memory}));\n'
         body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && issuedCount > {lane}) assert({"pipeline_head_issued" if lane == 0 else f"pipeline_simple_issued_{lane}"});\n'
         blocked = []
         for operand in (1, 2):
@@ -948,6 +948,16 @@ def module_ports(source):
         if new_direction:
             direction, width = new_direction, new_width or ''
         yield direction, width, name
+
+
+def observation_wrapper(source, top, license_text):
+    ports = list(module_ports(source))
+    assert ports and len({name for _, _, name in ports}) == len(ports)
+    inputs = [f'input {width} {name}' for direction, width, name in ports if direction == 'input']
+    pins = [f'.{name}({name if direction == "input" else ""})' for direction, _, name in ports]
+    module = header(source).split('(', 1)[0].split()[-1]
+    return license_text + f'module {top}({", ".join(inputs)});\n{module} dut({", ".join(pins)});\nendmodule\n'
+
 
 
 def witness_wrapper(source, body, values):
@@ -1802,6 +1812,7 @@ def translation_case(parameters):
                (f" && ({entry}_asid == {current_asid} || {entry}_pte[5])" if entry.startswith('tlb_') and asid_bits else '') + ')'
                for entry, valid in choices]
         local_count = sum(size for _, _, _, size, owner in banks if owner == port)
+        cached_vpn = ''.join(f'{h} ? {entry}_vpn : ' for h, (entry, _) in zip(hit, choices)) + "27'd0"
         cached_pte = ''.join(f'{h} ? {entry}_pte : ' for h, (entry, _) in zip(hit, choices)) + "64'd0"
         cached_level = ''.join(f'{h} ? {entry}_level : ' for h, (entry, _) in zip(hit, choices)) + "2'd0"
         p = f'formal_lookup_{port}'
@@ -1815,6 +1826,7 @@ def translation_case(parameters):
   wire {p}_invalid = {p}_paged && (state_satp[63:60] != 8 || {q}_address[63:39] != {{25{{{q}_address[38]}}}});
   wire {p}_hit = {' || '.join(hit) or "1'b0"};
   wire {p}_local = {' || '.join(hit[:local_count]) or "1'b0"};
+  wire [26:0] {p}_vpn = {cached_vpn};
   wire [63:0] {p}_pte = {cached_pte};
   wire [1:0] {p}_level = {cached_level};
   wire [63:0] {p}_mask = {f"{p}_pte[63] ? 64'hffff : " if parameters.get('enableSvnapot') else ''}{p}_level == 2 ? 64'h3fffffff : {p}_level == 1 ? 64'h1fffff : 64'hfff;
@@ -2020,7 +2032,7 @@ def translation_case(parameters):
   wire {name}_promote = {promote};
   wire {name}_allocate = ({allocate}) || {name}_promote;
   wire {name}_update = {name}_allocate;
-  wire [26:0] {name}_vpn = {name}_promote ? ports_{owner or 0}_request_bits_address[38:12] : virtual_address[38:12];
+  wire [26:0] {name}_vpn = {name}_promote ? formal_lookup_{owner or 0}_vpn : virtual_address[38:12];
   wire [63:0] {name}_pte = {name}_promote ? formal_lookup_{owner or 0}_pte : cache_pte;
   wire [1:0] {name}_level = {name}_promote ? formal_lookup_{owner or 0}_level : walk_level;
   always @(posedge clock) if (translation_past) begin
@@ -2070,6 +2082,522 @@ def translation_case(parameters):
   end
 '''
     return ('Translation', body, 'assign memory_request_bits_size = 3\'h3;', "assign memory_request_bits_size = 3'h2;")
+
+
+def hypervisor_translation_partitioned(parameters):
+    banks = translation_banks(parameters)
+    return bool(banks) and (any(b[4] is not None for b in banks) or any(parameters.get(k) for k in ('enableSvpbmt','enableSvnapot','enableZicbom')))
+
+
+def hypervisor_translation_shape(source):
+    checks = re.findall(r'  always @\* if \(translation_past && [^)]+\)\n\s*assert\([^;]+;', source)
+    assert checks and all('_gLevel <= 2' in check for check in checks)
+    local = """  always @(posedge clock) if (translation_past && !reset) begin
+    assert(state <= 4);
+    if (state != 0) begin
+      assert(level <= 2 && walkPhase <= 2);
+      if (walkPhase != 0) assert(vsLevel <= 2);
+      if (walkPhase == 0) assert(walkVsPaged);
+      if (walkPhase == 2 && walkVsPaged) assert(hc_valid_leaf(vsLeaf, vsLevel));
+    end
+  end
+"""
+    return checks, local
+
+def hypervisor_translation_shaped(parameters):
+    return bool(parameters.get('iTlbEntries') or parameters.get('dTlbEntries'))
+
+
+def hypervisor_translation_state_split(parameters):
+    return max(parameters.get('iTlbEntries', 0), parameters.get('dTlbEntries', 0)) == 4
+
+
+def hypervisor_translation_control(source, mode):
+    def partition(match):
+        statement = match[0]
+        if statement == 'assert(1);': return ';'
+        response = bool(re.search(r'\bh[01]_packet\b', statement) or statement.startswith('assert(memory_request_valid && $stable({'))
+        if mode == 'prove-state': return ';' if response else statement
+        return statement if response else statement.replace('assert(', 'assume(', 1)
+    return re.sub(r'\bassert\([^;]+;', partition, source)
+
+
+def hypervisor_translation_cache(parameters):
+    banks = translation_banks(parameters)
+    private = any(owner is not None for _, _, _, _, owner in banks)
+    asid = parameters.get('asidBits', 0)
+    precise = bool(asid or atomic_translation_entries(parameters) or any(parameters.get(k) for k in ('iTlbEntries', 'dTlbEntries')))
+    fields = dict(vpn=52, pte=64, level=2, guest=1, vsPaged=1, gPaged=1, gPte=64, gLevel=2)
+    if asid: fields['asid'] = asid
+
+    def match(entry, va):
+        return f'hc_match({entry}_vpn, {entry}_pte, {entry}_gPte, {entry}_level, {entry}_gLevel, {entry}_vsPaged, {entry}_gPaged, {va})'
+
+    declarations = f'''
+  wire hc_maintenance = invalidate {'|| maintenance_valid' if precise else ''};
+  reg hc_refill = 0, hc_vs, hc_atomic;
+  reg [63:0] hc_leaf;
+  {'reg hc_global = 0;' if precise else "wire hc_global = 1'b0;"}
+  {f'reg [{asid-1}:0] hc_asid;' if asid else ''}
+''' + r'''
+  function [63:0] hc_mask(input [1:0] page_level);
+    hc_mask = page_level == 2 ? 64'h3fffffff : page_level == 1 ? 64'h1fffff : 64'hfff;
+  endfunction
+  function [63:0] hc_map(input [63:0] pte_value, input [1:0] page_level, input [63:0] va_value);
+    hc_map = ((pte_value[53:10] * 64'd4096) & ~hc_mask(page_level)) | (va_value & hc_mask(page_level));
+  endfunction
+  function hc_same_page(input [63:0] left, right, input [1:0] page_level);
+    hc_same_page = (left & ~hc_mask(page_level)) == (right & ~hc_mask(page_level));
+  endfunction
+  function hc_match(input [51:0] key, input [63:0] vs_pte, g_pte,
+      input [1:0] vs_level, g_level, input vs_paged, g_paged, input [63:0] va_value);
+    hc_match = (!vs_paged || hc_same_page({key, 12'd0}, va_value, vs_level)) &&
+      (!g_paged || hc_same_page(vs_paged ? hc_map(vs_pte, vs_level, {key, 12'd0}) : {key, 12'd0},
+        vs_paged ? hc_map(vs_pte, vs_level, va_value) : va_value, g_level));
+  endfunction
+  function hc_denied(input [63:0] pte_value, input [1:0] access_mode,
+      input fetching, writing, executing, access_sum, access_mxr);
+    hc_denied = !(executing ? pte_value[3] : fetching ? pte_value[3] : writing ? pte_value[2] :
+      pte_value[1] || access_mxr && pte_value[3]) ||
+      !(access_mode == 0 ? pte_value[4] : !pte_value[4] || access_sum && !fetching) ||
+      !pte_value[6] || writing && !pte_value[7];
+  endfunction
+'''
+    if parameters.get('enableSvnapot'):
+        declarations = declarations.replace('hc_mask(input [1:0] page_level)', 'hc_mask(input [1:0] page_level, input napot)')
+        declarations = declarations.replace('hc_mask = page_level', "hc_mask = napot ? 64'hffff : page_level")
+        declarations = declarations.replace('hc_mask(page_level)', 'hc_mask(page_level, pte_value[63])')
+        declarations = declarations.replace('right, input [1:0] page_level)', 'right, input [1:0] page_level, input [63:0] pte_value)')
+        declarations = declarations.replace('va_value, vs_level)', 'va_value, vs_level, vs_pte)').replace('va_value, g_level)', 'va_value, g_level, g_pte)')
+        declarations = re.sub(r'hc_same_page = [^;]+;', "hc_same_page = ((left ^ right) >> (page_level == 2 ? 30 : page_level == 1 ? 21 : pte_value[63] ? 16 : 12)) == 0;", declarations)
+    if parameters.get('enableZicbom'):
+        declarations = declarations.replace('executing, access_sum', 'executing, managing, access_sum')
+        declarations = declarations.replace('pte_value[3] : fetching', 'pte_value[3] : managing ? pte_value[1] || pte_value[2] || access_mxr && pte_value[3] : fetching')
+        declarations = declarations.replace('writing && !pte_value[7]', 'writing && !managing && !pte_value[7]')
+    if private:
+        declarations += r'''
+  function hc_valid_leaf(input [63:0] pte_value, input [1:0] page_level);
+    hc_valid_leaf = page_level <= 2 && pte_value[63:54] == 0 && pte_value[0] && pte_value[6] &&
+      (pte_value[1] || pte_value[3]) && (pte_value[1] || !pte_value[2]) &&
+      (page_level != 2 || pte_value[27:10] == 0) && (page_level != 1 || pte_value[18:10] == 0);
+  endfunction
+'''
+        if parameters.get('enableSvpbmt') or parameters.get('enableSvnapot'):
+            valid_napot = '!pte_value[63] || page_level == 0 && pte_value[13:10] == 8' if parameters.get('enableSvnapot') else '!pte_value[63]'
+            declarations = declarations.replace('pte_value[63:54] == 0', f"pte_value[60:54] == 0 && ({valid_napot}) && pte_value[62:61] {'!= 3' if parameters.get('enableSvpbmt') else '== 0'}")
+    lookups, captures = [], []
+    for port in range(2):
+        p, q = f'hc{port}', f'ports_{port}_request_bits'
+        choices = [(f'{prefix}_{i}', valid if size == 1 else f'{valid}[{i}]', owner) for prefix, valid, _, size, owner in sorted(banks, key=lambda b: b[4] != port)
+                   if owner in (None, port) for i in range(size)]
+        hits = [f'({valid} && {entry}_guest == {q}_virtualMode && {entry}_vsPaged == h{port}_vs && {entry}_gPaged == h{port}_g && '
+                f'{match(entry, q + "_address")}' + (f' && ({entry}_asid == h{port}_root[{43+asid}:44] || {entry}_pte[5])' if asid else '') + ')'
+                for entry, valid, _ in choices]
+        lookup = f"  wire {p}_hit = {' || '.join(hits) or '0'};\n"
+        lookup += f"  wire {p}_local = {' || '.join(hit for hit, (_, _, owner) in zip(hits, choices) if owner is not None) or '0'};\n"
+        for field, width in fields.items():
+            selected = ''.join(f'{hit} ? {entry}_{field} : ' for hit, (entry, _, _) in zip(hits, choices)) + f"{width}'d0"
+            lookup += f'  wire [{width-1}:0] {p}_{field} = {selected};\n'
+        lookup += f'''
+  wire {p}_vs_denied = h{port}_vs && {p}_hit && hc_denied({p}_pte, {q}_privilege, {q}_fetch, {q}_write, {q}_executeRead,
+    {q}_virtualMode ? state_vsSum : state_sum, state_mxr || {q}_virtualMode && state_vsMxr);
+  wire {p}_g_denied = h{port}_g && {p}_hit && hc_denied({p}_gPte, 2'd0, {q}_fetch, {q}_write, {q}_executeRead, 1'b0, state_mxr);
+  wire {p}_fault = h{port}_vs_bad || h{port}_g_bad || {p}_vs_denied || {p}_g_denied;
+  wire {p}_guest_fault = !h{port}_vs_bad && !{p}_vs_denied && (h{port}_g_bad || {p}_g_denied);
+  wire [63:0] {p}_gpa = h{port}_vs ? hc_map({p}_pte, {p}_level, {q}_address) : {q}_address;
+  wire [63:0] {p}_address = {p}_hit && !{p}_fault ? (h{port}_g ? hc_map({p}_gPte, {p}_gLevel, {p}_gpa) : {p}_gpa) : {q}_address;
+  wire [63:0] {p}_cause = !{p}_fault ? 0 : {p}_guest_fault ? ({q}_fetch ? 20 : {q}_write ? 23 : 21) : ({q}_fetch ? 12 : {q}_write ? 15 : 13);
+  wire [61:0] {p}_guest_value = {p}_guest_fault ? {p}_gpa[63:2] : 62'd0;
+  wire {p}_promote = ports_{port}_request_valid && ports_{port}_request_ready && (h{port}_vs || h{port}_g) && {p}_hit && !{p}_fault && !{p}_local;
+'''
+        if parameters.get('enableZicbom'):
+            lookup = lookup.replace(f'{q}_executeRead,', f'{q}_executeRead, {q}_management,')
+        if parameters.get('enableSvpbmt'):
+            lookup += f"  wire [1:0] {p}_type = {p}_hit && !{p}_fault ? (h{port}_vs && {p}_pte[62:61]!=0 ? {p}_pte[62:61] : h{port}_g ? {p}_gPte[62:61] : 2'd0) : 2'd0;\n"
+        lookups.append(lookup)
+        captures.append(f'''        hc_vs <= h{port}_vs; hc_atomic <= {q}_atomic;
+        {f'hc_asid <= h{port}_root[{43+asid}:44];' if asid else ''}
+''')
+    hit_covers = '\n      '.join(f'cover(hc{port}_hit && ports_{port}_request_valid && ports_{port}_request_bits_virtualMode && !hc{port}_fault);'
+                                for port in range(2) if any(owner in (None, port) for _, _, _, _, owner in banks))
+    checks = f'''
+  wire hc_complete_leaf = h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && !h_implicit &&
+    (h_g_stage || !h_virtual || h_guest_root[63:60] == 0);
+  wire hc_fill = hc_complete_leaf && hc_refill && !hc_maintenance;
+  always @(posedge clock) begin
+    if (reset || hc_maintenance) hc_refill <= 0; else if (h_admit) hc_refill <= 1;
+    if (h_admit) hc_leaf <= 0;
+    else if (h_enter_guest && h_leaf) hc_leaf <= h_pte | (hc_global ? 64'd32 : 64'd0);
+    {'''if (reset || h_admit) hc_global <= 0;
+    else if (h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && !h_leaf && !h_g_stage) hc_global <= hc_global || h_pte[5];''' if precise else ''}
+    if (translation_past && !reset) begin
+      assert(refillAllowed == hc_refill);
+      if (active) begin
+        assert(walkVsPaged == hc_vs && vsLeaf == hc_leaf);
+        {'assert(walkAsid == hc_asid);' if asid else ''}
+        {'assert(globalMapping == hc_global);' if precise else ''}
+        {'assert(request_atomic == hc_atomic);' if atomic_translation_entries(parameters) else ''}
+      end
+      cover(hc_complete_leaf && hc_maintenance);
+      cover(hc_complete_leaf && !hc_refill && !hc_maintenance);
+      {hit_covers}
+    end
+  end
+'''
+    fill = dict(vpn='h_va[63:12]', pte="(h_g_stage ? hc_leaf : h_pte | (hc_global ? 64'd32 : 64'd0))",
+                level='(h_g_stage ? vsLevel : level)', guest='h_virtual', vsPaged='hc_vs',
+                gPaged="(h_virtual && h_guest_root[63:60] != 0)", gPte="(h_g_stage ? h_pte : 64'd0)", gLevel='level', asid='hc_asid')
+    if private:
+        checks += r'''
+  always @(posedge clock) if (translation_past && !reset && active && h_g_stage) begin
+    assert(vsLevel == h_vs_level);
+    if (walkPhase == 2 && hc_vs) assert(hc_valid_leaf(hc_leaf, vsLevel));
+  end
+  always @(posedge clock) if (translation_past && !reset && active) begin
+    assert(h_g_stage || hc_vs);
+    if (h_g_stage) assert(h_virtual && h_guest_root[63:60] != 0);
+    if (h_implicit) assert(hc_vs);
+  end
+'''
+    for prefix, valid, position, size, owner in banks:
+        p = 'hc_' + prefix
+        promote = f'hc{owner}_promote' if owner is not None else "1'b0"
+        allocate = 'hc_fill' + (f' && client == {owner}' if owner is not None else '')
+        if prefix == 'atomicTlb':
+            promote += ' && ports_1_request_bits_atomic'
+            allocate += ' && hc_atomic'
+        checks += f'  wire {p}_promote = {promote};\n  wire {p}_allocate = ({allocate}) || {p}_promote;\n'
+        for field, width in fields.items():
+            checks += f'  wire [{width-1}:0] {p}_{field} = {p}_promote ? hc{owner or 0}_{field} : {fill[field]};\n'
+        checks += '  always @(posedge clock) if (translation_past) begin\n'
+        checks += f"    if ($past(reset || invalidate)) assert({valid} == 0{(' && ' + position + ' == 0') if position else ''});\n    else begin\n"
+        if position:
+            checks += f'      if ($past({p}_allocate)) assert({position} == ($past({position}) + 1) % {size}); else assert($stable({position}));\n'
+        for i in range(size):
+            entry = f'{prefix}_{i}'
+            valid_bit = valid if size == 1 else f'{valid}[{i}]'
+            same_space = f'{entry}_guest == {p}_guest' + (f' && ({entry}_asid == {p}_asid || {entry}_pte[5] || {p}_pte[5])' if asid else '')
+            candidate_va, entry_va = f"{{{p}_vpn, 12'd0}}", f"{{{entry}_vpn, 12'd0}}"
+            overlap = f'({same_space} && ({match(entry, candidate_va)} || {match(p, entry_va)}))'
+            selected = f'({p}_allocate' + (f' && {position} == {i}' if position else '') + ')'
+            discard = "1'b0"
+            if precise:
+                scope = f"(!maintenance_addressValid || maintenance_address[63:39] == {{25{{maintenance_address[38]}}}} && hc_same_page({{{entry}_vpn, 12'd0}}, maintenance_address, {entry}_level{', '+entry+'_pte' if parameters.get('enableSvnapot') else ''}))"
+                scope += f' && (!maintenance_asidValid || !{entry}_pte[5] && ' + (f'{entry}_asid' if asid else "1'b0") + ' == maintenance_asid)'
+                discard = f'maintenance_valid && (maintenance_fence ? ({scope}) : {int(owner is not None)})'
+            stored = '{' + ', '.join(f'{entry}_{field}' for field in fields) + '}'
+            candidate = '{' + ', '.join(f'{p}_{field}' for field in fields) + '}'
+            checks += f'''      if ($past({discard})) assert(!{valid_bit});
+      else assert({valid_bit} == $past({p}_allocate ? ({selected} || {valid_bit} && !{overlap}) : {valid_bit}));
+      if ($past({selected})) assert({stored} == $past({candidate})); else assert($stable({stored}));
+'''
+        checks += '    end\n  end\n'
+        if private:
+            for i in range(size):
+                entry = f'{prefix}_{i}'
+                bit = valid if size == 1 else f'{valid}[{i}]'
+                checks += f'''  always @* if (translation_past && {bit})
+    assert({entry}_level <= 2 && {entry}_gLevel <= 2 && ({entry}_vsPaged || {entry}_gPaged) &&
+      (!{entry}_gPaged || {entry}_guest) && (!{entry}_vsPaged || hc_valid_leaf({entry}_pte, {entry}_level)) &&
+      (!{entry}_gPaged || hc_valid_leaf({entry}_gPte, {entry}_gLevel) && {entry}_gPte[4]));
+'''
+        if owner is not None and any(bank[4] is None for bank in banks):
+            checks += f'''  always @(posedge clock) if (translation_past && !reset)
+    cover({p}_promote && hc_fill && client != {owner});
+'''
+    return dict(declarations=declarations, lookups=lookups, captures=captures, checks=checks)
+
+
+def hypervisor_translation_attributes(parameters, body):
+    reserved = 'h_pte[63]'
+    if parameters.get('enableSvnapot'):
+        reserved += ' && (!h_leaf || level != 0 || h_pte[13:10] != 8)'
+        body = body.replace('h_mask = level', "h_mask = h_pte[63] ? 64'hffff : level")
+        body += '''  always @(posedge clock) if (translation_past && !reset) begin
+    cover(h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && h_pte[63] && !h_g_stage);
+    cover(h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && h_pte[63] && h_g_stage);
+  end
+'''
+    memory_type = 'h_pte[62:61] != 0'
+    if parameters.get('enableSvpbmt'):
+        memory_type = 'h_pte[62:61] == 3 || h_pte[62:61] != 0 && (!h_leaf || !(h_g_stage ? h_allow_g : h_allow_vs))'
+    body = body.replace('h_pte[63:54] != 0', f'h_pte[60:54] != 0 || ({reserved}) || ({memory_type})')
+    if parameters.get('enableZicbom'):
+        body = '  reg h_management;\n' + body
+        body = body.replace('h_read_x ? h_pte[3] : h_fetch_pte', 'h_read_x ? h_pte[3] : h_management && !h_implicit ? h_readable || h_pte[2] : h_fetch_pte')
+        body = body.replace('h_write_pte && !h_pte[7]', 'h_write_pte && !h_management && !h_pte[7]')
+        body = body.replace('request_executeRead}', 'request_executeRead, request_management}').replace('h_execute}', 'h_execute, h_management}')
+        for port in range(2):
+            body = body.replace(f'h_va <= ports_{port}_request_bits_address;', f'h_management <= ports_{port}_request_bits_management; h_va <= ports_{port}_request_bits_address;')
+        body += '''  always @(posedge clock) if (translation_past && !reset)
+    cover(h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && h_management && !h_implicit && h_write && h_pte[1] && !h_pte[2] && !h_pte[7]);
+'''
+    if parameters.get('enableSvpbmt'):
+        body = '''  reg h_allow_vs, h_allow_g;
+  reg [1:0] h_vs_type, h_final_type, h_table_type;
+''' + body
+        body = body.replace('wire [191:0]', 'wire [193:0]').replace('reg [191:0]', 'reg [193:0]')
+        body = body.replace('h_walk_packet = {h_guest_value', "h_walk_packet = {(fault ? 2'd0 : h_cancel ? pbmt : h_final_type), h_guest_value")
+        body = body.replace('memory_request_bits_cacheOperation}));', 'memory_request_bits_cacheOperation, memory_request_bits_pbmt}));')
+        for port in range(2):
+            body = body.replace(f'h{port}_packet = {{ports_', f'h{port}_packet = {{ports_{port}_response_bits_pbmt, ports_')
+            expected = f'hc{port}_type' if translation_banks(parameters) else "2'd0"
+            body = body.replace(f'h{port}_fast_packet = {{h{port}_fast_guest', f'h{port}_fast_packet = {{{expected}, h{port}_fast_guest')
+        body += '''  always @(posedge clock) if (!reset) begin
+    if (h_reply && !h_cancel && !h_bus_fault && !h_bad_pte) begin
+      if (h_leaf) begin
+        if (!h_g_stage) h_vs_type <= h_pte[62:61];
+        if ((!h_g_stage && !h_enter_guest) || (h_g_stage && !h_implicit))
+          h_final_type <= h_g_stage && h_vs_type != 0 ? h_vs_type : h_pte[62:61];
+        if (h_implicit) h_table_type <= h_pte[62:61];
+      end else h_table_type <= 0;
+    end
+    if (h_enter_guest) h_table_type <= 0;
+'''
+        for port in range(2):
+            body += f'''    if (h{port}_admit) begin
+      h_allow_vs <= ports_{port}_request_bits_virtualMode ? state_vsPbmte : state_pbmte;
+      h_allow_g <= state_pbmte; h_vs_type <= 0; h_final_type <= 0; h_table_type <= 0;
+    end
+'''
+        body += '''    if (translation_past) assert(held == h0_held && held_0 == h1_held);
+    if (translation_past && active) begin
+      assert(pbmte == h_allow_vs && guestPbmte == h_allow_g && pageTablePbmt == h_table_type);
+      if (h_g_stage) assert(h_table_type == 0);
+      if (walkPhase == 2 && state != 4) assert(pbmt == h_vs_type);
+    end
+    if (translation_past && memory_request_valid) assert(memory_request_bits_pbmt == h_table_type);
+    cover(translation_past && active && state == 3 && h_allow_g != state_pbmte);
+    cover(translation_past && memory_request_valid && !h_g_stage && h_table_type == 2);
+    cover(h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && walkPhase == 2 && h_vs_type == 1 && h_pte[62:61] == 2);
+    cover(h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && walkPhase == 2 && h_vs_type == 0 && h_pte[62:61] == 2);
+  end
+'''
+    return body
+
+
+def hypervisor_translation_case(parameters):
+    assert parameters.get('enableHypervisorMode') and parameters.get('virtualAddressBits') == 39
+    cache = hypervisor_translation_cache(parameters) if translation_banks(parameters) else None
+    ordinary = ' || '.join(f"(address >= 64'h{int(r['base']):x} && address <= 64'h{int(r['base']) + int(r['size']) - 8:x})"
+                          for r in parameters['memoryRegions'] if r['readable'] and not r['device'] and int(r['size']) >= 8) or "1'b0"
+    body = f'''
+  wire formal_permit = {"_pmp_allowed" if parameters['pmpEntries'] else "1'b1"};
+  wire h_ordinary = ({ordinary}) && address <= 64'h{(1 << parameters['physicalAddressBits']) - 8:x};
+''' + r'''
+  reg translation_past = 0, active = 0, client, h_turn = 0, h_cancelled = 0;
+  reg bus_owned = 0, offered = 0;
+  reg [63:0] h_va, h_guest_root;
+  reg [1:0] h_privilege, h_vs_level;
+  reg h_fetch, h_write, h_virtual, h_execute, h_sum, h_mxr, h_guest_mxr;
+  wire [63:0] walk_address = address;
+  wire h_cancel = h_cancelled || cancelInstruction && !client;
+  wire [63:0] h_access_cause = h_fetch ? 1 : h_write ? 7 : 5;
+  wire [63:0] h_page_cause = h_fetch ? 12 : h_write ? 15 : 13;
+  wire [63:0] h_guest_cause = h_fetch ? 20 : h_write ? 23 : 21;
+  function [63:0] h_root_address(input [63:0] root_value, va, input guest);
+    h_root_address = (root_value & 64'hfffffffffff) * 4096 + ((va >> 30) & (guest ? 2047 : 511)) * 8;
+  endfunction
+  function h_bad_guest(input [63:0] root_value, gpa);
+    h_bad_guest = root_value[63:60] != 8 || root_value[1:0] != 0 || gpa[63:41] != 0;
+  endfunction
+  wire [63:0] h_pte = memory_response_bits_data;
+  wire h_leaf = h_pte[1] || h_pte[3];
+  wire h_g_stage = walkPhase != 0, h_implicit = walkPhase == 1;
+  wire h_read_x = !h_implicit && h_execute;
+  wire h_fetch_pte = !h_implicit && h_fetch, h_write_pte = !h_implicit && h_write;
+  wire h_readable = h_pte[1] || (h_g_stage ? h_guest_mxr : h_mxr) && h_pte[3];
+  wire h_permission = h_read_x ? h_pte[3] : h_fetch_pte ? h_pte[3] : h_write_pte ? h_pte[2] : h_readable;
+  wire h_user = h_g_stage || h_privilege == 0 ? h_pte[4] : !h_pte[4] || h_sum && !h_fetch_pte;
+  wire h_bad_pte = h_pte[63:54] != 0 || !h_pte[0] || !h_pte[1] && h_pte[2] ||
+    (h_leaf ? !h_permission || !h_user || !h_pte[6] || h_write_pte && !h_pte[7] ||
+      level == 2 && h_pte[27:10] != 0 || level == 1 && h_pte[18:10] != 0 :
+      level == 0 || h_pte[4] || h_pte[6] || h_pte[7]);
+  wire [63:0] h_mask = level == 2 ? 64'h3fffffff : level == 1 ? 64'h1fffff : 64'hfff;
+  wire [63:0] h_current_va = h_g_stage ? guestAddress : h_va;
+  wire [63:0] h_mapped = ({8'd0, h_pte[53:10], 12'd0} & ~h_mask) | (h_current_va & h_mask);
+  wire [63:0] h_pointer = (h_pte[53:10] * 64'd4096) +
+    ((h_current_va >> (level == 2 ? 21 : 12)) & 511) * 8;
+  wire h_reply = bus_owned && memory_response_valid && memory_response_ready;
+  wire h_bus_fault = memory_response_bits_fault || memory_response_bits_tag != 0;
+  wire h_enter_guest = h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && !h_g_stage &&
+    h_virtual && h_guest_root[63:60] != 0;
+  wire [63:0] h_target = h_leaf ? h_mapped : h_pointer;
+  reg [2:0] h_next_state;
+  reg [1:0] h_next_phase, h_next_level, h_next_vs_level;
+  reg [63:0] h_next_address, h_next_guest_address;
+  reg h_next_fault, h_next_page, h_next_guest;
+  wire h_selected;
+  wire [191:0] h_walk_packet;
+'''
+    if cache: body += cache['declarations']
+    captures = ''
+    for port in range(2):
+        p, q, r = f'h{port}', f'ports_{port}_request_bits', f'ports_{port}_response_bits'
+        captures += f'''
+      if ({p}_admit) begin
+        assert(!active); active <= 1; client <= {port}; h_cancelled <= 0; h_vs_level <= 2;
+        h_va <= {q}_address; h_privilege <= {q}_privilege; h_fetch <= {q}_fetch; h_write <= {q}_write;
+        h_virtual <= {q}_virtualMode; h_execute <= {q}_executeRead; h_guest_root <= state_hgatp;
+        h_sum <= {q}_virtualMode ? state_vsSum : state_sum;
+        h_mxr <= state_mxr || {q}_virtualMode && state_vsMxr; h_guest_mxr <= state_mxr;
+{cache['captures'][port] if cache else ''}      end
+'''
+        body += f'''
+  reg {p}_held = 0;
+  reg [191:0] {p}_saved;
+  wire [63:0] {p}_root = {q}_virtualMode ? state_vsatp : state_satp;
+  wire {p}_vs = {q}_privilege != 3 && {p}_root[63:60] != 0;
+  wire {p}_g = {q}_virtualMode && state_hgatp[63:60] != 0;
+  wire {p}_vs_bad = {p}_vs && ({p}_root[63:60] != 8 || {q}_address[63:39] != {{25{{{q}_address[38]}}}});
+  wire {p}_g_bad = {p}_g && !{p}_vs && h_bad_guest(state_hgatp, {q}_address);
+{cache['lookups'][port] if cache else ''}  wire {p}_fast = !{p}_vs && !{p}_g || {p}_vs_bad || {p}_g_bad{' || hc' + str(port) + '_hit' if cache else ''};
+  wire {p}_available = !{p}_held && !(active && client == {port}) {'&& !cancelInstruction' if port == 0 else ''}{' && !hc_maintenance' if cache else ''};
+  wire {p}_miss = ports_{port}_request_valid && {p}_available && !{p}_fast;
+  wire {p}_instant = ports_{port}_request_valid && {p}_available && {p}_fast;
+  wire {p}_admit = ports_{port}_request_valid && ports_{port}_request_ready && !{p}_fast;
+  wire [63:0] {p}_first = h_root_address({p}_root, {q}_address, 0);
+  wire [63:0] {p}_gpa = {p}_vs ? {p}_first : {q}_address;
+  wire [61:0] {p}_fast_guest = {f'hc{port}_guest_value' if cache else f"!{p}_vs_bad && {p}_g_bad ? {q}_address[63:2] : 62'd0"};
+  wire [63:0] {p}_fast_cause = {f'hc{port}_cause' if cache else f'{p}_vs_bad ? ({q}_fetch ? 12 : {q}_write ? 15 : 13) :'}
+    {'' if cache else f'{p}_g_bad ? ({q}_fetch ? 20 : {q}_write ? 23 : 21) : 0'};
+  wire [191:0] {p}_packet = {{{r}_guestValue, {r}_implicitRead, {r}_address, {r}_fault, {r}_cause}};
+  wire [191:0] {p}_fast_packet = {{{p}_fast_guest, 1'b0, {f'hc{port}_address' if cache else q + '_address'}, ({f'hc{port}_fault' if cache else p + '_vs_bad || ' + p + '_g_bad'}), {p}_fast_cause}};
+  always @(posedge clock) begin
+    if (reset) {p}_held <= 0;
+    else if (translation_past) begin
+      assert(ports_{port}_request_ready == ({p}_available && ({p}_fast || !active && h_selected == {port})));
+      assert(ports_{port}_response_valid == ({p}_held || {p}_instant || active && state == 4 && client == {port}));
+      assert(!({p}_held && active && client == {port}));
+      if ({p}_instant && !ports_{port}_response_ready) begin {p}_held <= 1; {p}_saved <= {p}_fast_packet; end
+      if ({p}_held && ports_{port}_response_ready) {p}_held <= 0;
+      if (ports_{port}_response_valid) assert({p}_packet == ({p}_held ? {p}_saved :
+        active && client == {port} ? h_walk_packet : {p}_fast_packet));
+      if ($past(!reset && ports_{port}_response_valid && !ports_{port}_response_ready))
+        assert(ports_{port}_response_valid && $stable({p}_packet));
+      if (ports_{port}_request_valid && {q}_virtualMode) assume({q}_privilege != 3);
+      cover({p}_instant && {q}_virtualMode && !{p}_vs && !{p}_g);
+      cover({p}_admit && {p}_vs && !{p}_g);
+      cover({p}_admit && !{p}_vs && {p}_g);
+      cover({p}_admit && {p}_vs && {p}_g);
+      cover({p}_held && ports_{port}_response_ready);
+    end
+  end
+'''
+    body += r'''
+  assign h_selected = h1_miss && (!h0_miss || h_turn);
+  wire h_admit = h0_admit || h1_admit;
+  wire [61:0] h_guest_value = guestFault ? guestAddress[63:2] : 62'd0;
+  assign h_walk_packet = {h_guest_value, (guestFault && walkPhase == 1), address, fault,
+    (fault ? (pageFault ? (guestFault ? h_guest_cause : h_page_cause) : h_access_cause) : 64'd0)};
+  always @* begin
+    h_next_state = state; h_next_address = address; h_next_level = level; h_next_phase = walkPhase;
+    h_next_guest_address = guestAddress; h_next_vs_level = vsLevel;
+    h_next_fault = fault; h_next_page = pageFault; h_next_guest = guestFault;
+    if (state == 1) begin
+      h_next_state = h_ordinary && formal_permit && !h_cancel ? 2 : 4;
+      if (!h_ordinary || !formal_permit || h_cancel) begin h_next_address = h_va; h_next_fault = !h_cancel; end
+    end
+    if (state == 2 && memory_request_ready) h_next_state = 3;
+    if (h_reply) begin
+      h_next_state = 4; h_next_address = h_va;
+      if (!h_cancel) begin
+        if (h_bus_fault) h_next_fault = 1;
+        else if (h_bad_pte) begin h_next_fault = 1; h_next_page = 1; h_next_guest = h_g_stage; end
+        else if (h_leaf) begin
+          h_next_address = h_mapped;
+          if (h_implicit) begin h_next_state = 1; h_next_phase = 0; h_next_level = vsLevel; end
+        end else begin h_next_state = 1; h_next_address = h_pointer; h_next_level = level - 1; end
+      end
+    end
+    if (h_enter_guest) begin
+      h_next_guest_address = h_target; h_next_phase = h_leaf ? 2 : 1;
+      h_next_vs_level = h_leaf ? level : level - 1; h_next_level = 2;
+      h_next_state = 1; h_next_address = h_root_address(h_guest_root, h_target, 1);
+      if (h_bad_guest(h_guest_root, h_target)) begin
+        h_next_state = 4; h_next_address = h_va; h_next_fault = 1; h_next_page = 1; h_next_guest = 1;
+      end
+    end
+    if (state == 4 && (client ? ports_1_response_ready : ports_0_response_ready)) h_next_state = 0;
+'''
+    for port in range(2):
+        p, q = f'h{port}', f'ports_{port}_request_bits'
+        body += f'''
+    if ({p}_admit) begin
+      h_next_state = 1; h_next_address = {p}_first; h_next_level = 2; h_next_phase = 0;
+      h_next_fault = 0; h_next_page = 0; h_next_guest = 0;
+      if ({p}_g) begin
+        h_next_guest_address = {p}_gpa; h_next_vs_level = 2; h_next_phase = {p}_vs ? 1 : 2;
+        h_next_address = h_root_address(state_hgatp, {p}_gpa, 1);
+        if (h_bad_guest(state_hgatp, {p}_gpa)) begin
+          h_next_state = 4; h_next_address = {q}_address; h_next_fault = 1; h_next_page = 1; h_next_guest = 1;
+        end
+      end
+    end
+'''
+    body += r'''
+  end
+  always @(posedge clock) begin
+    translation_past <= 1;
+    if (!translation_past) assume(reset); else assume(!reset);
+    if (reset) begin active <= 0; h_turn <= 0; bus_owned <= 0; offered <= 0; h_cancelled <= 0; end
+    else if (translation_past) begin
+      assert(state <= 4 && active == (state != 0) && next == h_turn);
+      assert(state == $past(reset ? 3'd0 : h_next_state));
+      assert(memory_request_valid == (state == 2) && memory_response_ready == (state == 3));
+      assert(bus_owned == (state == 3) && (!offered || state == 2 || state == 3));
+      assert(!h_admit || !(h0_admit && h1_admit));
+      if (active) begin
+        assert(owner == client && killed == h_cancelled && level <= 2 && walkPhase <= 2 && h_vs_level <= 2);
+        assert({request_address, request_privilege, request_fetch, request_write, request_virtualMode, request_executeRead} ==
+          {h_va, h_privilege, h_fetch, h_write, h_virtual, h_execute});
+        assert(sum == h_sum && mxr == h_mxr && guestMxr == h_guest_mxr && guestRoot == h_guest_root);
+        if (walkPhase == 0 && state != 4) assert(level == h_vs_level);
+        if (walkPhase == 1) assert(vsLevel == h_vs_level);
+        if (cancelInstruction && !client) h_cancelled <= 1;
+      end
+      if ($past(!reset && (active || h_admit))) begin
+        assert({address, level, walkPhase, fault, pageFault, guestFault} ==
+          $past({h_next_address, h_next_level, h_next_phase, h_next_fault, h_next_page, h_next_guest}));
+        assert(guestAddress == $past(h_next_guest_address) && vsLevel == $past(h_next_vs_level));
+      end
+      if (h_reply && !h_cancel && !h_bus_fault && !h_bad_pte && !h_leaf && !h_g_stage) h_vs_level <= h_vs_level - 1;
+      if (memory_request_valid) begin
+        assert(active && !bus_owned && memory_request_bits_address == address);
+        assert(memory_request_bits_size == 3 && memory_request_bits_data == 0 && memory_request_bits_mask == 0 && memory_request_bits_tag == 0);
+        assert(memory_request_bits_privileged && !memory_request_bits_write && !memory_request_bits_fetch && !memory_request_bits_atomic);
+        assert(memory_request_bits_atomicOperation == 0 && !memory_request_bits_scEligible && memory_request_bits_refillSize == 0 && memory_request_bits_cacheOperation == 0);
+        if (!offered) assert($past(h_ordinary && formal_permit && !h_cancel));
+        offered <= 1;
+        if (memory_request_ready) bus_owned <= 1;
+      end
+      if (memory_response_valid) assume(bus_owned);
+      if ($past(!reset && memory_response_valid && !memory_response_ready)) assume(memory_response_valid &&
+        $stable({memory_response_bits_data, memory_response_bits_fault, memory_response_bits_tag, memory_response_bits_last}));
+      if (h_reply) begin bus_owned <= 0; offered <= 0; end
+      if (active && state == 4 && (client ? ports_1_response_ready : ports_0_response_ready)) begin active <= 0; h_turn <= !client; end
+      if ($past(!reset && memory_request_valid && !memory_request_ready))
+        assert(memory_request_valid && $stable({memory_request_bits_address, memory_request_bits_data, memory_request_bits_size,
+          memory_request_bits_mask, memory_request_bits_tag, memory_request_bits_write, memory_request_bits_fetch,
+          memory_request_bits_privileged, memory_request_bits_atomic, memory_request_bits_atomicOperation,
+          memory_request_bits_scEligible, memory_request_bits_refillSize, memory_request_bits_cacheOperation}));
+      cover(h_reply && h_implicit && !h_cancel && !h_bus_fault && !h_bad_pte && h_leaf && vsLevel == 1);
+      cover(active && state == 4 && guestFault && walkPhase == 1 && h_fetch);
+      cover(active && state == 4 && guestFault && walkPhase == 2 && h_write);
+      cover(active && state == 4 && fault && !pageFault && h_virtual);
+      cover(active && state == 4 && !fault && walkPhase == 2 && !h_cancel);
+      cover(active && state == 4 && !fault && walkPhase == 0 && h_virtual && !h_cancel);
+      cover(active && guestRoot != state_hgatp && state == 3);
+      cover(memory_request_valid && !memory_request_ready && cancelInstruction && !client);
+      cover(h_reply && h_cancel && !client);
+''' + captures + r'''
+    end
+  end
+'''
+    if cache: body += cache['checks']
+    if any(parameters.get(k) for k in ('enableSvpbmt', 'enableSvnapot', 'enableZicbom')):
+        body = hypervisor_translation_attributes(parameters, body)
+    return ('HypervisorTranslation', body, "assign memory_request_bits_size = 3'h3;", "assign memory_request_bits_size = 3'h2;")
 
 
 def synchronization_case(parameters):
@@ -3016,6 +3544,43 @@ def word_cases(parameters):
             ('Lsu', lsu, 'assign memory_request_bits_size =', "assign memory_request_bits_size = 3'h3 |")]
 
 
+def lsu_context_case(parameters):
+    body = r'''
+  reg context_past = 0, context_seen = 0, context_virtual, context_execute;
+  reg [1:0] context_mode;
+  wire context_input_execute = (input_bits_instruction_instruction & 32'hfff0707f) == 32'h64304073 ||
+    (input_bits_instruction_instruction & 32'hfff0707f) == 32'h68304073;
+  always @(posedge clock) begin
+    context_past <= 1;
+    if (!context_past) assume(reset); else assume(!reset);
+    if (reset) context_seen <= 0;
+    else begin
+      if (input_valid && input_ready) begin
+        context_seen <= 1; context_mode <= privilege; context_virtual <= virtualMode;
+        context_execute <= context_input_execute;
+      end
+      if (translation_request_valid) begin
+        assert(context_seen);
+        assert(translation_request_bits_privilege == context_mode && translation_request_bits_virtualMode == context_virtual);
+        assert(translation_request_bits_executeRead == context_execute && !translation_request_bits_fetch);
+      end
+      if (memory_request_valid || translation_response_valid && translation_response_ready) begin
+        assert(context_seen && formal_context_pmp_privilege == context_mode);
+        assert(formal_context_pmp_executeRead == context_execute);
+      end
+      cover(translation_request_valid && context_virtual && context_mode == 1 && context_execute &&
+        !virtualMode && privilege == 3 && !translation_request_ready);
+      cover(translation_request_valid && !context_virtual && context_mode == 0 && !context_execute && virtualMode);
+      cover(memory_request_valid && context_virtual && context_execute && !virtualMode);
+    end
+  end
+'''
+    if not parameters['pmpEntries']:
+        body = body.replace('formal_context_pmp_privilege == context_mode', 'memory_request_bits_privileged == (context_mode != 0)')
+        body = body.replace('        assert(formal_context_pmp_executeRead == context_execute);\n', '')
+    return 'LsuContext', body, 'assign translation_request_bits_virtualMode =', "assign translation_request_bits_virtualMode = 1'h0 &"
+
+
 def lsu_fragments_case(parameters):
     dual = parameters.get('loadQueueEntries', 1) == 2
     ranges = ' || '.join(f"(f_current >= 64'd{int(r['base'])} && f_current < 64'd{int(r['base']) + int(r['size'])})"
@@ -3781,6 +4346,28 @@ def debug_csr_case(parameters):
     if (!reset && readAddress == 'h7b3) assert(legal == debug_mode && readData == q_scratch1);
   end
 '''
+    if parameters.get('enableHypervisorMode'):
+        body += r'''
+  always @(posedge clock) if (debug_past && !reset) begin
+    assert(!virtualMode || privilege != 3);
+    assert(!dcsr[5] || dcsr[1:0] != 3);
+    if (debug_mode) begin
+      assert(!virtualMode && dataPrivilege == (status[17] ? status[12:11] : 3));
+      assert(dataVirtualMode == (status[17] && status[12:11] != 3 && status[39]));
+    end else assert(debug_ebreak == (virtualMode ? (privilege == 1 ? dcsr[17] : dcsr[16]) :
+      privilege == 3 ? dcsr[15] : privilege == 1 ? dcsr[13] : dcsr[12]));
+    if ($past(!reset && debug_enter)) assert(dcsr[5] == $past(virtualMode));
+    if ($past(!reset && debug_dret)) assert(virtualMode == ($past(dcsr[1:0]) != 3 && $past(dcsr[5])));
+    if ($past(!reset && debug_mode && write && writeAddress == 12'h7b0 && !debug_enter && !debug_dret)) begin
+      assert(dcsr[17:16] == $past(writeData[17:16]));
+      assert(dcsr[5] == ($past(writeData[1:0]) != 2 && $past(writeData[1:0]) != 3 && $past(writeData[5])));
+    end
+    cover(debug_enter && virtualMode && privilege == 1);
+    cover(debug_dret && dcsr[5] && dcsr[1:0] == 0);
+    cover(!debug_mode && virtualMode && privilege == 1 && debug_ebreak);
+    cover(debug_mode && dataVirtualMode && dataPrivilege == 0);
+  end
+'''
     return ('DebugCsr', body, 'assign debug_mode =', "assign debug_mode = 1'h0 &")
 
 
@@ -3964,9 +4551,339 @@ def csr_witness(parameters, mode):
         data_response_bits_last=1)
 
 
+def hypervisor_backend_words(parameters):
+    fences = [0x12000073, 0x22000073, 0x62000073]
+    if parameters.get('enableSvinval'): fences += [0x16000073, 0x26000073, 0x66000073]
+    return [*(a << 20 | 0x1073 for a in (0x180, 0x280, 0x680)), *fences, *HYPERVISOR_MEMORY, 0]
+
+
+def hypervisor_backend_case(parameters, sources):
+    source = sources['DitDahA1Backend.sv']
+    cp, cs, lp, gp = (instance_ports(source, 'DitDahA1' + n)[0][1] for n in ('Commit', 'Csr', 'Lsu', 'Gpr'))
+    if 'DitDahA1Core.sv' in sources:
+        core = sources['DitDahA1Core.sv']
+        backend, translation = (instance_ports(core, 'DitDahA1' + n)[0][1] for n in ('Backend', 'Translation'))
+        pairs = [('invalidateTranslation', 'invalidate')]
+        pairs += [('translationState_' + k.removeprefix('state_'), k) for k in translation if k.startswith('state_')]
+        pairs += [('translationMaintenance_' + k.removeprefix('maintenance_'), k) for k in translation if k.startswith('maintenance_')]
+        assert all(backend[a] == translation[b] or
+                   backend[a] == '/* unused */' and translation[b] == "1'h0" and
+                   re.search(r'\bassign\s+' + re.escape(a) + r"\s*=\s*1'h0\s*;", source)
+                   for a, b in pairs), 'Translation consumer connection mismatch'
+    raw, fault = cp['output_bits_instruction_instruction'], cp['output_bits_instruction_fault']
+    write, address, fence = (cp['output_bits_' + n] for n in ('csrWrite', 'csrAddress', 'sfenceVma'))
+    words = hypervisor_backend_words(parameters)
+    fences = words[3:-len(HYPERVISOR_MEMORY)-1]
+    guest = ' || '.join(f"(hb_memory_word & 32'h{0xfe007fff if k[0]=='write' else 0xfff0707f:x})==32'h{w:x}" for w, k in HYPERVISOR_MEMORY.items())
+    body = f'''
+  reg hb_past=0;
+  wire hb_retired=({cp['output_valid']}) && ({cp['output_ready']});
+  wire [31:0] hb_word={raw}, hb_memory_word={lp['input_bits_instruction_instruction']};
+  wire hb_fault={fault}, hb_write={write};
+  wire hb_csr=hb_word[6:0]==7'h73 && hb_word[13:12]!=0;
+  wire hb_csr_write=hb_word[13:12]==1 || hb_word[19:15]!=0;
+  wire hb_root=hb_word[31:20]==12'h180 || hb_word[31:20]==12'h280 || hb_word[31:20]==12'h680;
+  wire hb_fence={' || '.join(f"(hb_word & 32'hfe007fff)==32'h{w:x}" for w in fences)};
+  wire hb_guest={guest};
+  wire hb_accept=({lp['input_valid']}) && ({lp['input_ready']}) && !({lp['input_bits_instruction_fault']}) &&
+    (({lp['input_bits_load']}) || ({lp['input_bits_store']}));
+  wire hb_virtual=hb_guest || ({cs['dataVirtualMode']});
+  always @(posedge clock) begin
+    hb_past<=1;
+    if(!hb_past) assume(reset); else assume(!reset);
+    if(hb_past && !reset) begin
+      if(hb_retired) begin
+        assert(hb_fault || !hb_csr || hb_write==hb_csr_write);
+        if(hb_write) assert(!hb_fault && hb_csr && hb_csr_write && ({address})==hb_word[31:20]);
+        assert(hb_fault || ({fence})==hb_fence);
+        if(!hb_fault && ((hb_csr && hb_csr_write && hb_root) || hb_fence)) begin
+          assert(invalidateTranslation && redirect_0 && !memoryPending);
+        end
+        if(hb_fault) assert(!({cs['write']}) && !({gp['we_0']}));
+      end
+      if(hb_accept) begin
+        assert(hb_memory_word[6:0]!=7'h73 || hb_guest);
+        assert(hb_lsu_privilege==(hb_guest ? ({cs['guestPrivilege']}) : ({cs['dataPrivilege']})));
+        assert(hb_lsu_virtualMode==hb_virtual);
+'''
+    if parameters.get('enableSsnpm'):
+        body += f'''        assert(hb_lsu_pointerMask==(hb_guest ? ({cs['guestPointerMask']}) : ({cs['pointerMask']})));
+        assert(hb_lsu_virtualPointers==((hb_virtual ? ({cs['translationState_vsatp']}) : ({cs['translationState_satp']}))>>60 != 0));
+'''
+    body += '      end\n'
+    for word in words:
+        condition = f"hb_accept && (hb_memory_word & 32'h{0xfe007fff if HYPERVISOR_MEMORY[word][0]=='write' else 0xfff0707f:x})==32'h{word:x}" if word in HYPERVISOR_MEMORY else f"hb_retired && {'hb_fault' if word==0 else '!hb_fault'} && hb_word==32'h{word:x}"
+        body += f'      cover({condition});\n'
+    body += '    end\n  end\n'
+    driver = re.search(r'wire\s+guestRootUpdate\s*=[^;]+;', source).group()
+    assert "12'h680" in driver
+    return ('HypervisorBackend', body, driver, driver.replace("12'h680", "12'h681"))
+
+
+def hypervisor_backend_modes(parameters):
+    return ('prove-control', 'prove-memory', 'prove-wfi', 'prove-queue', 'prove-encoding', *(('prove-guest-input',) if parameters['issueWidth'] == 3 else ()), 'prove-guest', 'prove') if parameters.get('loadQueueEntries', 1) == 2 else ('prove',)
+
+
+def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
+    backend, lsu = 'DitDahA1Backend.sv', 'DitDahA1Lsu.sv'
+    pattern = r'\bassert\([^;]+;'
+    effects = set(re.findall(pattern, backend_names(hypervisor_backend_case(parameters, original)[1], original[backend])))
+    assertions = [(name, m[0]) for name, text in original.items() for m in re.finditer(pattern, text)]
+    balance, = [statement for name, statement in assertions if name == backend and statement.startswith('assert(backend_memory_owned ==') and 'extraPending' in statement]
+    assert all(name in (backend, lsu) for name, _ in assertions)
+    selected = {'prove-memory': ('memory',), 'prove-wfi': ('wfi',), 'prove-queue': ('memory', 'wfi', 'queue'),
+                'prove-encoding': ('encoding',), 'prove-guest-input': ('encoding', 'guest'), 'prove-guest': ('encoding', 'guest'), 'prove': ('encoding', 'guest')}
+    active = 'guest' if mode == 'prove-guest-input' else mode.removeprefix('prove-')
+    if mode != 'prove-control':
+        required = {'control', *selected[mode]} - {active}
+        if mode == 'prove': required.add('queue')
+        if mode == 'prove-guest' and parameters['issueWidth'] == 3: required.add('guest-input')
+        assert all(any(r['propertyGroup'] == 'HypervisorBackend' and r['mode'] == 'prove-' + part and r['status'] == 'PASS' for r in reports) for part in required), 'Missing backend proof prerequisite'
+    def retain(name, match):
+        statement = match[0]
+        if mode == 'prove-control': return ';' if statement in effects or statement == balance else statement
+        if name == lsu: return statement.replace('assert(', 'assume(', 1)
+        if mode == 'prove-memory' and parameters['issueWidth'] == 3 and statement not in effects and statement != balance:
+            return statement.replace('assert(', 'assume(', 1)
+        return statement if mode == 'prove' and statement in effects else ';'
+    files = {name: re.sub(pattern, lambda m: retain(name, m), text) for name, text in original.items()}
+    if mode == 'prove-control': return files, 'DitDahA1Backend', len(assertions)
+    fence = re.search(r'wire hb_fence=([^;]+);', original[backend])[1]
+    guest = re.search(r'wire hb_guest=([^;]+);', original[backend])[1]
+    csr = lambda word: f"({word}[6:0]==7'h73 && {word}[13:12]!=0)"
+    match_fence = lambda word: '(' + fence.replace('hb_word', word) + ')'
+    match_guest = lambda word: '(' + guest.replace('hb_memory_word', word) + ')'
+    bodies = dict.fromkeys(('memory', 'wfi', 'encoding', 'guest'), '')
+    def packet(prefix, part):
+        word = prefix + '_instruction_instruction'
+        if part == 'memory':
+            effects = ' || '.join(prefix + '_' + field for field in ('csrWrite', 'mret', 'sret', 'fenceI', 'sfenceVma'))
+            return f'({prefix}_nextPc=={prefix}_instruction_pc+{prefix}_instruction_length && !({effects}))'
+        if part == 'wfi': return '!' + prefix + '_wfi'
+        if part == 'encoding': return f'(!{csr(word)} && !{match_fence(word)})'
+        return f"({word}[6:0]!=7'h73 || {match_guest(word)})"
+    for stage, prefix in (('decoded', 'decodedPackets_0'), ('issued', 'issuedPackets_0_decoded')):
+        word, op = prefix + '_instruction_instruction', prefix + '_operation'
+        bodies['encoding'] += f"""  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault) begin
+    assert(({op}==10 || {op}==11 || {op}==28) == {csr(word)});
+    if ({csr(word)}) begin
+      assert({op} == ({word}[14:12]==1 ? 10 : {word}[14:12]==2 ? 11 : 28));
+      assert({prefix}_rs1 == {word}[19:15]);
+    end
+    if ({match_fence(word)}) assert({op}==16);
+  end
+"""
+        memory = ' || '.join(f'{op}=={n}' for n in (8, 9, 15, 18, 19, 20, 26, 27, 30))
+        bodies['guest'] += f"  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault && {word}[6:0]==7'h73 && ({memory})) assert({match_guest(word)} && ({op}==26 || {op}==27));\n"
+    for stage in ('result', 'memory', 'extra', 'commit'):
+        prefix, word = stage + 'Packets_0', stage + 'Packets_0_instruction_instruction'
+        for part in ('memory', 'wfi'):
+            bodies[part] += f'  always @(posedge clock) if (!reset && {stage}Count != 0 && ({prefix}_load || {prefix}_store)) assert({packet(prefix, part)});\n'
+        bodies['encoding'] += f"""  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault) begin
+    assert({prefix}_csrWrite == ({csr(word)} && ({word}[13:12]==1 || {word}[19:15]!=0)));
+    assert({prefix}_sfenceVma == {match_fence(word)});
+    if ({prefix}_csrWrite) assert({prefix}_csrAddress == {word}[31:20]);
+    if ({csr(word)} || {match_fence(word)}) assert(!{prefix}_load && !{prefix}_store);
+  end
+"""
+        bodies['guest'] += f"  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault && ({prefix}_load || {prefix}_store) && {word}[6:0]==7'h73) assert({match_guest(word)});\n"
+    for stage in ('instruction', 'decoded', 'issued', 'result', 'memory', 'extra', 'commit'):
+        bodies['encoding'] += f"  always @(posedge clock) if (!reset) assert({stage}Count <= {parameters['issueWidth']});\n"
+    bodies['queue'] = """  always @(posedge clock) if (!reset) begin
+    if (memoryPending) assert(memoryCount != 0 && (memoryPackets_0_load || memoryPackets_0_store) && !memoryPackets_0_instruction_fault);
+    if (extraPending) begin
+      assert(extraCount != 0);
+      assert(!extraPackets_0_instruction_fault);
+    end
+    if (extraCount != 0) begin
+      assert(memoryCount != 0 && memoryPackets_0_load && !memoryPackets_0_store && !memoryPackets_0_atomic);
+      assert(extraPackets_0_load && !extraPackets_0_store && !extraPackets_0_atomic);
+    end
+    if (commitCount != 0 && (memoryPending || extraPending)) assert(commitPackets_0_load && !commitPackets_0_store && !commitPackets_0_atomic && !commitPackets_0_instruction_fault);
+    if (memoryFault) begin
+      assert(!lsu_input_valid);
+      if (extraPending) assert(!memoryAdvance);
+    end
+    if (memoryPending || extraPending) assert(!redirect_0);
+""" + '    ' + balance + '\n  end\n'
+    for field in ('load', 'store', 'atomic'):
+        bodies['queue'] += f'  always @(posedge clock) if (!reset && backend_memory_owned != 0) assert(_lsu_output_bits_{field} == (memoryPending ? memoryPackets_0_{field} : extraPackets_0_{field}));\n'
+    for part in selected[mode]:
+        body = bodies[part]
+        if part != 'queue':
+            port, wire = 'formal_' + part + '_safe', 'hb_' + part + '_safe'
+            values = [f'({context}==0 || {packet(prefix, part)})' for prefix, context in (('packet', 'contexts'), ('packets', 'contexts_0'))]
+            files[lsu] = files[lsu].replace(');', f', output {port});', 1).replace('endmodule', f'assign {port} = ' + ' && '.join(values) + ';\nendmodule', 1)
+            files[backend], count = re.subn(r'(  DitDahA1Lsu\s+\w+\s*\()', rf'  wire {wire};\n\1.{port}({wire}),', files[backend])
+            assert count == 1
+            body += f'  always @(posedge clock) if (!reset) assert({wire});\n'
+        if part == 'guest' and parameters['issueWidth'] == 3 and mode in ('prove-guest-input', 'prove-guest'):
+            assert sum('_operation' in m[0] for m in re.finditer(pattern, body)) == 2
+            body = re.sub(pattern, lambda m: m[0] if ('_operation' in m[0]) == (mode == 'prove-guest-input') else m[0].replace('assert(', 'assume(', 1) if mode == 'prove-guest' else ';', body)
+        if part != active: body = body.replace('assert(', 'assume(')
+        files[backend] = files[backend].replace('endmodule', backend_names(body, original[backend]) + '\nendmodule', 1)
+    if mode == 'prove-queue':
+        bound, = [statement for _, statement in assertions if 'backend_lsu_owned == backend_memory_owned' in statement]
+        identity, = [statement for _, statement in assertions if statement.startswith('assert(backend_lsu_second ==')]
+        body = '  always @(posedge clock) if (!reset) ' + bound.replace('assert(', 'assume(') + '\n'
+        body += '  always @(posedge clock) if (!reset && memoryPending && extraPending) ' + identity.replace('assert(', 'assume(') + '\n'
+        files[backend] = files[backend].replace('endmodule', body + '\nendmodule', 1)
+    if mode == 'prove':
+        body = '  always @(posedge clock) if (!reset && (memoryPending || extraPending)) assume(!redirect_0);\n'
+        files[backend] = files[backend].replace('endmodule', backend_names(body, original[backend]) + '\nendmodule', 1)
+    files['wrapper.sv'] = observation_wrapper(files[backend], 'formal_backend', license_text)
+    return files, 'formal_backend', len(assertions)
+
+
+
+def hypervisor_backend_witness(parameters, mode):
+    words = hypervisor_backend_words(parameters)
+    selected = int(mode.rsplit('-', 1)[-1]) if mode.startswith('cover-') else None
+    program = [words[selected] if selected is not None else 0x62000073 if mode=='mutation-fence' else
+               0x60004073 if mode.startswith('mutation-guest-') else 0x68001073]
+    if mode=='mutation-guest-pointerMask': program = [0x00200093, 0x02009093, 0x10a09073, 0x60004073]
+    body, values = csr_witness(parameters, mode)
+    body = body.replace('[1:0] csr_sequence', '[2:0] csr_sequence')
+    values.update(instruction_valid=f'csr_sequence<{len(program)}',
+                  instruction_bits_packets_0_pc="64'h100+{61'd0,csr_sequence}*4",
+                  instruction_bits_packets_0_instruction=''.join(f"csr_sequence=={n} ? 32'h{w:08x} : " for n, w in enumerate(program))+"32'h13")
+    if parameters.get('loadQueueEntries', 1) == 2 and len(program) == 1:
+        values.update(instruction_bits_packets_0_pc="64'h100", instruction_bits_packets_0_instruction=f"32'h{program[0]:08x}")
+    return body, values
+
+
+def hypervisor_csr_case(parameters, source):
+    alignment = 1 if parameters.get('enableC') else 2
+    body = '''  reg hc_past=0;
+  wire [63:0] hc_delegation=trapCause[63] ? mideleg : medeleg;
+  wire hc_hs=privilege!=3 && trapCause[62:6]==0 && hc_delegation[trapCause[5:0]];
+  wire hc_vs=virtualMode && hc_hs && (trapCause[63] ? hideleg[trapCause[5:0]] : hedeleg[trapCause[5:0]]);
+  wire hc_guest_fault=!trapCause[63] && (trapCause==20 || trapCause==21 || trapCause==23);
+  wire [11:0] hc_write_address=virtualMode && (writeAddress==12'h100 || writeAddress==12'h104 ||
+    writeAddress==12'h105 || writeAddress==12'h140 || writeAddress==12'h141 || writeAddress==12'h142 ||
+    writeAddress==12'h143 || writeAddress==12'h144 || writeAddress==12'h180) ? writeAddress+12'h100 : writeAddress;
+  always @* begin
+    assume($onehot0({write,trap,mret,sret}));
+    assume(!mret || privilege==3);
+    assume(!sret || sretLegal);
+    if(hc_past) begin
+      assert(privilege==0 || privilege==1 || privilege==3);
+      assert(status[12:11]!=2 && (!virtualMode || privilege!=3));
+      assert((vsstatus & ~64'hc0122)==0 && (hedeleg & ~64'hcb1ff)==0 && (hideleg & ~64'h444)==0);
+      assert((mideleg & 64'h444)==64'h444);
+      assert(dataPrivilege==(privilege==3 && status[17] ? status[12:11] : privilege));
+      assert(dataVirtualMode==(virtualMode || (privilege==3 && status[17] && status[12:11]!=3 && status[39])));
+      assert(guestPrivilege==(hstatus[8] ? 1 : 0));
+      assert(guestAccessLegal==(!virtualMode && (privilege!=0 || hstatus[9])));
+      assert(wfiVirtual==(virtualMode && !status[21] && (privilege==0 || hstatus[21])));
+      assert(wfiLegal==((privilege==3 || privilege==1 && !status[21]) && !wfiVirtual));
+      assert(sretVirtual==(virtualMode && (privilege==0 || hstatus[22])));
+      assert(sfenceVirtual==(virtualMode && (privilege==0 || hstatus[20])));
+      assert(sretLegal==(virtualMode ? privilege==1 && !hstatus[22] : privilege==3 || privilege==1 && !status[22]));
+      assert(sfenceLegal==(virtualMode ? privilege==1 && !hstatus[20] : privilege==3 || privilege==1 && !status[20]));
+      assert(trapVector==(hc_hs ? (hc_vs ? vstvec : stvec) : mtvec));
+      assert(returnPc==(sret ? (virtualMode ? vsepc : sepc) : mepc));
+    end
+  end
+  always @(posedge clock) begin
+    hc_past<=1;
+    if(!hc_past) assume(reset);
+    if(hc_past) begin
+      if($past(reset)) assert(privilege==3 && !virtualMode && !hstatus && !vsstatus);
+      else begin
+        if($past(trap)) begin
+          assert(privilege==($past(hc_hs) ? 1 : 3) && virtualMode==$past(hc_vs));
+          if($past(hc_vs)) begin
+            assert(vsstatus[8]==($past(privilege)==1) && !vsstatus[1] && vsstatus[5]==$past(vsstatus[1]));
+            assert($stable({status,hstatus}));
+          end else if($past(hc_hs)) begin
+            assert(status[8]==($past(privilege)==1) && !status[1] && status[5]==$past(status[1]));
+            assert(hstatus[7]==$past(virtualMode) && hstatus[6]==$past(trapGva));
+            assert(hstatus[8]==($past(virtualMode) ? $past(privilege)==1 : $past(hstatus[8])));
+            assert(((hstatus ^ $past(hstatus)) & ~64'h1c0)==0 && $stable(vsstatus));
+            assert(((status ^ $past(status)) & ~64'h122)==0);
+          end else begin
+            assert(status[12:11]==$past(privilege) && status[39]==$past(virtualMode) && status[38]==$past(trapGva));
+            assert(!status[3] && status[7]==$past(status[3]) && $stable({hstatus,vsstatus}));
+            assert(((status ^ $past(status)) & ~64'hc000001888)==0);
+          end
+        end else if($past(mret)) begin
+          assert(privilege==$past(status[12:11]) && virtualMode==($past(status[12:11])!=3 && $past(status[39])));
+          assert(status[12:11]==0 && !status[39] && status[3]==$past(status[7]) && status[7]);
+          assert(status[17]==($past(status[12:11])==3 && $past(status[17])) && $stable({hstatus,vsstatus}));
+          assert(((status ^ $past(status)) & ~64'h8000021888)==0);
+        end else if($past(sret)) begin
+          assert(privilege==($past(virtualMode ? vsstatus[8] : status[8]) ? 1 : 0));
+          assert(virtualMode==($past(virtualMode) || $past(hstatus[7])) && !status[17]);
+          if($past(virtualMode)) begin
+            assert(!vsstatus[8] && vsstatus[1]==$past(vsstatus[5]) && vsstatus[5] && $stable(hstatus));
+            assert(((status ^ $past(status)) & ~64'h20000)==0);
+          end else begin
+            assert(!status[8] && status[1]==$past(status[5]) && status[5] && !hstatus[7] && $stable(vsstatus));
+            assert(((hstatus ^ $past(hstatus)) & ~64'h80)==0);
+            assert(((status ^ $past(status)) & ~64'h20122)==0);
+          end
+        end else assert($stable({privilege,virtualMode}));
+        if(!$past(trap && hc_vs) && !$past(sret && virtualMode)) begin
+          if($past(write && hc_write_address==12'h200)) assert(vsstatus==($past(writeData) & 64'hc0122));
+          else assert($stable(vsstatus));
+        end else assert(((vsstatus ^ $past(vsstatus)) & ~64'h122)==0);
+        if(!$past(trap && hc_hs && !hc_vs) && !$past(sret && !virtualMode) && !$past(write && hc_write_address==12'h600)) assert($stable(hstatus));
+      end
+    end
+  end
+'''
+    if parameters.get('enableJtag'):
+        body += '  always @* begin assume(!debug_enter && !debug_dret); if(hc_past) assert(!debug_mode); end\n'
+    for bank, base, route in (('m', 0x300, '!hc_hs'), ('s', 0x100, 'hc_hs && !hc_vs'), ('vs', 0x200, 'hc_vs')):
+        for offset, suffix in ((5,'tvec'), (0x40,'scratch'), (0x41,'epc'), (0x42,'cause'), (0x43,'tval')):
+            register, address = bank+suffix, base+offset
+            bits = alignment if suffix=='epc' else 2 if suffix=='tvec' else 0
+            mask = f"64'h{((1 << 64)-(1 << bits)):x}"
+            trapped = {'epc':f'trapPc & {mask}', 'cause':"(trapCause[63] ? trapCause-64'd1 : trapCause)" if bank=='vs' else 'trapCause', 'tval':'trapValue'}.get(suffix)
+            update = f'$past(write && hc_write_address==12\'h{address:x}) ? $past(writeData) & {mask} : $past({register})'
+            if trapped: update = f'$past(trap && ({route})) ? $past({trapped}) : '+update
+            body += f"  always @(posedge clock) if(hc_past) assert({register}==($past(reset) ? 64'd0 : {update}));\n"
+            permission = 'privilege==3' if bank=='m' else 'privilege!=0' if bank=='s' else '!virtualMode && privilege!=0'
+            value = f'(virtualMode ? vs{suffix} : s{suffix})' if bank=='s' else register
+            body += f"  always @* if(hc_past && readAddress==12'h{address:x}) begin assert(legal==({permission})); if(legal) assert(readData=={value}); end\n"
+    for address, register, mask in ((0x602,'hedeleg',0xcb1ff),(0x603,'hideleg',0x444)):
+        body += f"  always @(posedge clock) if(hc_past) assert({register}==($past(reset) ? 0 : $past(write && hc_write_address==12'h{address:x}) ? $past(writeData) & 64'h{mask:x} : $past({register})));\n"
+    hstatus_value = "writeData & 64'h7003c0" + (" | (writeData[49:48]==2 ? 64'h2000000000000 : 0)" if parameters.get('enableSsnpm') else '')
+    body += f"  always @(posedge clock) if(hc_past && !$past(reset) && $past(write && hc_write_address==12'h600)) assert(hstatus==$past({hstatus_value}));\n"
+    for address, register, route, implicit in ((0x34b,'mtval2','!hc_hs',False),(0x643,'htval','hc_hs && !hc_vs',False),(0x34a,'mtinst','!hc_hs',True),(0x64a,'htinst','hc_hs && !hc_vs',True)):
+        value = 'trapImplicitRead' if implicit else 'trapGuestValue'
+        written = "writeData==64'h3000" if implicit else 'writeData[61:0]'
+        body += f"  always @(posedge clock) if(hc_past) assert({register}==(!$past(reset) ? ($past(trap && ({route})) ? ($past(hc_guest_fault) ? $past({value}) : 0) : $past(write && hc_write_address==12'h{address:x}) ? $past({written}) : $past({register})) : 0));\n"
+        returned = f"({register} ? 64'h3000 : 64'd0)" if implicit else register
+        body += f"  always @* if(hc_past && legal && readAddress==12'h{address:x}) assert(readData=={returned});\n"
+    covers = ['privilege==3 && !virtualMode','privilege==1 && !virtualMode','privilege==0 && !virtualMode',
+              'privilege==1 && virtualMode','privilege==0 && virtualMode',
+              'trap && !hc_hs && virtualMode && trapCause==21 && trapImplicitRead',
+              'trap && hc_hs && !hc_vs && virtualMode && trapCause==23 && trapGva',
+              'trap && hc_hs && !hc_vs && !virtualMode && hstatus[8]',
+              "trap && hc_vs && privilege==0 && trapCause==64'h8000000000000002",
+              "trap && hc_vs && privilege==1 && trapCause==64'h800000000000000a",
+              'trap && hc_vs && privilege==0 && trapCause==8',
+              'mret && status[12:11]==1 && status[39]','mret && status[12:11]==0 && status[39]',
+              'mret && status[12:11]==3 && status[39]',
+              'sret && !virtualMode && hstatus[7] && status[8]','sret && !virtualMode && hstatus[7] && !status[8]',
+              'sret && virtualMode && vsstatus[8]','sret && virtualMode && !vsstatus[8]',
+              "virtualMode && write && writeAddress==12'h140 && sscratch!=writeData",
+              'privilege==3 && dataVirtualMode && dataPrivilege==0',
+              'privilege==0 && guestAccessLegal && guestPrivilege==1',
+              'virtualMode && status[21] && !wfiVirtual && !wfiLegal',
+              'virtualMode && privilege==1 && hstatus[22] && !status[22] && sretVirtual']
+    body += ''.join(f'  always @(posedge clock) if(hc_past) cover(!reset && {value});\n' for value in covers)
+    before = re.search(r'assign trapVector = [^;]+;', source).group()
+    return ('HypervisorCsr', body, before, 'assign trapVector = mtvec;')
+
+
 def counter_csr_case(parameters, source):
     count = parameters['hpmCounters']
     mask = (1 << (count + 3)) - 1
+    hypervisor = parameters.get('enableHypervisorMode', False)
+    filter_bits = 5 if hypervisor else 3
     def registers(prefix):
         result = re.findall(r'\breg\s+(?:\[\d+:0\]\s+)?(' + prefix + r'(?:_\d+)?)\s*;', source)
         assert len(result) == count, (prefix, result)
@@ -3984,13 +4901,16 @@ def counter_csr_case(parameters, source):
     end
   end
 '''
-    for address, register, allowed in [(0x320, 'inhibit', mask & ~2), *([(0x306, 'mcounteren', mask)] if parameters.get('enableUserMode') else []), *([(0x106, 'scounteren', mask)] if parameters.get('enableSupervisorMode') else [])]:
+    for address, register, allowed in [(0x320, 'inhibit', mask & ~2), *([(0x306, 'mcounteren', mask)] if parameters.get('enableUserMode') else []), *([(0x106, 'scounteren', mask)] if parameters.get('enableSupervisorMode') else []), *([(0x606, 'hcounteren', mask)] if hypervisor else [])]:
         body += f"  always @(posedge clock) if(cc_past) assert({register}==($past(reset) ? 32'd0 : $past(write && writeAddress==12'h{address:x}) ? $past(writeData[31:0]) & 32'h{allowed:x} : $past({register})));\n"
     requests = []
     for index, (counter, selector, filtering, flag) in enumerate(zip(hpm, selectors, filters, flags)):
         number = index + 3
+        filtering_value = f'privilege==3 ? {filtering}[2] : privilege==1 ? {filtering}[1] : {filtering}[0]'
+        if hypervisor:
+            filtering_value = f'virtualMode ? (privilege==1 ? {filtering}[1] : {filtering}[0]) : privilege==3 ? {filtering}[4] : privilege==1 ? {filtering}[3] : {filtering}[2]'
         body += f'''  wire [64:0] cc_sum_{index}={{1'b0,{counter}}}+({selector}==1 ? 65'd1 : {selector}==2 ? retiredCount : 65'd0);
-  wire cc_filter_{index}=privilege==3 ? {filtering}[2] : privilege==1 ? {filtering}[1] : {filtering}[0];
+  wire cc_filter_{index}={filtering_value};
   wire cc_write_{index}=write && writeAddress==12'h{0xb00+number:x};
   wire cc_event_{index}=write && writeAddress==12'h{0x320+number:x};
   wire cc_run_{index}=!inhibit[{number}] && !cc_filter_{index} && !cc_write_{index};
@@ -4000,7 +4920,7 @@ def counter_csr_case(parameters, source):
     assert({flag}==(!$past(reset) && ($past(cc_event_{index}) ? $past(writeData[63]) : $past({flag}) || $past(cc_wrap_{index}))));
     if(!$past(reset)) begin
       assert({selector}==($past(cc_event_{index}) ? ($past(writeData[1:0])==3 ? 2'd0 : $past(writeData[1:0])) : $past({selector})));
-      assert({filtering}==($past(cc_event_{index}) ? $past(writeData[62:60]) & 3'd{4 | (2 if parameters.get('enableSupervisorMode') else 0) | int(parameters.get('enableUserMode', False))} : $past({filtering})));
+      assert({filtering}==($past(cc_event_{index}) ? $past(writeData[62:{63-filter_bits}]) & {filter_bits}'d{31 if hypervisor else 4 | (2 if parameters.get('enableSupervisorMode') else 0) | int(parameters.get('enableUserMode', False))} : $past({filtering})));
     end
     cover(!reset && cc_wrap_{index} && !{flag});
     cover(!reset && cc_write_{index} && !inhibit[{number}] && !cc_filter_{index} && cc_sum_{index}[64] && !{flag});
@@ -4009,6 +4929,8 @@ def counter_csr_case(parameters, source):
         requests.append(f'(cc_wrap_{index} && !{flag})')
     if count:
         delegated_write = " || (writeAddress==12'h144 && mideleg[13])" if parameters.get('enableSupervisorMode') else ''
+        if hypervisor:
+            delegated_write = delegated_write.replace('mideleg[13]', 'mideleg[13] && !virtualMode')
         body += f'''  wire cc_software_pending=write && (writeAddress==12'h344{delegated_write}) ? writeData[13] : overflowPending;
   always @(posedge clock) if(cc_past) begin
     assert(overflowRequest==(!$past(reset) && $past({' || '.join(requests)})));
@@ -4017,8 +4939,10 @@ def counter_csr_case(parameters, source):
   end
 '''
     access = '(privilege==3)' if not parameters.get('enableUserMode') else '(privilege==3 || (mcounteren[readAddress[4:0]]' + (' && (privilege!=0 || scounteren[readAddress[4:0]])' if parameters.get('enableSupervisorMode') else '') + '))'
+    if hypervisor:
+        access = access[:-2] + ' && (!virtualMode || hcounteren[readAddress[4:0]])))'
     body += f"  always @* if(!reset && readAddress>=12'hc00 && readAddress<=12'hc1f) assert(legal=={access});\n"
-    values = ['cycle', 'timeValue', 'instret', *hpm, *['0']*(29-count)]
+    values = ['cycle', '(virtualMode ? cc_guest_time : timeValue)' if hypervisor else 'timeValue', 'instret', *hpm, *['0']*(29-count)]
     for number, value in enumerate(values):
         body += f"  always @* if(!reset && legal && readAddress==12'h{0xc00+number:x}) assert(readData=={value});\n"
     if parameters.get('enableSstc'):
@@ -4031,6 +4955,53 @@ def counter_csr_case(parameters, source):
   always @* if(!reset) begin
     if(readAddress==12'h14d) assert(legal==cc_timer_allowed);
     if(readAddress==12'h344) assert(readData[5]==(stce ? timeValue>=stimecmp : softwarePending[1]));
+  end
+'''
+    if hypervisor:
+        body = '  wire [63:0] cc_guest_time=timeValue+htimedelta;\n' + body
+        body += '''  always @(posedge clock) if(cc_past) begin
+    assert(privilege==0 || privilege==1 || privilege==3);
+    assert(status[12:11]!=2);
+    assert(!virtualMode || privilege!=3);
+    assert((hvip & ~14'h444)==0);
+    assert(htimedelta==($past(reset) ? 64'd0 : $past(write && writeAddress==12'h605) ? $past(writeData) : $past(htimedelta)));
+    cover(!reset && virtualMode && legal && readAddress==12'hc01 && {1'b0,timeValue}+{1'b0,htimedelta}>65'hffffffffffffffff);
+    cover(!reset && virtualMode && readAddress==12'hc00 && mcounteren[0] && !hcounteren[0]);
+    cover(!reset && virtualMode && readAddress==12'hc00 && !mcounteren[0]);
+  end
+  always @* if(!reset && readAddress>=12'hc00 && readAddress<=12'hc1f)
+    assert(virtualInstruction==(virtualMode && mcounteren[readAddress[4:0]] &&
+      (!hcounteren[readAddress[4:0]] || (privilege==0 && !scounteren[readAddress[4:0]]))));
+'''
+        if count:
+            bits = ' | '.join(f'({flag} ? 32\'h{1 << (index+3):x} : 32\'d0)' for index, flag in enumerate(flags))
+            body += f'''  always @* if(!reset && readAddress==12'hda0) begin
+    assert(legal==(privilege!=0));
+    if(legal) assert(readData==(({bits}) & (privilege==3 ? 32'hffffffff : mcounteren) & (virtualMode ? hcounteren : 32'hffffffff)));
+  end
+'''
+            for privilege, virtual, bit in ((3,0,4),(1,0,3),(0,0,2),(1,1,1),(0,1,0)):
+                body += f'  always @(posedge clock) if(cc_past) cover(!reset && privilege=={privilege} && virtualMode=={virtual} && {filters[0]}[{bit}] && {selectors[0]}==1);\n'
+        if parameters.get('enableSstc'):
+            body = body.replace('wire cc_timer_allowed=privilege==3 || (privilege==1 && stce && mcounteren[1]);', '''wire cc_qualified=stce && mcounteren[1];
+  wire cc_guest_allowed=privilege==1 && cc_qualified && hstce && hcounteren[1];
+  wire cc_timer_allowed=virtualMode ? cc_guest_allowed : privilege==3 || (privilege==1 && cc_qualified);
+  wire cc_timer_write_allowed=virtualMode ? cc_guest_allowed : privilege==3 || cc_qualified;''')
+            body = body.replace("writeAddress==12'h14d && cc_timer_allowed", "writeAddress==12'h14d && !virtualMode && cc_timer_allowed")
+            body += '''  always @(posedge clock) if(cc_past) begin
+    assert(hstce==(!$past(reset) && ($past(write && writeAddress==12'h60a) ? $past(writeData[63] && stce) : $past(hstce))));
+    assert(vstimecmp==($past(reset) ? 64'hffffffffffffffff :
+      $past(write && (writeAddress==12'h24d || (virtualMode && writeAddress==12'h14d)) && cc_timer_write_allowed) ? $past(writeData) : $past(vstimecmp)));
+    cover(!reset && virtualMode && readAddress==12'h14d && cc_guest_allowed);
+    cover(!reset && virtualMode && readAddress==12'h14d && cc_qualified && !cc_guest_allowed);
+  end
+  always @* if(!reset) begin
+    if(readAddress==12'h14d) assert(virtualInstruction==(virtualMode && cc_qualified && !cc_guest_allowed));
+    if(readAddress==12'h24d) begin
+      assert(legal==(!virtualMode && (privilege==3 || privilege==1 && cc_qualified)));
+      assert(virtualInstruction==(virtualMode && cc_qualified));
+    end
+    if(readAddress==12'h344) assert(readData[6]==(hvip[6] || (stce && hstce && cc_guest_time>=vstimecmp)));
   end
 '''
     before = re.search(r'instret <= instret \+[^;]+;', source).group()
@@ -6582,6 +7553,9 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
     summary = directory / 'summary.json'
     summary.unlink(missing_ok=True)
     manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
+    translation_witnesses = (('mutation-pbmt', 'mutation-dirty', 'mutation-alias',
+                              'mutation-tlb-refill', 'mutation-tlb-permission', 'mutation-tlb-asid')
+                             if manifest['parameters'].get('enableSvnapot') else ())
     read_slots = manifest['parameters'].get('fabricReadSlots') or 2
     read_bit_step = 4 if read_slots > 2 and manifest['parameters']['hartCount'] == 16 else 8
     read_suffixes = tuple('' if n == 0 else f'_{n-1}' for n in range(read_slots))
@@ -6613,11 +7587,12 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
                      + os.pathsep + os.environ.get('PYTHONPATH', ''))
     executor = ThreadPoolExecutor(max_workers=jobs)
     proof_futures = []
+    proof_group = None
 
     def run_check(work, timeout, name, mode, module, engine, counted):
         mutating = mode.startswith('mutation')
         with (work / 'run.log').open('w') as log:
-            result = subprocess.run(['sby', '-f', '-d', 'proof', 'check.sby'], cwd=work, env=proof_env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout + 30)
+            result = subprocess.run(['sby', '--link', '-f', '-d', 'proof', 'check.sby'], cwd=work, env=proof_env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout + 30)
         assert 'multiple conflicting drivers' not in (work / 'run.log').read_text(), 'Conflicting proof drivers'
         assert 'is implicitly declared' not in (work / 'run.log').read_text(), 'Undeclared proof signal'
         status_file = work / 'proof/status'
@@ -6653,6 +7628,10 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
     if 'DitDahA1Backend.sv' in sources and (not modules or 'CsrBackend' in modules):
         trace = dict(re.findall(r'`define ref_DitDahA1Backend_(\w+) (\S+)', (rtl / 'ref_DitDahA1Backend.sv').read_text())) if observation_sources else None
         cases.append(csr_backend_case(manifest['parameters'], sources['DitDahA1Backend.sv'], trace))
+    if manifest['parameters'].get('enableHypervisorMode') and 'DitDahA1Backend.sv' in sources and (not modules or 'HypervisorBackend' in modules):
+        cases.append(hypervisor_backend_case(manifest['parameters'], sources))
+    if manifest['parameters'].get('enableHypervisorMode') and 'DitDahA1Lsu.sv' in sources and (not modules or 'LsuContext' in modules):
+        cases.append(lsu_context_case(manifest['parameters']))
     if 'DitDahA1DebugModule.sv' in sources:
         cases.append(debug_module_case(manifest['parameters']))
     if 'DitDahA1DmiBridge.sv' in sources:
@@ -6684,11 +7663,17 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
         cases = [*cases, *(case for case in interrupt_cases(manifest['parameters'])
                           if case[0] != 'InterruptCsr' or not manifest['parameters'].get('enableSupervisorMode'))]
     if manifest['parameters'].get('enableSupervisorMode'):
-        cases += [case for case in supervisor_cases(manifest['parameters']) if case[0] != 'SupervisorFetch' or enabled]
+        cases += [case for case in supervisor_cases(manifest['parameters']) if (case[0] != 'SupervisorFetch' or enabled) and (case[0] != 'SupervisorCsr' or not manifest['parameters'].get('enableHypervisorMode'))]
+        if manifest['parameters'].get('enableHypervisorMode') and (not modules or 'HypervisorCsr' in modules):
+            cases.append(hypervisor_csr_case(manifest['parameters'], sources['DitDahA1Csr.sv']))
     elif manifest['parameters'].get('enableUserMode'):
         cases += user_cases()
     if manifest['parameters'].get('virtualAddressBits') == 39:
-        cases.append(translation_case(manifest['parameters']))
+        if manifest['parameters'].get('enableHypervisorMode'):
+            if not modules or 'HypervisorTranslation' in modules:
+                cases.append(hypervisor_translation_case(manifest['parameters']))
+        else:
+            cases.append(translation_case(manifest['parameters']))
         if manifest['parameters'].get('loadQueueEntries', 1) == 2 and manifest['parameters'].get('enableA', True) and 'DitDahA1Core.sv' in sources: cases.append(translation_arbiter_case(sources))
     if manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] > 1:
         cases = [wide_fetch_case(manifest['parameters']) if case[0] == 'Fetch' else case for case in cases]
@@ -6706,13 +7691,14 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
         if name in ('DataCacheWriteback', 'DataCacheAssociativity'):
             unit = 'DataCache'
         if name == 'TranslationCore': unit = 'Core'
+        if name == 'HypervisorTranslation': unit = 'Translation'
         if name == 'DebugModule':
             unit = 'DebugModule'
-        if name in ('LsuReads', 'LsuFragments'):
+        if name in ('LsuReads', 'LsuFragments', 'LsuContext'):
             unit = 'Lsu'
-        if name in ('CsrBackend', 'CounterBackend'):
+        if name in ('CsrBackend', 'CounterBackend', 'HypervisorBackend'):
             unit = 'Backend'
-        if name == 'CounterCsr':
+        if name in ('CounterCsr', 'HypervisorCsr'):
             unit = 'Csr'
         origin_contract = manifest['parameters'].get('enableJtag') and manifest['parameters'].get('debugBase') is not None and unit in ('Fetch', 'Lsu', 'MemoryArbiter')
         if origin_contract:
@@ -6862,7 +7848,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
         if unit == 'InstructionCache' and manifest['parameters'].get('enableBurstRefill'):
             write = ports[0]['W0_data']
             body += f'\n  wire [31:0] formal_cache_write_data = {write};\n'
-        if unit in ('Lsu', 'InstructionCache') and name != 'LsuReads':
+        if unit in ('Lsu', 'InstructionCache') and name not in ('LsuReads', 'LsuContext'):
             request = 'input' if unit == 'Lsu' else 'upstream_request'
             output = 'memory_request' if unit == 'Lsu' else 'downstream_request'
             if manifest['parameters'].get('enableUserMode'):
@@ -6958,6 +7944,16 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
             connection = '.retiredCount\n      ('+instance_ports(sources[module+'.sv'], 'DitDahA1Csr')[0][1]['retiredCount']+')'
             assert files[module+'.sv'].count(connection)==1, 'Unknown successful retirement connection'
             files[module+'.sv'] = files[module+'.sv'].replace(connection,'.retiredCount(counted_input)')
+        if name == 'HypervisorBackend':
+            original, pins = instance_ports(files[module+'.sv'], 'DitDahA1Lsu')[0]
+            connected, bindings = original, ''
+            for pin, size in (('privilege', 2), ('virtualMode', 1), *([('pointerMask', 1), ('virtualPointers', 1)] if manifest['parameters'].get('enableSsnpm') else [])):
+                connected, count = re.subn(r'\.'+pin+r'\s*\('+re.escape(pins[pin])+r'\)', f'.{pin}(hb_lsu_{pin})', connected)
+                assert count==1, 'Missing effective memory context consumer'
+                bindings += f'  wire [{size-1}:0] hb_lsu_{pin}={pins[pin]};\n'
+            files[module+'.sv'] = files[module+'.sv'].replace(original, connected, 1)
+            files[module+'.sv'], count = re.subn(r'(?=  DitDahA1Lsu\s+\w+\s*\()', lambda _: bindings, files[module+'.sv'])
+            assert count==1
         if unit == 'PlatformMemory':
             source = files[module + '.sv']
             expression = 'axi_r_bits_data <= ram[(read_address-RAM_BASE)>>3];'
@@ -7213,7 +8209,17 @@ endmodule
                 else:
                     request_valid, request_privileged = 'memory_request_valid', 'memory_request_bits_privileged'
                 body += f'  wire formal_fetch_request_valid = {request_valid};\n  wire formal_fetch_privileged = {request_privileged};\n'
-            if unit == 'Lsu':
+            if name == 'LsuContext':
+                if manifest['parameters'].get('enableZicbom'):
+                    files['DitDahA1Pmp.sv'] = files['DitDahA1Pmp.sv'].replace('endmodule', '(* anyseq *) reg [2:0] grants;\nassign permissions = grants;\nendmodule')
+                for port, width in (('privilege', 2), ('executeRead', 1)):
+                    observed = files[module + '.sv']
+                    connection = instance_ports(observed, 'DitDahA1Pmp')[0][1][port]
+                    files[module + '.sv'], count = re.subn(rf'\.{port}\s*\(' + re.escape(connection) + r'\)', f'.{port}(formal_context_pmp_{port})', observed)
+                    assert count == 1
+                    files[module + '.sv'], count = re.subn(r'(?=  DitDahA1Pmp\s+\w+\s*\()', f'  wire [{width-1}:0] formal_context_pmp_{port} = {connection};\n', files[module + '.sv'])
+                    assert count == 1
+            elif unit == 'Lsu':
                 for port, width, expected in (('address', 64, 'input_bits_address'), ('size', 3, 'input_bits_memorySize'),
                                               ('write', 1, 'input_bits_store'), ('fetch', 1, "1'b0"),
                                               ('atomic', 1, 'input_bits_load && input_bits_store'), ('privilege', 2, 'privilege'),
@@ -7237,12 +8243,18 @@ endmodule
         if enabled and unit == 'Translation':
             files['DitDahA1Pmp.sv'] = license + header(sources['DitDahA1Pmp.sv']) + '\n(* anyseq *) reg permit;\nassign allowed = permit;\nendmodule\n'
             for port, width, expected in (('address', 64, 'walk_address'), ('size', 3, "3'd3"), ('write', 1, "1'b0"),
-                                          ('fetch', 1, "1'b0"), ('atomic', 1, "1'b0"), ('privilege', 2, "2'd1")):
+                                          ('fetch', 1, "1'b0"), ('atomic', 1, "1'b0"), ('privilege', 2, "2'd1"),
+                                          *([('executeRead', 1, "1'b0")] + ([('management', 1, "1'b0")] if manifest['parameters'].get('enableZicbom') else []) if name == 'HypervisorTranslation' else [])):
                 pattern = rf'\.{port}\s*\(([^()]*)\)'
                 connections = re.findall(pattern, files[module + '.sv'])
                 assert len(connections) == 1, (port, connections)
                 files[module + '.sv'] = re.sub(pattern, f'.{port}(formal_pmp_{port})', files[module + '.sv'])
-                body += f'\n  wire [{width-1}:0] formal_pmp_{port} = {connections[0]};\n  always @(posedge clock) if (!reset && memory_request_valid && !offered) assert($past(formal_pmp_{port} == ({expected})));\n'
+                declaration = f'\n  wire [{width-1}:0] formal_pmp_{port} = {connections[0]};\n'
+                if name == 'HypervisorTranslation':
+                    files[module + '.sv'] = files[module + '.sv'].replace('  DitDahA1Pmp ', declaration + '  DitDahA1Pmp ', 1)
+                else:
+                    body += declaration
+                body += f'  always @(posedge clock) if (!reset && memory_request_valid && !offered) assert($past(formal_pmp_{port} == ({expected})));\n'
         if unit == 'ReadQueue':
             for slot, suffix in enumerate(read_suffixes):
                 update = re.search(r'\bdata' + suffix + r' <=\s*([^;]+);', files[module + '.sv'])
@@ -7466,8 +8478,41 @@ endmodule''', 1)
                 checks.append(('mutation-pending', pending, pending.replace('| overflowRequest', "| 1'h0")))
             if manifest['parameters'].get('enableSstc'):
                 checks.append(('mutation-timer', 'timeValue >= stimecmp', '$signed(timeValue) >= $signed(stimecmp)'))
+            if manifest['parameters'].get('enableHypervisorMode'):
+                checks.append(('mutation-time-delta', 'wire [63:0] guestTime = timeValue + htimedelta;', 'wire [63:0] guestTime = timeValue;'))
+                permission = re.search(r'wire\s+hypervisorAllowed\s*=\s*[^;]+;', sources[module+'.sv']).group()
+                checks.append(('mutation-counter-access', permission, "wire hypervisorAllowed = 1'b1;"))
+                if manifest['parameters']['hpmCounters']:
+                    filtering = re.findall(r'\breg\s+\[4:0\]\s+(filters(?:_\d+)?)\s*;', sources[module+'.sv'])[0]
+                    selected = re.findall(r'\(\w+\s*\?\s*' + filtering + r'\[1\]\s*:\s*' + filtering + r'\[0\]\)', sources[module+'.sv'])
+                    assert len(selected) == 1
+                    checks.append(('mutation-filter-vs', selected[0], selected[0].replace('[1]', '[3]', 1)))
+                if manifest['parameters'].get('enableSstc'):
+                    checks.append(('mutation-virtual-timer', 'guestTime >= vstimecmp', 'timeValue >= vstimecmp'))
         if name == 'CounterBackend':
             checks = [('prove', before, after), *((f'cover-{n}', before, after) for n in range(body.count('cover('))), ('mutation', before, after)]
+        if name == 'HypervisorBackend':
+            checks = [*((mode, before, after) for mode in hypervisor_backend_modes(manifest['parameters'])), *((f'cover-{n}', before, after) for n in range(body.count('cover('))), ('mutation', before, after)]
+            driver = re.search(r'assign invalidateTranslation\s*=[^;]+;', files[module+'.sv']).group()
+            fence = instance_ports(sources[module+'.sv'], 'DitDahA1Commit')[0][1]['output_bits_sfenceVma']
+            changed, count = re.subn(r'\|\s*'+re.escape(fence)+r'\b', "| 1'h0", driver)
+            assert count==1
+            checks.append(('mutation-fence', driver, changed))
+            csr = instance_ports(sources[module+'.sv'], 'DitDahA1Csr')[0][1]
+            for pin, value in [('privilege', csr['dataPrivilege']), ('virtualMode', csr['dataVirtualMode']), *([('pointerMask', csr['pointerMask'])] if manifest['parameters'].get('enableSsnpm') else [])]:
+                driver = re.search(r'wire\s+\[[^]]+\]\s+hb_lsu_'+pin+r'=[^;]+;', files[module+'.sv']).group()
+                checks.append(('mutation-guest-'+pin, driver, driver.split('=')[0]+'='+value+';'))
+        if name == 'HypervisorCsr':
+            checks = [('prove', before, after), *((f'cover-{n}', before, after) for n in range(body.count('cover('))), ('mutation', before, after)]
+            original = sources[module+'.sv']
+            returned = re.search(r'assign returnPc = [^;]+;', original).group()
+            cause = re.search(r'vscause <= trapCause\[63\] \?[^;]+;', original).group()
+            checks += [('mutation-return', returned, 'assign returnPc = mepc;'),
+                       ('mutation-guest-cause', cause, 'vscause <= trapCause;'),
+                       ('mutation-guest-bank', 'vstval <= trapValue;', "vstval <= 64'h0;"),
+                       ('mutation-guest-address', 'htval <= guestPageFault ? trapGuestValue : 62\'h0;', "htval <= 62'h0;"),
+                       ('mutation-implicit', 'htinst <= guestPageFault & trapImplicitRead;', "htinst <= 1'h0;"),
+                       ('mutation-data-virtual', re.search(r'assign dataVirtualMode\s*=\s*[^;]+;', original).group(), 'assign dataVirtualMode = virtualMode;')]
 
         if origin_contract:
             output = 'downstream_request' if unit == 'MemoryArbiter' else 'memory_request'
@@ -7475,6 +8520,15 @@ endmodule''', 1)
             mutated = driver.replace('debugOrigin', 'debugMode') if unit in ('Fetch', 'Lsu') else driver.replace('=', "= 1'h1 ^", 1)
             assert mutated != driver
             checks.append(('mutation-origin', driver, mutated))
+        if name == 'LsuContext':
+            checks[:2] = [('prove', before, after), *((f'cover-{n}', before, after) for n in range(body.count('cover(')))]
+            original = files[module + '.sv']
+            capture = re.search(r'\b\w+ <= privilege;', original).group()
+            checks += [('mutation-privilege', capture, capture.split('<=')[0] + "<= 2'h3;"),
+                       ('mutation-execute', 'assign translation_request_bits_executeRead =', "assign translation_request_bits_executeRead = 1'h0 &")]
+            if enabled:
+                driver = re.search(r'wire\s+\[0:0\]\s+formal_context_pmp_executeRead\s*=[^;]+;', original).group()
+                checks.append(('mutation-pmp-execute', driver, "wire [0:0] formal_context_pmp_executeRead = 1'h0;"))
         if name == 'DebugCsr':
             entry_pc = re.search(r'dpc <= \{debug_pc\[[^;]+;', sources[module + '.sv']).group()
             checks.append(('mutation-pc', entry_pc, "dpc <= 64'h0;"))
@@ -7483,6 +8537,15 @@ endmodule''', 1)
             misa = Model(manifest['parameters'], {}, {}).csrs[0x301]
             literal = re.search(rf"\?\s*64'h{misa:x}\b", sources[module + '.sv'], re.I).group()
             checks.append(('mutation-isa', literal, re.sub(r"64'h[0-9a-f]+", "64'h0", literal, flags=re.I)))
+            if manifest['parameters'].get('enableHypervisorMode'):
+                checks[:2] = [('prove', before, after), *((f'cover-{n}', before, after) for n in range(body.count('cover(')))]
+                original = sources[module + '.sv']
+                entry = re.search(r'if \(debug_enter\) begin\s+(dcsr <=[^;]+;)', original)[1]
+                restored = re.search(r'debug_dret \? dcsr\[1:0\] != 2.h3 & dcsr\[5\]', original).group()
+                ebreak = re.search(r'assign debug_ebreak\s*=[^;]+;', original).group()
+                checks += [('mutation-virtual-entry', entry, entry[:-1] + " & 18'h3ffdf;"),
+                           ('mutation-virtual-return', restored, restored.replace('dcsr[5]', "1'h0")),
+                           ('mutation-guest-ebreak', ebreak, ebreak.replace('dcsr[17]', 'dcsr[13]').replace('dcsr[16]', 'dcsr[12]'))]
         if name == 'DebugModule':
             authorization = re.search(r'wire\s+authorized\s*=\s*memory_request_bits_debug', sources[module + '.sv']).group()
             checks.append(('mutation-authorization', authorization, authorization.replace('memory_request_bits_debug', "1'h1")))
@@ -7686,8 +8749,10 @@ endmodule''', 1)
                        ('mutation-return', 'assign returnPc = sret ? sepc : mepc;', 'assign returnPc = mepc;'),
                        ('mutation-supervisor-bank', 'scause <= trapCause;', "scause <= 64'h0;")]
             if manifest['parameters'].get('enableSsnpm'):
+                pointer = re.search(r'assign pointerMask\s*=\s*[^;]+;', sources[module + '.sv']).group()
+                assert pointer.count('~(status[19])') == 1
                 checks += [('mutation-pmm', "userPointerMask <= writeData[33:32] == 2'h2;", 'userPointerMask <= writeData[32];'),
-                           ('mutation-pointer-mxr', '& ~(status[19])', '')]
+                           ('mutation-pointer-mxr', pointer, pointer.replace('~(status[19])', "1'h1"))]
             if manifest['parameters'].get('enableSvpbmt'):
                 checks += [('mutation-pbmte', 'pbmte <= writeData[62];', "pbmte <= 1'h1;")]
             if manifest['parameters'].get('virtualAddressBits') == 39:
@@ -7699,7 +8764,52 @@ endmodule''', 1)
                 if manifest['parameters']['physicalAddressBits'] != 56:
                     root = re.search(r"writeData\[43:\d+\] == \d+'h0", sources[module + '.sv']).group()
                     checks += [('mutation-satp-root', root, "1'h1")]
-        if unit == 'Translation':
+        if name == 'HypervisorTranslation':
+            original = sources[module + '.sv']
+            checks += [('mutation-guest-root', 'guestRoot <= state_hgatp;', 'guestRoot <= state_vsatp;'),
+                       ('mutation-guest-return', 'level <= vsLevel;', "level <= 2'h2;")]
+            implicit = re.search(r'assign ports_0_response_bits_implicitRead\s*=[^;]+;', sources[module + '.sv']).group()
+            checks.append(('mutation-guest-metadata', implicit, 'assign ports_0_response_bits_implicitRead = 0;'))
+            if enabled:
+                original = sources[module + '.sv']
+                checks += [('mutation-guest-permit', re.search(r'&\s+_pmp_allowed', original).group(), "& 1'h1"),
+                           ('mutation-guest-privilege', "wire [1:0] formal_pmp_privilege = 2'h1;", "wire [1:0] formal_pmp_privilege = 2'h3;")]
+            if translation_banks(manifest['parameters']):
+                original = sources[module + '.sv']
+                bank, valid, _, _, owner = translation_banks(manifest['parameters'])[0]
+                row, port = bank + '_0', owner or 0
+                guest = f'{row}_guest == ports_{port}_request_bits_virtualMode'
+                identity = next(wire for wire in re.findall(r'wire\s+\w+\s*=[^;]+;', original) if guest in wire)
+                granule = re.search(rf'& \(~{row}_gPaged \|[^;]+?\)(?=\s*& \({row}_asid|\s*;)', original).group()
+                refill = re.search(r'refillAllowed <= ~\(invalidate \| maintenance_valid\) & [^;]+;', original).group()
+                stored = re.search(rf'{row}_pte <= [^;]+;', original).group()
+                cleared = re.search(rf'if \(invalidate\)(?: begin)?\s+{valid} <=|{valid} <=\s*~invalidate\b', original).group()
+                checks += [('mutation-cache-guest', identity, identity.replace(guest, "1'h1")), ('mutation-cache-granule', granule, ''),
+                           ('mutation-cache-refill', refill, refill.replace('~(invalidate | maintenance_valid)', "1'h1")),
+                           ('mutation-cache-flush', cleared, cleared.replace('invalidate', "1'h0")),
+                           ('mutation-cache-global', stored, stored[:-1] + " | (memory_response_bits_data & 64'h20);")]
+                if manifest['parameters'].get('asidBits'):
+                    sample = re.search(r'walkAsid <= root_0\[[^\]]+\];', original).group()
+                    checks += [('mutation-cache-asid', sample, sample.replace('root_0', 'state_satp'))]
+                if atomic_translation_entries(manifest['parameters']):
+                    checks += [('mutation-cache-atomic', 'request_atomic <= ports_1_request_bits_atomic;', "request_atomic <= 1'h0;")]
+                translation_sizes = {prefix: size for prefix, _, _, size, _ in translation_banks(manifest['parameters'])}
+                if hypervisor_translation_partitioned(manifest['parameters']):
+                    checks[:1] = [(mode, before, after) for mode in (*(('prove-shape',) if hypervisor_translation_shaped(manifest['parameters']) else ()), *(('prove-state',) if hypervisor_translation_state_split(manifest['parameters']) else ()), 'prove-control', *('prove-' + bank for bank in translation_sizes))]
+            if any(owner is not None for _, _, _, _, owner in translation_banks(manifest['parameters'])) or any(manifest['parameters'].get(k) for k in ('enableSvpbmt','enableSvnapot','enableZicbom')):
+                checks = [entry for check in checks for entry in ([(f'cover-{n}', before, after) for n in range(body.count('cover('))] if check[0]=='cover' else [check])]
+            if manifest['parameters'].get('enableSvpbmt'):
+                priority = re.search(r'else if \([^;\n]*pbmt == 2.h0\)\s+pbmt <= memory_response_bits_data\[62:61\];', original).group()
+                checks += [('mutation-type-enable', 'guestPbmte <= state_pbmte;', 'guestPbmte <= state_vsPbmte;'),
+                           ('mutation-type-priority', priority, re.sub(r'pbmt == 2.h0', "1'h1", priority)),
+                           ('mutation-table-type', 'assign memory_request_bits_pbmt = pageTablePbmt;', "assign memory_request_bits_pbmt = 2'h0;")]
+            if manifest['parameters'].get('enableSvnapot'):
+                checks.append(('mutation-guest-napot', '{memory_response_bits_data[53:14], guestAddress[15:0]}', '{memory_response_bits_data[53:10], guestAddress[11:0]}'))
+            if manifest['parameters'].get('enableZicbom'):
+                dirty = re.search(r'access_write\s*&\s*~access_management', original).group()
+                checks.append(('mutation-management-dirty', dirty, 'access_write'))
+                if enabled: checks.append(('mutation-management-pmp', "wire [0:0] formal_pmp_management = 1'h0;", "wire [0:0] formal_pmp_management = 1'h1;"))
+        if unit == 'Translation' and name != 'HypervisorTranslation':
             original = sources[module + '.sv']
             if manifest['parameters'].get('enableSvpbmt'):
                 checks += [('mutation-pbmte', 'pbmte <= state_pbmte;', "pbmte <= 1'h1;"),
@@ -7748,11 +8858,14 @@ endmodule''', 1)
                     checks += [('mutation-tlb-isolation', bank[0], bank[0].replace(f'if ({bank[1]})', f"if ({gate[1].replace(' & owner', '')})", 1)),
                                ('mutation-tlb-promotion', promotion[0], f'wire {bank[2]} = ({promotion[1]}) & !(memory_response_valid && memory_response_ready);')]
                 if manifest['parameters'].get('asidBits'):
-                    comparison = re.search(r"wire\s+\w+\s*=\s*tlb_0_asid == state_satp\[\d+:44\];", original).group()
+                    asid_pattern = r"\btlb_0_asid == state_satp\[\d+:44\]"
+                    comparisons = list(re.finditer(r'\bwire\s+\w+\s*=[^;]*' + asid_pattern + r'[^;]*;', original))
+                    assert comparisons, 'Missing shared ASID lookup comparison'
+                    comparison = original[comparisons[0].start():comparisons[-1].end()]
                     scope = re.search(r'if \(maintenance_valid\) begin\s+(tlbValid <=[^;]+;)', original)[1]
                     inherited = re.search(r'wire\s+\[63:0\]\s+(\w+)\s*=\s*memory_response_bits_data\s*\|[^;]+;', original)
                     assert inherited and 'globalMapping' in inherited[0] and f'tlb_0_pte <= {inherited[1]};' in original
-                    checks += [('mutation-tlb-asid', comparison, comparison.split('=')[0] + "= 1'h1;"),
+                    checks += [('mutation-tlb-asid', comparison, re.sub(asid_pattern, "1'h1", comparison)),
                                ('mutation-tlb-global', inherited[0], f'wire [63:0] {inherited[1]} = memory_response_bits_data;'),
                                ('mutation-tlb-asid-select', scope, scope.replace('~maintenance_asidValid', "1'h1")),
                                ('mutation-tlb-address-select', scope, scope.replace('~maintenance_addressValid', "1'h1"))]
@@ -8070,11 +9183,14 @@ endmodule''', 1)
                 checks.append(('mutation-predictor-' + field, update, field + "_0 <= 0;"))
             update = re.search(r'valid <= prediction_clear \?[^;]+;', original).group()
             checks.append(('mutation-predictor-clear', update, update.replace('prediction_clear', "1'b0", 1)))
+        if name == 'HypervisorTranslation' and checks[0][0] in ('prove-shape', 'prove-control'):
+            (directory / 'hypervisortranslation-input.sv').write_text(files[module + '.sv'])
         proof_top = top
         for check in checks:
             top = proof_top
             files.pop('witness.sv', None)
             files.pop('pair.sv', None)
+            if name in ('HypervisorBackend', 'HypervisorTranslation'): files.pop('wrapper.sv', None)
             mode, before, after, *target = check
             if mutations is not None and mode not in mutations:
                 continue
@@ -8082,23 +9198,42 @@ endmodule''', 1)
             mutating = mode.startswith('mutation')
             proving = mode.startswith('prove')
             witness = ({'WfiBackend': wfi_witness, 'SynchronizationBackend': synchronization_witness,
-                        'InterruptBackend': interrupt_witness, 'CsrBackend': csr_witness, 'CounterBackend': counter_witness}.get(name) or
+                        'InterruptBackend': interrupt_witness, 'CsrBackend': csr_witness, 'CounterBackend': counter_witness,
+                        'HypervisorBackend': hypervisor_backend_witness}.get(name) or
                        (pipeline_witness if name == 'PipelineBackend' and (mode.startswith('cover') or mutating) else None) or
                        (resource_witness if name == 'Backend' else None)) if not proving else None
             work = directory / f'{name.lower()}-{mode}'
             work.mkdir(exist_ok=True)
             for filename, text in files.items():
-                if unit == 'Translation' and proving and mode != 'prove' and filename == module + '.sv':
-                    if mode != 'prove-control':
+                if name == 'HypervisorTranslation' and mutating and filename == module + '.sv':
+                    banks = translation_banks(manifest['parameters'])
+                    bank, valid, _, _, owner = banks[0] if banks else ('tlb', None, None, 0, None)
+                    negative_prefix = {'mutation-guest-return': 'assert(level == h_vs_level);',
+                              'mutation-guest-permit': 'assert($past(h_ordinary && formal_permit && !h_cancel));',
+                              'mutation-cache-global': f'assert({{{bank}_0_vpn,',
+                              'mutation-cache-flush': f'assert({valid} == 0 &&' if manifest['parameters'].get('dTlbEntries') == 4 else None,
+                              'mutation-cache-granule': f'assert(h{owner or 0}_packet =='}.get(mode)
+                    if not any(bank[4] is not None for bank in translation_banks(manifest['parameters'])): negative_prefix = None
+                    negative_prefix = {'mutation-type-enable': 'assert({address, level, walkPhase, fault, pageFault, guestFault} ==',
+                        'mutation-type-priority': 'assert(h1_packet ==', 'mutation-table-type': 'assert(memory_request_bits_pbmt ==',
+                        'mutation-guest-napot': 'assert({address, level, walkPhase, fault, pageFault, guestFault} ==',
+                        'mutation-management-dirty': 'assert({address, level, walkPhase, fault, pageFault, guestFault} ==',
+                        'mutation-management-pmp': 'assert($past(formal_pmp_management =='}.get(mode, negative_prefix)
+                    if negative_prefix:
+                        selected = [m[0] for m in re.finditer(r'\bassert\([^;]+;', text) if m[0].startswith(negative_prefix)]
+                        assert len(selected)==1, 'Missing consuming negative property'
+                        text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if m[0]==selected[0] else 'assert(1);', text)
+                if unit == 'Translation' and proving and mode not in ('prove', 'prove-shape') and filename == module + '.sv':
+                    if mode not in ('prove-control', 'prove-state'):
                         assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing translation control prerequisite'
                     def payload_bank(match):
-                        owner = re.match(r'assert\((?:\$stable\(\{)?(tlb|instructionTlb|dataTlb|atomicTlb)_\d+_(?:vpn|asid)\b', match[0])
+                        owner = re.match(r'assert\((?:\$stable\(\{|\{)?(tlb|instructionTlb|dataTlb|atomicTlb)_\d+_(?:vpn|asid)\b', match[0])
                         return owner[1] if owner else None
                     inventory = [payload_bank(m) for m in re.finditer(r'\bassert\([^;]+;', text)]
-                    assert {bank: inventory.count(bank) for bank in translation_sizes} == {bank: size * (2 + int(bank == 'tlb' and bool(manifest['parameters'].get('asidBits')))) for bank, size in translation_sizes.items()} and set(inventory) - {None} == set(translation_sizes), 'Incomplete translation payload inventory'
+                    assert {bank: inventory.count(bank) for bank in translation_sizes} == {bank: size * (2 + int(name != 'HypervisorTranslation' and bank == 'tlb' and bool(manifest['parameters'].get('asidBits')))) for bank, size in translation_sizes.items()} and set(inventory) - {None} == set(translation_sizes), 'Incomplete translation payload inventory'
                     def partition_translation(match):
                         bank = payload_bank(match)
-                        if mode == 'prove-control': return 'assert(1);' if bank else match[0]
+                        if mode in ('prove-control', 'prove-state'): return 'assert(1);' if bank else match[0]
                         return (match[0] if mode == 'prove-' + bank else 'assert(1);') if bank else match[0].replace('assert(', 'assume(', 1)
                     text = re.sub(r'\bassert\([^;]+;', partition_translation, text)
                 if name == 'CsrBackend' and filename == module + '.sv' and not proving:
@@ -8112,8 +9247,69 @@ endmodule''', 1)
                     text = text.replace('RVFI_MODEL', insn).replace('RVFI_ENCODING', {'add':'00000033','sub':'40000033','andn':'40007033'}[insn])
                 if name == 'WfiFrontend' and mode.startswith('cover-') and filename == module + '.sv':
                     text = partition_covers(text, int(mode.rsplit('-', 1)[1]), body.count('cover('))
-                if name in ('CounterCsr', 'CounterBackend') and mode.startswith('cover-') and filename == module + '.sv':
+                if name in ('CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'LsuContext', 'DebugCsr') and mode.startswith('cover-') and filename == module + '.sv':
                     text = partition_covers(text, int(mode.rsplit('-', 1)[1]), body.count('cover('))
+                if name == 'LsuContext' and not proving and filename == module + '.sv':
+                    text = text.replace('endmodule', '''  always @* begin
+    assume(privilege != 2 && (!virtualMode || privilege <= 1));
+    if (input_valid) assume(((input_bits_instruction_instruction == 32'h68304073 && virtualMode) || input_bits_instruction_instruction == 32'h00006003) &&
+      input_bits_load && !input_bits_store && !input_bits_atomic && input_bits_memorySize == 2 && input_bits_unsignedLoad && !input_bits_instruction_fault);
+  end
+endmodule''', 1)
+                if name == 'DebugCsr' and mode in ('mutation-virtual-entry', 'mutation-virtual-return', 'mutation-guest-ebreak') and filename == module + '.sv':
+                    entering = mode == 'mutation-virtual-entry'
+                    text = text.replace('endmodule', f'''  reg [3:0] debug_witness_cycle = 0;
+  always @(posedge clock) if (debug_witness_cycle != 15) debug_witness_cycle <= debug_witness_cycle + 1;
+  always @* begin
+    assume(reset == (debug_witness_cycle == 0) && !trap && !sret && debug_cause == 3);
+    assume(write == (debug_witness_cycle == {1 if entering else 2}) && writeAddress == 12'h{'300' if entering else '7b0'});
+    assume(writeData == 64'h{('8000000800' if entering else '20021' if mode == 'mutation-guest-ebreak' else '21')});
+    assume(mret == {('(debug_witness_cycle == 2)' if entering else '0')});
+    assume(debug_enter == (debug_witness_cycle == {3 if entering else 1}) && debug_dret == {('0' if entering else '(debug_witness_cycle == 3)')});
+  end
+endmodule''', 1)
+                if name == 'HypervisorCsr' and not proving and filename == module + '.sv':
+                    text = text.replace('endmodule', '''  always @* assume(!write || (writeAddress[11:10]!=3 && (writeAddress[9:8]<=privilege ||
+    (writeAddress[9:8]==2 && !virtualMode && privilege==1))));
+endmodule''', 1)
+                    if mode in ('mutation-guest-cause', 'mutation-guest-bank', 'mutation-guest-address', 'mutation-implicit'):
+                        interrupt = mode == 'mutation-guest-cause'
+                        values = [(0x603,4),(0x304,4),(0x645,4),(0x200,2),(0x300,0x8000000800)] if interrupt else [
+                            (0x302,1 << (13 if mode=='mutation-guest-bank' else 21)),
+                            *(([(0x602,1 << 13)]) if mode=='mutation-guest-bank' else []),(0x300,1 << 39)]
+                        writes = ''.join(f"hc_witness_cycle=={n} ? 12'h{a:x} : " for n,(a,_) in enumerate(values,1))+"12'd0"
+                        payload = ''.join(f"hc_witness_cycle=={n} ? 64'h{v:x} : " for n,(_,v) in enumerate(values,1))+"64'd0"
+                        returned, taken = len(values)+1, len(values)+2
+                        cause = 0x8000000000000002 if interrupt else 13 if mode=='mutation-guest-bank' else 21
+                        text = text.replace('endmodule', f'''  reg [3:0] hc_witness_cycle=0;
+  always @(posedge clock) if(hc_witness_cycle!=15) hc_witness_cycle<=hc_witness_cycle+1;
+  always @* begin
+    assume(reset==(hc_witness_cycle==0));
+    assume(write==(hc_witness_cycle>=1 && hc_witness_cycle<={len(values)}));
+    assume(writeAddress==({writes}) && writeData==({payload}));
+    assume(mret==(hc_witness_cycle=={returned}) && !sret);
+    assume(trap==(hc_witness_cycle=={taken}) && trapCause==64'h{cause:x});
+    assume(trapValue==64'h{0 if interrupt else 0x4000:x} && trapGuestValue==62'h{0 if interrupt else 0x1000:x} && trapGva=={int(not interrupt)});
+    assume(trapImplicitRead=={int(mode=='mutation-implicit')});
+    assume(!interrupts_external && !interrupts_timer && !interrupts_software);
+    {f'if(hc_witness_cycle=={taken}) assert(interruptPending && interruptCause==trapCause);' if interrupt else ''}
+  end
+endmodule''', 1)
+                if name == 'CounterCsr' and mode in ('mutation-pending', 'mutation-filter-vs') and filename == module + '.sv' and manifest['parameters'].get('enableHypervisorMode'):
+                    vs_filter = mode == 'mutation-filter-vs'
+                    write_cycles = 'cc_witness_cycle==1 || cc_witness_cycle==2' + ('' if vs_filter else ' || cc_witness_cycle==3')
+                    addresses = "cc_witness_cycle==1 ? 12'h323 : 12'h300" if vs_filter else "cc_witness_cycle==1 ? 12'h323 : cc_witness_cycle==2 ? 12'hb03 : 12'h344"
+                    payload = "cc_witness_cycle==1 ? 64'h0800000000000001 : 64'h0000008000000800" if vs_filter else "cc_witness_cycle==1 ? 64'd1 : cc_witness_cycle==2 ? 64'hffffffffffffffff : 64'd0"
+                    text = text.replace('endmodule', f'''  reg [3:0] cc_witness_cycle=0;
+  always @(posedge clock) if(cc_witness_cycle!=15) cc_witness_cycle<=cc_witness_cycle+1;
+  always @* begin
+    assume(reset==(cc_witness_cycle==0));
+    assume(!trap && {'mret==(cc_witness_cycle==3)' if vs_filter else '!mret'} && !sret && retiredCount==0);
+    assume(write==({write_cycles}));
+    assume(writeAddress==({addresses}));
+    assume(writeData==({payload}));
+  end
+endmodule''', 1)
                 if name == 'WfiFrontend' and filename == module + '.sv' and manifest['parameters'].get('branchPredictorEntries'):
                     if mode == 'prove-predictor':
                         text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if re.search(r'front_(?:valid|tag|targets|counters|conditional)', m[0]) else 'assert(1);', text)
@@ -8446,7 +9642,130 @@ endmodule''', 1)
                     def cover_mode(expression):
                         return 'cover-atomic-retirement' if 'pipeline_atomic_complete' in expression else 'cover-dual' if expression.startswith('extraCount') else 'cover-drain' if expression.startswith('memoryFault') else 'cover-recovery' if expression.startswith(('earlyRedirect', 'commitResolved')) else 'cover-memory' if expression.startswith('memoryPending') else 'cover-dependency' if 'decodedCount ==' in expression else 'cover'
                     text = re.sub(r'^\s*cover\((.*?)\);\n', lambda match: match[0] if cover_mode(match[1]) == mode else '', text, flags=re.M)
-                if unit == 'Translation' and filename == module + '.sv' and (mode in ('cover', 'mutation-tlb-isolation', 'mutation-tlb-promotion') or mode.startswith('mutation-atomic-')):
+                if name == 'HypervisorTranslation' and filename == module + '.sv' and (mode.startswith('cover') or mutating):
+                    atomic_only = [bank[0] for bank in translation_banks(manifest['parameters'])] == ['atomicTlb']
+                    ppn_mask = ((1 << manifest['parameters']['physicalAddressBits']) - 1) >> 12
+                    root_mask = ppn_mask | (((1 << manifest['parameters'].get('asidBits', 0)) - 1) << 44)
+                    guidance = f'''
+  always @* begin
+    assume((state_satp & ~64'h{root_mask:x}) == 0 || (state_satp & ~64'h{root_mask:x}) == 64'h8000000000000000);
+    assume((state_vsatp & ~64'h{root_mask:x}) == 0 || (state_vsatp & ~64'h{root_mask:x}) == 64'h8000000000000000);
+    assume((state_hgatp & ~64'h{ppn_mask & ~3:x}) == 0 || (state_hgatp & ~64'h{ppn_mask & ~3:x}) == 64'h8000000000000000);
+    if (ports_0_request_valid) assume(ports_0_request_bits_fetch && !ports_0_request_bits_write && !ports_0_request_bits_atomic && !ports_0_request_bits_executeRead && ports_0_request_bits_privilege != 2);
+    if (ports_1_request_valid) assume(!ports_1_request_bits_fetch && ports_1_request_bits_privilege != 2);
+    if (ports_1_request_valid && ports_1_request_bits_executeRead) assume(ports_1_request_bits_virtualMode && !ports_1_request_bits_write);
+    if (memory_response_valid) assume(memory_response_bits_last);
+  end
+'''
+                    for port in range(2):
+                        fields = ', '.join(f'ports_{port}_request_bits_{field}' for field in ('address', 'privilege', 'fetch', 'write', 'atomic', 'virtualMode', 'executeRead'))
+                        if manifest['parameters'].get('enableZicbom'): fields += f', ports_{port}_request_bits_management'
+                        guidance += f'''  always @(posedge clock) if (translation_past && !reset && $past(!reset && ports_{port}_request_valid && !ports_{port}_request_ready){' && !cancelInstruction' if port == 0 else ''})
+    assume(ports_{port}_request_valid && $stable({{{fields}}}));
+'''
+                    if manifest['parameters'].get('enableSvpbmt'): guidance += '  always @* assume(!state_vsPbmte || state_pbmte);\n'
+                    if manifest['parameters'].get('enableZicbom'): guidance += '  always @* begin if (ports_0_request_valid) assume(!ports_0_request_bits_management); if (ports_1_request_valid && ports_1_request_bits_management) assume(ports_1_request_bits_write && !ports_1_request_bits_atomic && !ports_1_request_bits_executeRead); end\n'
+                    napot_cover = typed_cover = implicit_cover = False
+                    if mode.startswith('cover-') and any(manifest['parameters'].get(k) for k in ('enableSvpbmt','enableSvnapot','enableZicbom')):
+                        selected_cover = re.findall(r'\bcover\(([^;]+)\);', body)[int(mode.rsplit('-',1)[1])]
+                        napot_cover = 'h_pte[63]' in selected_cover and any(b[4] is not None for b in translation_banks(manifest['parameters']))
+                        typed_cover = 'h_vs_type == 1 && h_pte[62:61] == 2' in selected_cover or manifest['parameters'].get('dTlbEntries') == 4 and 'h_table_type == 2' in selected_cover
+                        implicit_cover = manifest['parameters'].get('dTlbEntries') == 4 and selected_cover.startswith('h_reply && h_implicit') and 'vsLevel == 1' in selected_cover
+                        if any(p in selected_cover for p in ('hc_dataTlb_promote', 'hc_atomicTlb_promote')):
+                            guidance += "  always @* assume(memory_response_bits_data[63:61] == 0);\n"
+                            if manifest['parameters'].get('enableSvpbmt'): guidance += '  always @* assume(!state_pbmte && !state_vsPbmte);\n'
+                            if manifest['parameters'].get('enableZicbom'): guidance += '  always @* assume(!ports_0_request_bits_management && !ports_1_request_bits_management);\n'
+                    if mode in ('mutation-guest-return', 'mutation-cache-global', 'mutation-type-priority', 'mutation-table-type', 'mutation-guest-napot') or napot_cover or typed_cover or implicit_cover or mode == 'mutation' and manifest['parameters'].get('dTlbEntries') == 4:
+                        guidance += '''
+  reg [4:0] h_witness_cycle = 0;
+  reg [63:0] h_witness_address;
+  always @(posedge clock) begin
+    if (reset) h_witness_cycle <= 0; else if (h_witness_cycle != 31) h_witness_cycle <= h_witness_cycle + 1;
+    if (memory_request_valid && memory_request_ready) h_witness_address <= memory_request_bits_address;
+  end
+  always @* begin
+    assume(!ports_0_request_valid && ports_1_request_valid == (h_witness_cycle == 0));
+    assume(state_satp == 0 && state_vsatp == 64'h8000000000040000 && state_hgatp == 64'h8000000000080004);
+    assume(!state_sum && !state_mxr && !state_vsSum && !state_vsMxr && !cancelInstruction && formal_permit);
+    assume(ports_1_request_bits_address == 64'h100 && ports_1_request_bits_privilege == 1 && ports_1_request_bits_virtualMode);
+    assume(!ports_1_request_bits_write && !ports_1_request_bits_atomic && !ports_1_request_bits_executeRead);
+    assume(ports_0_response_ready && ports_1_response_ready && memory_request_ready);
+    assume(memory_response_valid == bus_owned && !memory_response_bits_fault && memory_response_bits_tag == 0);
+    assume(memory_response_bits_data == (h_witness_address == 64'h80004008 ? 64'h200000df :
+      h_witness_address == 64'h80000000 ? 64'h10000401 : 64'h100000cf));
+  end
+'''
+                        if any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
+                            guidance += "  always @* assume(!invalidate && !maintenance_valid && !ports_0_request_bits_virtualMode && ports_0_request_bits_privilege == 3 && ports_0_request_bits_address == 0);\n"
+                        if mode == 'mutation-cache-global':
+                            guidance = guidance.replace("64'h200000df", "64'h200000ff").replace("64'h10000401", "64'h100000cf")
+                            if atomic_only: guidance = guidance.replace('!ports_1_request_bits_atomic', 'ports_1_request_bits_atomic')
+                            guidance += '  always @* assume(!invalidate && !maintenance_valid);\n'
+                        if mode in ('mutation-type-priority', 'mutation-table-type') or typed_cover:
+                            guidance = guidance.replace("64'h200000df", "64'h40000000200000df").replace("64'h10000401", "64'h20000000100000cf")
+                            guidance += '  always @* assume(state_pbmte && state_vsPbmte);\n'
+                        if mode == 'mutation-guest-napot' or napot_cover:
+                            vs_walk = napot_cover and '!h_g_stage' in selected_cover
+                            guidance = guidance.replace("state_vsatp == 64'h8000000000040000", "state_vsatp == 64'h8000000000080004" if vs_walk else 'state_vsatp == 0')
+                            if vs_walk: guidance = guidance.replace("state_hgatp == 64'h8000000000080004", 'state_hgatp == 0')
+                            guidance = guidance.replace("h_witness_address == 64'h80004008 ? 64'h200000df", "h_witness_address == 64'h80004000 ? 64'h20001401").replace("h_witness_address == 64'h80000000 ? 64'h10000401 : 64'h100000cf", "h_witness_address == 64'h80005000 ? 64'h20001801 : 64'h80000000200020"+('cf' if vs_walk else 'df'))
+                            if napot_cover and atomic_translation_entries(manifest['parameters']): guidance = guidance.replace('!ports_1_request_bits_atomic', 'ports_1_request_bits_atomic')
+                    if mode in ('mutation-cache-flush', 'mutation-cache-refill', 'mutation-cache-asid', 'mutation-cache-atomic', 'mutation-type-enable', 'mutation-management-dirty', 'mutation-management-pmp') or mode == 'mutation-guest-metadata' and translation_banks(manifest['parameters']):
+                        instruction = mode == 'mutation-guest-metadata'
+                        port = 0 if instruction else 1
+                        typed_probe, management_probe = mode == 'mutation-type-enable', mode.startswith('mutation-management-')
+                        host_root = 0x8000000000080040 | (2 << 44 if manifest['parameters'].get('asidBits') else 0)
+                        vs_root = (0x8000000000040000 if instruction else 0x8000000000080004) | (1 << 44 if manifest['parameters'].get('asidBits') else 0)
+                        write_shape = ('' if management_probe else '!') + f'ports_{port}_request_bits_write'
+                        pte_value = 0 if instruction else 0x20000000200000df if typed_probe else 0x20000043 if management_probe else 0x200000cf
+                        actual_ports = {p for _, _, p in module_ports(sources[module+'.sv'])}
+                        local_invalidate = 'invalidate' if 'invalidate' in actual_ports else "1'b0"
+                        local_maintenance = 'maintenance_valid' if 'maintenance_valid' in actual_ports else "1'b0"
+                        guidance += f'''
+  reg [4:0] hc_witness_cycle = 0;
+  always @(posedge clock) if (reset) hc_witness_cycle <= 0; else if (hc_witness_cycle != 31) hc_witness_cycle <= hc_witness_cycle + 1;
+  always @* begin
+    assume(ports_{port}_request_valid == (hc_witness_cycle == 0) && !ports_{1-port}_request_valid);
+    assume(state_satp == 64'h{host_root:016x} && state_vsatp == 64'h{0 if typed_probe else vs_root:x} && state_hgatp == 64'h{('8000000000080004' if instruction or typed_probe else '0')});
+    assume(!state_sum && !state_mxr && !state_vsSum && !state_vsMxr && !cancelInstruction && formal_permit);
+    assume(ports_{port}_request_bits_address == 64'h100 && ports_{port}_request_bits_privilege == 1 && ports_{port}_request_bits_virtualMode);
+    assume({write_shape} && ports_{port}_request_bits_atomic == {int(mode == 'mutation-cache-atomic' or atomic_only and mode.startswith('mutation-cache-'))} && !ports_{port}_request_bits_executeRead);
+    assume(ports_0_response_ready && ports_1_response_ready && memory_request_ready && !{local_maintenance});
+    assume({local_invalidate} == {('(hc_witness_cycle == 5)' if mode == 'mutation-cache-flush' else '(hc_witness_cycle == 4)' if mode == 'mutation-cache-refill' else '0')});
+    assume(memory_response_valid == (bus_owned {'&& hc_witness_cycle >= 6' if mode == 'mutation-cache-refill' else ''}) && !memory_response_bits_fault && memory_response_bits_tag == 0);
+    assume(memory_response_bits_data == 64'h{pte_value:x});
+  end
+'''
+                        if typed_probe: guidance += '  always @* assume(state_pbmte && !state_vsPbmte);\n'
+                        if manifest['parameters'].get('enableZicbom'): guidance += f'  always @* assume(ports_{port}_request_bits_management == {int(management_probe)});\n'
+                    if mode in ('mutation-cache-guest', 'mutation-cache-granule'):
+                        granule = mode == 'mutation-cache-granule'
+                        port = int(atomic_only)
+                        guidance += f'''
+  reg [1:0] hc_issued = 0, hc_completed = 0;
+  reg [63:0] hc_memory_address;
+  always @(posedge clock) begin
+    if (reset) begin hc_issued <= 0; hc_completed <= 0; end
+    else begin
+      if (ports_{port}_request_valid && ports_{port}_request_ready) hc_issued <= hc_issued + 1;
+      if (ports_{port}_response_valid && ports_{port}_response_ready) hc_completed <= hc_completed + 1;
+    end
+    if (memory_request_valid && memory_request_ready) hc_memory_address <= memory_request_bits_address;
+  end
+  always @* begin
+    assume(ports_{port}_request_valid == (hc_issued == hc_completed && hc_issued < 2) && !ports_{1-port}_request_valid);
+    assume(state_satp == 64'h8000000000080040 && state_vsatp == 64'h{('0' if granule else '8000000000080004')} && state_hgatp == 64'h{('8000000000080004' if granule else '0')});
+    assume(ports_{port}_request_bits_address == {("(hc_completed == 0 ? 64'h100 : 64'h1100)" if granule else "64'h100")});
+    assume(ports_{port}_request_bits_virtualMode == {('1' if granule else '(hc_completed == 0)')} && ports_{port}_request_bits_privilege == 1);
+    assume(!ports_{port}_request_bits_write && {('ports_' + str(port) + '_request_bits_atomic' if atomic_only else '!ports_' + str(port) + '_request_bits_atomic')} && !ports_{port}_request_bits_executeRead);
+    assume(!state_sum && !state_mxr && !state_vsSum && !state_vsMxr && !cancelInstruction && !invalidate && !maintenance_valid && formal_permit);
+    assume(ports_0_response_ready && ports_1_response_ready && memory_request_ready);
+    assume(memory_response_valid == bus_owned && !memory_response_bits_fault && memory_response_bits_tag == 0);
+    assume(memory_response_bits_data == {("(hc_memory_address == 64'h80004000 ? 64'h20001401 : hc_memory_address == 64'h80005000 ? 64'h20001801 : hc_memory_address == 64'h80006000 ? 64'h200040df : 64'h200044df)" if granule else "64'h200000cf")});
+  end
+'''
+                    text = text.replace('endmodule', guidance + 'endmodule', 1)
+                if unit == 'Translation' and name != 'HypervisorTranslation' and filename == module + '.sv' and (mode in ('cover', 'mutation-tlb-isolation', 'mutation-tlb-promotion') or mode in translation_witnesses or mode.startswith('mutation-atomic-')):
                     guidance = '''
   always @* begin
     if (ports_0_request_valid) assume(ports_0_request_bits_fetch && !ports_0_request_bits_write && ports_0_request_bits_privilege != 2);
@@ -8464,6 +9783,17 @@ endmodule''', 1)
                         guidance += "  always @* if (ports_1_request_valid && ports_1_request_bits_atomic) assume(ports_1_request_bits_address[1:0] == 0);\n"
                         guidance = guidance.replace('assume(ports_0_request_bits_fetch &&', 'assume(!ports_0_request_bits_atomic && ports_0_request_bits_fetch &&')
                         for port in range(2): guidance = guidance.replace(f'ports_{port}_request_bits_write}}', f'ports_{port}_request_bits_write, ports_{port}_request_bits_atomic}}')
+                    if mode in translation_witnesses:
+                        guidance = guidance.replace('ports_0_request_bits_privilege != 2', f'ports_0_request_bits_privilege != 2 && ports_0_request_bits_address[{0 if manifest["parameters"].get("enableC") else 1}:0] == 0')
+                        if manifest['parameters'].get('enableZicbom'):
+                            guidance += f'''  always @* begin
+    if (ports_0_request_valid) assume(!ports_0_request_bits_management);
+    if (ports_1_request_valid && ports_1_request_bits_management) assume(ports_1_request_bits_write{" && !ports_1_request_bits_atomic" if 'ports_1_request_bits_atomic' in original else ""});
+  end
+'''
+                            for port in range(2):
+                                tail = 'atomic' if f'ports_{port}_request_bits_atomic' in original else 'write'
+                                guidance = guidance.replace(f'ports_{port}_request_bits_{tail}}}', f'ports_{port}_request_bits_{tail}, ports_{port}_request_bits_management}}')
                     text = text.replace('endmodule', guidance + 'endmodule', 1)
                 if unit == 'Translation' and filename == module + '.sv' and mode in ('mutation-tlb-isolation', 'mutation-tlb-promotion'):
                     base, root = int(manifest['parameters']['resetVector']), int(manifest['parameters']['resetVector']) + 4096
@@ -9064,6 +10394,31 @@ endmodule''', 1)
                         text = text.replace(');', f', output [{5 if dual_irq else 4}:0] formal_events);', 1)
                         text = text.replace('endmodule', '  assign formal_events = {' + ('backend_memory_owned == 2, ' if dual_irq else '') + "(issuedCount != 0 && issuedPackets_0_decoded_instruction_instruction[6:0] == 7'h0f), takeInterrupt_layerCapture, irq_memory_owned, _mulDiv_output_valid, owned};\nendmodule", 1)
                 (work / filename).write_text(text)
+            if name == 'HypervisorBackend' and proving and manifest['parameters'].get('loadQueueEntries', 1) == 2:
+                prepared = {filename: (work / filename).read_text() for filename in files}
+                prepared, top, backend_original_assertions = hypervisor_backend_proof(manifest['parameters'], prepared, mode, reports, license)
+                for filename, text in prepared.items():
+                    (work / filename).write_text(text)
+                    if filename not in files: files[filename] = text
+            if name == 'HypervisorTranslation' and mode in ('prove-shape', 'prove-state', 'prove-control') and hypervisor_translation_shaped(manifest['parameters']):
+                source = (work / (module + '.sv')).read_text()
+                shapes, local = hypervisor_translation_shape(source)
+                if mode == 'prove-shape':
+                    source = re.sub(r'\bassert\([^;]+;', ';', source)
+                    source = source.replace('endmodule', '\n'.join(shapes) + '\n' + local + '\nendmodule', 1)
+                    top = 'formal_translation'
+                    files['wrapper.sv'] = observation_wrapper(source, top, license)
+                    (work / 'wrapper.sv').write_text(files['wrapper.sv'])
+                else:
+                    assert any(r['propertyGroup'] == name and r['mode'] == 'prove-shape' and r['status'] == 'PASS' for r in reports), 'Missing translation shape prerequisite'
+                    for shape in shapes:
+                        assert source.count(shape) == 1
+                        source = source.replace(shape, shape.replace('assert(', 'assume('), 1)
+                    source = source.replace('endmodule', local.replace('assert(', 'assume(') + '\nendmodule', 1)
+                    if hypervisor_translation_state_split(manifest['parameters']):
+                        assert mode == 'prove-state' or any(r['propertyGroup'] == name and r['mode'] == 'prove-state' and r['status'] == 'PASS' for r in reports), 'Missing translation state prerequisite'
+                        source = hypervisor_translation_control(source, mode)
+                (work / (module + '.sv')).write_text(source)
             if unit == 'MulDiv' and 'latency' in mode:
                 source, paired = muldiv_latency((work / (module + '.sv')).read_text().replace(body, ''), mode, all(manifest['parameters'].get(key) for key in ('enableC', 'enableZcb', 'enableM')))
                 (work / (module + '.sv')).write_text(source)
@@ -9158,7 +10513,11 @@ endmodule''', 1)
                 timeout = 180
             if unit == 'PlatformMemory':
                 engine = 'smtbmc z3'
-            witness_option = 'aigsmt z3\n' if engine == 'abc pdr' else ''
+            if name == 'HypervisorBackend' and mode == 'prove-memory': engine = 'smtbmc z3'
+            if name == 'HypervisorTranslation' and mode == 'prove-shape': engine = 'abc pdr'
+            if name == 'Translation' and mode in translation_witnesses:
+                engine = 'abc bmc3'
+            witness_option = 'aigsmt z3\n' if engine.startswith('abc ') else ''
             preparation = (f'hierarchy -check -top {top}\nproc\nflatten\nopt_expr -keepdc\nopt_clean\nwreduce\nopt_clean\ncheck'
                            if name.startswith('Pmp') else f'prep -top {top} -flatten')
             if unit == 'PlatformMemory':
@@ -9170,6 +10529,8 @@ endmodule''', 1)
             depth = 2 if unit == 'Axi' and mode.startswith('prove-payload-output-') else 6 * manifest['parameters']['hartCount'] + 8 if unit == 'MemoryArbiter' else 72 if task == 'cover' or (unit == 'InstructionCache' and mode in ('mutation', 'mutation-invalidate', 'mutation-count')) else 1 if name.startswith('Pmp') or unit in ('Decode', 'Execute') else (3 if task == 'prove' else 8) if unit == 'Csr' else 6 if unit in ('DataCache', 'Coherence', 'SharedCache') and task == 'prove' else 4 if name in ('Gpr', 'MulDiv', 'Memory', 'Axi', 'SynchronizationBackend', 'WfiBackend', 'InstructionCache', 'LocalInterrupts') and task == 'prove' else 24
             if mode == 'mutation-buffer-stage' and manifest['parameters'].get('enableBurstRefill'):
                 depth = 40
+            if name == 'HypervisorCsr' and mode == 'mutation-guest-cause':
+                depth = 12
             if name == 'MulDiv' and mode == 'mutation-word':
                 depth = 40
             if unit == 'PlatformMemory' and task == 'prove':
@@ -9179,18 +10540,28 @@ endmodule''', 1)
             if unit == 'MemoryFabric' and (mode == 'prove-control' or mode.startswith(('prove-ports-', 'prove-tags', 'prove-stability-'))):
                 depth = 4
             if unit == 'Translation' and (mode == 'prove-instructionTlb' and manifest['parameters'].get('asidBits') or
-                    mode == 'prove-control' and manifest['parameters'].get('enableSvnapot')):
+                    mode == 'prove-control' and manifest['parameters'].get('enableSvnapot') or
+                    name == 'Translation' and mode == 'prove-atomicTlb' and manifest['parameters'].get('tlbEntries') == 4 or
+                    name == 'HypervisorTranslation' and manifest['parameters'].get('dTlbEntries') == 4 and
+                    (mode == 'prove-dataTlb' or task == 'cover' and re.search(r'cover\(hc_(?:instructionTlb|dataTlb)_promote && hc_fill', (work / (module + '.sv')).read_text()))):
                 engine = 'smtbmc --syn --unroll z3'
             if unit == 'Translation' and task == 'prove':
                 depth = 6
                 if any(manifest['parameters'].get(key) for key in ('asidBits', 'iTlbEntries', 'dTlbEntries')):
                     timeout = 180
+                if name == 'HypervisorTranslation' and hypervisor_translation_partitioned(manifest['parameters']):
+                    depth = 3
+                    if mode in ('prove-control', 'prove-state'): engine = 'smtbmc --syn --unroll z3'
             if name in ('WideFetch', 'WfiFrontend', 'PipelineBackend') and task == 'prove':
                 depth = 6 if name == 'WideFetch' else 4
             if name == 'LsuFragments' and manifest['parameters'].get('loadQueueEntries', 1) == 2 and proving: depth = 2
             if name == 'InterruptBackend' and manifest['parameters'].get('loadQueueEntries', 1) == 2 and proving: depth = 4
             if name in ('FloatingBackend', 'WfiBackend', 'InterruptBackend') and mutating:
                 depth = 32 if name == 'WfiBackend' else 40
+            if name == 'HypervisorBackend' and mode == 'prove-memory': depth = 2
+            if name == 'HypervisorBackend' and mode == 'prove-queue': depth = 3
+            if name == 'HypervisorTranslation' and mutating and any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
+                engine = 'smtbmc --nopresat z3'
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''
             model_defines = '-D RISCV_FORMAL_XLEN=64 -D RISCV_FORMAL_ILEN=32 ' if name == 'RvfiExecute' else ''
             config = f'''[options]
@@ -9200,16 +10571,26 @@ timeout {timeout}
 {multiclock}{witness_option}[engines]
 {engine}
 [script]
-read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', 'DebugModule', 'DmiBridge', 'MulDiv', 'RvfiExecute', 'ZktControl', 'FloatingFpu', 'FloatingBackend', 'CounterCsr', 'CounterBackend', 'CsrBackend', 'PipelineBackend', 'LsuFragments', 'DataCacheAssociativity', 'MemoryFabric') else ''}{' '.join(files)}
+read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', 'DebugModule', 'DmiBridge', 'MulDiv', 'RvfiExecute', 'ZktControl', 'FloatingFpu', 'FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'CsrBackend', 'PipelineBackend', 'LsuFragments', 'LsuContext', 'DataCacheAssociativity', 'MemoryFabric') or name == 'DebugCsr' and manifest['parameters'].get('enableHypervisorMode') else ''}{' '.join(files)}
 {preparation}
 [files]
 ''' + '\n'.join(files) + '\n'
             (work / 'check.sby').write_text(config)
-            counted = (work / (module + '.sv')).read_text() if unit in ('PlatformMemory', 'ReadQueue', 'Axi', 'DataCache', 'MemoryFabric', 'Translation') or name in ('FloatingBackend', 'CounterCsr', 'CounterBackend', 'CsrBackend', 'PipelineBackend', 'WfiFrontend', 'InterruptBackend') else body
+            counted = (work / (module + '.sv')).read_text() if unit in ('PlatformMemory', 'ReadQueue', 'Axi', 'DataCache', 'MemoryFabric', 'Translation') or name in ('FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'CsrBackend', 'PipelineBackend', 'WfiFrontend', 'InterruptBackend', 'LsuContext', 'DebugCsr') else body
+            if name == 'HypervisorBackend' and proving and manifest['parameters'].get('loadQueueEntries', 1) == 2:
+                counted += (work / 'DitDahA1Lsu.sv').read_text()
             if unit == 'MulDiv' and 'latency' in mode:
                 counted = paired
             arguments = (work, timeout, name, mode, module, engine, counted)
-            if jobs > 1 and mode.startswith('prove-bits-'):
+            parallel_group = next((prefix for prefix in (
+                'prove-bits-', 'prove-storage-bits-', 'prove-payload-bits-',
+                'prove-response-', 'prove-stability-')
+                if mode.startswith(prefix)), None)
+            if proof_futures and parallel_group != proof_group:
+                reports.extend(future.result() for future in proof_futures)
+                proof_futures.clear()
+            proof_group = parallel_group
+            if jobs > 1 and parallel_group is not None:
                 proof_futures.append(executor.submit(run_check, *arguments))
                 if len(proof_futures) >= jobs:
                     reports.append(proof_futures.pop(0).result())
@@ -9246,6 +10627,16 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
         word_reports = [r for r in reports if r['propertyGroup'] == 'Lsu']
         assert {'prove', 'cover', 'mutation', 'mutation-mask', 'mutation-extension', 'mutation-refill-certificate', 'mutation-consume', 'mutation-pair', 'mutation-alias', 'mutation-lr-fault', 'mutation-reservation-loss', 'mutation-reservation-reply', 'mutation-reservation-capture', 'mutation-begin-class'} <= {r['mode'] for r in word_reports}, 'Incomplete word reservation checks'
         assert next(r['covers'] for r in word_reports if r['mode'] == 'cover') >= 18, 'Incomplete word reservation covers'
+    if 'LsuContext' in proved and mutations is None:
+        covers = lsu_context_case(manifest['parameters'])[1].count('cover(') + (2 if manifest['parameters'].get('enableJtag') and manifest['parameters'].get('debugBase') is not None else 0)
+        expected = {'prove', *(f'cover-{n}' for n in range(covers)), 'mutation', 'mutation-privilege', 'mutation-execute'}
+        if enabled: expected.add('mutation-pmp-execute')
+        if manifest['parameters'].get('enableJtag') and manifest['parameters'].get('debugBase') is not None: expected.add('mutation-origin')
+        assert {r['mode'] for r in reports if r['propertyGroup'] == 'LsuContext'} == expected, 'Incomplete LSU context checks'
+    if 'DebugCsr' in proved and mutations is None and manifest['parameters'].get('enableHypervisorMode'):
+        expected = {'prove', *(f'cover-{n}' for n in range(debug_csr_case(manifest['parameters'])[1].count('cover('))), 'mutation', 'mutation-pc', 'mutation-isa', 'mutation-virtual-entry', 'mutation-virtual-return', 'mutation-guest-ebreak'}
+        if manifest['parameters'].get('debugBase') is not None: expected.add('mutation-scratch')
+        assert {r['mode'] for r in reports if r['propertyGroup'] == 'DebugCsr'} == expected, 'Incomplete virtual Debug CSR checks'
     if 'LsuFragments' in proved and mutations is None:
         assert {'prove', 'cover', 'mutation', 'mutation-offset', 'mutation-mask', 'mutation-shift', 'mutation-assembly', 'mutation-tval', 'mutation-parent'} <= {r['mode'] for r in reports if r['propertyGroup'] == 'LsuFragments'}, 'Incomplete fragment safety checks'
         if manifest['parameters'].get('loadQueueEntries', 1) == 2: assert {'mutation-cancel', 'mutation-killed'} <= {r['mode'] for r in reports if r['propertyGroup'] == 'LsuFragments'}, 'Incomplete fragment cancellation checks'
@@ -9279,15 +10670,54 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
         assert {'prove', *(f'cover-{n}' for n in range(covers)), 'mutation', 'mutation-value', 'mutation-hold'} <= {r['mode'] for r in reports if r['propertyGroup']=='CsrBackend'}, 'Incomplete CSR retirement checks'
         assert sum(r['covers'] for r in reports if r['propertyGroup']=='CsrBackend' and r['mode'].startswith('cover-')) == covers
     if 'CounterCsr' in proved and mutations is None:
-        covers = 2*manifest['parameters']['hpmCounters'] + int(bool(manifest['parameters']['hpmCounters'])) + int(manifest['parameters'].get('enableSstc', False))
+        covers = counter_csr_case(manifest['parameters'], sources['DitDahA1Csr.sv'])[1].count('cover(')
         expected = {'prove', 'mutation', *(f'cover-{n}' for n in range(covers))}
         expected |= {'mutation-pending'} if manifest['parameters']['hpmCounters'] else set()
         expected |= {'mutation-timer'} if manifest['parameters'].get('enableSstc') else set()
+        if manifest['parameters'].get('enableHypervisorMode'):
+            expected |= {'mutation-time-delta', 'mutation-counter-access'}
+            expected |= {'mutation-filter-vs'} if manifest['parameters']['hpmCounters'] else set()
+            expected |= {'mutation-virtual-timer'} if manifest['parameters'].get('enableSstc') else set()
         assert expected == {r['mode'] for r in reports if r['propertyGroup']=='CounterCsr'}, 'Incomplete counter CSR checks'
         assert sum(r['covers'] for r in reports if r['propertyGroup']=='CounterCsr' and r['mode'].startswith('cover-')) == covers
     if 'CounterBackend' in proved and mutations is None:
         covers = manifest['parameters']['issueWidth'] + 2
         assert {'prove','mutation',*(f'cover-{n}' for n in range(covers))} == {r['mode'] for r in reports if r['propertyGroup']=='CounterBackend'}, 'Incomplete successful retirement checks'
+    if 'HypervisorBackend' in proved and mutations is None:
+        covers = len(hypervisor_backend_words(manifest['parameters']))
+        expected = {*hypervisor_backend_modes(manifest['parameters']), 'mutation', 'mutation-fence', 'mutation-guest-privilege', 'mutation-guest-virtualMode', *(f'cover-{n}' for n in range(covers))}
+        if manifest['parameters'].get('enableSsnpm'): expected.add('mutation-guest-pointerMask')
+        assert expected == {r['mode'] for r in reports if r['propertyGroup']=='HypervisorBackend'}, 'Incomplete guest context producer checks'
+        if manifest['parameters'].get('loadQueueEntries', 1) == 2:
+            assert sum(r['assertions'] for r in reports if r['propertyGroup']=='HypervisorBackend' and r['mode'].startswith('prove')) == backend_original_assertions + 61, 'Incomplete backend proof inventory'
+        assert sum(r['covers'] for r in reports if r['propertyGroup']=='HypervisorBackend' and r['mode'].startswith('cover-')) == covers
+    if 'HypervisorCsr' in proved and mutations is None:
+        covers = hypervisor_csr_case(manifest['parameters'], sources['DitDahA1Csr.sv'])[1].count('cover(')
+        expected = {'prove', 'mutation', 'mutation-return', 'mutation-guest-cause', 'mutation-guest-bank', 'mutation-guest-address', 'mutation-implicit', 'mutation-data-virtual', *(f'cover-{n}' for n in range(covers))}
+        assert expected == {r['mode'] for r in reports if r['propertyGroup']=='HypervisorCsr'}, 'Incomplete virtualization CSR checks'
+        assert sum(r['covers'] for r in reports if r['propertyGroup']=='HypervisorCsr' and r['mode'].startswith('cover-')) == covers
+    if 'HypervisorTranslation' in proved and mutations is None:
+        partitioned = hypervisor_translation_partitioned(manifest['parameters'])
+        proof_modes = {'prove-control', *('prove-' + bank for bank in translation_sizes)} if partitioned else {'prove'}
+        if hypervisor_translation_shaped(manifest['parameters']): proof_modes.add('prove-shape')
+        if hypervisor_translation_state_split(manifest['parameters']): proof_modes.add('prove-state')
+        covers = {f'cover-{n}' for n in range(hypervisor_translation_case(manifest['parameters'])[1].count('cover('))} if partitioned or any(manifest['parameters'].get(k) for k in ('enableSvpbmt','enableSvnapot','enableZicbom')) else {'cover'}
+        expected = proof_modes | covers | {'mutation', 'mutation-guest-root', 'mutation-guest-return', 'mutation-guest-metadata'}
+        if enabled: expected |= {'mutation-guest-permit', 'mutation-guest-privilege'}
+        if translation_banks(manifest['parameters']):
+            expected |= {'mutation-cache-guest', 'mutation-cache-granule', 'mutation-cache-refill', 'mutation-cache-flush', 'mutation-cache-global'}
+            if manifest['parameters'].get('asidBits'): expected.add('mutation-cache-asid')
+            if atomic_translation_entries(manifest['parameters']): expected.add('mutation-cache-atomic')
+        if manifest['parameters'].get('enableSvpbmt'): expected |= {'mutation-type-enable','mutation-type-priority','mutation-table-type'}
+        if manifest['parameters'].get('enableSvnapot'): expected.add('mutation-guest-napot')
+        if manifest['parameters'].get('enableZicbom'):
+            expected.add('mutation-management-dirty')
+            if enabled: expected.add('mutation-management-pmp')
+        assert expected == {r['mode'] for r in reports if r['propertyGroup']=='HypervisorTranslation'}, 'Incomplete two-stage walk checks'
+        if partitioned:
+            total = len(re.findall(r'assert\((?!1\);)', (directory / 'hypervisortranslation-input.sv').read_text()))
+            assert sum(r['assertions'] for r in reports if r['propertyGroup']=='HypervisorTranslation' and r['mode'] in proof_modes) == total + 5 * int(hypervisor_translation_shaped(manifest['parameters']))
+        assert sum(r['covers'] for r in reports if r['propertyGroup']=='HypervisorTranslation' and r['mode'] in covers) == hypervisor_translation_case(manifest['parameters'])[1].count('cover(')
     if 'PipelineBackend' in proved:
         covers = {'cover', 'cover-memory', 'cover-recovery'} | ({'cover-dependency'} if manifest['parameters']['issueWidth'] > 1 else set())
         if manifest['parameters'].get('enableBranchPrediction'):
@@ -9406,6 +10836,7 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
         axiWriteEvents='matching successful B, captured 8-byte word and byte mask; scalar shape and physical authorization owned upstream; no external monitor or error-side-effect claim' if 'Axi' in proved and manifest['parameters'].get('enableA', True) else None,
         axiMutationGuidance='mutations only: aligned W/D atomic transfers, immediate service and targeted fault/identity codes; write-event controls use configured atomic RAM when present, otherwise unit address8; remaining controls use address8; prove and cover unrestricted' if 'Axi' in proved else None,
         wordMemory='independent decode and execution metadata, accepted LSU ownership, size/mask, alignment, authorization, narrow extension and response fault attribution; metadata inputs unrestricted, functional completion checked for byte/halfword/word/doubleword sizes' + ('; enabled ordinary inputs are naturally aligned; original atomic domain retained' if manifest['parameters'].get('enableMisaligned') else '') if 'Lsu' in proved else None,
+        lsuContext='actual accepted LSU virtual/privilege/execute-read context at translation and concrete PMP consumer; arbitrary input and downstream changes, no internal-state assumptions; no complete LSU ownership, retirement or permission-function theorem' if 'LsuContext' in proved else None,
         dualReadOwnership=('Bare naturally aligned integer and floating reads at configured FLEN; independent two-context size/sign/data-bit/boxing and destination-metadata ledger; arbitrary stalls/data/errors/tags/cancellation, in-order completion and held-request retention; no device, translation, retirement or progress claim' if manifest['parameters'].get('floatingPointBits') and manifest['parameters'].get('enableZfhmin') else 'Bare aligned ordinary doubleword reads without PMP; independent two-context acceptance and completion ledger, arbitrary stalls/data/errors/tags/cancellation, all payload bits, in-order completion and held-request retention; no device, translation or progress claim') if 'LsuReads' in proved else None,
         fragmentMemory=('Bare LQ2 serial split parents of 2/4/8 bytes, physical slot ownership, held offers, cancellation and poisoned reply drain' if manifest['parameters'].get('loadQueueEntries', 1) == 2 else 'Bare LQ1 ordinary parents of 1/2/4/8 bytes') + ('; per-child PMP ports and sampled grant, arbitrary changing PMP bank and permit; PMP semantics proved separately' if enabled else '; no PMP') + '; no data cache; independent parent/child ledger and result bits; single last=1 child reply, arbitrary data/errors/tags/delays; no translation, complete PMA, architectural retirement or progress claim' if 'LsuFragments' in proved else None,
         reservation='independent live-LR qualified begin, physical word, size and loss ledger; raw begin outside live LR unrestricted; successful matching terminal reply requires prior begin and cannot restore a lost pair; atomic acceptance consumes, same-cycle loss wins SC capture, held sideband is stable; endpoint exclusivity and progress are separate' if 'Lsu' in proved else None,
@@ -9414,11 +10845,18 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
         integerExecution='independent raw encoding validity and dependency decode, D-only atomic encodings/LR rs2 and direction metadata, integer ALU and 5/6-bit shifts, word truncation/sign extension, branches, narrow metadata and CSR semantics; combinational safety with unrestricted inputs' if 'IntegerExecute' in proved else None,
         userMode='M/U trap stack, fixed UXL64, MPP WARL, MPRV effective data access and lower-return clearing, TW legality, CSR minimum privilege and U ECALL/MRET/WFI exceptions; CSR write/mret inputs are legal retired effects' if 'UserCsr' in proved else None,
         supervisorMode='M/S/U trap target and bank isolation, shared CSR aliases, interrupt target priority, effective data mode and legal return effects; legal retired CSR/return inputs, unrestricted pending levels and trap causes' if 'SupervisorCsr' in proved else None,
+        hypervisorMode='M/HS/VS trap routing and bank isolation, guest fault metadata, CSR aliases, MRET/HS-SRET/VS-SRET stacks and effective data/virtual controls; exclusive effect ports and legal returns, unrestricted CSR writes and trap causes, initial reset; optional Debug transitions disabled, no retirement, translation, complete CSR or liveness theorem' if 'HypervisorCsr' in proved else None,
+        hypervisorProducers='actual retired root writes/fences globally invalidate and redirect; accepted nonfault standard H memory uses guest privilege, virtual and optional pointer context; raw encoding/effect binding, initial reset, arbitrary PMP outcome and existing GPR safety abstraction; Core port equality is a separate topology audit, no whole-Core or LSU captured-context theorem' if 'HypervisorBackend' in proved else None,
+        hypervisorTranslation=('cached' if translation_banks(manifest['parameters']) else 'no-cache') + f' Sv39/Sv39x4 admission and priority, full accepted context, independent PTE step predicates, implicit G return, original fault metadata, sampled S-read protection and cancelled/stalled transport; arbitrary PTEs, response errors and delays, {"enabled attribute contracts reported separately; no progress theorem" if any(manifest["parameters"].get(k) for k in ("enableSvpbmt","enableSvnapot","enableZicbom")) else "no PBMT/NAPOT or progress theorem"}' if 'HypervisorTranslation' in proved else None,
+        hypervisorTranslationCache='complete combined VS/G entry storage, independent stage identity/granules/permissions/metadata, selected shared-hit promotion, replacement/overlap eviction, invalidation and stale-refill exclusion; global guest-fence producer is a separate obligation' if 'HypervisorTranslation' in proved and translation_banks(manifest['parameters']) else None,
+        hypervisorTranslationAssumptions='initial reset, owned stable memory replies, virtual effective privilege below M; arbitrary live CSR/PMP/PMA inputs, abstract arbitrary PMP permit with concrete consumer ports checked' if 'HypervisorTranslation' in proved else None,
+        hypervisorTranslationWitnessGuidance='cover/mutations only: legal I/D request shapes and root WARL domain, blocked request holds, single-beat replies; return control uses one fixed nested walk addressed by accepted physical requests; unrestricted safety otherwise' if any(r['propertyGroup']=='HypervisorTranslation' for r in reports) else None,
+        hypervisorTranslationAttributes='enabled attribute contracts: captured VS/G PBMTE, reserved PTE fields, 64KiB NAPOT stage mapping/matching, CMO A/read-or-write without D, VS-over-G final type and implicit PTE read attributes; fault type zero and full blocked payload stable, canceled type value outside architectural scope' if 'HypervisorTranslation' in proved and any(manifest['parameters'].get(k) for k in ('enableSvpbmt','enableSvnapot','enableZicbom')) else None,
         addressTranslation='independent accepted VA/access/status, PTE interpreter and physical ownership; all Sv39 page sizes, permission/reserved/A-D faults, physical read authorization, original access fault classes, cancellation drain and fair client ownership; arbitrary response data/errors/tags/delays, no service progress assumption' if 'Translation' in proved else None,
         translationProtection='PMP outcome abstracted with arbitrary permit; actual full-width address, size=8 bytes, S effective privilege and read type checked before each first offer; separate PMP proofs and simulation compose the concrete protection function' if 'Translation' in proved else None,
         translationCache='actual small register entries, complete PTE/VPN/page-size storage, independent lookup permissions and offsets, overlap eviction, local invalidation and stale-refill exclusion' if 'Translation' in proved and translation_sizes else None,
         translationAtomicContext='one atomic-filled private entry; ordinary queries do not fill or evict; independent sampled atomic identity; no progress theorem' if 'Translation' in proved and atomic_translation_entries(manifest['parameters']) else None,
-        translationMutationGuidance='alias fixes a legal three-level S read and high PPN; original private-bank controls fix S walks; cover, private-bank and atomic controls enforce I/D request domains, blocked-payload stability and single-beat replies; safety unrestricted' if 'Translation' in proved else None,
+        translationMutationGuidance='alias fixes a legal three-level S read and high PPN; cover, private-bank, atomic and cache-mutation witnesses constrain legal I/D classes, stable blocked payloads and single-beat replies; safety unrestricted' if any(r['propertyGroup'] == 'Translation' for r in reports) else None,
         wfi='raw retired encoding drives independent wait/continuation model; wake priority, younger flush, no new work while waiting, frontend halt and retained requests; sleep is architectural wait, not physical idle' if 'WfiBackend' in proved else None,
         wfiWitnessGuidance='cover/mutations only: port-driven ADDI/mie/WFI/MUL at clocks 0/8/16/17, pending at 17 or 24 or fetch fault, fixed PC/tag and no data service; safety inputs unrestricted' if 'WfiBackend' in proved else None,
         wordMutationGuidance='mutations only: SW/LW at address4 or valid D LR/SC/ADD sequences at address8, high-EA SC alias, faulted LR, matching tag37, begin at request acceptance, delayed reply after loss for loss/reply controls; immediate service otherwise and permission grant except denial mutant; unrestricted safety and cover' if 'Lsu' in proved else None,
@@ -9428,6 +10866,8 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
         executionModels=dict(scope='actual Decode/Issue/Execute with symbolic consistent GPR reads; nonzero rd value, next PC and effects; no retirement, memory, CSR or mode proof; alternate arithmetic and MISA branch disabled', files={name: hashlib.sha256(text.encode()).hexdigest() for name,text in rvfi_sources.items()}) if rvfi_sources else None,
         csrRetirement='all six standard CSR encodings; accepted EX source watched over every bit, unique read-port ownership, current-state RMW, canonical Commit/GPR values, younger-issue exclusion and cancellation; matching DV trace when present; GPR read data abstracted in safety proofs' if 'CsrBackend' in proved else None,
         counterState='actual 64-bit base/HPM state, old-control inhibition and mode filtering, write priority, sticky overflow and delayed request publication, permissions and unsigned supervisor time comparison; arbitrary inputs after initial reset, no Core retirement or shared-time wiring claim' if 'CounterCsr' in proved else None,
+        counterVirtualState='M/H/S permissions, five privilege filters, modulo64 guest time, host/guest timer alias isolation, virtual exception priority and pending delivery; no trap/return, complete CSR or translation proof' if 'CounterCsr' in proved and manifest['parameters'].get('enableHypervisorMode') else None,
+        counterWitnessGuidance='overflow-pending and VS-filter negatives only: CSR writes and MRET through real inputs; unrestricted safety proof' if any(r['propertyGroup']=='CounterCsr' and r['mode'] in ('mutation-pending', 'mutation-filter-vs') for r in reports) and manifest['parameters'].get('enableHypervisorMode') else None,
         counterRetirement='actual Csr retiredCount connection equals the sum of valid nonfault Commit slots; all retirement counts and a fault are reachable; no hidden trace or fault-consuming retirement count used' if 'CounterBackend' in proved else None,
         csrWitnessGuidance='cover and mutations only: one real CSR or a pure CSR read followed by an independent ADDI; pending changes through an external input after EX; unrestricted safety proof' if any(r['propertyGroup']=='CsrBackend' for r in reports) else None,
         checkerHash=checker_hash, bindingHelperHash=helper_hash, instructionModelHash=model_hash, tools=tools, reports=reports), indent=2) + '\n')
@@ -9439,7 +10879,7 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, default=Path('result/formal'))
     parser.add_argument('--mutations', nargs='+')
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--modules', nargs='+', choices=('ZktControl', 'RvfiExecute', 'PlatformMemory', 'DebugModule', 'DmiBridge', 'DebugCsr', 'CounterCsr', 'CounterBackend', 'CsrBackend', 'FloatingBackend', 'FloatingFpu', 'Fetch', 'CompressedFetch', 'WideFetch', 'Gpr', 'MulDiv', 'Backend', 'PipelineBackend', 'Pmp', 'PmpDecode', 'PmpInterval', 'PmpSubset', 'Csr', 'FloatingCsr', 'UserCsr', 'UserExecute', 'SupervisorCsr', 'SupervisorExecute', 'SupervisorFetch', 'Lsu', 'LsuReads', 'LsuFragments', 'InterruptCsr', 'InterruptBackend', 'SynchronizationBackend', 'SharedCache', 'InstructionCache', 'DataCache', 'DataCacheWriteback', 'DataCacheAssociativity', 'Coherence', 'MemoryArbiter', 'ReadQueue', 'MemoryFabric', 'Memory', 'Axi', 'WordDecode', 'WordExecute', 'BitManipDecode', 'BitManipExecute', 'IntegerDecode', 'IntegerExecute', 'WfiBackend', 'WfiFrontend', 'LocalInterrupts', 'Translation', 'TranslationCore'))
+    parser.add_argument('--modules', nargs='+', choices=('ZktControl', 'RvfiExecute', 'PlatformMemory', 'DebugModule', 'DmiBridge', 'DebugCsr', 'CounterCsr', 'CounterBackend', 'CsrBackend', 'FloatingBackend', 'FloatingFpu', 'Fetch', 'CompressedFetch', 'WideFetch', 'Gpr', 'MulDiv', 'Backend', 'PipelineBackend', 'Pmp', 'PmpDecode', 'PmpInterval', 'PmpSubset', 'Csr', 'FloatingCsr', 'UserCsr', 'UserExecute', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'SupervisorCsr', 'SupervisorExecute', 'SupervisorFetch', 'Lsu', 'LsuReads', 'LsuFragments', 'LsuContext', 'InterruptCsr', 'InterruptBackend', 'SynchronizationBackend', 'SharedCache', 'InstructionCache', 'DataCache', 'DataCacheWriteback', 'DataCacheAssociativity', 'Coherence', 'MemoryArbiter', 'ReadQueue', 'MemoryFabric', 'Memory', 'Axi', 'WordDecode', 'WordExecute', 'BitManipDecode', 'BitManipExecute', 'IntegerDecode', 'IntegerExecute', 'WfiBackend', 'WfiFrontend', 'LocalInterrupts', 'Translation', 'TranslationCore'))
     parser.add_argument('--instruction-model-dir', type=Path)
     args = parser.parse_args()
     verify(args.rtl, args.output, args.modules, args.mutations, args.jobs, args.instruction_model_dir)

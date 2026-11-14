@@ -34,7 +34,8 @@ Add `--trace` to retain separate DV bind files; `--no-trace` omits them.
 | `branchPredictorEntries` | 0/8/16; nonzero requires `enableBranchPrediction` |
 | `floatingPointBits`, `hpmCounters` | 0/32/64 FP bits; 0–29 implemented HPM counters |
 | `enableSvnapot`, `enableSvpbmt` | Optional 64 KiB mappings and page memory types; both require Sv39 |
-| `enableSvinval`, `enableSsnpm` | Optional supervisor invalidation and host U-mode pointer masking; both require supervisor mode |
+| `enableSvinval`, `enableSsnpm` | Optional supervisor invalidation and host/guest pointer masking; both require supervisor mode |
+| `enableHypervisorMode` | Optional H with HS/VS/VU; requires Sv39 |
 
 The generated default has one M-mode hart, M/A enabled, Bare addressing and AXI128.
 Caches, PMP, interrupts, prediction and JTAG are disabled; RAM is 64 KiB at zero with `atomic=false`.
@@ -107,8 +108,14 @@ Cacheable/noncacheable aliases require `fence iorw,iorw; cbo.flush; fence iorw,i
 SINVAL.VMA uses the existing maintenance service; both invalidation-ordering instructions serialize execution.
 Host `senvcfg.PMM` supports encodings 00/10 for PMLEN 0/7; unsupported encodings select zero.
 Masking covers effective U-mode explicit data accesses, including MPRV, and is disabled by MXR in Bare and Sv39.
-Instruction fetch, page-table reads and translation-maintenance operands retain their original addresses. Hypervisor controls are not implemented.
+Instruction fetch, page-table reads and translation-maintenance operands retain their original addresses.
 Successful PMP writes restart younger execution and clear translation layers while accepted fetches drain.
+
+H adds HLV/HLVX/HSV and guest CSR/trap state. The same walker performs VS translation, G translation of VS page-table reads, and final G translation.
+`vsatp` supports Bare/Sv39 and `hgatp` supports Bare/Sv39x4; VMIDLEN and GEILEN are zero.
+HFENCE and enabled HINVAL instructions conservatively invalidate translation banks and exclude stale refills.
+Guest explicit data accesses use the applicable host/guest pointer controls. HLVX bypasses masking.
+HLVX target translations check PTE X, with separate physical read and execute checks.
 
 ## Time and interrupts
 
@@ -117,6 +124,7 @@ Successful PMP writes restart younger execution and clear translation layers whi
 `enableCounters` adds cycle/time/instret and counter controls; supervisor mode adds Sscounterenw.
 HPM events 0/1/2 select none/cycles/successful retirements; nonzero `hpmCounters` requires counters and interrupts and adds Sscofpmf/IRQ13.
 `enableSstc` requires counters, supervisor mode and interrupts and adds stimecmp/STCE.
+With H, counter controls include `hcounteren` and `htimedelta`; Sstc adds independent `vstimecmp` and guest timer delivery.
 Without local timer registers, enabled system counters require coherent external `timeValue`; enabled standalone Core/Backend counters always require it.
 All system harts share the reset vector and receive their index through `mhartid`; standalone integrations must hold `hartId` constant.
 

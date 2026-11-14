@@ -14,6 +14,7 @@ class DitDahA1PmpIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val write = Flipped(Bool())
   val fetch = Flipped(Bool())
   val atomic = Flipped(Bool())
+  val executeRead = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
   val management = Option.when(parameter.enableZicbom)(Flipped(Bool()))
   val privilege = Flipped(UInt(2))
   val allowed = Aligned(Bool())
@@ -62,8 +63,8 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         base := napotBase
         limit := (napotBase + mask + 1.U(65)).asBits.bits(64, 0).asUInt
       }
-      val permission = io.management.getOrElse(false.B).?(config.bit(0) | config.bit(1),
-        io.atomic.?(config.bit(0) & config.bit(1), io.fetch.?(config.bit(2), io.write.?(config.bit(1), config.bit(0)))))
+      val permission = io.executeRead.getOrElse(false.B).?(config.bit(0) & config.bit(2), io.management.getOrElse(false.B).?(config.bit(0) | config.bit(1),
+        io.atomic.?(config.bit(0) & config.bit(1), io.fetch.?(config.bit(2), io.write.?(config.bit(1), config.bit(0))))))
       when((mode =/= 0.U(2)) & (limit > base) & (start < limit) & (end > base)) {
         allowed := (start >= base) & (end <= limit) & ((machine & !config.bit(7)) | permission)
         io.permissions.foreach(_ := config.bits(2, 0).asUInt)

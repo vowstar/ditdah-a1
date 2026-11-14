@@ -29,6 +29,8 @@ SOFTWARE_CONFIG ?= software/platform.json
 SOFTWARE_OUTPUT ?= result/software
 SOFTWARE_JOBS ?= 1
 COUNTER_OUTPUT ?= result/counters
+HYPERVISOR_OUTPUT ?= result/hypervisor
+HYPERVISOR_SEEDS ?= 1 17
 SOFTWARE_ICACHE_BYTES ?= $(if $(filter 16,$(SOFTWARE_HARTS)),8192,0)
 SOFTWARE_DCACHE_BYTES ?= 0
 SOFTWARE_PROFILE = --config $(SOFTWARE_CONFIG) --harts $(SOFTWARE_HARTS) --icache-bytes $(SOFTWARE_ICACHE_BYTES) --dcache-bytes $(SOFTWARE_DCACHE_BYTES) --console-base 0x10000000
@@ -110,6 +112,19 @@ verify-signoff: verify-debug-core verify-jtag verify-debug-module verify-debug-s
 	$(MAKE) verify-shared-cache
 	$(MAKE) verify-translation-context SOFTWARE_CONFIG=$(SHARED_OUTPUT)/software/w3-h16/input.json
 	$(MAKE) verify-supervisor-memory
+	$(MAKE) verify-hypervisor
+
+.PHONY: verify-hypervisor verify-hypervisor-software verify-hypervisor-formal
+verify-hypervisor: verify-hypervisor-formal
+
+verify-hypervisor-software:
+	python3 test/verify.py --software-hypervisor-matrix --config $(SOFTWARE_CONFIG) --output $(HYPERVISOR_OUTPUT)/software --seeds $(HYPERVISOR_SEEDS) --software-timeout 1800 --jobs $(SOFTWARE_JOBS)
+
+verify-hypervisor-formal: verify-hypervisor-software
+	for count in 1 2 16; do \
+		python3 test/formal.py --rtl $(HYPERVISOR_OUTPUT)/software/h$$count/verification/rtl --output $(HYPERVISOR_OUTPUT)/formal/h$$count --modules CounterCsr HypervisorCsr HypervisorBackend LsuContext HypervisorTranslation --jobs $(FORMAL_JOBS) || exit $$?; \
+	done
+	python3 test/formal.py --rtl $(HYPERVISOR_OUTPUT)/software/debug/rtl --output $(HYPERVISOR_OUTPUT)/formal/debug --modules DebugCsr --jobs $(FORMAL_JOBS)
 
 SUPERVISOR_MEMORY_OUTPUT ?= result/supervisor-memory
 SUPERVISOR_MEMORY_CASES = pbmt_nc_device pbmt_io_device pbmt_nc_atomic pbmt_io_atomic pbmt_nc_integer_stream pbmt_io_integer_stream svinval_context svinval_asid svinval_working_set pointer_pmm0_prv0_mxr0_tagaa pointer_pmm2_prv0_mxr0_tagaa pointer_pmm2_prv0_mxr1_tagaa pointer_pmm2_prv1_mxr0_tagaa pointer_pmm2_prv3_mxr0_tagaa pointer_pmm2_prv0_mxr0_tagab pointer_pmm2_prv0_mxr0_tag0 pointer_order_prv0_fiom00 pointer_order_prv0_fiom01 pointer_order_prv0_fiom10 pointer_order_prv0_fiom11 pointer_order_prv1_fiom00 pointer_order_prv1_fiom10

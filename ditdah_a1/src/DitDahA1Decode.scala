@@ -8,7 +8,7 @@ import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 
 class DitDahA1DecodeIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
-  val input = Flipped(new Decoupled(new FetchPacket))
+  val input = Flipped(new Decoupled(new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
   val output = Aligned(new Decoupled(new DecodedPacket(parameter)))
 
 @generator
@@ -132,6 +132,16 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         ((insn & BigInt("b200707f", 16).B(32)) === BigInt("82004073", 16).B(32))) {
         out.operation := Addi.U(operationBits); out.rs1 := 0.U(5); out.immediate := 0.U(64)
       }
+    val guestLoad = parameter.enableHypervisorMode.B &
+      Seq(0x60004073L, 0x60104073L, 0x64004073L, 0x64104073L, 0x68004073L,
+        0x68104073L, 0x6c004073L, 0x64304073L, 0x68304073L)
+        .map(word => (insn & BigInt("fff0707f", 16).B(32)) === word.B(32)).reduce(_ | _)
+    val guestStore = parameter.enableHypervisorMode.B & Seq(0x62004073L, 0x66004073L, 0x6a004073L, 0x6e004073L)
+      .map(word => (insn & BigInt("fe007fff", 16).B(32)) === word.B(32)).reduce(_ | _)
+    when(guestLoad | guestStore) {
+      out.operation := guestStore.?(Store.U(operationBits), Load.U(operationBits))
+      out.immediate := 0.U(64)
+    }
     val operation = out.operation
     val csr = (operation === Csrrw.U(operationBits)) | (operation === Csrrs.U(operationBits)) | (operation === Csr.U(operationBits))
     val branch = (operation === Beq.U(operationBits)) | (operation === Branch.U(operationBits))
@@ -163,8 +173,16 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       }
       if parameter.enableSvinval then
         when((insn === 0x18000073.B(32)) | (insn === 0x18100073.B(32))) { out.operation := Fence.U(operationBits) }
+      if parameter.enableHypervisorMode then
+        when((function === 0x22000073.B(32)) | (function === 0x62000073.B(32)) |
+          (parameter.enableSvinval.B & ((function === 0x26000073.B(32)) | (function === 0x66000073.B(32))))) {
+          out.operation := Fence.U(operationBits)
+          if parameter.preciseTranslationMaintenance then
+            out.usesRs1 := !in.fault
+            out.usesRs2 := !in.fault
+        }
     out.writesRd := !in.fault & (operation =/= Illegal.U(operationBits)) & !branch & !store & (operation =/= Ecall.U(operationBits)) & (operation =/= Mret.U(operationBits)) & (operation =/= Sret.U(operationBits)) & (operation =/= Fence.U(operationBits)) & (operation =/= FenceI.U(operationBits)) & (operation =/= Wfi.U(operationBits))
-    out.serializing := !in.fault & (csr | (operation === Mret.U(operationBits)) | (operation === Sret.U(operationBits)) | (operation === Fence.U(operationBits)) | (operation === FenceI.U(operationBits)) | (operation === Wfi.U(operationBits)))
+    out.serializing := !in.fault & (csr | guestLoad | guestStore | (operation === Mret.U(operationBits)) | (operation === Sret.U(operationBits)) | (operation === Fence.U(operationBits)) | (operation === FenceI.U(operationBits)) | (operation === Wfi.U(operationBits)))
     if parameter.floatingPointBits != 0 then
       when(out.floating.get) {
         val arithmetic = operation === Arithmetic.U(operationBits)

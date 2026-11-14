@@ -12,6 +12,7 @@ import subprocess
 from floating import FLOATING_ENCODINGS, FLOATING_FEATURES, floating_decode, floating_value
 from programs import addi, alu, amo, beq, jal, csr, sd, mul, muldiv, ld, lw, sw, load, store, fence
 from model import BITMANIP_ENCODINGS, SCALAR_ENCODINGS, ATOMIC_OPERATIONS, Fault, LocalInterrupts, Model, MASK, atomic_value, compressed_instruction, is_mop, muldiv_value, pmp_allowed, pointer_address, signed, sv39_walk
+from model import HYPERVISOR_MEMORY, cache_block_allowed, two_stage_walk
 
 
 def atomic_translation_entries(parameters):
@@ -84,7 +85,7 @@ def verify_storage(rtl, directory):
     translation = modules.get('DitDahA1Translation', '')
     atomic_entries = atomic_translation_entries(manifest['parameters']) if translation else 0
     assert manifest['implementation']['atomicTranslationEntries'] == atomic_entries, 'Atomic translation metadata'
-    for name, width in (('atomicValid', 1), ('atomicTlb_0_vpn', 27), ('atomicTlb_0_pte', 64), ('atomicTlb_0_level', 2)):
+    for name, width in (('atomicValid', 1), ('atomicTlb_0_vpn', 52 if manifest['parameters'].get('enableHypervisorMode') else 27), ('atomicTlb_0_pte', 64), ('atomicTlb_0_level', 2)):
         shape = r'\s+' if width == 1 else rf'\s+\[{width-1}:0\]\s+'
         assert len(re.findall(r'\breg' + shape + name + r'\s*;', translation)) == (atomic_entries if translation else 0), 'Atomic translation state geometry'
     assert not re.search(r'\batomicReplacement\b', translation), 'Single translation context has no replacement state'
@@ -1079,6 +1080,30 @@ def decode_contract(parameters, directory):
     check(output_bits_operation == {16 if enabled else 0} && output_bits_serializing == {enabled} &&
       output_bits_usesRs1 == {int(operands)} && output_bits_usesRs2 == {int(operands)} && !output_bits_writesRd, "Invalidate encoding and dependencies");
 '''
+    for encoding in (0x22000073, 0x62000073, 0x26000073, 0x66000073):
+        enabled = bool(parameters.get('enableHypervisorMode') and (not encoding & 0x4000000 or parameters.get('enableSvinval')))
+        operands = enabled and bool(atomic_translation_entries(parameters) or
+            any(parameters.get(key) for key in ('tlbEntries', 'iTlbEntries', 'dTlbEntries')) and
+            any(parameters.get(key) for key in ('asidBits', 'iTlbEntries', 'dTlbEntries')))
+        for rs1, rs2 in ((0, 0), (1, 0), (0, 31), (31, 31)):
+            word = encoding | rs1 << 15 | rs2 << 20
+            body += f'''    input_bits_instruction='h{word:x};
+    check(output_bits_operation=={16 if enabled else 0} && output_bits_serializing=={int(enabled)} &&
+      output_bits_usesRs1=={int(operands)} && output_bits_usesRs2=={int(operands)} && !output_bits_writesRd, "Hypervisor fence encoding and dependencies");
+'''
+        for change, operation in ((128, 0), (4096, 10)):
+            body += f'    input_bits_instruction=\'h{encoding | change:x}; check(output_bits_operation=={operation}, "Fence reserved fields and standard CSR class");\n'
+    for encoding, (kind, _, _) in HYPERVISOR_MEMORY.items():
+        writing, enabled = kind == 'write', bool(parameters.get('enableHypervisorMode'))
+        for source in (0, 1, 31):
+            word = encoding | 1 << 15 | (source << 20 if writing else source << 7)
+            body += f'''    input_bits_instruction='h{word:x}; input_bits_fault=0;
+    check(output_bits_operation=={(27 if writing else 26) if enabled else 0} && output_bits_usesRs1=={int(enabled)} &&
+      output_bits_usesRs2=={int(enabled and writing)} && output_bits_writesRd=={int(enabled and not writing)} &&
+      output_bits_serializing=={int(enabled)} && (!{int(enabled)} || output_bits_immediate==0), "Guest memory encoding and dependencies");
+'''
+        word = encoding | 128 if writing else (encoding & ~(31 << 20)) | (31 << 20)
+        body += f'    input_bits_instruction=\'h{word:x}; check(output_bits_operation==0, "Guest memory reserved register field");\n'
     for operation in range(4):
         for rs1 in (0, 8, 31):
             word = operation << 20 | rs1 << 15 | 0x200f
@@ -1400,9 +1425,14 @@ def cache_management_lsu_contract(parameters):
             body += '    translation_response_bits_pbmt = 0;\n'
     if parameters['pmpEntries']:
         body += f"    privilege = 0; pmp_config = 'h19; pmp_address = 'h{(1 << (parameters['physicalAddressBits'] - 2)) - 1:x};\n"
+    base = int(parameters['resetVector'])
+    addresses = sorted({(base+offset) & -64 for offset in (0x1000,0x4000,0x5000,0x6000,0x8000)} |
+                       {(int(region['base'])+63) & -64 for region in parameters['memoryRegions']})
+    protection = ([0x19],[(1 << (parameters['physicalAddressBits']-2))-1]) if parameters['pmpEntries'] else ([],[])
     for operation in range(3):
-        for physical, allowed in ((0x1000, True), (0x4000, True), (0x5000, True), (0x6000, False), (0x8000, False)):
-            for displacement in (range(64) if physical == 0x1000 else (0, 31, 63)):
+        for physical in addresses:
+            allowed = cache_block_allowed(parameters,protection,physical,False,0)
+            for displacement in (range(64) if physical == ((base+0x1000) & -64) else (0, 31, 63)):
                 for failure in ((False, True) if allowed else (False,)):
                     address = physical + displacement + (0x100000 if translated else 0)
                     fault = not allowed or failure
@@ -1419,6 +1449,8 @@ def cache_management_lsu_contract(parameters):
     while (!translation_response_ready) tick(); tick(); translation_response_valid = 0;
 '''
                     body += '    while (!memory_request_valid && !output_valid) tick();\n'
+                    if not allowed:
+                        body += '    check(!memory_request_valid,"Denied management cannot issue a physical request");\n'
                     if allowed:
                         body += f'''    begin
       integer tag;
@@ -1480,7 +1512,70 @@ def cache_environment_csr_contract(parameters):
                             allowed = mode == 3 or bool(normalized(machine) & bits) and (mode == 1 or bool(normalized(supervisor) & bits))
                             checks.append(f'{name} == {int(allowed)}')
                     body += '    check(' + ' && '.join(checks) + ', "Block controls use execution privilege independently of MPRV");\n'
+    if parameters.get('enableHypervisorMode'):
+        for value in (0,1,2,3,4,7,8,15):
+            body += f'''    reset=1; tick(); reset=0; tick(); writeAddress='h60a; writeData={value << 4 | 1}; write=1; tick(); write=0;
+    readAddress='h60a; check(legal && readData=={normalized(value) << 4 | 1}, "Guest block WARL fields retain writable FIOM");
+'''
+        for mode, field, machine, hypervisor, supervisor in ((p,f,m,h,s) for p in (0,1) for f in (1,3,4,8) for m in (0,1) for h in (0,1) for s in (0,1)):
+            body += f'''    reset=1; tick(); reset=0; tick(); write=1; writeAddress='h30a; writeData={machine*field << 4}; tick();
+    writeAddress='h60a; writeData={hypervisor*field << 4}; tick(); writeAddress='h10a; writeData={supervisor*field << 4}; tick();
+    writeAddress='h300; writeData=64'h{(1 << 39) | mode << 11:x}; tick(); write=0; mret=1; tick(); mret=0;
+'''
+            checks = [f'privilege=={mode}', 'virtualMode']
+            for name,bits,enabled in (('zero',8,parameters.get('enableZicboz')),('clean',4,parameters.get('enableZicbom')),('invalidate',3,parameters.get('enableZicbom'))):
+                if enabled:
+                    qualified = bool(normalized(machine*field) & bits)
+                    allowed = qualified and bool(normalized(hypervisor*field) & bits) and (mode == 1 or bool(normalized(supervisor*field) & bits))
+                    checks += [f'{name}Legal=={int(allowed)}', f'{name}Virtual=={int(qualified and not allowed)}']
+            body += '    check(' + ' && '.join(checks) + ', "Guest block privilege layers select illegal or virtual traps");\n'
     return body
+
+
+def debug_csr_contract(parameters):
+    contexts = [(False,3)] + ([(False,1)] if parameters.get('enableSupervisorMode') else []) + ([(False,0)] if parameters.get('enableUserMode') else [])
+    hypervisor = parameters.get('enableHypervisorMode',False)
+    if hypervisor:
+        contexts += [(True,1),(True,0)]
+    controls = 0x8004 | (0x2000 if parameters.get('enableSupervisorMode') else 0) | (0x1000 if parameters.get('enableUserMode') else 0) | (0x30000 if hypervisor else 0)
+    cases = [(origin,v,p,0x3b004,True) for origin in contexts for v in (False,True) for p in range(4)]
+    cases += [(origin,*origin,1 << bit,False) for origin in contexts for bit in (12,13,15,16,17)]
+    body = '    write=0; trap=0; mret=0; sret=0; debug_enter=0; debug_dret=0;\n'
+    def write(address,value):
+        nonlocal body
+        body += f"    writeAddress='h{address:x}; writeData=64'h{value:x}; write=1; tick(); write=0;\n"
+    def read(address,value):
+        nonlocal body
+        body += f"    readAddress='h{address:x}; check(legal && readData==64'h{value:x}, \"Debug architectural CSR value\");\n"
+    for (origin_v,origin_p),raw_v,raw_p,control,mprv in cases:
+        body += '    reset=1; tick(); reset=0; tick(); readAddress=\'h7b0; check(!legal,"Debug CSRs require Debug Mode");\n'
+        write(0x341,0x104)
+        write(0x300,origin_p << 11 | int(origin_v) << 39)
+        body += "    mret=1; tick(); mret=0; debug_pc='h223; debug_cause=3; debug_enter=1; tick(); debug_enter=0;\n"
+        body += '    check(debug_mode && privilege==3 && !debug_step,"Debug executes in M privilege without active stepping");\n'
+        if hypervisor:
+            body += '    check(!virtualMode,"Debug suppresses the running virtual mode");\n'
+        read(0x7b0,0x400000d0 | origin_p | int(origin_v) << 5)
+        read(0x7b1,0x222 if parameters.get('enableC') else 0x220)
+        normalized_p = raw_p if (False,raw_p) in contexts else 3
+        normalized_v = bool(hypervisor and raw_v and normalized_p != 3)
+        write(0x7b0,control | raw_p | int(raw_v) << 5)
+        read(0x7b0,0x400000d0 | (control & controls) | normalized_p | int(normalized_v) << 5)
+        requested_mprv = bool(mprv and parameters.get('enableUserMode'))
+        write(0x300,(1 << 17 | ((1 << 39) | (1 << 11) if hypervisor else 0)) if requested_mprv else 0)
+        if hypervisor:
+            body += f'    check(!virtualMode && dataVirtualMode=={int(requested_mprv)} && dataPrivilege=={1 if requested_mprv else 3},"Debug MPRVEN preserves effective MPV memory protection");\n'
+        body += f'''    debug_dret=1; check(returnPc=='h{0x222 if parameters.get('enableC') else 0x220:x},"DRET selects DPC"); tick(); debug_dret=0;
+    check(!debug_mode && privilege=={normalized_p} && debug_step=={int(bool(control & 4))},"DRET restores privilege and stepping");
+'''
+        if hypervisor:
+            body += f'    check(virtualMode=={int(normalized_v)},"DRET restores the legal DCSR virtualization mode");\n'
+        selected = 15 if normalized_p == 3 else 17 if normalized_v and normalized_p == 1 else 16 if normalized_v else 13 if normalized_p == 1 else 12
+        body += f'''    check(debug_ebreak=={int(bool(control & (1 << selected)))},"Guest and host breakpoint policies remain independent");
+    debug_enter=1; tick(); debug_enter=0; readAddress='h300;
+    check(legal && readData[17]=={int(requested_mprv and normalized_p == 3)},"DRET clears MPRV only below M privilege");
+'''
+    return body + '    reset=1; tick(); reset=0; tick();\n'
 
 
 def memory_contract(parameters):
@@ -4135,6 +4230,160 @@ def backend_csr_contract(parameters):
         body += send(csr(8, 0x340, 0, function=2), 0x300) + send(addi(9, 8, 1), 0x304)
         body += wait_commit(0x300) + '    check(dut.gpr.we_0 && dut.gpr.wdata_0 == 0, "Cancelled CSR releases its owner"); tick();\n'
         body += wait_commit(0x304) + '    check(dut.gpr.we_0 && dut.gpr.wdata_0 == 1, "CSR cancellation releases dependencies"); tick(); repeat (3) tick();\n'
+    if parameters.get('enableHypervisorMode'):
+        for encoding,field,enabled in ((0x0040a00f,8,parameters.get('enableZicboz')),(0x0000a00f,1,parameters.get('enableZicbom')),
+                                      (0x0010a00f,4,parameters.get('enableZicbom')),(0x0020a00f,4,parameters.get('enableZicbom'))):
+            if not enabled:
+                continue
+            for machine,hypervisor,mode,supervisor in ((0,0,1,1),(1,0,1,1),(1,1,0,0),(1,1,1,1)):
+                if encoding == 0x0040a00f and machine and hypervisor and mode:
+                    continue
+                body += reset
+                setup=(addi(1,0,0x100),addi(2,0,0x400),csr(0,0x105,2),addi(2,0,0x600),csr(0,0x305,2),
+                       addi(2,0,1),alu(2,2,22,1,immediate=True),csr(0,0x302,2),
+                       addi(2,0,machine*field << 4),csr(0,0x30a,2),addi(2,0,(hypervisor*field << 4) | 1),csr(0,0x60a,2),
+                       addi(2,0,supervisor*field << 4),csr(0,0x10a,2))
+                if parameters['pmpEntries']:
+                    setup+=(addi(2,0,-1),csr(0,0x3b0,2),addi(2,0,0x1f),csr(0,0x3a0,2))
+                setup+=(addi(2,0,1),alu(2,2,39,1,immediate=True),addi(3,0,mode),alu(3,3,11,1,immediate=True),alu(2,2,3,6),csr(0,0x300,2),0x30200073)
+                for index,word in enumerate(setup):
+                    body+=send(word,0x100+4*index,True)
+                body+=f'    check(dut.csr.virtualMode && dut.csr.privilege=={mode},"Block test enters its declared guest context");\n'+send(encoding,0x200)
+                cause=2 if not machine else 22 if not hypervisor or mode == 0 and not supervisor else 0
+                if cause:
+                    body+=wait_commit(0x200).replace('!data_request_valid','!data_request_valid && !translation_request_valid')
+                    body+=f'''    check(dut.csr.trap && dut.csr.trapCause=={cause} && redirect && redirectPc=='h{0x600 if cause == 2 else 0x400:x} &&
+      !translation_request_valid && !data_request_valid,"Rejected guest block operation traps before authorization"); tick(); repeat(3) tick();
+'''
+                else:
+                    body+='''    while(!translation_request_valid) begin check(!data_request_valid,"Guest maintenance authorizes before access"); tick(); end
+    check(translation_request_bits_virtualMode && translation_request_bits_management,"Guest maintenance retains its effective virtual context");
+    translation_request_ready=1; tick(); translation_request_ready=0; translation_response_bits_address='h1000; translation_response_bits_fault=0;
+    translation_response_bits_cause=0; translation_response_bits_guestValue=0; translation_response_bits_implicitRead=0;
+    translation_response_valid=1; tick(); translation_response_valid=0;
+    while(!data_request_valid) begin check(!dut.csr.trap,"Authorized guest maintenance reaches memory"); tick(); end
+    check(data_request_bits_cacheOperation==3 && !data_request_bits_write && !data_request_bits_fetch && data_request_bits_address=='h1000,
+      "Guest maintenance reuses the physical flush operation");
+    begin reg[7:0] reply_tag; reply_tag=data_request_bits_tag; data_request_ready=1; tick(); data_request_ready=0;
+    data_response_bits_tag=reply_tag; data_response_bits_last=1; data_response_valid=1; tick(); data_response_valid=0; end
+'''+wait_commit(0x200)+'    check(!dut.csr.trap,"Guest maintenance retires after physical completion"); tick(); repeat(3) tick();\n'
+                    if encoding == 0x0010a00f:
+                        body+=send(ld(8,1),0x204)
+                        body+='''    while(!translation_request_valid) tick(); translation_request_ready=1; tick(); translation_request_ready=0;
+    translation_response_bits_address='h1000; translation_response_valid=1; tick(); translation_response_valid=0;
+    while(!data_request_valid) tick();
+    begin reg[7:0] reply_tag; reply_tag=data_request_bits_tag; data_request_ready=1; tick(); data_request_ready=0;
+'''+send(0x0840000f,0x208)+'''    repeat(5) begin check(dut.issuedCount==0 && dut.commitCount==0,"FIOM I/O fence waits for older main-memory data"); tick(); end
+    data_response_bits_tag=reply_tag; data_response_bits_data='h1234; data_response_bits_last=1; data_response_valid=1; tick(); data_response_valid=0; end
+'''+wait_commit(0x204)+'''    check(dut.gpr.we_0 && dut.gpr.wdata_0=='h1234,"Main-memory load completes before FIOM fence"); tick();
+'''+wait_commit(0x208)+'''    check(!dut.csr.trap,"I/O fence retires after complete ordering"); tick(); repeat(3) tick();
+'''
+        for encoding, (kind, size, unsigned) in HYPERVISOR_MEMORY.items():
+            writing = kind == 'write'
+            for spvp in (0, 1):
+                body += reset
+                setup = (addi(1, 0, 0x100), addi(2, 0, 0x55a), addi(3, 0, spvp << 8), csr(0, 0x600, 3),
+                         addi(3, 0, 1), alu(3, 3, 17, 1, immediate=True), csr(0, 0x300, 3))
+                if parameters['pmpEntries']:
+                    setup += (addi(3, 0, -1), csr(0, 0x3b0, 3), addi(3, 0, 0x1f), csr(0, 0x3a0, 3))
+                if parameters.get('enableSsnpm'):
+                    setup += (addi(3, 0, 2), alu(3, 3, 32, 1, immediate=True),
+                              csr(0, 0x60a if spvp else 0x10a, 3), addi(1, 0, 0x52),
+                              alu(1, 1, 57, 1, immediate=True), addi(1, 1, 0x100))
+                for index, word in enumerate(setup):
+                    body += send(word, 0x100+index*4, True)
+                word = encoding | 1 << 15 | (2 << 20 if writing else 6 << 7)
+                sent = send(word, 0x200)
+                if parameters['issueWidth'] > 1:
+                    sent = sent.replace('instruction_valid = 1;', f"instruction_bits_count=2; instruction_bits_packets_1_pc='h204; instruction_bits_packets_1_instruction='h{addi(7,0,9):x}; instruction_bits_packets_1_length=4; instruction_bits_packets_1_fault=0; instruction_valid=1;")
+                body += sent
+                body += '''    while(!(dut.issuedCount!=0 && dut.issuedPackets_0_decoded_instruction_pc=='h200)) tick();
+    check(dut.issuedCount==1,"Guest memory instructions issue alone");
+    while(!translation_request_valid) begin check(!data_request_valid,"Guest memory authorizes before physical access"); tick(); end
+'''
+                virtual = 0xa400000000000100 if parameters.get('enableSsnpm') and encoding in (0x64304073,0x68304073) else 0x100
+                body += f'''    check(translation_request_bits_address==64'h{virtual:x} && translation_request_bits_privilege=={spvp} &&
+      translation_request_bits_virtualMode && translation_request_bits_executeRead=={int(encoding in (0x64304073,0x68304073))} &&
+      !translation_request_bits_fetch && translation_request_bits_write=={int(writing)}, "Guest memory uses SPVP rather than MPRV privilege");
+    translation_request_ready=1; tick(); translation_request_ready=0;
+    translation_response_bits_address='h1000; translation_response_bits_fault=0; translation_response_bits_cause=0;
+    translation_response_bits_guestValue=0; translation_response_bits_implicitRead=0; translation_response_valid=1; tick(); translation_response_valid=0;
+    while(!data_request_valid) begin check(!dut.csr.trap,"Guest memory reaches physical data service"); tick(); end
+    check(data_request_bits_address=='h1000 && data_request_bits_size=={size} && !data_request_bits_fetch &&
+      !data_request_bits_atomic && data_request_bits_write=={int(writing)} && data_request_bits_privileged=={spvp}, "Guest memory physical payload and effective privilege");
+    check(!data_request_bits_write || data_request_bits_data=='h55a && data_request_bits_mask=={(1 << (1 << size))-1}, "Guest store retains scalar source and byte mask");
+    begin reg [7:0] reply_tag; reply_tag=data_request_bits_tag;
+    data_request_ready=1; tick(); data_request_ready=0; data_response_bits_tag=reply_tag; data_response_bits_last=1;
+    data_response_bits_data='hfedcba98765480f1; data_response_valid=1; tick(); data_response_valid=0; end
+'''
+                value = 0xfedcba98765480f1 & ((1 << (8 << size))-1)
+                value = value if unsigned or size == 3 else signed(value, 8 << size) & MASK
+                body += wait_commit(0x200)
+                body += f'''    check(!dut.csr.trap && dut.gpr.we_0=={int(not writing)} &&
+      ({int(writing)} || dut.gpr.wdata_0==64'h{value:x}), "Guest memory retires the scalar result once"); tick(); repeat(8) tick();
+    instruction_bits_count=1;
+'''
+        for encoding in (0x22000073, 0x62000073, *((0x26000073, 0x66000073) if parameters.get('enableSvinval') else ())):
+            body += reset + send(addi(1, 0, 0x123), 0x100, True) + send(addi(2, 0, 7), 0x104, True)
+            body += send(encoding | 1 << 15 | 2 << 20, 0x200) + wait_commit(0x200)
+            flush = ' && invalidateTranslation' if any(parameters.get(k) for k in ('tlbEntries', 'iTlbEntries', 'dTlbEntries')) or atomic_translation_entries(parameters) else ''
+            body += f'''    check(dut.commit.output_bits_sfenceVma && !dut.csr.trap && !dut.gpr.we_0 &&
+      redirect && redirectPc=='h204{flush}, "Retired hypervisor fence uses the global translation invalidation path"); tick();
+    repeat (3) tick();
+'''
+        body += reset
+        setup = (addi(1, 0, 0x400), csr(0, 0x105, 1), addi(1, 0, 0x600), csr(0, 0x305, 1),
+                 addi(1, 0, 0x700), csr(0, 0x341, 1), addi(1, 0, 0x111), csr(0, 0x140, 1),
+                 addi(1, 0, 0x222), csr(0, 0x240, 1), addi(6, 0, 0x77),
+                 addi(1, 0, 1), alu(1, 1, 22, 1, immediate=True), addi(2, 0, 1),
+                 alu(2, 2, 10, 1, immediate=True), alu(1, 1, 2, 6), csr(0, 0x302, 1),
+                 addi(1, 0, 1), alu(1, 1, 39, 1, immediate=True), addi(2, 0, 1),
+                 alu(2, 2, 11, 1, immediate=True), alu(1, 1, 2, 6), csr(0, 0x300, 1), 0x30200073)
+        for index, word in enumerate(setup):
+            body += send(word, 0x100 + 4 * index, True)
+        body += '    check(dut.csr.virtualMode && dut.csr.privilege==1, "Retired MRET enters VS");\n'
+        body += send(csr(8, 0x140, 0, function=2), 0x700) + wait_commit(0x700)
+        body += '    check(dut.gpr.we_0 && dut.gpr.wdata_0==\'h222, "Guest reads its own scratch bank"); tick();\n'
+        body += send(csr(6, 0x600, 0, function=2), 0x704) + wait_commit(0x704)
+        body += '''    check(dut.csr.trap && dut.csr.trapCause==22 && !dut.gpr.we_0 && !dut.csr.write &&
+      redirect && redirectPc=='h400, "Virtual CSR trap commits no register or CSR effect"); tick();
+    repeat (3) tick(); check(!dut.csr.virtualMode && dut.csr.privilege==1, "Virtual trap enters HS");
+'''
+        body += send(csr(8, 0x140, 0, function=2), 0x400) + wait_commit(0x400)
+        body += '    check(dut.gpr.we_0 && dut.gpr.wdata_0==\'h111, "Trap preserves host scratch bank"); tick();\n'
+        body += send(addi(9, 6, 1), 0x404) + wait_commit(0x404)
+        body += '    check(dut.gpr.we_0 && dut.gpr.wdata_0==\'h78, "Rejected guest CSR preserves its destination"); tick();\n'
+        body += send(addi(1, 0, 0x708), 0x408, True) + send(csr(0, 0x141, 1), 0x40c, True)
+        body += send(0x10200073, 0x410, True)
+        body += '    check(dut.csr.virtualMode && dut.csr.privilege==1, "Retired HS SRET restores VS");\n'
+        body += send(0x6410c373, 0x708) + wait_commit(0x708).replace('!data_request_valid', '!data_request_valid && !translation_request_valid')
+        body += '''    check(dut.csr.trap && dut.csr.trapCause==22 && !dut.gpr.we_0 && !dut.csr.write &&
+      !data_request_valid && !translation_request_valid && redirect && redirectPc=='h400,
+      "Guest hypervisor memory instruction traps before translation or data access"); tick(); repeat(3) tick();
+'''
+        body += send(addi(1,0,0x70c),0x400,True) + send(csr(0,0x141,1),0x404,True) + send(0x10200073,0x408,True)
+        body += send(0x00000073, 0x70c) + wait_commit(0x70c)
+        body += '''    check(dut.csr.trap && dut.csr.trapCause==10 && !dut.gpr.we_0 &&
+      redirect && redirectPc=='h400, "Guest ECALL is delegated independently from HS ECALL"); tick();
+    repeat (3) tick();
+'''
+        if parameters.get('enableJtag'):
+            debug_base=int(parameters['debugBase'])
+            for mode,bit in ((0,16),(1,17)):
+                body+=f'''    debug_entryPc=64'h{debug_base:x}; debug_exceptionPc=64'h{debug_base+256:x}; debug_haltReq=1;
+    while(!debug_mode) tick(); debug_haltReq=0;
+'''
+                setup=(addi(1,0,1),alu(1,1,bit,1,immediate=True),addi(1,1,32 | mode),csr(0,0x7b0,1),addi(1,0,0x700),csr(0,0x7b1,1))
+                for index,word in enumerate(setup):
+                    body+=send(word,debug_base+4*index,True)
+                body+=send(0x7b200073,debug_base+24,True)
+                body+=f'''    check(!debug_mode && dut.csr.virtualMode && dut.csr.privilege=={mode},"Executed DRET restores guest privilege and virtualization");
+'''+send(0x00100073,0x700)
+                body+='''    while(!debug_mode) begin check(!dut.csr.trap && !translation_request_valid && !data_request_valid,"Guest breakpoint enters Debug without a trap"); tick(); end
+    check(dut.csr.dpc=='h700 && dut.csr.dcsr[8:6]==1 && dut.csr.dcsr[5],"Guest breakpoint captures DPC, cause and virtualization");
+'''
+                body+=send(csr(8,0x7b0,0,function=2),debug_base)+wait_commit(debug_base)
+                body+=f'    check(dut.gpr.we_0 && dut.gpr.wdata_0[5] && dut.gpr.wdata_0[1:0]=={mode},"Debug CSR access observes the saved guest context"); tick();\n'
     if parameters.get('enableZawrs') and not parameters['pmpEntries'] and parameters.get('virtualAddressBits') != 39:
         cases = [(3, loss) for loss in (None, 0, 31, 63, 'reset', *(('interrupt', 'preempt') if parameters['enableInterrupts'] else ()),
                   *(('halt', 'step') if parameters.get('enableJtag') else ()))]
@@ -5114,6 +5363,388 @@ def supervisor_csr_contract(parameters):
     return body
 
 
+def hypervisor_execute_contract(parameters):
+    body = '    input_valid=1; input_bits_decoded_instruction_length=4; input_bits_decoded_instruction_fault=0;\n'
+    for virtual in (False, True):
+        for privilege in (0, 1, 3):
+            if virtual and privilege == 3:
+                continue
+            cause = 11 if privilege == 3 else 10 if virtual and privilege == 1 else 9 if privilege == 1 else 8
+            body += f'''    virtualMode={int(virtual)}; privilege={privilege}; input_bits_decoded_operation=12;
+    input_bits_decoded_instruction_instruction='h00000073;
+    check(output_bits_instruction_fault && output_bits_instruction_cause=={cause} && output_bits_instruction_tval==0, "ECALL execution context");
+'''
+    body += '    virtualMode=1; privilege=1;\n'
+    cases = ((csr(6, 0x600, 0, function=2), 11, 'csrLegal', 'csrVirtual'),
+             (0x10500073, 29, 'wfiLegal', 'wfiVirtual'),
+             (0x10200073, 31, 'sretLegal', 'sretVirtual'),
+             (0x12000073, 16, 'sfenceLegal', 'sfenceVirtual'))
+    for word, operation, legal, virtual in cases:
+        for denied, cause in ((0, 0), (1, 2), (2, 22)):
+            body += f'''    input_bits_decoded_operation={operation}; input_bits_decoded_instruction_instruction='h{word:x};
+    input_bits_decoded_rs1=0; {legal}={int(not denied)}; {virtual}={int(denied == 2)};
+'''
+            if parameters.get('enableC'):
+                body += f'    input_bits_decoded_functionCode={(word >> 12) & 7};\n'
+            for ready in (0, 1):
+                body += f'''    output_ready={ready}; check(output_valid && input_ready=={ready} &&
+      output_bits_instruction_fault=={int(bool(denied))} && (!output_bits_instruction_fault ||
+      output_bits_instruction_cause=={cause} && output_bits_instruction_tval=='h{word:x}), "Virtual instruction classification and backpressure");
+'''
+        body += f'    {legal}=1; {virtual}=0;\n'
+    word = csr(6, 0xe12, 1)
+    body += f'''    input_bits_decoded_operation=10; input_bits_decoded_instruction_instruction='h{word:x};
+    input_bits_decoded_rs1=1; csrLegal=0; csrVirtual=1;
+    check(output_bits_instruction_fault && output_bits_instruction_cause==2, "Read-only write remains illegal despite virtual CSR access");
+    input_bits_decoded_instruction_fault=1; input_bits_decoded_instruction_cause=1; input_bits_decoded_instruction_tval='habc;
+    check(output_bits_instruction_fault && output_bits_instruction_cause==1 && output_bits_instruction_tval=='habc, "Fetch exception precedes virtual instruction");
+'''
+    body += "    input_bits_decoded_instruction_fault=0; input_bits_decoded_operation=13; input_bits_decoded_instruction_instruction='h30200073;\n"
+    body += '    check(output_bits_instruction_fault && output_bits_instruction_cause==2, "Guest MRET remains illegal");\n'
+    for encoding in (0x22000073, 0x62000073, *((0x26000073, 0x66000073) if parameters.get('enableSvinval') else ())):
+        for virtual, privilege, tvm in ((v, p, t) for v, p in ((0, 0), (0, 1), (0, 3), (1, 0), (1, 1)) for t in (0, 1)):
+            fault = bool(virtual or privilege == 0 or privilege == 1 and tvm and encoding & 0x40000000)
+            word = encoding | 1 << 15 | 31 << 20
+            for ready in (0, 1):
+                body += f'''    virtualMode={virtual}; privilege={privilege}; sfenceLegal={int(privilege == 3 or privilege == 1 and not tvm)};
+    sfenceVirtual={int(bool(virtual and tvm))}; input_bits_decoded_operation=16;
+    input_bits_decoded_instruction_instruction='h{word:x}; input_bits_decoded_writesRd=0; output_ready={ready};
+    check(output_valid && input_ready=={ready} && output_bits_sfenceVma && !output_bits_rdWrite &&
+      !output_bits_load && !output_bits_store && output_bits_instruction_fault=={int(fault)} &&
+      (!output_bits_instruction_fault || output_bits_instruction_cause=={22 if virtual else 2} &&
+      output_bits_instruction_tval=='h{word:x}), "Hypervisor fence privilege, TVM and virtual exception");
+'''
+    for encoding, (kind, size, unsigned) in HYPERVISOR_MEMORY.items():
+        writing = kind == 'write'
+        word = encoding | 1 << 15 | (2 << 20 if writing else 6 << 7)
+        for virtual, privilege, hu in ((v, p, h) for v, p in ((0, 0), (0, 1), (0, 3), (1, 0), (1, 1)) for h in (0, 1)):
+            fault = bool(virtual or privilege == 0 and not hu)
+            body += f'''    virtualMode={virtual}; privilege={privilege}; guestAccessLegal={int(not fault)}; csrVirtual=0;
+    input_bits_decoded_operation={27 if writing else 26}; input_bits_decoded_instruction_instruction='h{word:x};
+    input_bits_decoded_instruction_fault=0; input_bits_decoded_writesRd={int(not writing)};
+    input_bits_decoded_immediate=0; input_bits_operand1='h1234; input_bits_operand2='h9876;
+    check(output_bits_load=={int(not writing)} && output_bits_store=={int(writing)} && !output_bits_atomic &&
+      output_bits_memorySize=={size} && output_bits_address=='h1234 && output_bits_storeData=='h9876 &&
+      output_bits_instruction_fault=={int(fault)} && (!output_bits_instruction_fault ||
+      output_bits_instruction_cause=={22 if virtual else 2} && output_bits_instruction_tval=='h{word:x}) &&
+      ({int(writing)} || output_bits_unsignedLoad=={int(unsigned)}), "Guest memory execution size, operands and exception class");
+'''
+    for word,name,enabled in ((0x0040a00f,'zero',parameters.get('enableZicboz')),(0x0000a00f,'invalidate',parameters.get('enableZicbom')),
+                              (0x0010a00f,'clean',parameters.get('enableZicbom')),(0x0020a00f,'clean',parameters.get('enableZicbom'))):
+        if not enabled:
+            continue
+        for fault in (0,2,22):
+            body += f'''    input_bits_decoded_operation=16; input_bits_decoded_instruction_instruction='h{word:x}; input_bits_decoded_instruction_fault=0;
+    {name}Legal={int(not fault)}; {name}Virtual={int(fault == 22)}; input_bits_decoded_writesRd=0;
+    check(output_bits_instruction_fault=={int(bool(fault))} && (!output_bits_instruction_fault ||
+      output_bits_instruction_cause=={fault} && output_bits_instruction_tval=='h{word:x}),"Block execution preserves illegal and virtual exception classes");
+'''
+        body += f'    {name}Legal=1; {name}Virtual=0;\n'
+    return body
+
+
+def hypervisor_csr_contract(parameters):
+    body = ''
+
+    def emit(text):
+        nonlocal body
+        body += '    ' + text + '\n'
+
+    def write(address, value):
+        emit(f"@(negedge clock); write = 1; writeAddress = 'h{address:x}; writeData = 64'h{value:x}; tick(); write = 0;")
+
+    def read(address, value=0, legal=True, virtual=False):
+        data = f" && readData == 64'h{value:x}" if legal else ''
+        emit(f"readAddress = 'h{address:x}; check(legal == {int(legal)} && virtualInstruction == {int(virtual)}{data}, \"Guest CSR access and bank isolation\");")
+
+    def mode(privilege, virtual):
+        emit(f'check(privilege == {privilege} && virtualMode == {int(virtual)}, "Architectural execution context");')
+
+    def ret(supervisor, pc, privilege, virtual):
+        signal = 'sret' if supervisor else 'mret'
+        emit(f"@(negedge clock); {signal} = 1; check(returnPc == 'h{pc:x}, \"Return trap bank\"); tick(); {signal} = 0;")
+        mode(privilege, virtual)
+
+    for virtual, privilege, spvp, hu in ((v, p, s, h) for v, p in ((False, 3), (False, 1), (False, 0), (True, 1), (True, 0)) for s in (0, 1) for h in (0, 1)):
+        emit('reset=1; tick(); reset=0; tick();')
+        write(0x600, spvp << 8 | hu << 9)
+        write(0x300, int(virtual) << 39 | privilege << 11)
+        ret(False, 0, privilege, virtual)
+        emit(f'check(guestPrivilege=={spvp} && guestAccessLegal=={int(not virtual and (privilege != 0 or hu))}, "Guest access uses SPVP and HU independently of execution mode");')
+    if parameters.get('enableSsnpm'):
+        for pmm in range(4):
+            emit('reset=1; tick(); reset=0; tick();')
+            write(0x600, pmm << 48)
+            read(0x600, (2 << 32) | ((2 << 48) if pmm == 2 else 0))
+            write(0x60a, pmm << 32)
+            read(0x60a, (2 << 32) if pmm == 2 else 0)
+        for spvp, hu_pmm, h_pmm, s_pmm, mxr, vs_mxr, privilege in ((s,u,h,e,m,v,p) for s in (0,1) for u,h,e in ((0,0,0),(1,0,0),(0,1,0),(0,0,1),(1,1,1)) for m,v in ((0,0),(1,0),(0,1)) for p in (0,1,3)):
+            emit('reset=1; tick(); reset=0; tick();')
+            for address, value in ((0x600, spvp << 8 | (2 << 48 if hu_pmm else 0)), (0x60a, 2 << 32 if h_pmm else 0),
+                                   (0x10a, 2 << 32 if s_pmm else 0), (0x200, vs_mxr << 19), (0x300, mxr << 19 | privilege << 11)):
+                write(address, value)
+            ret(False, 0, privilege, False)
+            enabled = h_pmm if spvp else hu_pmm if privilege == 0 else s_pmm
+            emit(f'check(guestPointerMask=={int(bool(enabled and not (mxr or vs_mxr)))}, "Guest memory pointer mask selects effective privilege and execution environment");')
+        for privilege, h_pmm, s_pmm, mxr, vs_mxr in ((p,h,s,m,v) for p in (0,1) for h,s in ((0,0),(0,1),(1,0),(1,1)) for m,v in ((0,0),(1,0),(0,1),(1,1))):
+            for mprv in (False, True):
+                emit('reset=1; tick(); reset=0; tick();')
+                for address, value in ((0x60a, h_pmm << 33), (0x10a, s_pmm << 33), (0x200, vs_mxr << 19),
+                                       (0x300, (1 << 39) | mxr << 19 | privilege << 11 | int(mprv) << 17)):
+                    write(address, value)
+                if not mprv:
+                    ret(False, 0, privilege, True)
+                enabled = h_pmm if privilege else s_pmm
+                emit(f'check(dataVirtualMode && dataPrivilege=={privilege} && pointerMask=={int(bool(enabled and not (mxr or vs_mxr)))}, "Guest and MPRV accesses use the effective pointer mask and both MXR controls");')
+
+    def trap(cause, vector, privilege, virtual, pc=0x124, value=0x456):
+        emit(f"@(negedge clock); trap = 1; trapPc = 'h{pc:x}; trapCause = 64'h{cause:x}; trapValue = 64'h{value:x};")
+        emit(f"check(trapVector == 'h{vector:x}, \"Delegation selects one trap owner\"); tick(); trap = 0;")
+        mode(privilege, virtual)
+
+    emit('reset = 1; tick(); reset = 0; tick();')
+    mode(3, False)
+    read(0x303, 0x444)
+    write(0x303, 0)
+    read(0x303, 0x444)
+    write(0x302, MASK)
+    read(0x302, 0xf0b7ff)
+    write(0x602, MASK)
+    read(0x602, 0xcb1ff)
+    for address, value in ((0x305, 0xc00), (0x105, 0x800), (0x205, 0x400),
+                           (0x140, 0x111), (0x240, 0x222), (0x341, 0x600)):
+        write(address, value)
+    write(0x300, (1 << 39) | 0x700880)
+    ret(False, 0x600, 1, True)
+    emit('check(!wfiLegal && !wfiVirtual && sretLegal && sfenceLegal, "Machine TW applies; TVM and TSR do not constrain VS");')
+    read(0x140, 0x222)
+    read(0x180, 0)
+    for address in (0x200, 0x240, 0x280, 0x600, 0x602):
+        read(address, legal=False, virtual=True)
+    for address in (0x300, 0x6ff):
+        read(address, legal=False)
+    write(0x140, 0x333)
+    trap(2, 0x400, 1, True)
+    read(0x141, 0x124)
+    read(0x142, 2)
+    read(0x143, 0x456)
+    ret(True, 0x124, 1, True)
+    trap(10, 0x800, 1, False, pc=0x128)
+    read(0x140, 0x111)
+    read(0x240, 0x333)
+    read(0x600, (2 << 32) | 0x180)
+    read(0x142, 10)
+    for control in (20, 21, 22):
+        write(0x600, (1 << control) | 0x180)
+        ret(True, 0x128, 1, True)
+        if control == 20:
+            emit('check(!sfenceLegal && sfenceVirtual, "VTVM gates VS maintenance");')
+            read(0x180, legal=False, virtual=True)
+        elif control == 21:
+            emit('check(!wfiLegal && !wfiVirtual, "Machine TW retains illegal-instruction priority");')
+        else:
+            emit('check(!sretLegal && sretVirtual, "VTSR gates VS return");')
+        trap(22, 0x800, 1, False, pc=0x128)
+    write(0x600, 0x180)
+    ret(True, 0x128, 1, True)
+    write(0x100, 0x20)
+    write(0x141, 0x200)
+    ret(True, 0x200, 0, True)
+    for address in (0x100, 0x600, 0x200):
+        read(address, legal=False, virtual=True)
+    trap(8, 0x400, 1, True)
+    read(0x100, (2 << 32) | 0x20)
+    ret(True, 0x124, 0, True)
+    trap(22, 0x800, 1, False)
+    read(0x600, (2 << 32) | 0x80)
+    ret(True, 0x124, 0, True)
+    trap(11, 0xc00, 3, False)
+    emit("readAddress = 'h300; check(readData[39] && readData[12:11] == 0, \"M trap saves VU in MPV and MPP\");")
+    ret(False, 0x124, 0, True)
+    trap(11, 0xc00, 3, False)
+    write(0x300, (1 << 39) | 0x1800)
+    ret(False, 0x124, 3, False)
+    emit("readAddress = 'h300; check(!readData[39], \"MRET clears MPV even when returning to M\");")
+    for bit in (2, 6, 10):
+        emit('reset = 1; tick(); reset = 0; tick();')
+        for address, value in ((0x205, 0x400), (0x105, 0x800), (0x341, 0x600),
+                               (0x302, 1 << 10), (0x603, 0x444), (0x604, 1 << bit),
+                               (0x200, 2), (0x645, 1 << bit)):
+            write(address, value)
+        read(0x104, 0)
+        write(0x104, MASK)
+        read(0x604, 1 << bit)
+        read(0x204, 1 << (bit - 1))
+        read(0x244, 1 << (bit - 1))
+        write(0x300, (1 << 39) | 0x800)
+        ret(False, 0x600, 1, True)
+        emit(f"check(interruptPending && interruptCause == 64'h{(1 << 63) | bit:x}, \"Guest interrupt owner retains physical cause until trap\");")
+        trap((1 << 63) | bit, 0x400, 1, True)
+        read(0x142, (1 << 63) | (bit - 1))
+        emit('check(!interruptPending && wakeup, "Guest trap clears only guest global enable");')
+        trap(10, 0x800, 1, False)
+        emit('check(!interruptPending, "Delegated guest interrupt cannot enter HS while V is clear");')
+        write(0x603, 0)
+        ret(True, 0x124, 1, True)
+        emit('check(interruptPending, "Undelegated guest interrupt reaches HS despite guest SIE clear");')
+        trap((1 << 63) | bit, 0x800, 1, False)
+        read(0x142, (1 << 63) | bit)
+        write(0x645, 0)
+        emit('check(!wakeup, "Clearing virtual injection removes pending source");')
+    for index in range(4):
+        mask = (3 if index == 0 else 2) << 62
+        for parent, child, virtual, privilege in ((m, h, v, p) for m in (0, 1) for h in (0, 1)
+                                                 for v, p in ((False, 1), (True, 1), (True, 0))):
+            emit('reset = 1; tick(); reset = 0; tick();')
+            read(0x30c + index, 0)
+            write(0x30c + index, MASK if parent else 0)
+            read(0x30c + index, mask if parent else 0)
+            write(0x60c + index, MASK if child else 0)
+            read(0x60c + index, mask if parent and child else 0)
+            read(0x10c + index, 0)
+            write(0x300, int(virtual) << 39 | privilege << 11)
+            ret(False, 0, privilege, virtual)
+            legal = bool(parent and (not virtual or child) and privilege == 1)
+            read(0x10c + index, 0, legal, bool(virtual and parent and not legal))
+            legal = bool(parent and not virtual)
+            read(0x60c + index, mask if parent and child else 0, legal, bool(virtual and parent))
+            read(0x30c + index, legal=False)
+        emit('reset = 1; tick(); reset = 0; tick();')
+        write(0x60c + index, MASK)
+        write(0x30c + index, MASK)
+        read(0x60c + index, 0)
+    for parent, child, virtual, privilege in ((m, h, v, p) for m in (0, 1) for h in (0, 1)
+                                             for v, p in ((False, 1), (True, 1), (True, 0))):
+        emit('reset = 1; tick(); reset = 0; tick();')
+        write(0x30c, (1 << 63) | parent << 62)
+        write(0x60c, (1 << 63) | child << 62)
+        write(0x300, int(virtual) << 39 | privilege << 11)
+        ret(False, 0, privilege, virtual)
+        legal = bool(parent and (not virtual or child) and privilege == 1)
+        read(0x10a, 0, legal, bool(virtual and parent and not legal))
+        read(0x60a, 0, bool(parent and not virtual), bool(virtual and parent))
+    if parameters.get('enableCounters'):
+        for guest_privilege in (0, 1):
+            for machine, hypervisor, supervisor in ((m, h, s) for m in (0, 1) for h in (0, 1) for s in (0, 1)):
+                emit('reset = 1; tick(); reset = 0; tick(); timeValue=8;')
+                for address, value in ((0x306, 5 | machine << 1), (0x606, 5 | hypervisor << 1),
+                                       (0x106, 5 | supervisor << 1), (0x605, MASK - 4),
+                                       (0x300, (1 << 39) | guest_privilege << 11)):
+                    write(address, value)
+                ret(False, 0, guest_privilege, True)
+                legal = bool(machine and hypervisor and (guest_privilege or supervisor))
+                virtual = bool(machine and not legal)
+                read(0xc01, 3, legal, virtual)
+                if legal:
+                    emit('timeValue=2;')
+                    read(0xc01, MASK - 2)
+        if parameters.get('enableSstc'):
+            for machine, hypervisor, counter in ((m, h, c) for m in (0, 1) for h in (0, 1) for c in (0, 1)):
+                emit('reset = 1; tick(); reset = 0; tick(); timeValue=100;')
+                for address, value in ((0x306, 2), (0x606, counter << 1), (0x30a, machine << 63),
+                                       (0x60a, hypervisor << 63), (0x605, MASK - 49),
+                                       (0x24d, 60), (0x604, 64), (0x603, 64), (0x200, 2)):
+                    write(address, value)
+                read(0x60a, (machine & hypervisor) << 63)
+                write(0x300, (1 << 39) | 0x800)
+                ret(False, 0, 1, True)
+                legal = bool(machine and hypervisor and counter)
+                read(0x14d, 60, legal, bool(machine and not legal))
+                emit('check(!interruptPending, "Virtual comparison uses guest time below deadline"); timeValue=120;')
+                emit(f'check(interruptPending=={machine & hypervisor}, "Virtual timer requires both environment enables");')
+                if legal:
+                    write(0x14d, 80)
+                    read(0x14d, 80)
+                    emit('check(!interruptPending, "Guest comparison write clears its timer");')
+                trap(11, 0, 3, False)
+                write(0x60a, 0)
+                read(0x644, 0)
+                write(0x645, 64)
+                read(0x644, 64)
+                write(0x645, 0)
+        if parameters.get('hpmCounters'):
+            modes = ((3, False, 62), (1, False, 61), (0, False, 60), (1, True, 59), (0, True, 58))
+            for mode_privilege, virtual, mode_bit in modes:
+                for filter_bit in range(58, 63):
+                    emit('reset = 1; tick(); reset = 0; tick();')
+                    for address, value in ((0x320, MASK), (0x306, MASK), (0x606, MASK), (0x106, MASK),
+                                           (0x323, (1 << filter_bit) | 1)):
+                        write(address, value)
+                    read(0x323, (1 << filter_bit) | 1)
+                    write(0x320, 0)
+                    if mode_privilege != 3:
+                        write(0x300, (int(virtual) << 39) | mode_privilege << 11)
+                        ret(False, 0, mode_privilege, virtual)
+                    emit("readAddress='hc03; #1; begin reg [63:0] saved; saved=readData; repeat (3) tick();")
+                    emit(f'check(legal && readData==saved+{0 if mode_bit == filter_bit else 3}, "HPM filters distinguish all five execution modes"); end')
+    if parameters.get('floatingPointBits'):
+        for host_fs in range(4):
+            for guest_fs in range(4):
+                emit('reset = 1; tick(); reset = 0; tick(); fpDirty=0; fpFlags=0;')
+                write(0x200, guest_fs << 13)
+                write(0x300, (1 << 39) | 0x800 | host_fs << 13)
+                ret(False, 0, 1, True)
+                enabled = bool(host_fs and guest_fs)
+                emit(f'check(fpEnabled=={int(enabled)}, "Both host and guest FS authorize floating state");')
+                read(3, 0, enabled)
+                if enabled:
+                    emit('fpDirty=1; fpFlags=1; tick(); fpDirty=0;')
+                    read(3, 1)
+                    read(0x100, (1 << 63) | (2 << 32) | (3 << 13))
+                trap(11, 0, 3, False)
+                emit(f"readAddress='h300; check(readData[14:13]=={3 if enabled else host_fs}, \"Guest dirty update reaches host FS\");")
+                emit(f"readAddress='h200; check(readData[14:13]=={3 if enabled else guest_fs}, \"Guest FS remains independently stored\");")
+    emit('reset=1; tick(); reset=0; tick();')
+    write(0x680, (8 << 60) | (0xffff << 44) | 7)
+    read(0x680, (8 << 60) | 4)
+    write(0x680, (9 << 60) | 8)
+    read(0x680, 0)
+    ppn = (1 << (parameters['physicalAddressBits'] - 12)) - 1
+    write(0x680, (8 << 60) | ((1 << 44) - 1))
+    read(0x680, (8 << 60) | (ppn & ~3))
+    write(0x680, 0)
+    guest_root = (8 << 60) | (((1 << 40) | 0x8000) >> 12)
+    write(0x280, guest_root)
+    read(0x280, guest_root)
+    write(0x280, 0)
+    write(0x300, (1 << 20) | 0x800)
+    ret(False, 0, 1, False)
+    read(0x680, legal=False)
+    read(0x180, legal=False)
+    read(0x280, 0)
+    emit('reset=1; tick(); reset=0; tick();')
+    write(0x300, (1 << 20) | (1 << 39) | 0x800)
+    ret(False, 0, 1, True)
+    read(0x680, legal=False, virtual=True)
+    read(0x180, 0)
+    for previous in (0, 1, 3):
+        for mprv, mpv in ((p, v) for p in (0, 1) for v in (0, 1)):
+            emit('reset=1; tick(); reset=0; tick();')
+            write(0x300, previous << 11 | mprv << 17 | mpv << 39)
+            emit(f'check(dataPrivilege=={previous if mprv else 3} && dataVirtualMode=={int(bool(mprv and mpv and previous != 3))}, "MPRV and MPV select effective data context independently");')
+    for cause, delegated, implicit in ((c, d, i) for c in (20, 21, 23) for d in (0, 1) for i in (0, 1)):
+        emit('reset=1; tick(); reset=0; tick(); trapGuestValue=0; trapImplicitRead=0; trapGva=0;')
+        for address, value in ((0x305, 0xc00), (0x105, 0x800), (0x302, ((1 << cause) | 0x400) if delegated else 0),
+                               (0x602, MASK), (0x300, (1 << 39) | 0x800)):
+            write(address, value)
+        ret(False, 0, 1, True)
+        emit(f"trapGuestValue='h1234567; trapImplicitRead={implicit}; trapGva=1;")
+        trap(cause, 0x800 if delegated else 0xc00, 1 if delegated else 3, False)
+        read(0x643 if delegated else 0x34b, 0x1234567)
+        read(0x64a if delegated else 0x34a, 0x3000 if implicit else 0)
+        if delegated:
+            emit("readAddress='h600; check(readData[7:6]==3, \"HS trap records SPV and GVA\");")
+            ret(True, 0x124, 1, True)
+        else:
+            emit("readAddress='h300; check(readData[39:38]==3 && readData[12:11]==1, \"M trap separately records MPV, GVA and MPP\");")
+        emit('trapGva=0;')
+        trap(10 if delegated else 11, 0x800 if delegated else 0xc00, 1 if delegated else 3, False, value=0)
+        read(0x643 if delegated else 0x34b, 0)
+        read(0x64a if delegated else 0x34a, 0)
+        emit('trapGuestValue=0; trapImplicitRead=0;')
+    return body
+
+
 def counter_csr_contract(parameters):
     if not parameters.get('enableCounters'):
         return ''
@@ -5181,7 +5812,8 @@ def counter_csr_contract(parameters):
         write(0x320, frozen); write(0x344, 0)
         write(0x323, MASK)
         filters = 4 | (2 if parameters.get('enableSupervisorMode') else 0) | int(parameters.get('enableUserMode', False))
-        read(0x323, (1 << 63) | (filters << 60))
+        read(0x323, (1 << 63) | (filters << 60) |
+             ((3 << 58) if parameters.get('enableHypervisorMode') else 0))
         body += '    repeat(2) tick();\n'
         read(0x344, 0, mask=1 << 13)
         write(0x323, 0); write(0xb03, 0); write(0x320, frozen & ~8)
@@ -5525,7 +6157,7 @@ def translation_contract(parameters):
             if parameters['pmpEntries']:
                 body += f"    pmp_config = 'h1f; pmp_address = 'h{(1 << (pa - 2)) - 1:x};\n"
             body += f"    state_satp = 64'h{(8 << 60) | root >> 12:x}; state_sum = 0; state_mxr = 0;\n"
-            demand(1 - target, 0x100, True)
+            demand(1 - target, 0x8100, True)
             demand(1 - target, ((evictions + 1) << 30) | 0x100, True,
                    concurrent=target, physical=base ^ (1 << 30))
             for page in range(1, evictions + 1):
@@ -5576,6 +6208,215 @@ def translation_contract(parameters):
     ports_0_response_ready = 1; ports_1_response_ready = 1; tick(); cancelInstruction = 0;
 '''
     body += '    invalidate = 0;\n' if any(cached) else ''
+    return body
+
+
+def translation_storage(parameters, size):
+    return next((int(r['base']) + 0x3fff) & -0x4000 for r in parameters['memoryRegions']
+                if r['readable'] and not r['device'] and
+                ((int(r['base']) + 0x3fff) & -0x4000) + size <= int(r['base']) + int(r['size']))
+
+
+def hypervisor_translation_contract(parameters):
+    storage = translation_storage(parameters, 0xd000)
+    vectors = [dict(vs=vs, g=g, kind=kind, privilege=privilege, vs_level=vl, g_level=gl)
+               for vs in (False, True) for g in (False, True) for kind in ('fetch', 'read', 'write', 'execute')
+               for privilege in (0, 1) for vl in (range(3) if vs else (2,)) for gl in (range(3) if g else (2,))]
+    base = dict(vs=True, g=True, kind='read', privilege=1, vs_level=0, g_level=0)
+    for kind in ('fetch', 'read', 'write', 'execute'):
+        for change in (dict(g_flags=0xcf), dict(table_flags=0xcf), dict(table_flags=0x5f), dict(table_flags=0x53), dict(g_flags=0x9f),
+                       dict(vs_flags=0x8f), dict(vs_flags=0x4f), dict(vs_nonleaf=0x11),
+                       dict(g_nonleaf=0x21), dict(bus_fault=storage + 0x4018), dict(wrong_tag=storage + 0x4018)):
+            vectors.append(dict(base, kind=kind, **change))
+    for hs_mxr, vs_mxr in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        vectors += [dict(base, hs_mxr=hs_mxr, vs_mxr=vs_mxr, g_flags=0xd9),
+                    dict(base, hs_mxr=hs_mxr, vs_mxr=vs_mxr, table_flags=0xd9)]
+    for hs_sum, vs_sum in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        vectors.append(dict(base, hs_sum=hs_sum, vs_sum=vs_sum, vs_flags=0xdf))
+    vectors += [dict(base, g_base=(1 << 40) | 0xc0000000),
+                dict(base, vs_root_gpa=(1 << 41) + 0x8000),
+                dict(base, vs=False, address=1 << 41),
+                dict(base, vs=False, g=False, address=(1 << 42) + 0x100),
+                dict(base, vs=False, g_root=storage + 0x5000),
+                dict(base, address=1 << 39)]
+    vectors += [dict(base, kind=kind, **change) for kind in ('read', 'execute') for change in
+                (dict(vs_flags=0xc7), dict(g_flags=0xd7), dict(vs_flags=0xc9), dict(g_flags=0xd9), dict(table_flags=0x53))]
+    if parameters.get('pmpEntries'):
+        vectors += [dict(base, g=g, kind=kind, pmp_denied=True) for g in (False, True) for kind in ('fetch', 'read', 'write', 'execute')]
+    if parameters.get('enableSvpbmt'):
+        vectors += [dict(base, vs_type=vs_type, g_type=g_type, table_type=table_type,
+                         pbmte=parent, vs_pbmte=child)
+                    for vs_type in range(4) for g_type in range(4) for table_type in (0, 1, 2)
+                    for parent, child in ((0, 0), (1, 0), (1, 1))]
+    if parameters.get('enableSvnapot'):
+        vectors += [dict(base, vs_napot=vs, g_napot=g) for vs, g in ((True, False), (False, True), (True, True))]
+    body = ''
+    for index, case in enumerate(vectors):
+        gbase = case.get('g_base', 0xc0000000)
+        groot = case.get('g_root', storage + 0x4000)
+        vsroot = case.get('vs_root_gpa', (gbase if case['g'] else storage) + 0x8000)
+        target = case.get('address', 0x40000100 if case['vs'] else gbase + 0x100 if case['g'] else 0x100)
+        vsatp = (8 << 60) | (7 << 44 if parameters.get('asidBits') else 0) | vsroot >> 12 if case['vs'] else 0
+        hgatp = (8 << 60) | groot >> 12 if case['g'] else 0
+        kind, privilege = case['kind'], case['privilege']
+        entries = {}
+
+        def map_guest(gpa, physical, flags):
+            table = groot
+            for level in (2, 1, 0):
+                pte_address = table + ((gpa >> (12 + 9 * level)) & (2047 if level == 2 else 511)) * 8
+                if level == case['g_level']:
+                    size = 1 << (12 + 9 * level)
+                    if case.get('g_napot'):
+                        for n in range(16):
+                            entries[(pte_address & -128) + n*8] = ((physical & -65536) >> 2) | 0x2000 | flags | (1 << 63)
+                    else:
+                        entries[pte_address] = ((physical & -size) >> 12) << 10 | flags
+                    break
+                next_table = storage + (0xb000, 0xc000)[2 - level]
+                entries[pte_address] = (next_table >> 12) << 10 | case.get('g_nonleaf', 1)
+                table = next_table
+
+        if case['vs']:
+            for level in (2, 1, 0):
+                table = vsroot + (2 - level) * 4096
+                pte_address = table + ((target >> (12 + 9 * level)) & 511) * 8
+                physical = pte_address - vsroot + storage + 0x8000
+                if level == case['vs_level']:
+                    flags = case.get('vs_flags', 0xcf | (16 if privilege == 0 else 0)) | case.get('vs_type', 0) << 61
+                    entries[physical] = ((gbase if case['g'] else 0) >> 12) << 10 | flags
+                    if case.get('vs_napot'):
+                        for n in range(16):
+                            entries[(physical & -128) + n*8] = entries[physical] | 0x2000 | (1 << 63)
+                else:
+                    entries[physical] = ((table + 4096) >> 12) << 10 | case.get('vs_nonleaf', 1)
+                if case['g']:
+                    table_flags = case.get('table_flags', 0xdf) | case.get('table_type', 0) << 61
+                    map_guest(table, storage + 0x8000 + (2 - level) * 4096, table_flags)
+                if level == case['vs_level']:
+                    break
+        if case['g']:
+            map_guest(gbase, 0, case.get('g_flags', 0xdf) | case.get('g_type', 0) << 61)
+        reads = []
+
+        def read_pte(physical, memory_type):
+            if case.get('pmp_denied'):
+                raise Fault(5, physical)
+            if not any(r['readable'] and not r['device'] and int(r['base']) <= physical and
+                       physical + 8 <= int(r['base']) + int(r['size']) for r in parameters['memoryRegions']):
+                raise Fault(5, physical)
+            failed = physical == case.get('bus_fault')
+            tag = 9 if physical == case.get('wrong_tag') else 0
+            pte = entries.get(physical, 0)
+            reads.append((physical, pte, memory_type, int(failed), tag))
+            if failed or tag:
+                raise Fault(5, physical)
+            return pte
+
+        hs_status = (case.get('hs_sum', 0) << 18) | (case.get('hs_mxr', 0) << 19)
+        vs_status = (case.get('vs_sum', 0) << 18) | (case.get('vs_mxr', 0) << 19)
+        cause, value, implicit, physical, memory_type = 0, 0, False, target, 0
+        try:
+            physical, memory_type = two_stage_walk(target, kind, privilege, vsatp, hgatp, hs_status,
+                vs_status, read_pte, svpbmt=parameters.get('enableSvpbmt', False), pbmte=bool(case.get('pbmte', 1)),
+                vs_pbmte=bool(case.get('vs_pbmte', 1)), svnapot=parameters.get('enableSvnapot', False))
+        except Fault as error:
+            cause, value, implicit = error.cause, error.guest_value, error.implicit_read
+        port = index % 2
+        cached = bool(parameters.get('tlbEntries') or parameters.get('dTlbEntries' if port else 'iTlbEntries'))
+        atomic = not cached and port == 1 and kind in ('read', 'write') and bool(atomic_translation_entries(parameters))
+        body += f'''    reset=1; tick(); reset=0; tick(); memory_request_ready=0; memory_response_valid=0;
+    ports_0_request_valid=0; ports_1_request_valid=0; ports_0_response_ready=0; ports_1_response_ready=0;
+    state_satp=0; state_vsatp=64'h{vsatp:x}; state_hgatp=64'h{hgatp:x};
+    state_sum={case.get('hs_sum', 0)}; state_mxr={case.get('hs_mxr', 0)};
+    state_vsSum={case.get('vs_sum', 0)}; state_vsMxr={case.get('vs_mxr', 0)};
+    ports_{port}_request_bits_virtualMode=1; ports_{port}_request_bits_privilege={privilege};
+    ports_{port}_request_bits_address=64'h{target:x}; ports_{port}_request_bits_fetch={int(kind == 'fetch')};
+    ports_{port}_request_bits_write={int(kind == 'write')}; ports_{port}_request_bits_atomic={int(atomic)};
+    ports_{port}_request_bits_executeRead={int(kind == 'execute')};
+'''
+        if parameters.get('pmpEntries'):
+            body += f"    pmp_config='h{0 if case.get('pmp_denied') else 0x1f:x}; pmp_address='h{(1 << (parameters['physicalAddressBits'] - 2)) - 1:x};\n"
+        if parameters.get('enableSvpbmt'):
+            body += f"    state_pbmte={case.get('pbmte', 1)}; state_vsPbmte={case.get('pbmte', 1) & case.get('vs_pbmte', 1)};\n"
+        body += f'''    ports_{port}_request_valid=1; #1; while(!ports_{port}_request_ready) tick();
+'''
+        if not reads and not case['vs']:
+            body += f'''    check(ports_{port}_response_valid && ports_{port}_response_bits_fault=={int(bool(cause))} &&
+      ports_{port}_response_bits_cause=={cause} && ports_{port}_response_bits_address==64'h{physical:x} &&
+      ports_{port}_response_bits_guestValue==62'h{value:x} && !ports_{port}_response_bits_implicitRead && !memory_request_valid,
+      "Bare or rejected guest address has no page-table request");
+'''
+        body += f'    tick(); ports_{port}_request_valid=0;\n'
+        if reads:
+            body += '    state_vsatp=0; state_hgatp=0; state_sum=!state_sum; state_mxr=!state_mxr; state_vsSum=!state_vsSum; state_vsMxr=!state_vsMxr;\n'
+            if parameters.get('enableSvpbmt'):
+                body += '    state_pbmte=!state_pbmte; state_vsPbmte=!state_vsPbmte;\n'
+        for pte_address, pte, pte_type, failed, tag in reads:
+            body += f'''    while(!memory_request_valid) begin check(!ports_{port}_response_valid, "Guest walk cannot finish before required PTE reads"); tick(); end
+    repeat(2) begin check(memory_request_bits_address==64'h{pte_address:x} && memory_request_bits_size==3 &&
+      !memory_request_bits_fetch && !memory_request_bits_write && !memory_request_bits_atomic && memory_request_bits_privileged,
+      "Two-stage PTE read address, permission class and owner"); tick(); end
+'''
+            if parameters.get('enableSvpbmt'):
+                body += f'    check(memory_request_bits_pbmt=={pte_type}, "Implicit VS PTE read uses its G-stage attributes");\n'
+            body += f'''    memory_request_ready=1; tick(); memory_request_ready=0;
+    memory_response_bits_data=64'h{pte:x}; memory_response_bits_fault={failed}; memory_response_bits_tag={tag}; memory_response_valid=1;
+    check(memory_response_ready, "Single walker retains response ownership"); tick(); memory_response_valid=0;
+'''
+        body += f'''    while(!ports_{port}_response_valid) begin check(!memory_request_valid, "Walk cannot read beyond the independent translation"); tick(); end
+    repeat(3) begin check(!ports_{1-port}_response_valid && !memory_request_valid &&
+      ports_{port}_response_bits_address==64'h{physical:x} && ports_{port}_response_bits_fault=={int(bool(cause))} &&
+      ports_{port}_response_bits_cause=={cause} && ports_{port}_response_bits_guestValue==62'h{value:x} &&
+      ports_{port}_response_bits_implicitRead=={int(implicit)}, "Guest physical result and precise retained fault metadata"); tick(); end
+'''
+        if parameters.get('enableSvpbmt'):
+            body += f'    check(ports_{port}_response_bits_pbmt=={memory_type if not cause else 0}, "Final VS/G attribute priority");\n'
+        body += f'    ports_{port}_response_ready=1; tick(); ports_{port}_response_ready=0;\n'
+        if (cached or atomic) and not cause and (case['vs'] or case['g']):
+            body += f'''    state_vsatp=64'h{vsatp:x}; state_hgatp=64'h{hgatp:x};
+    state_sum={case.get('hs_sum', 0)}; state_mxr={case.get('hs_mxr', 0)};
+    state_vsSum={case.get('vs_sum', 0)}; state_vsMxr={case.get('vs_mxr', 0)};
+'''
+            if parameters.get('enableSvpbmt'):
+                body += f"    state_pbmte={case.get('pbmte', 1)}; state_vsPbmte={case.get('pbmte', 1) & case.get('vs_pbmte', 1)};\n"
+            probe_port = 1-port if parameters.get('tlbEntries') else port
+            granule = min((16 if case.get('vs_napot') else 12 + 9*case['vs_level']) if case['vs'] else 64,
+                          (16 if case.get('g_napot') else 12 + 9*case['g_level']) if case['g'] else 64)
+            offset = 0x2000 if granule > 12 else 0x40
+            for probe_address, probe_kind, probe_privilege in ((target, k, p) for k in ('read', 'write', 'fetch', 'execute') for p in (0, 1)):
+                probe_cause, probe_value, probe_physical, probe_type = 0, 0, probe_address, 0
+                try:
+                    probe_physical, probe_type = two_stage_walk(probe_address, probe_kind, probe_privilege,
+                        vsatp, hgatp, hs_status, vs_status, lambda pa, mt: entries.get(pa, 0),
+                        svpbmt=parameters.get('enableSvpbmt', False), pbmte=bool(case.get('pbmte', 1)),
+                        vs_pbmte=bool(case.get('vs_pbmte', 1)), svnapot=parameters.get('enableSvnapot', False))
+                except Fault as error:
+                    probe_cause, probe_value = error.cause, error.guest_value
+                body += f'''    ports_{probe_port}_request_bits_virtualMode=1; ports_{probe_port}_request_bits_privilege={probe_privilege};
+    ports_{probe_port}_request_bits_address=64'h{probe_address:x}; ports_{probe_port}_request_bits_fetch={int(probe_kind == 'fetch')};
+    ports_{probe_port}_request_bits_write={int(probe_kind == 'write')}; ports_{probe_port}_request_bits_atomic=0; ports_{probe_port}_request_valid=1;
+    ports_{probe_port}_request_bits_executeRead={int(probe_kind == 'execute')};
+    #1; check(ports_{probe_port}_request_ready && ports_{probe_port}_response_valid && !memory_request_valid &&
+      ports_{probe_port}_response_bits_fault=={int(bool(probe_cause))} && ports_{probe_port}_response_bits_cause=={probe_cause} &&
+      ports_{probe_port}_response_bits_address==64'h{probe_physical:x} && ports_{probe_port}_response_bits_guestValue==62'h{probe_value:x} &&
+      !ports_{probe_port}_response_bits_implicitRead, "Cached stages recheck separate permissions and preserve fault ownership");
+'''
+                if parameters.get('enableSvpbmt'):
+                    body += f'    check(ports_{probe_port}_response_bits_pbmt=={probe_type if not probe_cause else 0}, "Cached stage memory type priority");\n'
+                body += f'    tick(); ports_{probe_port}_request_valid=0; ports_{probe_port}_response_ready=1; tick(); ports_{probe_port}_response_ready=0;\n'
+            probe_address = target + offset
+            probe_physical, _ = two_stage_walk(probe_address, kind, privilege, vsatp, hgatp, hs_status,
+                vs_status, lambda pa, mt: entries.get(pa, 0), svpbmt=parameters.get('enableSvpbmt', False),
+                pbmte=bool(case.get('pbmte', 1)), vs_pbmte=bool(case.get('vs_pbmte', 1)), svnapot=parameters.get('enableSvnapot', False))
+            body += f'''    ports_{probe_port}_request_bits_address=64'h{probe_address:x}; ports_{probe_port}_request_bits_privilege={privilege};
+    ports_{probe_port}_request_bits_fetch={int(kind == 'fetch')}; ports_{probe_port}_request_bits_write={int(kind == 'write')};
+    ports_{probe_port}_request_bits_executeRead={int(kind == 'execute')};
+    ports_{probe_port}_request_valid=1; #1;
+    check(ports_{probe_port}_response_valid && !memory_request_valid && !ports_{probe_port}_response_bits_fault &&
+      ports_{probe_port}_response_bits_address==64'h{probe_physical:x}, "Cached address composes both leaf offsets");
+    tick(); ports_{probe_port}_request_valid=0; ports_{probe_port}_response_ready=1; tick(); ports_{probe_port}_response_ready=0;
+'''
     return body
 
 
@@ -5688,33 +6529,229 @@ def translation_context_contract(parameters):
     return ''.join(body)
 
 
-def translated_consumer_contract(parameters, fetch):
+def hypervisor_translation_context_contract(parameters):
+    if not parameters.get('tlbEntries') or parameters.get('asidBits') != 4:
+        return ''
+    storage = translation_storage(parameters, 0xf000)
+    address, guest_base, guest_root, host_root = 0x40000100, 0xc0000000, storage + 0x4000, storage + 0xd000
+    entries = {guest_root + 24: (storage >> 2) | 0xff, guest_root + 0x2018: ((storage + 0x40000000) >> 2) | 0xdf}
+    for offset, physical in ((0x8000, 0x20000), (0x1000, 0x30000)):
+        root = storage + offset
+        entries[root + 8] = ((guest_base + offset + 4096) >> 2) | 1
+        entries[root + 4096] = ((guest_base + offset + 8192) >> 2) | 1
+        entries[root + 8192] = ((guest_base + physical) >> 2) | 0xcf
+    for page in range(parameters['tlbEntries'] + 2):
+        entries[host_root + page*8] = ((page << 30) >> 2) | 0xcf
+    body = ['    reset=1; tick(); reset=0; tick(); memory_request_ready=0; memory_response_valid=0;\n',
+            '    memory_response_bits_fault=0; memory_response_bits_tag=0; invalidate=0; maintenance_valid=0;\n',
+            '    ports_0_request_valid=0; ports_1_request_valid=0; ports_0_response_ready=0; ports_1_response_ready=0;\n',
+            '    state_sum=0; state_mxr=0; state_vsSum=0; state_vsMxr=0; cancelInstruction=0;\n']
+    body.append('    ports_0_request_bits_executeRead=0; ports_1_request_bits_executeRead=0;\n')
+    if parameters.get('pmpEntries'):
+        body.append(f"    pmp_config='h1f; pmp_address='h{(1 << (parameters['physicalAddressBits']-2))-1:x};\n")
+    if parameters.get('enableSvpbmt'):
+        body.append('    state_pbmte=1; state_vsPbmte=1;\n')
+
+    def demand(va=address, guest=True, asid=7, miss=False, invalidate_at=None, bare=False, atomic=False, port=1, g=True):
+        reads, physical, cause, value = [], va, 0, 0
+        vsatp = 0 if bare else (8 << 60) | asid << 44 | (guest_base + (0x8000 if asid == 7 else 0x1000)) >> 12
+        hgatp = (8 << 60) | guest_root >> 12
+        satp = (8 << 60) | 2 << 44 | host_root >> 12
+        if not g:
+            vsatp, hgatp = satp, 0
+        def read(pa, memory_type=0):
+            pte = entries.get(pa, 0)
+            reads.append((pa, pte))
+            return pte
+        try:
+            physical = (two_stage_walk(va, 'read', 1, vsatp, hgatp, 0, 0, read)[0] if guest else
+                        sv39_walk(va, 'read', 1, satp, 0, read))
+        except Fault as error:
+            cause, value = error.cause, error.guest_value
+        body.append(f'''    state_satp=64'h{satp:x}; state_vsatp=64'h{vsatp:x}; state_hgatp=64'h{hgatp:x};
+    ports_{port}_request_bits_virtualMode={int(guest)}; ports_{port}_request_bits_privilege=1;
+    ports_{port}_request_bits_address=64'h{va:x}; ports_{port}_request_bits_fetch=0; ports_{port}_request_bits_write=0;
+    ports_{port}_request_bits_atomic={int(atomic)}; ports_{port}_request_valid=1; #1;
+    check(ports_{port}_request_ready && ports_{port}_response_valid=={int(not miss)} && !memory_request_valid,
+      "Translation context selects the expected cached or walked owner"); tick(); ports_{port}_request_valid=0;
+''')
+        for index, (pa, pte) in enumerate(reads if miss else ()):
+            body.append(f'''    while(!memory_request_valid) begin check(!ports_{port}_response_valid, "Context miss must read its own page tables"); tick(); end
+    check(memory_request_bits_address==64'h{pa:x}, "Context walk retains the selected roots");
+    memory_request_ready=1; tick(); memory_request_ready=0;
+''')
+            if invalidate_at == 'waiting' and index == 0:
+                body.append('    invalidate=1; tick(); invalidate=0;\n')
+            if invalidate_at == 'leaf' and index == len(reads)-1:
+                body.append('    invalidate=1;\n')
+            body.append(f"    memory_response_bits_data=64'h{pte:x}; memory_response_valid=1; tick(); memory_response_valid=0; invalidate=0;\n")
+        body.append(f'''    while(!ports_{port}_response_valid) begin check(!memory_request_valid, "Cached context completes without another walk"); tick(); end
+    check(!memory_request_valid && ports_{port}_response_bits_fault=={int(bool(cause))} &&
+      ports_{port}_response_bits_cause=={cause} && ports_{port}_response_bits_address==64'h{physical:x} &&
+      ports_{port}_response_bits_guestValue==62'h{value:x}, "Host, guest, ASID and full GPA identity");
+    ports_{port}_response_ready=1; tick(); ports_{port}_response_ready=0;
+''')
+
+    demand(miss=True)
+    demand(asid=8, miss=True)
+    demand(asid=7)
+    demand(asid=8)
+    demand(guest=False, miss=True)
+    demand(g=False, miss=True)
+    demand(guest=False)
+    demand(guest=True, asid=8, miss=max(parameters['tlbEntries'], parameters.get('dTlbEntries', 0)) < 4)
+    demand(va=address+4096, miss=True)
+    for va in (guest_base+256, (1 << 40)+guest_base+256):
+        demand(va=va, bare=True, miss=True)
+        demand(va=va, bare=True)
+    original_entries = entries.copy()
+    entries[storage + 0x8008] = (guest_base >> 2) | 0xcf
+    entries[guest_root + 24] = ((storage + 0xe000) >> 2) | 1
+    entries[storage + 0xe000] = (storage >> 2) | 0xdf
+    body.append('    invalidate=1; tick(); invalidate=0;\n')
+    demand(miss=True)
+    demand(va=address+4096)
+    demand(va=address+(1 << 21), miss=True)
+    entries.clear()
+    entries.update(original_entries)
+    for phase in ('waiting', 'leaf'):
+        body.append('    invalidate=1; tick(); invalidate=0;\n')
+        demand(miss=True, invalidate_at=phase)
+        demand(miss=True)
+        demand()
+    if atomic_translation_entries(parameters):
+        body.append('    invalidate=1; tick(); invalidate=0;\n')
+        demand(miss=True, atomic=True)
+        for page in range(parameters['tlbEntries'] + 1):
+            demand(va=(page << 30)+256, guest=False, miss=True)
+        demand(atomic=True)
+        body.append('    invalidate=1; tick(); invalidate=0;\n')
+        demand(miss=True, atomic=True)
+    return ''.join(body)
+
+
+def hypervisor_lsu_contract(parameters):
+    body = ''
+    concurrent = parameters.get('loadQueueEntries', 1) == 2
+    for word, size in ((0x6430c373, 1), (0x6830c373, 2)):
+        for region in parameters['memoryRegions']:
+            if int(region['size']) < 8192 or region['device']:
+                continue
+            physical = int(region['base']) + 4096
+            for permissions in ((0, 1, 4, 5, 7) if parameters['pmpEntries'] else (7,)):
+                allowed = bool(region['readable'] and region['executable'] and permissions & 5 == 5)
+                body += f'''    reset=1; tick(); reset=0; tick(); input_valid=0; output_ready=0; memory_request_ready=0; memory_response_valid=0;
+    privilege=1; virtualMode=1; translation_request_ready=0; translation_response_valid=0; storeAllowed=1;
+    input_bits_instruction_instruction='h{word:x}; input_bits_instruction_fault=0; input_bits_instruction_tag=37;
+    input_bits_address='h40000100; input_bits_memorySize={size}; input_bits_unsignedLoad=1; input_bits_load=1; input_bits_store=0; input_bits_atomic=0;
+'''
+                if parameters.get('enableSsnpm'):
+                    body += '    pointerMask=0; virtualPointers=1;\n'
+                if concurrent:
+                    body += '    cancel=0;\n'
+                if parameters['pmpEntries']:
+                    body += f"    pmp_config='h{0x18 | permissions:x}; pmp_address='h{(1 << (parameters['physicalAddressBits']-2))-1:x};\n"
+                body += '''    input_valid=1; #1; while(!input_ready) tick(); tick(); input_valid=0; privilege=3; virtualMode=0;
+    repeat(2) begin check(translation_request_valid && translation_request_bits_virtualMode && translation_request_bits_executeRead &&
+      translation_request_bits_address=='h40000100 && translation_request_bits_privilege==1 && !translation_request_bits_fetch && !memory_request_valid,
+      "Execute-read retains guest data access class and privilege"); tick(); end
+    translation_request_ready=1; tick(); translation_request_ready=0;
+'''
+                body += f'''    translation_response_bits_address=64'h{physical:x}; translation_response_bits_fault=0; translation_response_bits_cause=0;
+    translation_response_bits_guestValue=0; translation_response_bits_implicitRead=0; translation_response_valid=1; tick(); translation_response_valid=0;
+'''
+                if allowed:
+                    body += f'''    while(!memory_request_valid) begin check(!output_valid,"Authorized execute-read reaches memory"); tick(); end
+    repeat(3) begin check(memory_request_bits_address==64'h{physical:x} && memory_request_bits_size=={size} &&
+      !memory_request_bits_fetch && !memory_request_bits_write && !memory_request_bits_atomic && memory_request_bits_refillSize==0,
+      "Execute-read is an exact physical data read"); tick(); end
+    memory_request_ready=1; tick(); memory_request_ready=0; memory_response_bits_tag={0 if concurrent else 37}; memory_response_bits_last=1;
+    memory_response_bits_fault=0; memory_response_bits_data='hfedc1234; memory_response_valid=1; tick(); memory_response_valid=0;
+'''
+                body += f'''    while(!output_valid) begin check(!memory_request_valid,"Denied execute-read issues no memory request"); tick(); end
+    check(output_bits_instruction_fault=={int(not allowed)} &&
+      ({int(allowed)} ? output_bits_value=='h{0x1234 if size == 1 else 0xfedc1234:x} :
+      output_bits_instruction_cause==5 && output_bits_instruction_tval=='h40000100 && output_bits_instruction_gva),
+      "Physical execute-read requires both read and execute while retaining load-class faults"); output_ready=1; tick(); output_ready=0;
+'''
+    if parameters.get('enableSsnpm'):
+        for word, virtual in ((0x6410c373, 0x40000100), (0x6430c373, 0xa400000040000100)):
+            body += f'''    reset=1; tick(); reset=0; tick(); privilege=1; virtualMode=1; pointerMask=1; virtualPointers=0; storeAllowed=1;
+    input_valid=1; input_bits_instruction_instruction='h{word:x}; input_bits_instruction_fault=0;
+    input_bits_address='ha400000040000100; input_bits_memorySize=1; input_bits_load=1; input_bits_store=0; input_bits_atomic=0;
+    #1; while(!input_ready) tick(); tick(); input_valid=0;
+    check(translation_request_valid && translation_request_bits_address==64'h{virtual:x} &&
+      translation_request_bits_executeRead=={int(word == 0x6430c373)}, "Execute-read is exempt from pointer masking");
+    translation_request_ready=1; tick(); translation_request_ready=0; translation_response_bits_fault=1; translation_response_bits_cause=13;
+    translation_response_bits_guestValue=0; translation_response_bits_implicitRead=0; translation_response_valid=1; tick(); translation_response_valid=0;
+    while(!output_valid) begin check(!memory_request_valid,"Pointer fault remains side-effect free"); tick(); end
+    check(output_bits_instruction_cause==13 && output_bits_instruction_tval==64'h{virtual:x}, "Pointer exception uses the specified effective address");
+    output_ready=1; tick(); output_ready=0;
+'''
+    if parameters.get('enableMisaligned') and parameters['pmpEntries']:
+        physical_base = next((int(r['base']) + 0x1103) & -4 for r in parameters['memoryRegions']
+                             if r['readable'] and r['executable'] and not r['device'] and int(r['size']) >= 8192)
+        body += f'''    reset=1; tick(); reset=0; tick(); privilege=1; virtualMode=1; storeAllowed=1;
+    input_bits_instruction_instruction='h6830c373; input_bits_instruction_fault=0; input_bits_load=1; input_bits_store=0; input_bits_atomic=0;
+    input_bits_address='h40000101; input_bits_memorySize=2; input_bits_unsignedLoad=1; input_bits_instruction_tag=37;
+    pmp_config='h15; pmp_address='h{physical_base >> 2:x}; translation_request_ready=0; translation_response_valid=0; input_valid=1;
+    #1; while(!input_ready) tick(); tick(); input_valid=0;
+'''
+        for offset, size in ((0,0),(1,1),(3,0)):
+            physical = physical_base + 1 + offset
+            body += f'''    while(!translation_request_valid) tick();
+    check(translation_request_bits_executeRead && !translation_request_bits_fetch && translation_request_bits_address=='h{0x40000101+offset:x}, "Each execute-read fragment retains its access class");
+    translation_request_ready=1; tick(); translation_request_ready=0; translation_response_bits_address='h{physical:x};
+    translation_response_bits_fault=0; translation_response_bits_cause=0; translation_response_valid=1; tick(); translation_response_valid=0;
+'''
+            if offset != 3:
+                body += f'''    while(!memory_request_valid) begin check(!output_valid,"Authorized execute-read fragment completes"); tick(); end
+    check(memory_request_bits_address=='h{physical:x} && memory_request_bits_size=={size} && !memory_request_bits_fetch,"Exact execute-read fragment");
+    memory_request_ready=1; tick(); memory_request_ready=0; memory_response_bits_fault=0; memory_response_bits_tag={0 if concurrent else 37};
+    memory_response_bits_data='h807f; memory_response_bits_last=1; memory_response_valid=1; tick(); memory_response_valid=0;
+'''
+        body += '''    while(!output_valid) begin check(!memory_request_valid,"Denied fragment cannot issue physical memory"); tick(); end
+    check(output_bits_instruction_fault && output_bits_instruction_cause==5 && output_bits_instruction_tval=='h40000104 &&
+      output_bits_instruction_gva && output_bits_instruction_guestValue==0,"Fragment protection fault retains precise guest effective address");
+    output_ready=1; tick(); output_ready=0;
+'''
+    return body
+
+
+def translated_consumer_contract(parameters, fetch, guest=False):
     physical = (int(parameters['resetVector']) + 0x1000) & (~3 if fetch else -1)
     body = '    reset = 1; tick(); reset = 0; tick(); privilege = 1;\n'
     if parameters['pmpEntries']:
         addresses = ((physical >> 2) | 0x1ff) | ((((physical + 0x1000) >> 2) | 0x1ff) << (parameters['physicalAddressBits'] - 2))
         body += f"    pmp_config = 'h1f1f; pmp_address = 'h{addresses:x};\n"
-    def start(virtual, operation=None):
+    def start(virtual, operation=None, write=False):
         nonlocal body
         body += '    privilege = 1;\n'
+        if guest:
+            body += '    virtualMode=1;\n'
         if fetch:
             body += f"    request_bits_pc = 'h{virtual:x}; request_bits_tag = 37; request_valid = 1;\n"
         else:
             body += f'''    storeAllowed = 1; input_bits_address = 'h{virtual:x}; input_bits_instruction_pc = 'h40; input_bits_instruction_tag = 37;
     input_bits_instruction_fault = 0; input_bits_memorySize = 3; input_bits_atomic = {int(operation is not None)};
-    input_bits_load = {int(operation != 3)}; input_bits_store = {int(operation == 3)}; input_bits_instruction_instruction = 32'h{amo(operation, 1, 2) if operation is not None else ld(1, 2):x};
+    input_bits_load = {int(not write and operation != 3)}; input_bits_store = {int(write or operation == 3)}; input_bits_instruction_instruction = 32'h{amo(operation, 1, 2) if operation is not None else sd(1, 2) if write else ld(1, 2):x};
     input_valid = 1; tick(); input_valid = 0;
 '''
         body += f'''    {'privilege = 3;' if not fetch else ''}
+{('    virtualMode=0;' if guest and not fetch else '')}
     repeat (2) begin
-      check(translation_request_valid && translation_request_bits_address == 'h{virtual:x} && translation_request_bits_privilege == 1 && translation_request_bits_fetch == {int(fetch)} && translation_request_bits_write == {int(operation == 3)} && translation_request_bits_atomic == {int(not fetch and operation is not None)} && !memory_request_valid, "Retained virtual address and effective privilege"); tick();
+      check(translation_request_valid && translation_request_bits_address == 'h{virtual:x} && translation_request_bits_privilege == 1 && translation_request_bits_fetch == {int(fetch)} && translation_request_bits_write == {int(write or operation == 3)} && translation_request_bits_atomic == {int(not fetch and operation is not None)} && !memory_request_valid{(' && translation_request_bits_virtualMode' if guest else '')}, "Retained virtual address and effective privilege"); tick();
     end
     translation_request_ready = 1; tick(); translation_request_ready = 0;
 '''
         if fetch:
             body += '    request_valid = 0; privilege = 3;\n'
-    def translated(address, cause=0, memory_type=0):
+            if guest:
+                body += '    virtualMode=0;\n'
+    def translated(address, cause=0, memory_type=0, implicit=False):
         nonlocal body
+        if guest:
+            body += f"    translation_response_bits_guestValue=62'h{0x1234567 if cause in (20, 21, 23) else 0:x}; translation_response_bits_implicitRead={int(implicit)};\n"
         if parameters.get('enableSvpbmt'):
             body += f'    translation_response_bits_pbmt = {memory_type};\n'
         body += f'''    translation_response_bits_address = 64'h{address:x}; translation_response_bits_fault = {int(bool(cause))}; translation_response_bits_cause = {cause}; translation_response_valid = 1;
@@ -5745,10 +6782,10 @@ def translated_consumer_contract(parameters, fetch):
     check(!output_bits_{'fault' if fetch else 'instruction_fault'} && output_bits_{'pc' if fetch else 'address'} == 'h{virtual:x}, "Architectural output retains virtual identity");
     output_ready = 1; tick(); output_ready = 0;
 '''
-    start(0x100, None if fetch else 2)
+    start(0x100, None if fetch or not parameters.get('enableA', True) else 2)
     translated(physical)
     complete(0x100, physical, None if fetch else 2)
-    if not fetch:
+    if not fetch and parameters.get('enableA', True):
         for virtual, address, operation, eligible in ((0x200, physical, 3, True), (0x100, physical, 2, False), (0x100, physical + 0x1000, 3, False)):
             start(virtual, operation)
             translated(address)
@@ -5759,13 +6796,23 @@ def translated_consumer_contract(parameters, fetch):
                 start(0x100)
                 translated(address, memory_type=memory_type)
                 complete(0x100, address, memory_type=memory_type)
-    for cause in ((12, 1) if fetch else (13, 5)):
-        start(0x300)
-        translated(0x300, cause)
+    faults = [(cause, False) for cause in ((12, 1) if fetch else (13, 5))]
+    if guest:
+        faults += [(20 if fetch else 21, implicit) for implicit in (False, True)]
+        if not fetch:
+            faults += [(23, implicit) for implicit in (False, True)]
+    for cause, implicit in faults:
+        start(0x300, write=cause == 23)
+        translated(0x300, cause, implicit=implicit)
         body += f'''    while (!output_valid) tick();
     check(!memory_request_valid && output_bits_{'fault' if fetch else 'instruction_fault'} && output_bits_{'cause' if fetch else 'instruction_cause'} == {cause} && output_bits_{'tval' if fetch else 'instruction_tval'} == 'h300, "Translation fault retains original virtual address");
-    output_ready = 1; tick(); output_ready = 0;
 '''
+        if guest:
+            prefix = 'output_bits_' + ('' if fetch else 'instruction_')
+            body += f'''    repeat(3) begin check({prefix}gva && {prefix}guestValue==62'h{0x1234567 if cause in (20, 21, 23) else 0:x} &&
+      {prefix}implicitRead=={int(implicit)} && !memory_request_valid, "Guest fault identity survives consumer backpressure"); tick(); end
+'''
+        body += '    output_ready = 1; tick(); output_ready = 0;\n'
     if parameters['pmpEntries']:
         body += "    pmp_config = 'h1f; pmp_address = 'h40;\n"
         start(0x100)
@@ -6159,7 +7206,7 @@ def verify(rtl, directory, modules=None):
                        ('DitDahA1MulDiv', muldiv_contract(parameters)),
                        ('DitDahA1Frontend', (burst_fetch_contract(parameters, True) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters, True)) if cached else frontend_contract(parameters)),
                        ('DitDahA1Decode', decode_contract(parameters, directory)),
-                       ('DitDahA1Execute', execute_contract(parameters)),
+                       ('DitDahA1Execute', execute_contract(parameters) + (hypervisor_execute_contract(parameters) if parameters.get('enableHypervisorMode') else '')),
                        ('DitDahA1Backend', backend_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
                         backend_contract(parameters) + backend_fence_contract() + (backend_protection_contract() if enabled else '') +
                         (backend_interrupt_contract() if parameters['enableInterrupts'] else '')),
@@ -6193,7 +7240,8 @@ def verify(rtl, directory, modules=None):
 ''' for hart in range(16)) + '    hartId = 0;\n'
     identity += "    readAddress = 'hf15; check(legal && readData == 0, \"Configuration pointer zero\");\n"
     suites += (('DitDahA1Csr', identity + (csr_contract(parameters) if enabled else '') +
-                (supervisor_csr_contract(parameters) if parameters.get('enableSupervisorMode') else
+                (hypervisor_csr_contract(parameters) if parameters.get('enableHypervisorMode') else
+                 supervisor_csr_contract(parameters) if parameters.get('enableSupervisorMode') else
                  (interrupt_csr_contract(parameters) if parameters['enableInterrupts'] else '') +
                  (user_csr_contract(parameters) if parameters.get('enableUserMode') else '')) + counter_csr_contract(parameters)),)
     if parameters.get('floatingPointBits'):
@@ -6207,7 +7255,9 @@ def verify(rtl, directory, modules=None):
     if parameters.get('virtualAddressBits') == 39:
         suites = tuple((name, body) for name, body in suites if name not in
                        ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1Lsu', 'DitDahA1Backend'))
-        suites += (('DitDahA1Translation', translation_contract(parameters) + translation_context_contract(parameters)),)
+        suites += (('DitDahA1Translation', translation_contract(parameters) + translation_context_contract(parameters) +
+                    (hypervisor_translation_contract(parameters) + hypervisor_translation_context_contract(parameters)
+                     if parameters.get('enableHypervisorMode') else '')),)
         suites += (('DitDahA1Fetch', translated_consumer_contract(parameters, True)),
                    ('DitDahA1Lsu', lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
                     translated_consumer_contract(parameters, False) + lsu_refill_contract(parameters) +
@@ -6228,6 +7278,10 @@ def verify(rtl, directory, modules=None):
         suites = tuple((name, body + (cache_environment_csr_contract(parameters) if name == 'DitDahA1Csr' else '')) for name, body in suites)
     if parameters.get('enableZicbom'):
         suites = tuple((name, body + (cache_management_lsu_contract(parameters) if name == 'DitDahA1Lsu' else '')) for name, body in suites)
+    if parameters.get('enableHypervisorMode'):
+        suites = tuple((name, body + (hypervisor_lsu_contract(parameters) if name == 'DitDahA1Lsu' else '')) for name, body in suites)
+    if parameters.get('enableJtag'):
+        suites = tuple((name, body + (debug_csr_contract(parameters) if name == 'DitDahA1Csr' else '')) for name, body in suites)
     assert not modules or set(modules) <= {name for name, _ in suites}, 'Unsupported contract selection'
     for name, body in suites:
         if name == 'DitDahA1MulDiv' and not parameters.get('enableM', True):
@@ -6250,6 +7304,8 @@ def verify(rtl, directory, modules=None):
                 body += backend_group_contract(parameters) + (backend_branch_contract() if parameters.get('loadQueueEntries', 1) == 1 else '') + backend_memory_group_contract(parameters)
         cycles = (10000 + 12500 * bool(parameters.get('enableMisaligned')) * (3 if parameters.get('floatingPointBits') else 2) + 35000 * bool(parameters.get('enableZicboz')) +
                   10000 * bool(parameters.get('enableZicbom'))) if name == 'DitDahA1Lsu' else 10000
+        if name == 'DitDahA1Translation' and parameters.get('enableHypervisorMode'):
+            cycles = 40000
         source = bench(module, body, 4 + 69 * body.count('MulDiv resource reuse') if name == 'DitDahA1MulDiv' else cycles)
         if name == 'DitDahA1Frontend' and parameters.get('enableSvpbmt'):
             source = source.replace('  initial begin', '''  always @(posedge clock) if (!reset && dut.fetch.allowNonIdempotent)

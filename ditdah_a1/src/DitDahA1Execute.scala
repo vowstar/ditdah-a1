@@ -61,6 +61,9 @@ object DitDahA1Alu:
       out.instruction.asRecord.field[UInt](field) := in.decoded.instruction.asRecord.field[UInt](field)
     out.instruction.predictedTaken := in.decoded.instruction.predictedTaken
     out.instruction.fault := in.decoded.instruction.fault
+    out.instruction.guestValue.foreach(_ := in.decoded.instruction.guestValue.get)
+    out.instruction.implicitRead.foreach(_ := in.decoded.instruction.implicitRead.get)
+    out.instruction.gva.foreach(_ := in.decoded.instruction.gva.get)
     out.rd := in.decoded.rd
     out.rdWrite := in.decoded.writesRd
     out.value := value
@@ -83,10 +86,19 @@ class DitDahA1ExecuteIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val csrValue = Flipped(UInt(64))
   val csrLegal = Flipped(Bool())
   val privilege = Flipped(UInt(2))
+  val virtualMode = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
+  val csrVirtual = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
+  val wfiVirtual = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
+  val sretVirtual = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
+  val sfenceVirtual = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
+  val guestAccessLegal = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
   val wfiLegal = Flipped(Bool())
   val zeroLegal = Option.when(parameter.enableZicboz)(Flipped(Bool()))
+  val zeroVirtual = Option.when(parameter.enableHypervisorMode && parameter.enableZicboz)(Flipped(Bool()))
   val cleanLegal = Option.when(parameter.enableZicbom)(Flipped(Bool()))
+  val cleanVirtual = Option.when(parameter.enableHypervisorMode && parameter.enableZicbom)(Flipped(Bool()))
   val invalidateLegal = Option.when(parameter.enableZicbom)(Flipped(Bool()))
+  val invalidateVirtual = Option.when(parameter.enableHypervisorMode && parameter.enableZicbom)(Flipped(Bool()))
   val sretLegal = Flipped(Bool())
   val sfenceLegal = Flipped(Bool())
 
@@ -124,6 +136,13 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     when((op === Load.U(operationBits)) | (op === Store.U(operationBits)) | (op === Atomic.U(operationBits))) { out.memorySize := funct3.bits(1, 0).asUInt }
     out.unsignedLoad := (op === Lwu.U(operationBits)) | ((op === Load.U(operationBits)) & funct3.bit(2))
     out.address := addImm
+    val guestAccess = parameter.enableHypervisorMode.B & (encoding.bits(6, 0) === 0x73.B(7)) &
+      ((op === Load.U(operationBits)) | (op === Store.U(operationBits)))
+    when(guestAccess) {
+      out.memorySize := encoding.bits(27, 26).asUInt
+      out.unsignedLoad := encoding.bit(20)
+      out.address := a
+    }
     out.storeData := b
     val zero = parameter.enableZicboz.B & (op === Fence.U(operationBits)) &
       ((encoding & BigInt("fff07fff", 16).B(32)) === 0x0040200f.B(32))
@@ -141,8 +160,15 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     out.sret := op === Sret.U(operationBits)
     out.fenceI := op === FenceI.U(operationBits)
     val translationFence = encoding & BigInt("fe007fff", 16).B(32)
+    val hfenceVvma = parameter.enableHypervisorMode.B & ((translationFence === 0x22000073.B(32)) |
+      (parameter.enableSvinval.B & (translationFence === 0x26000073.B(32))))
+    val hfenceGvma = parameter.enableHypervisorMode.B & ((translationFence === 0x62000073.B(32)) |
+      (parameter.enableSvinval.B & (translationFence === 0x66000073.B(32))))
+    val hfence = hfenceVvma | hfenceGvma
+    val fenceLegal = hfence.?(!io.virtualMode.getOrElse(false.B) &
+      hfenceVvma.?(machine | (io.privilege === 1.U(2)), io.sfenceLegal), io.sfenceLegal)
     out.sfenceVma := (parameter.enableTranslation || parameter.enableSvinval).B & (op === Fence.U(operationBits)) &
-      ((translationFence === 0x12000073.B(32)) | (parameter.enableSvinval.B & (translationFence === 0x16000073.B(32))))
+      ((translationFence === 0x12000073.B(32)) | (parameter.enableSvinval.B & (translationFence === 0x16000073.B(32))) | hfence)
     val invalidateOrder = parameter.enableSvinval.B & (op === Fence.U(operationBits)) &
       ((encoding === 0x18000073.B(32)) | (encoding === 0x18100073.B(32)))
     if parameter.preciseTranslationMaintenance then when(out.sfenceVma) { out.address := a }
@@ -165,7 +191,7 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     when(!insn.fault) {
       val returnLegal = if parameter.enableJtag then
         (encoding === 0x7b200073L.B(32)).?(io.debugMode.get, machine) else machine
-      when((op === Illegal.U(operationBits)) | fpIllegal | (out.sfenceVma & !io.sfenceLegal) |
+      when((op === Illegal.U(operationBits)) | fpIllegal | (guestAccess & !io.guestAccessLegal.getOrElse(false.B)) | (out.sfenceVma & !fenceLegal) |
         (invalidateOrder & !machine & (io.privilege =/= 1.U(2))) | ((op === Mret.U(operationBits)) & !returnLegal) |
         (out.wfi & !wfiLegal) | (zero & !io.zeroLegal.getOrElse(true.B)) |
         (management & !managementLegal) |
@@ -174,17 +200,28 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
         out.instruction.fault := true.B
         out.instruction.cause := 2.U(64)
         out.instruction.tval := insn.instruction
+        out.instruction.gva.foreach(_ := false.B)
+        if parameter.enableHypervisorMode then
+          val virtualTrap = (csr & io.csrVirtual.get & !(out.csrWrite & (io.csrAddress.asBits.bits(11, 10) === 3.B(2)))) |
+            (out.wfi & io.wfiVirtual.get) | (out.sret & io.sretVirtual.get) |
+            (out.sfenceVma & (hfence.?(io.virtualMode.get, io.sfenceVirtual.get))) |
+            (zero & io.zeroVirtual.getOrElse(false.B)) | (management & (encoding.bits(21, 20) === 0.B(2)).?(
+              io.invalidateVirtual.getOrElse(false.B), io.cleanVirtual.getOrElse(false.B))) |
+            (invalidateOrder & io.virtualMode.get & (io.privilege === 0.U(2))) | (guestAccess & io.virtualMode.get)
+          when(virtualTrap) { out.instruction.cause := 22.U(64) }
       }
       when(op === Ecall.U(operationBits)) {
         val breakpoint = (encoding === 0x00100073L.B(32)) | (parameter.enableC.B & (encoding === 0x9002.B(32)))
         out.instruction.fault := true.B
         out.instruction.cause := breakpoint.?(3.U(64), machine.?(11.U(64),
-          (parameter.enableSupervisorMode.B & (io.privilege === 1.U(2))).?(9.U(64), 8.U(64))))
+          (parameter.enableSupervisorMode.B & (io.privilege === 1.U(2))).?(io.virtualMode.getOrElse(false.B).?(10.U(64), 9.U(64)), 8.U(64))))
         out.instruction.tval := breakpoint.?(insn.pc, 0.U(64))
+        out.instruction.gva.foreach(_ := breakpoint & io.virtualMode.get)
       }
       when(taken & (if parameter.enableC then target.asBits.bit(0) else target.asBits.bits(1, 0) =/= 0.B(2))) {
         out.instruction.fault := true.B
         out.instruction.cause := 0.U(64)
         out.instruction.tval := target
+        out.instruction.gva.foreach(_ := io.virtualMode.get)
       }
     }

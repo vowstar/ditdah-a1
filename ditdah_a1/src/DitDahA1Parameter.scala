@@ -48,6 +48,7 @@ case class DitDahA1Parameter(
   enableInterrupts: Boolean = false,
   enableUserMode: Boolean = false,
   enableSupervisorMode: Boolean = false,
+  enableHypervisorMode: Boolean = false,
   enableSvinval: Boolean = false,
   enableSvpbmt: Boolean = false,
   enableSvnapot: Boolean = false,
@@ -126,6 +127,7 @@ case class DitDahA1Parameter(
     validateBackend()
 
   def validateProtection(): Unit =
+    require(!enableHypervisorMode || enableTranslation, "Hypervisor mode requires Sv39")
     require(!enableSvinval || enableSupervisorMode, "Svinval requires supervisor mode")
     require(!enableSvpbmt || enableTranslation, "Svpbmt requires Sv39")
     require(!enableSvnapot || enableTranslation, "Svnapot requires Sv39")

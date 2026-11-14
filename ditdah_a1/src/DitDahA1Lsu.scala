@@ -16,6 +16,7 @@ class DitDahA1LsuIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val privilege = Flipped(UInt(2))
+  val virtualMode = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
   val pointerMask = Option.when(parameter.enableSsnpm)(Flipped(Bool()))
   val virtualPointers = Option.when(parameter.enableSsnpm && parameter.enableTranslation)(Flipped(Bool()))
   val input = Flipped(new Decoupled(new ResultPacket(parameter)))
@@ -36,10 +37,14 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val lineRefill = parameter.dCacheBytes != 0 && parameter.enableDataBurstRefill
     val cacheBlocks = parameter.enableZicboz || parameter.enableZicbom
     val fragments = parameter.enableMisaligned || cacheBlocks
+    def executeLoad(instruction: Referable[UInt]): Referable[Bool] =
+      val encoding = instruction.asBits & BigInt("fff0707f", 16).B(32)
+      parameter.enableHypervisorMode.B & ((encoding === 0x64304073.B(32)) | (encoding === 0x68304073.B(32)))
+    val inputExecuteRead = executeLoad(io.input.bits.instruction.instruction)
     val pointerMask = Option.when(parameter.enableSsnpm && fragments)(Reg(Bool()))
     val virtualPointers = Option.when(parameter.enableSsnpm && fragments && parameter.enableTranslation)(Reg(Bool()))
     val inputAddress = DitDahA1Memory.maskedAddress(parameter, io.input.bits.address,
-      io.pointerMask.getOrElse(false.B), io.virtualPointers.getOrElse(false.B))
+      io.pointerMask.getOrElse(false.B) & !inputExecuteRead, io.virtualPointers.getOrElse(false.B))
     val offsetBits = if cacheBlocks then 6 else 3
     val stateBits = if parameter.enableTranslation || checkRefill || fragments then 3 else 2
     val state = RegInit(0.U(stateBits))
@@ -64,6 +69,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       selected :<= packet
       when(owner.get === 1.U(1)) { selected :<= packets(1) }
       selected
+    val executeRead = executeLoad(current.instruction.instruction)
     val updated = if !concurrent then packet else
       val next = Wire(new ResultPacket(parameter))
       next :<= current
@@ -114,6 +120,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       (io.input.bits.load | io.input.bits.store) & (io.input.bits.memorySize <= 3.U(3)))
     val privileged = Option.when(parameter.enableUserMode && !parameter.enableTranslation && !checkRefill && !fragments)(Reg(Bool()))
     val privilege = Option.when(parameter.enableTranslation || checkRefill || fragments)(Reg(UInt(2)))
+    val virtualMode = Option.when(parameter.enableHypervisorMode)(Reg(Bool()))
     val debugOrigin = Option.when(parameter.enableDebugMemory)(Reg(Bool()))
     val physicalAddress = Option.when(parameter.enableTranslation)(Reg(UInt(64)))
     val pbmt = Option.when(parameter.enableSvpbmt)(Reg(UInt(2)))
@@ -142,11 +149,11 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val demandLoad = if parameter.enableTranslation then current.load else preparing.?(current.load, io.input.bits.load)
     val demandAtomic = if parameter.enableTranslation then current.atomic else preparing.?(current.atomic, io.input.bits.atomic)
     val refillCandidate = if parameter.dCacheBytes != 0 then
-      (demandPbmt === 0.U(2)) & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize < 3.U(3)) &
+      (demandPbmt === 0.U(2)) & !executeRead & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize < 3.U(3)) &
         DitDahA1Memory.dataCacheable(parameter, (demandAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
     else false.B
     val lineCandidate = if lineRefill then
-      (demandPbmt === 0.U(2)) & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize <= 3.U(3)) &
+      (demandPbmt === 0.U(2)) & !executeRead & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize <= 3.U(3)) &
         DitDahA1Memory.dataCacheable(parameter, (demandAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
     else false.B
     val initialSize = if lineRefill then lineCandidate.?(6.U(3), refillCandidate.?(3.U(3), demandSize)) else demandSize
@@ -165,6 +172,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       pmp.io.size := checkedSize
       pmp.io.write := !refilling & !exact & demandStore
       pmp.io.fetch := false.B
+      pmp.io.executeRead.foreach(_ := executeRead)
       pmp.io.atomic := !refilling & !exact & demandLoad & demandStore
       pmp.io.management.foreach(_ := management)
       pmp.io.privilege := (if parameter.enableTranslation then privilege.get
@@ -174,7 +182,10 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val debugging = if parameter.enableTranslation then debugOrigin.getOrElse(false.B)
       else if checkRefill || fragments then (refilling | exact | preparing).?(debugOrigin.getOrElse(false.B), io.debugMode.getOrElse(false.B))
       else io.debugMode.getOrElse(false.B)
-    val permitted = pmpPermitted | (debugging & DitDahA1Memory.debugWindow(parameter, checkedAddress, checkedSize))
+    val executePermitted = (0 to 3).map(n => (checkedSize === n.U(3)) &
+      DitDahA1Memory.executable(parameter, checkedAddress, 1 << n, true)).reduce(_ | _)
+    val permitted = (pmpPermitted | (debugging & !executeRead & DitDahA1Memory.debugWindow(parameter, checkedAddress, checkedSize))) &
+      (!executeRead | executePermitted)
     val initialState = if checkRefill && lineRefill then
       permitted.?(1.U(stateBits), (lineCandidate & refillCandidate).?(6.U(stateBits), 7.U(stateBits)))
     else if checkRefill then refillCandidate.?(6.U(stateBits), 1.U(stateBits)) else 1.U(stateBits)
@@ -258,6 +269,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       t.request.valid := state === 4.U(stateBits)
       t.request.bits.address := block.?(current.address, serviceAddress)
       t.request.bits.privilege := privilege.get
+      t.request.bits.virtualMode.foreach(_ := virtualMode.get)
+      t.request.bits.executeRead.foreach(_ := executeRead)
       t.request.bits.fetch := false.B
       t.request.bits.write := current.store
       t.request.bits.atomic := current.atomic
@@ -271,6 +284,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         updated.instruction.fault := t.response.bits.fault
         updated.instruction.cause := t.response.bits.fault.?(t.response.bits.cause, 0.U(64))
         updated.instruction.tval := t.response.bits.fault.?(faultAddress, 0.U(64))
+        updated.instruction.guestValue.foreach(_ := t.response.bits.fault.?(t.response.bits.guestValue.get, 0.U(62)))
+        updated.instruction.implicitRead.foreach(_ := t.response.bits.fault & t.response.bits.implicitRead.get)
         state := block.?((if parameter.pmpEntries != 0 then 7 else 6).U(stateBits), initialState)
         refillSize.foreach(_ := initialGrant)
         when(!t.response.bits.fault & denied) {
@@ -301,9 +316,15 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       privileged.foreach(_ := (io.privilege =/= 0.U(2)))
       debugOrigin.foreach(_ := io.debugMode.get)
       privilege.foreach(_ := io.privilege)
+      virtualMode.foreach(_ := io.virtualMode.get)
       updated :<= io.input.bits
+      when(!io.input.bits.instruction.fault) {
+        updated.instruction.gva.foreach(_ := io.virtualMode.get)
+        updated.instruction.guestValue.foreach(_ := 0.U(62))
+        updated.instruction.implicitRead.foreach(_ := false.B)
+      }
       updated.address := inputAddress
-      pointerMask.foreach(_ := io.pointerMask.get)
+      pointerMask.foreach(_ := io.pointerMask.get & !inputExecuteRead)
       virtualPointers.foreach(_ := io.virtualPointers.get)
       splitting.foreach(_ := inputSplit)
       offset.foreach(_ := 0.U(offsetBits))

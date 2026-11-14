@@ -37,8 +37,8 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       val base = parameter.debugBase.get
       (0 to 6).map(n => (size === n.U(3)) & (address >= base.U(64)) &
         (address <= (base + 4096 - (1 << n)).U(64))).reduce(_ | _)
-  def executable(parameter: DitDahA1Parameter, address: Referable[UInt], bytes: Int)(using Arena, Context, Block, InstanceContext): Referable[Bool] =
-    parameter.memoryRegions.filter(r => r.executable && !r.device && r.size >= bytes).foldLeft[Referable[Bool]](false.B) { (allowed, region) =>
+  def executable(parameter: DitDahA1Parameter, address: Referable[UInt], bytes: Int, requireRead: Boolean = false)(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    parameter.memoryRegions.filter(r => r.executable && (!requireRead || r.readable) && !r.device && r.size >= bytes).foldLeft[Referable[Bool]](false.B) { (allowed, region) =>
       allowed | ((address >= region.base.U(64)) & (address <= (region.base + region.size - bytes).U(64)))
     }
   def dataCacheable(parameter: DitDahA1Parameter, address: Referable[UInt], bytes: Int)(using Arena, Context, Block, InstanceContext): Referable[Bool] =
