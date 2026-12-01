@@ -95,7 +95,7 @@ case class DitDahA1Parameter(
   require(!enableZawrs || enableA, "Zawrs requires A")
   require(!(enableZfa || enableZfhmin) || floatingPointBits != 0, "Floating extensions require F")
   require(issueWidth >= 1 && issueWidth <= 3, "issueWidth must be between 1 and 3")
-  require(Set(0, 8, 16).contains(branchPredictorEntries), "branchPredictorEntries must be zero, eight or sixteen")
+  require(Set(0, 8, 16, 64, 128, 256, 512).contains(branchPredictorEntries), "branchPredictorEntries must be zero, 8, 16, 64, 128, 256 or 512")
   memoryRegions.foreach(r => require(r.base + r.size <= (BigInt(1) << physicalAddressBits), "Memory region exceeds physical address space"))
   memoryRegions.sortBy(_.base).sliding(2).filter(_.size == 2).foreach { pair =>
     require(pair.head.base + pair.head.size <= pair.last.base, "Memory regions must not overlap")
@@ -183,6 +183,7 @@ case class DitDahA1Parameter(
   def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || atomicTranslationEntries != 0
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
+  def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && !enableHypervisorMode && !enableC
 
   val xlen: Int = 64
   val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(hartCount, resolvedFabricReadSlots) - 1))
@@ -190,11 +191,11 @@ case class DitDahA1Parameter(
   val registerCount: Int = 32
   val pipelineStages: Int = 8
   val cacheLineBytes: Int = 64
-  val fetchWords: Int = if iCacheBytes == 0 || enableC then 1 else 1 << (32 - Integer.numberOfLeadingZeros(issueWidth - 1))
+  val fetchWords: Int = if iCacheBytes == 0 || enableC then 1 else if issueWidth >= 2 then 4 else 1
   val fetchCountBits: Int = 32 - Integer.numberOfLeadingZeros(fetchWords)
   val frontendCapacity: Int = if iCacheBytes == 0 || enableC then issueWidth else 2 * math.max(1, fetchWords - 1)
   val issueCountBits: Int = 32 - Integer.numberOfLeadingZeros(issueWidth)
-  val backendCapacity: Int = (5 + loadQueueEntries) * issueWidth
+  val backendCapacity: Int = (6 + loadQueueEntries) * issueWidth
   val pipelineOccupancyBits: Int = 32 - Integer.numberOfLeadingZeros(backendCapacity)
   val maxInflight: Int = backendCapacity + frontendCapacity
   val productName: String = "DitDah-A1"

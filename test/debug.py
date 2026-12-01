@@ -29,7 +29,7 @@ def program(name):
     if name == 'step_multiply':
         steps = 3
         p.offset = 0
-        p.emit(muldiv(4, 0, 5), addi(5, 0, 3), addi(6, 0, 5))
+        p.emit(muldiv(4, 0, 5, 4), addi(5, 0, 3), addi(6, 0, 5))
     elif name == 'step_compressed':
         p.half(0x0205, 0x0285)
     elif name == 'step_fault':

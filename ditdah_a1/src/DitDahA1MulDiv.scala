@@ -29,15 +29,26 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     val functionCode = Reg(UInt(3))
     val wordOperation = Reg(Bool())
     val negateResult = Reg(Bool())
-    io.input.ready := !busy & !valid
-    io.output.valid := valid
-    val quotient = work.asBits.bits(63, 0).asUInt
-    val remainder = work.asBits.bits(127, 64).asUInt
+    val mulLL = Reg(UInt(64))
+    val mulLH = Reg(UInt(64))
+    val mulHL = Reg(UInt(64))
+    val mulHH = Reg(UInt(64))
+    val mulCorr = Reg(UInt(64))
+    val mulStage2 = busy & !functionCode.asBits.bit(2)
+    val mid = (0.B(64) ## mulLH.asBits).asUInt + (0.B(64) ## mulHL.asBits).asUInt
+    val low = (0.B(64) ## mulLL.asBits).asUInt + (mid.asBits.bits(95, 0) ## 0.B(32)).asUInt
+    val high = ((mulHH + mulCorr).asBits.bits(63, 0) ## 0.B(64)).asUInt
+    val mulProd = (low + high).asBits.bits(127, 0).asUInt
+    io.output.valid := valid | mulStage2
+    io.input.ready := (!busy & !valid) | (io.output.valid & io.output.ready)
+    val activeWork = mulStage2.?(mulProd, work)
+    val quotient = activeWork.asBits.bits(63, 0).asUInt
+    val remainder = activeWork.asBits.bits(127, 64).asUInt
     val divided = functionCode.asBits.bit(1).?(remainder, quotient)
     val corrected = negateResult.?((0.U(64) - divided).asBits.bits(63, 0).asUInt, divided)
     val value = functionCode.asBits.bit(2).?(corrected, (functionCode === 0.U(3)).?(quotient, remainder))
     io.output.bits := wordOperation.?((value.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## value.asBits.bits(31, 0)).asUInt, value)
-    when(io.output.valid & io.output.ready) { valid := false.B }
+    when(valid & io.output.ready) { valid := false.B }
     when(busy) {
       when(functionCode.asBits.bit(2)) {
         val trial = work.asBits.bits(127, 63).asUInt
@@ -45,14 +56,15 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         val subtract = trial >= divisor
         val nextRemainder = subtract.?((trial - divisor).asBits.bits(63, 0), trial.asBits.bits(63, 0))
         work := (nextRemainder ## work.asBits.bits(62, 0) ## subtract.asBits).asUInt
+        remaining := remaining >> 1
+        when(remaining <= 1.U(64)) { busy := false.B; valid := true.B }
       }.otherwise {
-        work := (work + remaining.asBits.bit(0).?(factor, 0.U(128))).asBits.bits(127, 0).asUInt
-        factor := (factor << 1).asBits.bits(127, 0).asUInt
-        iteration := (iteration + 1.U(6)).asBits.bits(5, 0).asUInt
+        busy := false.B
+        when(!io.output.ready) {
+          work := mulProd
+          valid := true.B
+        }
       }
-      remaining := remaining >> 1
-      val finished = functionCode.asBits.bit(2).?(remaining <= 1.U(64), iteration === wordOperation.?(31.U(6), 63.U(6)))
-      when(finished) { busy := false.B; valid := true.B }
     }
     when(io.input.valid & io.input.ready) {
       val encoding = io.input.bits.decoded.instruction.instruction.asBits
@@ -72,11 +84,18 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       val absoluteB = negativeB.?((0.U(64) - b).asBits.bits(63, 0).asUInt, b)
       val signedA = ((function === 1.U(3)) | (function === 2.U(3))) & a.asBits.bit(63)
       val signedB = (function === 1.U(3)) & b.asBits.bit(63)
-      val high = (0.U(64) - signedA.?(b, 0.U(64)) - signedB.?(a, 0.U(64))).asBits.bits(63, 0)
-      factor := (0.B(64) ## division.?(absoluteB, a).asBits).asUInt
-      remaining := division.?(word.?((BigInt(1) << 31).U(64), (BigInt(1) << 63).U(64)), b)
-      work := division.?((0.B(64) ## word.?((absoluteA.asBits.bits(31, 0) ## 0.B(32)).asUInt, absoluteA).asBits).asUInt,
-        (high ## 0.B(64)).asUInt)
+      val aLo = a.asBits.bits(31, 0).asUInt
+      val aHi = a.asBits.bits(63, 32).asUInt
+      val bLo = b.asBits.bits(31, 0).asUInt
+      val bHi = b.asBits.bits(63, 32).asUInt
+      mulLL := (aLo * bLo).asBits.bits(63, 0).asUInt
+      mulLH := (aLo * bHi).asBits.bits(63, 0).asUInt
+      mulHL := (aHi * bLo).asBits.bits(63, 0).asUInt
+      mulHH := (aHi * bHi).asBits.bits(63, 0).asUInt
+      mulCorr := (0.U(64) - signedA.?(b, 0.U(64)) - signedB.?(a, 0.U(64))).asBits.bits(63, 0).asUInt
+      factor := (0.B(64) ## absoluteB.asBits).asUInt
+      remaining := word.?((BigInt(1) << 31).U(64), (BigInt(1) << 63).U(64))
+      work := (0.B(64) ## word.?((absoluteA.asBits.bits(31, 0) ## 0.B(32)).asUInt, absoluteA).asBits).asUInt
       functionCode := function
       iteration := 0.U(6)
       wordOperation := word

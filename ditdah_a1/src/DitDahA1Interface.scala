@@ -98,6 +98,8 @@ class TranslationResponse(parameter: DitDahA1Parameter) extends Bundle:
   val guestValue = Option.when(parameter.enableHypervisorMode)(Aligned(UInt(62)))
   val implicitRead = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val pbmt = Option.when(parameter.enableSvpbmt)(Aligned(UInt(2)))
+  val translated = Option.when(parameter.fetchWords > 1 && !parameter.enableHypervisorMode)(Aligned(Bool()))
+  val execAllowed = Option.when(parameter.fetchWords > 1 && !parameter.enableHypervisorMode)(Aligned(Bool()))
   val address = Aligned(UInt(64))
   val fault = Aligned(Bool())
   val cause = Aligned(UInt(64))
@@ -120,6 +122,7 @@ class FetchPacket(words: Int = 1, predictionTarget: Boolean = true, hypervisor: 
   val tag = Aligned(UInt(8))
   val predictedTaken = Aligned(Bool())
   val predictedPc = Option.when(predictionTarget)(Aligned(UInt(64)))
+  val predictedHistory = Option.when(predictionTarget)(Aligned(UInt(20)))
   val instruction = Aligned(UInt(32))
   val length = Aligned(UInt(3))
   val fault = Aligned(Bool())
@@ -134,6 +137,8 @@ class BranchUpdate extends Bundle:
   val nextPc = Aligned(UInt(64))
   val conditional = Aligned(Bool())
   val taken = Aligned(Bool())
+  val mispredicted = Aligned(Bool())
+  val history = Aligned(UInt(20))
 class InstructionGroup(width: Int, hypervisor: Boolean = false) extends Bundle:
   val count = Aligned(UInt(32 - Integer.numberOfLeadingZeros(width)))
   val packets = Aligned(Vec(width, new FetchPacket(hypervisor = hypervisor)))
@@ -224,7 +229,17 @@ class DitDahA1Probe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Param
   val pipelineOccupancy = ProbeRead(UInt(parameter.pipelineOccupancyBits), dv)
   val pipelineStall = ProbeRead(Bool(), dv)
 
+class EarlyLoadPort extends Bundle:
+  val reqValid = Aligned(Bool())
+  val reqAddr = Aligned(UInt(16))
+  val reqReady = Flipped(Bool())
+  val respValid = Flipped(Bool())
+  val respWordValid = Flipped(Bool())
+  val respTag = Flipped(UInt(48))
+  val respData = Flipped(UInt(64))
+
 class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
   val debug = Option.when(parameter.enableJtag)(Aligned(new DebugHartPort))
@@ -242,6 +257,8 @@ class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(paramete
   val debugMode = Option.when(parameter.enableDebugMemory)(Flipped(Bool()))
   val prediction = Option.when(parameter.branchPredictorEntries != 0)(Flipped(new BranchUpdate))
   val translation = Option.when(parameter.enableTranslation)(Aligned(new TranslationPort(parameter)))
+  val translationLocalReady = Option.when(parameter.enableTranslation && parameter.fetchWords > 1)(Flipped(Bool()))
+  val translationLocalResponseValid = Option.when(parameter.enableTranslation && parameter.fetchWords > 1)(Flipped(Bool()))
   val privilege = Flipped(UInt(2))
   val pmp = Option.when(parameter.pmpEntries != 0)(Flipped(new PmpState(parameter)))
   val invalidate = Option.when(parameter.iCacheBytes != 0)(Flipped(Bool()))
@@ -269,6 +286,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
   val axi = Aligned(new AxiBundle(parameter.axiParameter))
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
   val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val idle = Option.when(parameter.enableSvpbmt)(Aligned(Bool()))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))

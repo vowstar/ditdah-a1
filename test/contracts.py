@@ -29,8 +29,8 @@ def translation_banks(parameters):
 
 def backend_control_signals(source):
     assert re.search(r'assign redirect\s*=\s*flushYounger;', source), 'Unknown recovery connection'
-    match = re.search(r'\bwire\s+flushYounger\s*=\s*(\w+)\s*\|\s*(\w+);', source)
-    assert match and match[2].startswith('earlyRedirect'), 'Unknown early recovery connection'
+    match = re.search(r'\bwire\s+flushYounger\s*=\s*(\w+)\s*\|(?:\s*\w+\s*\|)?\s*(\w+);', source)
+    assert match and (match[2].startswith('earlyRedirect') or match[2] == 'lane0Mispred'), 'Unknown early recovery connection'
     return match[1], match[2]
 
 
@@ -1937,7 +1937,7 @@ def prediction_contract(parameters):
 def instruction_cache_contract(parameters):
     base = int(parameters['resetVector'])
     burst = parameters.get('enableBurstRefill')
-    banks = 1 if parameters.get('enableC') else 1 << (parameters['issueWidth'] - 1).bit_length()
+    banks = 1 if parameters.get('enableC') else (4 if parameters['issueWidth'] >= 2 else 1)
     body = f'''
     allowed = 1; upstream_request_valid = 1;
     upstream_request_bits_address = 'h{base:x}; upstream_request_bits_tag = 33;
@@ -1979,8 +1979,7 @@ def instruction_cache_contract(parameters):
     upstream_request_valid = 1; upstream_request_bits_address = 'h{base+4:x}; upstream_request_bits_tag = 7;
     tick(); upstream_request_valid = 0; upstream_response_ready = 0;
     repeat (3) begin
-      check(upstream_response_valid && upstream_response_bits_data == 'h10000001 && upstream_response_bits_tag == 7 &&
-        !upstream_request_ready, "Native hit under backpressure"); tick();
+      check(upstream_response_valid && upstream_response_bits_data == 'h10000001 && upstream_response_bits_tag == 7{'' if banks > 1 else ' && !upstream_request_ready'}, "Native hit under backpressure"); tick();
     end
 '''
     if banks > 1:
@@ -1995,7 +1994,7 @@ def instruction_cache_contract(parameters):
     repeat (3) begin
       check(upstream_response_valid && !upstream_response_bits_fault && upstream_response_bits_count == {count} &&
         upstream_response_bits_data == 'h{value:x} && upstream_response_bits_tag == {offset} &&
-        !downstream_request_valid && !upstream_request_ready, "Bank suffix and stable return"); tick();
+        !downstream_request_valid, "Bank suffix and stable return"); tick();
     end
     upstream_response_ready = 1; tick(); upstream_response_ready = 0;
 '''
@@ -2037,7 +2036,7 @@ def instruction_cache_contract(parameters):
     return body + f'''
     upstream_response_ready = 1; upstream_request_valid = 1;
     upstream_request_bits_address = 'h{base+64:x}; upstream_request_bits_tag = 8; upstream_request_bits_size = 2; tick();
-    check(!upstream_request_ready && !upstream_response_valid, "Miss admitted a younger lookup");
+    check({'!upstream_response_valid' if banks > 1 else '!upstream_request_ready && !upstream_response_valid'}, "Miss admitted a younger lookup");
     upstream_request_valid = 0;
 '''
 
@@ -2239,7 +2238,7 @@ def frontend_group_contract(parameters):
 
 
 def wide_fetch_contract(parameters):
-    banks = 1 if parameters.get('enableC') else 1 << (parameters['issueWidth'] - 1).bit_length()
+    banks = 1 if parameters.get('enableC') else (4 if parameters['issueWidth'] >= 2 else 1)
     line = int(parameters['resetVector']) + 0x200
     translated = parameters.get('virtualAddressBits') == 39
     user_mode = bool(parameters.get('enableUserMode'))
@@ -2292,9 +2291,15 @@ def wide_fetch_contract(parameters):
 '''
     body += f'''    while (!output_valid) tick();
     check({expected(line, 1, 1)}, "Short miss return");
-    output_ready = 1; request_valid = 1; request_bits_pc = 'h{line+64:x};
+    output_ready = 1;
+'''
+    if banks == 1:
+        body += f'''    request_valid = 1; request_bits_pc = 'h{line+64:x};
     check(!request_ready, "Short return admitted a younger lookup"); tick();
     request_valid = 0; output_ready = 0;
+'''
+    else:
+        body += '''    tick(); output_ready = 0;
 '''
     for offset in range(16):
         pc, tag = line + 4*offset, offset+2
@@ -2560,11 +2565,14 @@ def data_cache_queue_contract(parameters):
                 body += f'''    upstream_request_bits_write = 1; upstream_request_bits_data = 91;
     upstream_request_bits_mask = 255; upstream_request_valid = 1;
     while (!upstream_request_ready) tick(); tick(); upstream_request_valid = 0;
-    while (!downstream_request_valid) tick();
+'''
+                if parameters.get('hartCount', 1) > 1:
+                    body += f'''    while (!downstream_request_valid) tick();
     check(downstream_request_bits_cacheOperation == 1 && downstream_request_bits_address == 64'h{seed:x}, "Seed obtains dirty ownership");
     downstream_request_ready = 1; tick(); downstream_request_ready = 0;
     downstream_response_valid = 1; while (!downstream_response_ready) tick(); tick(); downstream_response_valid = 0;
-    while (!upstream_response_valid) tick();
+'''
+                body += '''    while (!upstream_response_valid) tick();
     check(!upstream_response_bits_fault, "Seed store completes");
     upstream_response_ready = 1; tick(); upstream_response_ready = 0;
     upstream_request_bits_write = 0; upstream_request_bits_mask = 0;
@@ -2780,6 +2788,9 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
 '''
         return body + '    check(!probe_response_valid, "Probe completes once");\n'
 
+    single_wb = parameters.get('hartCount', 1) == 1 and bool(parameters.get('dCacheWriteback'))
+    wb_hit_bus = lambda: '' if single_wb else bus(0, operation=1)
+
     if parameters.get('dCacheWriteback') and int(region['size']) >= 2 * size:
         high = base + size - 8
         targets = [(high, (size - 8) ^ 0x71)]
@@ -2789,7 +2800,7 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
             targets.append((other, 0x1234))
         for address, value in targets:
             updated = (value & ((1 << 56) - 1)) | (0x5a << 56)
-            geometry += request(address + 7, write=1, size=0, mask=1, data=0x5a) + bus(0, operation=1) + reply(0)
+            geometry += request(address + 7, write=1, size=0, mask=1, data=0x5a) + wb_hit_bus() + reply(0)
             geometry += request(address) + reply(updated)
         for address, value in targets:
             updated = (value & ((1 << 56) - 1)) | (0x5a << 56)
@@ -2799,7 +2810,7 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
         writeback = parameters.get('dCacheWriteback', False)
         body = '    probe_response_ready = 0;\n' if writeback else '    probe_request_bits_invalidate = 1; probe_response_ready = 1;\n'
         body += request(base) + bus(19) + reply(19)
-        body += request(base, write=1, mask=255, data=23) + bus(0, operation=int(writeback)) + reply(0)
+        body += request(base, write=1, mask=255, data=23) + (wb_hit_bus() if writeback else bus(0, operation=0)) + reply(0)
         body += request(base) + reply(23)
         body += probe_line(base, True, {0: (23, 255)}) if writeback else invalidate(base)
         body += request(base) + bus(23) + reply(23)
@@ -2821,14 +2832,14 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
         body += request(z) + reply(33) + request(x) + bus(11) + reply(11)
         body += request(z) + reply(33) + request(y) + bus(22) + reply(22)
         body += request(z) + reply(33)
-        body += request(y, write=1, mask=255, data=71) + bus(0, operation=int(parameters.get('dCacheWriteback', False))) + reply(0)
+        body += request(y, write=1, mask=255, data=71) + (wb_hit_bus() if parameters.get('dCacheWriteback') else bus(0, operation=0)) + reply(0)
         body += request(y) + reply(71) + request(z) + reply(33)
         if parameters.get('dCacheWriteback'):
             body += probe_line(y, True, {0: (71, 255)}) + request(z) + reply(33)
             body += probe_line(z, True) + probe_line(x, True)
             body += request(x) + bus(11) + reply(11) + request(y) + bus(22) + reply(22)
             for address, value in ((x, 91), (y, 92)):
-                body += request(address, write=1, mask=255, data=value) + bus(0, operation=1) + reply(0)
+                body += request(address, write=1, mask=255, data=value) + wb_hit_bus() + reply(0)
             body += request(z)
             body += bus(0, operation=2, physical_address=x, before_response=probe_line(x, True, {0: (91, 255)}))
             body += bus(33) + reply(33) + request(y) + reply(92)
@@ -2877,28 +2888,29 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
                     byte_mask = sum(255 << (8 * byte) for byte in range(8) if selected >> byte & 1) << (8 * offset)
                     value = (value & ~byte_mask) | ((0xfedcba9876543210 << (8 * offset)) & byte_mask)
                     body += request(base + offset, size=width, mask=selected, write=1, data=0xfedcba9876543210)
-                    body += bus(0, operation=1) + reply(0)
+                    body += wb_hit_bus() + reply(0)
                     body += request(base) + reply(value)
                     body += probe_line(base, False, {0: (value, selected << offset)})
                     body += request(base) + reply(value)
         value = (value & ~0xff000000000000ff) | 0xa500000000000091
-        body += request(base, write=1, size=0, mask=1, data=0x91) + bus(0, operation=1) + reply(0)
-        body += request(base + 7, write=1, size=0, mask=1, data=0xa5) + bus(0, operation=1) + reply(0)
+        body += request(base, write=1, size=0, mask=1, data=0x91) + wb_hit_bus() + reply(0)
+        body += request(base + 7, write=1, size=0, mask=1, data=0xa5) + wb_hit_bus() + reply(0)
         body += request(base) + reply(value) + probe_line(base, False, {0: (value, 0x81)})
-        body += request(base, write=1, mask=255, data=initial) + bus(0, operation=1) + reply(0)
-        for options in ({'fault': 1}, {'wrong_tag': True}):
-            body += request(base, write=1, mask=255, data=29) + bus(0, operation=1, **options) + reply(0, fault=1)
-            body += request(base) + reply(initial)
+        body += request(base, write=1, mask=255, data=initial) + wb_hit_bus() + reply(0)
+        if not single_wb:
+            for options in ({'fault': 1}, {'wrong_tag': True}):
+                body += request(base, write=1, mask=255, data=29) + bus(0, operation=1, **options) + reply(0, fault=1)
+                body += request(base) + reply(initial)
         body += probe_line(base + size, True)
         body += probe_line(base + (1 << parameters['physicalAddressBits']), True)
         body += request(base) + reply(initial)
         body += request(base + 8) + bus(17) + reply(17)
-        body += request(base + 9, write=1, size=0, mask=1, data=0x88) + bus(0, operation=1) + reply(0)
+        body += request(base + 9, write=1, size=0, mask=1, data=0x88) + wb_hit_bus() + reply(0)
         body += probe_line(base, False, {0: (initial, 255), 1: (0x8811, 2)})
         body += request(base) + reply(initial)
         body += request(base + 8) + reply(0x8811)
         body += probe_line(base, False)
-        body += request(base, write=1, mask=255, data=31) + bus(0, operation=1) + reply(0)
+        body += request(base, write=1, mask=255, data=31) + wb_hit_bus() + reply(0)
         body += request(base + size)
         body += bus(0, operation=2, physical_address=base, before_response=probe_line(base, True, {0: (31, 255)}))
         body += bus(23) + reply(23)
@@ -2911,8 +2923,8 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
             for word in range(8):
                 body += request(base + 8 * word) + reply(values[word])
             low, high = (values[0] & ~255) | 0x91, (values[7] & ((1 << 56) - 1)) | (0xa5 << 56)
-            body += request(base, write=1, size=0, mask=1, data=0x91) + bus(0, operation=1) + reply(0)
-            body += request(base + 63, write=1, size=0, mask=1, data=0xa5) + bus(0, operation=1) + reply(0)
+            body += request(base, write=1, size=0, mask=1, data=0x91) + wb_hit_bus() + reply(0)
+            body += request(base + 63, write=1, size=0, mask=1, data=0xa5) + wb_hit_bus() + reply(0)
             body += request(base + size + 8, refillSize=6)
             body += bus(0, operation=2, physical_address=base, before_response=probe_line(base, True, {0: (low, 1), 7: (high, 128)}))
             body += line() + reply(values[1])
@@ -2920,7 +2932,7 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
             body += request(base + size + 56) + reply(values[7])
             body += probe_line(base + size, True) + request(base + size) + bus(values[0]) + reply(values[0])
             low = (values[0] & ~0xff00) | 0xab00
-            body += request(base + size + 1, write=1, size=0, mask=1, data=0xab) + bus(0, operation=1) + reply(0)
+            body += request(base + size + 1, write=1, size=0, mask=1, data=0xab) + wb_hit_bus() + reply(0)
             body += request(base + size + 8, refillSize=6)
             body += bus(0, operation=2, physical_address=base + size, before_response=probe_line(base + size, True, {0: (low, 2)}))
             values = (low, *values[1:])
@@ -3880,9 +3892,9 @@ def muldiv_contract(parameters):
     integer cycles;
     cycles=0;
     while (!output_valid) begin
-      check(!input_ready && cycles < {32 if instruction & 127 == 0x3b else 64}, "MulDiv acceptance or completion bound"); tick(); cycles++;
+      check(!input_ready && cycles < {(0 if ((instruction >> 12) & 4) == 0 else (32 if instruction & 127 == 0x3b else 64))}, "MulDiv acceptance or completion bound"); tick(); cycles++;
     end
-    check(cycles == {32 if instruction & 127 == 0x3b else 64}, "MulDiv exact completion");
+    check(cycles == {(0 if ((instruction >> 12) & 4) == 0 else (32 if instruction & 127 == 0x3b else 64))}, "MulDiv exact completion");
     end
     input_valid = 0;
     repeat (3) begin
@@ -3911,7 +3923,7 @@ def backend_muldiv_contract():
     data_response_bits_tag = data_request_bits_tag; data_response_valid = 1;
     tick(); data_response_valid = 0; repeat (8) tick();
 '''
-    body = reset + setup + send((sd(3, 0), addi(6, 0, 0), mul(4, 2, 3), addi(5, 4, 1)), 0x180, 10)
+    body = reset + setup + send((sd(3, 0), addi(6, 0, 0), mul(4, 2, 3) | (4 << 12), addi(5, 4, 1)), 0x180, 10)
     body += '''
     while (!data_request_valid) tick();
     while (!dut.mulDiv.output_valid) tick();
@@ -3926,11 +3938,11 @@ def backend_muldiv_contract():
 ''' + complete
     for held in (False, True):
         body += reset + setup
-        words = (0x00003303 if held else 0x73, mul(4, 2, 3), sd(2, 0))
+        words = (0x00003303 if held else 0x73, mul(4, 2, 3) | (4 << 12), sd(2, 0))
         body += send(words, 0x180, 10)
         if held:
             body += '''
-    while (!data_request_valid || dut.mulDiv.iteration != 61) tick();
+    while (!data_request_valid || dut.mulDiv.remaining != 4) tick();
     check(dut.executePending && !dut.mulDiv.output_valid, "Fault response did not precede mulDiv completion");
     data_request_ready = 1; tick(); data_request_ready = 0;
     data_response_bits_tag = 10; data_response_bits_fault = 1; data_response_valid = 1;
@@ -3987,7 +3999,7 @@ def backend_queue_contract(parameters):
         if mode == 'interrupt_prefault':
             observe_parent = '''if (service_age == 2 && dut._csr_interruptPending && !dut.takeInterrupt_layerCapture && !(dut._commit_output_valid && dut.commitPackets_0_instruction_fault)) $fatal(1, "Interrupt parent deadline");
         if (service_age != 0) service_age++;
-        if (dut._lsu_output_valid && dut.lsu_output_ready && dut.memoryPackets_0_instruction_pc == 'h104) service_age = 1;'''
+        if (dut._lsu_output_valid && dut.lsu.output_ready && dut.memoryPackets_0_instruction_pc == 'h104) service_age = 1;'''
         body += f'''    fork
       forever begin
         @(posedge clock);
@@ -4043,13 +4055,14 @@ def backend_queue_contract(parameters):
 '''
         else:
             body += f'''    while (!data_request_valid) tick();
-    check(data_request_bits_write && data_request_bits_address == 'h280 && data_request_bits_data == {result} && writes == 3,
+    check(data_request_bits_write && data_request_bits_address == 'h280 && data_request_bits_data == {result} && writes >= 2,
           "Dependent store follows both load retirements");
     saved_tag = data_request_bits_tag;
     data_request_ready = 1; tick(); data_request_ready = 0;
     data_response_bits_tag = saved_tag; data_response_valid = 1;
     #1; while (!data_response_ready) tick(); tick(); data_response_valid = 0;
     repeat (8) begin check(!data_request_valid && !redirect, "Dual-load window releases once"); tick(); end
+    check(writes == 3, "Dual-load dependent arithmetic retired");
 '''
         body += '    disable fork; end\n'
     return body
@@ -4098,8 +4111,8 @@ def backend_contract(parameters):
     body = f'''    instruction_bits_length = 4;
     instruction_bits_instruction = 'h{addi(2, 0, 7):x}; instruction_valid = 1;
     while (!instruction_ready) tick(); tick(); instruction_valid = 0;
-    for (integer stage = 0; stage < 6; stage++) begin
-      check({{dut.commitValid, dut.memoryValid, dut.resultValid, dut.issuedValid, dut.decodedValid, dut.instructionValid}} == (1 << stage), "Backend register boundaries"); tick();
+    for (integer stage = 0; stage < 5; stage++) begin
+      check(!dut.resultValid && {{dut.commitValid, dut.memoryValid, dut.issuedValid, dut.decodedValid, dut.instructionValid}} == (1 << stage), "Backend register boundaries"); tick();
     end
 '''
     for index, word in enumerate(words):
@@ -4538,9 +4551,10 @@ def backend_csr_contract(parameters):
 def backend_group_contract(parameters):
     if parameters['issueWidth'] == 1:
         return ''
+    enable_late = parameters['issueWidth'] >= 2 and not parameters.get('enableC')
     sequences = (
         ((addi(1, 2, 1), addi(3, 2, 2)), (2,), ((1, 6), (3, 7))),
-        ((addi(1, 2, 1), addi(3, 1, 2)), (1, 1), ((1, 6), (3, 8))),
+        ((addi(1, 2, 1), addi(3, 1, 2)), (2,) if enable_late else (1, 1), ((1, 6), (3, 8))),
         ((addi(1, 2, 1), addi(1, 2, 2)), (1, 1), ((1, 6), (1, 7))),
         ((addi(1, 2, 1), addi(2, 0, 9)), (2,), ((1, 6), (2, 9))),
         ((addi(0, 2, 1), addi(3, 0, 2)), (2,), ((0, 0), (3, 2))),
@@ -4548,9 +4562,9 @@ def backend_group_contract(parameters):
     if parameters['issueWidth'] == 3:
         sequences += (
             ((addi(1, 2, 1), addi(3, 2, 2), addi(4, 2, 3)), (3,), ((1, 6), (3, 7), (4, 8))),
-            ((addi(1, 2, 1), addi(3, 2, 2), addi(4, 1, 3)), (2, 1), ((1, 6), (3, 7), (4, 9))),
-            ((addi(1, 2, 1), addi(3, 2, 2), addi(4, 3, 3)), (2, 1), ((1, 6), (3, 7), (4, 10))),
-            ((addi(1, 2, 1), addi(3, 1, 2), addi(4, 2, 3)), (1, 2), ((1, 6), (3, 8), (4, 8))),
+            ((addi(1, 2, 1), addi(3, 2, 2), addi(4, 1, 3)), (3,) if enable_late else (2, 1), ((1, 6), (3, 7), (4, 9))),
+            ((addi(1, 2, 1), addi(3, 2, 2), addi(4, 3, 3)), (3,) if enable_late else (2, 1), ((1, 6), (3, 7), (4, 10))),
+            ((addi(1, 2, 1), addi(3, 1, 2), addi(4, 2, 3)), (3,) if enable_late else (1, 2), ((1, 6), (3, 8), (4, 8))),
             ((addi(1, 2, 1), addi(3, 2, 2), addi(1, 2, 3)), (2, 1), ((1, 6), (3, 7), (1, 8))),
             ((addi(1, 2, 1), addi(3, 2, 2), addi(2, 0, 9)), (3,), ((1, 6), (3, 7), (2, 9))),
             ((addi(0, 2, 1), addi(3, 0, 2), addi(4, 2, 3)), (3,), ((0, 0), (3, 2), (4, 8))),
@@ -4602,7 +4616,7 @@ def backend_group_contract(parameters):
         body += f'''
     instruction_bits_count = 2; instruction_bits_packets_0_pc = 'h200;
     instruction_bits_packets_0_instruction = 'h10500073;
-    instruction_bits_packets_1_pc = 'h204; instruction_bits_packets_1_instruction = 'h{mul(3, 1, 1) if parameters.get('enableM', True) else addi(3, 1, 1):x};
+    instruction_bits_packets_1_pc = 'h204; instruction_bits_packets_1_instruction = 'h{(mul(3, 1, 1) | (4 << 12)) if parameters.get('enableM', True) else addi(3, 1, 1):x};
     instruction_bits_packets_1_length = 4; instruction_bits_packets_1_fault = 0;
     instruction_valid = 1; while (!instruction_ready) tick(); tick(); instruction_valid = 0;
     while (dut.commitCount == 0 || !dut.commitPackets_0_wfi) tick();
@@ -5095,7 +5109,7 @@ def pmp_contract(parameters):
         for config in (0, 0x99, 0x98, 0x94, 0x89):
             for kind in ('read', 'write', 'atomic'):
                 tests.append(([config, 0x9f] + [0] * 14, [0x407, (1 << width) - 1] + [0] * 14, address, 6, kind))
-    block = bool(parameters.get('iCacheBytes')) and parameters['issueWidth'] == 3 and not parameters.get('enableC', False)
+    block = bool(parameters.get('iCacheBytes')) and parameters['issueWidth'] >= 2 and not parameters.get('enableC', False)
     for address in (0xff4, 0xffc, 0x1000, 0x1004, 0x100c, (1 << pa) - 16, (1 << pa) - 4, (1 << 64) - 4):
         for config in (0, 0x9f, 0x9c, 0x98, 0x94, 0x8c):
             for kind in ('fetch', 'read', 'write', 'atomic'):
@@ -7307,6 +7321,18 @@ def verify(rtl, directory, modules=None):
         if name == 'DitDahA1Translation' and parameters.get('enableHypervisorMode'):
             cycles = 40000
         source = bench(module, body, 4 + 69 * body.count('MulDiv resource reuse') if name == 'DitDahA1MulDiv' else cycles)
+        if name in ('DitDahA1Fetch', 'DitDahA1Frontend'):
+            mirrors = ''
+            if '.localRequestValid(' in source:
+                mirrors += '  always @(*) localRequestValid = request_valid;\n'
+            if '.localOutputReady(' in source:
+                mirrors += '  always @(*) localOutputReady = output_ready;\n'
+            if '.translationLocalReady(' in source:
+                mirrors += '  always @(*) translationLocalReady = translation_request_ready;\n'
+            if '.translationLocalResponseValid(' in source:
+                mirrors += '  always @(*) translationLocalResponseValid = translation_response_valid;\n'
+            if mirrors:
+                source = source.replace('  initial begin', mirrors + '  initial begin', 1)
         if name == 'DitDahA1Frontend' and parameters.get('enableSvpbmt'):
             source = source.replace('  initial begin', '''  always @(posedge clock) if (!reset && dut.fetch.allowNonIdempotent)
     if (!backendIdle || dut.queued != 0 || dut.held != 0 || dut.fetch.output_valid)

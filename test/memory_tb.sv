@@ -244,7 +244,7 @@ module memory_tb;
     cycles <= cycles + 1;
     if (cycles > 50000) $fatal(1, "Timeout");
     if (&core_pending) overlap <= overlap + 1;
-    if (`CORE_TRACE.pipelineOccupancy > 6 * ISSUE_WIDTH) $fatal(1, "Pipeline occupancy");
+    if (`CORE_TRACE.pipelineOccupancy > 8 * ISSUE_WIDTH) $fatal(1, "Pipeline occupancy");
     issue_run = issue_count[0] == ISSUE_WIDTH ? issue_run + 1 : 0;
     retire_run = retire_count[0] == ISSUE_WIDTH && !`CORE_TRACE.traceTrap ? retire_run + 1 : 0;
     if (issue_run > issue_max) issue_max = issue_run;

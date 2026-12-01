@@ -21,6 +21,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     backend.io.clock := io.clock
     backend.io.reset := io.reset
     backend.io.hartId := io.hartId
+    io.earlyLoad.foreach(_ :<>= backend.io.earlyLoad.get)
     io.reservation.foreach(_ :<>= backend.io.reservation.get)
     backend.io.timeValue.foreach(_ := io.timeValue.get)
     backend.io.debug.foreach { debug =>
@@ -56,7 +57,13 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       if parameter.preciseTranslationMaintenance then translation.io.maintenance.get :<= backend.io.translationMaintenance.get
       if parameter.pmpEntries != 0 then translation.io.pmp.get :<= backend.io.pmp.get
       translation.io.ports(0) :<>= frontend.io.translation.get
-      translation.io.ports(1) :<>= backend.io.translation.get
+      frontend.io.translationLocalReady.foreach(_ := translation.io.instructionLocalReady.get)
+      frontend.io.translationLocalResponseValid.foreach(_ := translation.io.instructionLocalResponseValid.get)
+      val dataTranslation = backend.io.translation.get
+      translation.io.ports(1).request :<>= dataTranslation.request
+      translation.io.ports(1).response.ready := dataTranslation.response.ready
+      dataTranslation.response.valid := translation.io.registeredDataValid
+      dataTranslation.response.bits :<= translation.io.registeredDataResponse
       if parameter.loadQueueEntries == 1 then
         DitDahA1MemoryArbiter.arbitrate(parameter, Seq(backend.io.data, translation.io.memory), io.data)
       else DitDahA1MemoryArbiter.dataTranslation(backend.io.data, translation.io.memory, io.data)

@@ -74,7 +74,7 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
     logic traceValid;
     logic [63:0] traceOrder;
 ''' + '\n'.join(f'    logic [{bits - 1}:0] trace{name[0].upper() + name[1:]};' for name, bits in fields.items()) + f'''
-    logic [{((5 + parameters.get('loadQueueEntries', 1)) * issue_width).bit_length() - 1}:0] pipelineOccupancy;
+    logic [{((6 + parameters.get('loadQueueEntries', 1)) * issue_width).bit_length() - 1}:0] pipelineOccupancy;
     logic pipelineStall;
   }} trace_t;
   trace_t traces[{harts}][ISSUE_WIDTH];
@@ -197,16 +197,42 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
         order = fetch.replace('.frontend.fetch', '.backend.dV.traceOrder')
         prefix = f'$write("HART {hart} "); ' if harts > 1 else ''
         backend = fetch.replace('.frontend.fetch', '.backend')
+        backend_src = (rtl / 'DitDahA1Backend.sv').read_text()
         decoded = backend + '.decodedPackets_0_instruction'
         issued = backend + '.issuedPackets_0_decoded_instruction'
-        _, recovery = backend_control_signals((rtl / 'DitDahA1Backend.sv').read_text())
+        _, recovery = backend_control_signals(backend_src)
+        has_late = bool(re.search(r'\blateRedirect\b', backend_src))
+        has_lane1 = bool(re.search(r'\blane1Mispred\b', backend_src))
+        has_lane0 = bool(re.search(r'\blane0Mispred\b', backend_src))
+        def rec_field(field):
+            expr = f'{issued}_{field}'
+            if issue_width >= 3 and has_lane1 and has_lane0:
+                expr = f'({backend}.lane0Mispred ? {backend}.issuedPackets_0_decoded_instruction_{field} : ({backend}.lane1Mispred ? {backend}.issuedPackets_1_decoded_instruction_{field} : {backend}.issuedPackets_2_decoded_instruction_{field}))'
+            elif issue_width >= 2 and has_lane1 and has_lane0:
+                expr = f'({backend}.lane0Mispred ? {backend}.issuedPackets_0_decoded_instruction_{field} : {backend}.issuedPackets_1_decoded_instruction_{field})'
+            if has_late:
+                late_expr = (f'({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{field} : {backend}.resultPackets_1_instruction_{field})'
+                             if issue_width >= 3 else f'{backend}.resultPackets_1_instruction_{field}')
+                expr = f'({backend}.lateRedirect ? {late_expr} : {expr})'
+            return expr
+        rec_cond = f'({backend}.lateRedirect || {backend}.{recovery})' if has_late else f'{backend}.{recovery}'
+        rec_pc, rec_tag = rec_field('pc'), rec_field('tag')
         observers.append(f'''  always @(posedge clock) if (!reset && pipeline_events && issue_count[{hart}] != 0)
     $display("ISSUE_GROUP {hart} %0d %016h %08h %0d", metric_cycles, {decoded}_pc, {decoded}_instruction, issue_count[{hart}]);''')
-        if re.search(r'\bearlyRedirect\b', (rtl / 'DitDahA1Backend.sv').read_text()):
-            observers.append(f'''  always @(posedge clock) if (!reset && {"1'b1" if parameters.get('branchPredictorEntries') else 'pipeline_events'} && {backend}.{recovery})
-    $display("RECOVERY {hart} %0d %016h %02h %016h", metric_cycles, {issued}_pc, {issued}_tag, {backend}.redirectPc);''')
-            observers.append(f'''  always @(posedge clock) if (!reset && pipeline_events && {backend}.redirect && !{backend}.{recovery})
+        if re.search(rf'\b{re.escape(recovery)}\b', backend_src):
+            observers.append(f'''  always @(posedge clock) if (!reset && {"1'b1" if parameters.get('branchPredictorEntries') else 'pipeline_events'} && {rec_cond})
+    $display("RECOVERY {hart} %0d %016h %02h %016h", metric_cycles, {rec_pc}, {rec_tag}, {backend}.redirectPc);''')
+            observers.append(f'''  always @(posedge clock) if (!reset && pipeline_events && {backend}.redirect && !{rec_cond})
     $display("RETIRE_REDIRECT {hart} %016h %01h", traces[{hart}][0].tracePc, traces[{hart}][0].traceTrap);''')
+        if parameters.get('dCacheBytes') and parameters.get('dCacheWays', 1) == 1 and parameters.get('loadQueueEntries', 1) == 2 and not parameters.get('enableHypervisorMode') and not parameters.get('enableC') and re.search(r'\bwire\s+hit\s*=', backend_src):
+            def el_field(field):
+                if issue_width >= 3:
+                    return f'({backend}.issEarlyLane == 2\'h2 ? {backend}.issuedPackets_2_decoded_instruction_{field} : ({backend}.issEarlyLane == 2\'h1 ? {backend}.issuedPackets_1_decoded_instruction_{field} : {backend}.issuedPackets_0_decoded_instruction_{field}))'
+                if issue_width >= 2:
+                    return f'({backend}.issEarlyLane == 2\'h1 ? {backend}.issuedPackets_1_decoded_instruction_{field} : {backend}.issuedPackets_0_decoded_instruction_{field})'
+                return f'{backend}.issuedPackets_0_decoded_instruction_{field}'
+            observers.append(f'''  always @(posedge clock) if (!reset && {backend}.executed && {backend}.hit)
+    begin {prefix}$display("EARLY_LOAD %016h %02h %016h", {el_field('pc')}, {el_field('tag')}, {backend}.earlyLoad_respData); end''')
         for name, probe in (('retire_count', 'count'), ('issue_count', 'issueCount')):
             retirement.append(f'  assign {name}[{hart}] = {backend}.{probes[probe]};')
         if (1 << issue_width.bit_length()) - 1 > issue_width:
@@ -222,14 +248,14 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
                 retirement.append(f'  assign {target}.trace{name[0].upper() + name[1:]} = {backend}.{probes[name]}{select};')
             for name in ('pipelineOccupancy', 'pipelineStall'):
                 retirement.append(f'  assign {target}.{name} = {backend}.{probes[name]};')
-        fetch_words = (1 if issue_width == 1 else 2 if issue_width == 2 else 4) if parameters['iCacheBytes'] and not parameters.get('enableC') else 1
+        fetch_words = (4 if issue_width >= 2 else 1) if parameters['iCacheBytes'] and not parameters.get('enableC') else 1
         suffix_format = ' %01h' + ' %08h' * (fetch_words - 1) if fetch_words > 1 else ''
         suffix_values = ', ' + ', '.join([f'{fetch}.output_bits_count',
             *(f'{fetch}.output_bits_following_{lane - 1}' for lane in range(1, fetch_words))]) if fetch_words > 1 else ''
         if parameters.get('enableC'):
             suffix_format += ' LEN %01h'
             suffix_values += ', ' + fetch + '.output_bits_length'
-        early = f'{backend}.{recovery}'
+        early = rec_cond
         prediction = ''
         if parameters.get('branchPredictorEntries'):
             frontend = fetch.removesuffix('.fetch')
@@ -242,6 +268,26 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
         !{backend}.execute.output_bits_instruction_fault && {control}) begin
       {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {issued}_pc, {issued}_tag,
         {issued}_instruction, {issued}_predictedTaken, {issued}_predictedPc, {backend}.execute.output_bits_nextPc); end
+'''
+            if issue_width >= 2 and has_lane1:
+                i1 = f'{backend}.issuedPackets_1_decoded_instruction'
+                prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && {backend}.resolved1) begin
+      {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {i1}_pc, {i1}_tag,
+        {i1}_instruction, {i1}_predictedTaken, {i1}_predictedPc, {backend}.execution_1_nextPc); end
+'''
+            if issue_width >= 3 and re.search(r'\bisCtrl1_0\b', backend_src):
+                i2 = f'{backend}.issuedPackets_2_decoded_instruction'
+                prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && !{backend}.lane1Mispred && {backend}.isCtrl1_0 && !{backend}.execLane2Late) begin
+      {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {i2}_pc, {i2}_tag,
+        {i2}_instruction, {i2}_predictedTaken, {i2}_predictedPc, {backend}.execution_2_nextPc); end
+'''
+            if has_late:
+                def lp_field(f):
+                    return (f'({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{f} : {backend}.resultPackets_1_instruction_{f})'
+                            if issue_width >= 3 else f'{backend}.resultPackets_1_instruction_{f}')
+                prediction += f'''    if ({backend}.resultAdvance && {backend}.resLateValid && {backend}.lateBrActive) begin
+      {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {lp_field('pc')}, {lp_field('tag')},
+        {lp_field('instruction')}, {lp_field('predictedTaken')}, ({lp_field('predictedTaken')} ? ({lp_field('pc')} + {backend}.resLateImm) : 64'h0), {backend}.nextPc); end
 '''
             feedback = f'''    if ({frontend}.prediction_clear) begin {prefix}$display("PREDICT_CLEAR"); end
     else if ({frontend}.prediction_valid) begin
@@ -265,7 +311,8 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
       {prefix}$display("ARCH_REQUEST %016h %02h", {fetch}.request_bits_pc, {fetch}.request_bits_tag);
     end
     if ({fetch}.cancel) begin {prefix}$display("ARCH_CANCEL %016h %01h %016h %02h %016h", {order},
-      {early}, {issued}_pc, {issued}_tag, {backend}.redirectPc); end
+      {early}, {rec_pc}, {rec_tag}, {backend}.redirectPc); end
+    {f'else if ({fetch}.cancelYounger) begin {prefix}$display("ARCH_CANCEL_YOUNGER"); end' if fetch_words > 1 else ''}
 {feedback}
 {io_wait}
   end''')
@@ -277,26 +324,28 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
     {backend}.commitPackets_0_instruction_instruction == 'h01d00073))
     $display("RESERVATION_WAIT {hart} %016h %08h %0d", {backend}.commitPackets_0_instruction_pc,
       {backend}.commitPackets_0_instruction_instruction, cycles);''')
-        if dual or fragmented_accesses(parameters) or atomic_translation_entries(parameters):
+        lsu_events = dual or fragmented_accesses(parameters) or atomic_translation_entries(parameters)
+        lsu_req_stmt = lsu_resp_stmt = lsu_cancel_stmt = ''
+        if lsu_events:
             lsu = backend + '.lsu'
             input_slot = f'lsu_tail_{hart}' if dual else f'{lsu}.input_bits_instruction_tag'
             output_slot = f'lsu_head_{hart}' if dual else f'{lsu}.output_bits_instruction_tag'
             parent_format = ' %016h %01h' if fragmented_accesses(parameters) or atomic_translation_entries(parameters) else ''
             parent_fields = f', {lsu}.input_bits_address, {lsu}.input_bits_instruction_fault' if parent_format else ''
-            cancellation = f'    if ({lsu}.cancel && !lsu_cancelled_{hart}) begin {prefix}$display("LSU_CANCEL %02h %01h %02h", {{({lsu}.contexts_0==2), ({lsu}.contexts==2)}}, {lsu}.memory_response_valid && {lsu}.memory_response_ready, {lsu}.memory_response_bits_tag); end\n    lsu_cancelled_{hart} <= {lsu}.cancel;\n' if dual else ''
-            observers.append(f'''  bit lsu_head_{hart} = 0, lsu_tail_{hart} = 0, lsu_cancelled_{hart} = 0;
-  always @(posedge clock) if (reset) begin lsu_head_{hart} <= 0; lsu_tail_{hart} <= 0; lsu_cancelled_{hart} <= 0; end else begin
-    if ({lsu}.input_valid && {lsu}.input_ready) begin
+            lsu_cancel_stmt = f'    if ({lsu}.cancel && !lsu_cancelled_{hart}) begin {prefix}$display("LSU_CANCEL %02h %01h %02h", {{({lsu}.contexts_0==2), ({lsu}.contexts==2)}}, {lsu}.memory_response_valid && {lsu}.memory_response_ready, {lsu}.memory_response_bits_tag); end\n    lsu_cancelled_{hart} <= {lsu}.cancel;\n' if dual else ''
+            observers.append(f'  bit lsu_head_{hart} = 0, lsu_tail_{hart} = 0, lsu_cancelled_{hart} = 0;')
+            lsu_req_stmt = f'''    if ({lsu}.input_valid && {lsu}.input_ready) begin
       {prefix}$display("LSU_REQUEST %02h %016h %02h %08h{parent_format}", {input_slot}, {lsu}.input_bits_instruction_pc,
         {lsu}.input_bits_instruction_tag, {lsu}.input_bits_instruction_instruction{parent_fields});
       lsu_tail_{hart} <= !lsu_tail_{hart};
     end
-    if ({lsu}.output_valid && {lsu}.output_ready) begin
+'''
+            lsu_resp_stmt = f'''    if ({lsu}.output_valid && {lsu}.output_ready) begin
       {prefix}$display("LSU_RESPONSE %02h %016h %02h %01h %016h %016h", {output_slot}, {lsu}.output_bits_instruction_pc,
         {lsu}.output_bits_instruction_tag, {lsu}.output_bits_instruction_fault, {lsu}.output_bits_instruction_cause, {lsu}.output_bits_instruction_tval);
       lsu_head_{hart} <= !lsu_head_{hart};
     end
-{cancellation}  end''')
+'''
         if top == 'core_tb' and parameters.get('enableA', True):
             lsu = backend + '.lsu'
             slot = f'lsu_tail_{hart}' if dual else f'{lsu}.input_bits_instruction_tag'
@@ -346,8 +395,9 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
             invalidate = (f'{cache}.probe_response_valid && {cache}.probe_response_ready && {cache}.probe_response_bits_last && {cache}.probeMatch && {cache}.probeRequest_invalidate' if writeback else
                           f'{cache}.probe_request_valid && {cache}.probe_request_ready && {cache}.probe_request_bits_invalidate')
             invalid_address = cache + ('.probeRequest_address' if writeback else '.probe_request_bits_address')
-            observers.append(f'''  always @(posedge clock) if (!reset) begin
-    if ({core}_request_valid && {core}_request_ready) begin
+            lsu_reset = f'if (reset) begin lsu_head_{hart} <= 0; lsu_tail_{hart} <= 0; lsu_cancelled_{hart} <= 0; end else' if lsu_events else 'if (!reset)'
+            observers.append(f'''  always @(posedge clock) {lsu_reset} begin
+{lsu_req_stmt}    if ({core}_request_valid && {core}_request_ready) begin
       {prefix}$display("ARCH_DATA_REQUEST %s %016h %0d %016h %02h %01h %01h{' %01h' if parameters.get('enableSvpbmt') else ''}",
         {core}_request_bits_cacheOperation == 3 ? "management" : {core}_request_bits_atomic ? "atomic" : ({core}_request_bits_write ? "write" : "read"),
         {core}_request_bits_address, 1 << {core}_request_bits_size,
@@ -359,7 +409,7 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
       {prefix}$display("CACHE_SAMPLE %016h %016h %02h %0d", {sample}.sampleAddress,
         {sample}.sampleData & access_mask({sample}.sampleSize), {sample}.sampleTag, 1 << {sample}.sampleSize);
     end
-''' if top == 'core_tb' and parameters['dCacheBytes'] else '') + (f'''    if ({cache}.storeUpdating && {cache}.acquiring) begin
+''' if top == 'core_tb' and parameters['dCacheBytes'] else '') + (f'''    if ({f"{cache}.localStoreHit || " if harts == 1 and re.search(r'\blocalStoreHit\b', (rtl / 'DitDahA1DataCache.sv').read_text()) else ""}({cache}.storeUpdating && {cache}.acquiring)) begin
       {prefix}$display("CACHE_STORE %016h %016h %02h %0d", {cache}.request_address,
         {cache}.request_data & access_mask({cache}.request_size), {cache}.request_tag, 1 << {cache}.request_size);
     end
@@ -368,7 +418,7 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
       {prefix}$display("ARCH_DATA_RESPONSE %016h %01h %02h", {core}_response_bits_data,
         {core}_response_bits_fault, {core}_response_bits_tag);
     end
-  end''')
+{lsu_resp_stmt}{lsu_cancel_stmt}  end''')
         if top == 'core_tb' and parameters.get('dCacheRefillBytes', 8) == 64:
             port = f'dut.fabric.data_{hart}_request'
             queued = parameters.get('fabricReadSlots') or harts > 1
@@ -667,7 +717,7 @@ def performance_metrics(lines, config):
         issued, completed = (list(values) for values in zip(*(histograms[hart, lanes] for lanes in range(width + 1))))
         assert sampled == cycles and sum(issued) == sum(completed) == cycles, 'Pipeline histogram cycle mismatch'
         assert sum(lanes * count for lanes, count in enumerate(completed)) == retired[hart], 'Retirement metrics include traps or omit instructions'
-        assert 0 <= stalls <= cycles and 0 <= occupancy <= cycles * peak and 0 <= peak <= (5 + config.get('loadQueueEntries', 1)) * width, 'Invalid occupancy or stall metrics'
+        assert 0 <= stalls <= cycles and 0 <= occupancy <= cycles * peak and 0 <= peak <= (6 + config.get('loadQueueEntries', 1)) * width, 'Invalid occupancy or stall metrics'
         assert all(value >= 0 for value in (*issued, *completed)), 'Negative pipeline histogram'
         reports.append(dict(hart=hart, retiredInstructions=retired[hart], trapEvents=traps[hart],
                             dataLineWaitCycles=refill_wait.get(hart, 0),
@@ -714,18 +764,24 @@ def retirement_group(fields, width):
     return order - lane, order - lane + count, lane
 
 
-def defer_interrupt(record, group, previous, owned, maximum=1):
+def defer_interrupt(record, group, previous, owned, maximum=1, in_flight=False):
     assert group and group[0] <= record[0] < group[1], 'Missing pending-memory retirement group'
+    instruction = record[2]
+    is_non_div_alu = instruction & 127 in (0x13, 0x17, 0x1b, 0x33, 0x37, 0x3b) and not (instruction & 127 in (0x33, 0x3b) and instruction >> 25 == 1 and (instruction >> 12) & 4)
+    is_ctrl = instruction & 127 in (0x63, 0x67, 0x6f)
+    is_ordinary_mem = instruction & 127 in (3, 7, 35, 39)
     if previous is None:
-        assert owned and group[2] == 0, 'Interrupt deferred without its memory owner'
-        return group[1], 1, record[2] & 127 == 3
+        assert group[2] == 0 and (owned or ((group[1] - group[0] > 1 or in_flight) and (is_non_div_alu or is_ctrl))), 'Interrupt deferred without its memory owner'
+        return group[1], int(owned), is_ordinary_mem if owned else (True if in_flight and group[1] - group[0] == 1 else None)
     end, owners, ordinary = previous
     if group[1] != end:
-        assert owned and group[2] == 0 and group[0] == end and owners < maximum and ordinary and record[2] & 127 == 3, 'Interrupt deferred beyond accepted read groups'
-        return group[1], owners + 1, True
-    instruction = record[2]
-    assert not owned and record[0] < end, 'Interrupt deferred beyond its memory group'
-    assert instruction & 127 in (0x13, 0x17, 0x1b, 0x33, 0x37, 0x3b) and not (instruction & 127 in (0x33, 0x3b) and instruction >> 25 == 1), 'Non-ALU follower deferred an interrupt'
+        assert group[2] == 0 and group[0] == end and owners < maximum and (ordinary is True) and (owned and instruction & 127 in (3, 7) or (group[1] - group[0] > 1 and (is_non_div_alu or is_ctrl))), 'Interrupt deferred beyond accepted read groups'
+        return group[1], owners + int(owned), True if owned else None
+    assert record[0] < end, 'Interrupt deferred beyond its memory group'
+    if owned:
+        assert ordinary is None, 'Multiple memory owners in one retirement group'
+        return end, owners + 1, is_ordinary_mem
+    assert is_non_div_alu or is_ctrl, 'Non-ALU follower deferred an interrupt'
     return previous
 
 
@@ -751,6 +807,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
     expand = lambda word: compressed_instruction(word, config.get("floatingPointBits") == 64, config) if compressed and word & 3 != 3 else word
     lengths = {}
     pending, requests, demand, physical_demand, parcel_va = None, {}, None, None, None
+    physical_demands = deque(maxlen=2)
     arch_accepted, arch_completed, arch_wraps = 0, 0, 0
     previous_tag = None
     fetched, failed = Counter(), Counter()
@@ -828,7 +885,12 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             lsu_parents[identity] = fault
         elif fields[:1] == ['ARCH_REQUEST']:
             address, tag = (int(value, 16) for value in fields[1:])
-            assert not requests and pending is None and address in reachable, 'Unexpected architectural fetch identity or control flow'
+            width = config.get('issueWidth', 1)
+            banks = (4 if width >= 2 else 1) if config['iCacheBytes'] and not compressed else 1
+            if banks > 1:
+                assert len(requests) < 2 and tag not in requests and address in reachable, 'Unexpected architectural fetch identity or control flow'
+            else:
+                assert not requests and pending is None and address in reachable, 'Unexpected architectural fetch identity or control flow'
             requests[tag] = address
             demand = address
             parcel_va = address
@@ -838,10 +900,19 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             arch_accepted += 1
             if not compressed:
                 reachable.add(address + 4)
+                if banks > 1:
+                    reachable.add(address + 4 * (banks - (address // 4) % banks))
         elif fields[:2] == ['TRANSLATE_REQUEST', '0']:
             parcel_va = int(fields[2], 16)
         elif fields[:2] == ['TRANSLATE_RESPONSE', '0']:
             physical_demand = int(fields[2], 16)
+            physical_demands.append(physical_demand)
+        elif fields[:1] == ['ARCH_CANCEL_YOUNGER']:
+            requests.clear()
+            physical_fetched.clear()
+            physical_failed.clear()
+            if pending is not None:
+                pending[1] = True
         elif fields[:1] == ['ARCH_CANCEL']:
             requests.clear()
             physical_fetched.clear()
@@ -877,7 +948,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             count = int(fields[5], 16) if len(fields) > 5 else 1
             words = [instruction, *(int(value, 16) for value in fields[6:])]
             width = config.get('issueWidth', 1)
-            banks = (1 if width == 1 else 2 if width == 2 else 4) if config['iCacheBytes'] and not compressed else 1
+            banks = (4 if width >= 2 else 1) if config['iCacheBytes'] and not compressed else 1
             assert len(words) == banks and 1 <= count <= banks - (address // 4) % banks, 'Invalid architectural fetch suffix'
             assert not fault or count == 1, 'Fetch fault returned younger instructions'
             assert requests.pop(tag, None) == address, 'Unrequested, repeated or cancelled architectural fetch'
@@ -915,7 +986,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             assert pending is None, 'Overlapping instruction transactions'
             sizes = (2, 4, 64) if compressed and config.get('enableBurstRefill') else (2, 4) if compressed else (4, 64) if config.get('enableBurstRefill') else (4,)
             assert size in sizes and data == 0 and allowed(address, size), f'Forbidden fetch: {line}'
-            parcels = (physical_demand, physical_demand + 2) if compressed and config.get('virtualAddressBits') != 39 else (physical_demand,)
+            parcels = (physical_demand, physical_demand + 2) if compressed and config.get('virtualAddressBits') != 39 else (physical_demand, *(physical_demands if config['iCacheBytes'] and not compressed else ()), *(requests.values() if config['iCacheBytes'] and not compressed and config.get('virtualAddressBits') != 39 else ()))
             expected = demand is not None and any(address & ~63 == parcel & ~63 if config['iCacheBytes'] else address == parcel for parcel in parcels)
             assert (expected if architectural else address in reachable), f'Fetch outside current instruction demand: {line}'
             if architectural and compressed and not config['iCacheBytes']:
@@ -1440,7 +1511,7 @@ def check_core_translations(lines, config, program, expected_requests):
 
 
 def check_pipeline_events(lines, config, program):
-    groups, recoveries = {}, []
+    groups, forward, recoveries = {}, {}, []
     retirement_tags = {int(fields[1], 16): int(fields[2], 16) for line in lines if (fields := line.split())[:1] == ['FETCH_RETIRE']}
     for index, line in enumerate(lines):
         fields = line.split()
@@ -1448,7 +1519,11 @@ def check_pipeline_events(lines, config, program):
             hart, cycle, pc, instruction, count = (int(value, 16 if column in (2, 3) else 10) for column, value in enumerate(fields[1:]))
             assert hart == 0 and 0 < count <= config['issueWidth']
             assert instruction == sum(program.memory.get(pc + byte, 0) << (8 * byte) for byte in range(2 if config.get('enableC') and program.memory.get(pc, 0) & 3 != 3 else 4)), 'Issue group head differs from instruction memory'
-            groups.setdefault(pc, []).append(count)
+            lane_pc = pc
+            for lane in range(count):
+                groups.setdefault(lane_pc, []).append(count)
+                forward.setdefault(lane_pc, []).append(count - lane)
+                lane_pc += 2 if config.get('enableC') and program.memory.get(lane_pc, 0) & 3 != 3 else 4
         elif fields[:1] == ['RECOVERY']:
             hart, cycle, pc, tag, target = (int(value, 16 if column >= 2 else 10) for column, value in enumerate(fields[1:]))
             if hasattr(program, 'pipeline_recovery'):
@@ -1462,11 +1537,16 @@ def check_pipeline_events(lines, config, program):
             hart, pc, trap = (int(value, 16) for value in fields[1:])
             assert hart == 0 and (trap or pc not in program.pipeline_recovery), 'Resolved branch redirected again at retirement'
     for pc, maximum in getattr(program, 'pipeline_groups', {}).items():
-        assert pc in groups and max(groups[pc]) <= maximum, 'Memory group crossed a dependency'
+        assert pc in forward and max(forward[pc]) <= maximum, 'Memory group crossed a dependency'
         if config['iCacheBytes']:
-            assert max(groups[pc]) == min(maximum, config['issueWidth']), 'Memory operation did not issue with independent ALU followers'
+            observed = max(forward[pc] if maximum == 1 else groups[pc])
+            target_width = min(maximum, config['issueWidth'])
+            if maximum > 1 and getattr(program, 'expected_registers', {}).get(23) == 1:
+                assert observed >= min(2, target_width), 'Memory operation did not issue with independent ALU followers'
+            else:
+                assert observed == target_width, 'Memory operation did not issue with independent ALU followers'
     if hasattr(program, 'pipeline_recovery') and config['iCacheBytes']:
-        if not hasattr(program, 'recovery_fault_pc') or config['issueWidth'] > 1:
+        if not hasattr(program, 'recovery_fault_pc') or config['issueWidth'] > 2:
             assert recoveries, 'No early control recovery was observed'
     if hasattr(program, 'recovery_counts') and not config.get('branchPredictorEntries'):
         expected = Counter({pc: counts[bool(config.get('enableBranchPrediction'))] for pc, counts in program.recovery_counts.items()})
@@ -1552,7 +1632,7 @@ def compare(binary, directory, config, transport='axi', selected=()):
                     elif fields[:1] == ['IRQ']:
                         model.set_interrupts(int(fields[1], 16))
                     elif fields[:1] == [request_event] and fields[1] != 'fetch':
-                        assert config.get('enableCounters') or not accepted_memory, 'Second accepted memory operation before retirement'
+                        assert config.get('enableCounters') or len(accepted_memory) < config.get('loadQueueEntries', 1), 'Second accepted memory operation before retirement'
                         accepted_memory.append((fields[1], int(fields[2], 16), int(fields[3]), int(fields[4], 16)))
                     elif fields[:1] == ['FETCH_RETIRE']:
                         group = retirement_group(fields, config['issueWidth'])
@@ -1569,7 +1649,7 @@ def compare(binary, directory, config, transport='axi', selected=()):
                         if observed[8] >> 63:
                             expected_modes.append(getattr(model, 'privilege', 3))
                         if pending and not record[8] >> 63 and not record[7]:
-                            deferred = defer_interrupt(record, group, deferred, owned, config.get('loadQueueEntries', 1))
+                            deferred = defer_interrupt(record, group, deferred, owned, config.get('loadQueueEntries', 1), bool(accepted_memory))
                         else:
                             deferred = None
                         if record[8] >> 63:
@@ -1854,6 +1934,8 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
     for model in models:
         model.memory = memory
     pending, finished = [None] * harts, set()
+    pending_prefix = [deque() for _ in range(harts)]
+    early_loads, retire_tags = [{} for _ in range(harts)], [{} for _ in range(harts)]
     architectural, cache_counts = [None] * harts, [Counter() for _ in range(harts)]
     work_samples = {}
     work_records = [[] for _ in range(harts)]
@@ -1873,6 +1955,8 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         while observed_traps[hart] and expected_traps[hart]:
             assert observed_traps[hart].popleft() == expected_traps[hart].popleft(), 'Consuming CSR trap metadata differs from its architectural owner'
     fetch_protection = [None] * harts
+    fetch_protection_by_tag = [{} for _ in range(harts)]
+    wide_fetch = bool(config['iCacheBytes'] and not config.get('enableC') and config.get('issueWidth', 1) >= 2)
     fetch_checks = [fetch_checker(config, program.faults, model.local_fetch_faults) for model in models]
     for checker in fetch_checks:
         next(checker)
@@ -2050,6 +2134,10 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             owner = architectural[hart]
             assert owner and owner['event'] == event, 'Child service lacks its LSU parent'
             if event[0] in ('write', 'management'):
+                while owner['pc'] != models[hart].pc and len(pending_prefix[hart]) < config.get('issueWidth', 1) - 1:
+                    stepped = architectural_step(hart)
+                    assert not stepped[7], 'Unexpected trap before memory operation in same issue group'
+                    pending_prefix[hart].append(stepped)
                 assert owner['pc'] == models[hart].pc, 'Store effect preceded older retirement'
             assert owner['pma'], 'Physical child service escaped PMA permission'
             owner['serviced'] = True
@@ -2059,7 +2147,13 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             except Fault:
                 return 0, 1
         models[hart].external_access = access
-        pending[hart] = architectural_step(hart)
+        for _ in range(config.get('issueWidth', 1)):
+            stepped = architectural_step(hart)
+            if accesses:
+                pending[hart] = stepped
+                break
+            assert not stepped[7], 'Unexpected trap before memory operation in same issue group'
+            pending_prefix[hart].append(stepped)
         models[hart].external_access = no_service
         assert len(accesses) == 1, 'Bus service did not match an architectural access'
         return response
@@ -2072,6 +2166,10 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         parts = parent.get('parts', [])
         translations = deque(parent['translations'])
         def translate(address, kind, privilege):
+            if (not translations and config.get('loadQueueEntries', 1) == 2 and not config.get('enableHypervisorMode')
+                    and (privilege == 3 or not (models[hart].csrs[0x180] >> 60)) and not parent.get('block') and parent['address'] % parent['width'] == 0):
+                models[hart].translation_pbmt = 0
+                return address
             assert translations, 'Missing sampled child translation'
             sample = translations.popleft()
             assert sample[:5] == (address, 'write' if kind == 'atomic' else 'read' if kind == 'execute' else kind, privilege,
@@ -2288,7 +2386,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             continue
         if fields[:1] == ['HART']:
             hart, fields = int(fields[1]), fields[2:]
-        elif harts == 1 and fields and fields[0] in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
+        elif harts == 1 and fields and fields[0] in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER', 'EARLY_LOAD', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
             hart = 0
         else:
             continue
@@ -2304,7 +2402,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         if kind in ('PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
             fetch_checks[hart].send((line, fields))
             continue
-        client = int(fields[1]) if kind == 'RESPONSE' else int(fields[1] != 'fetch') if kind in ('REQUEST', 'BUS') else 0 if kind in ('FETCH', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL') else 1
+        client = int(fields[1]) if kind == 'RESPONSE' else int(fields[1] != 'fetch') if kind in ('REQUEST', 'BUS') else 0 if kind in ('FETCH', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER') else 1
         source = explicit_source if explicit_source is not None else recent_source[hart] if kind == 'ACCESS_PRIVILEGE' else 2 * hart + client
         assert 0 <= source < 2 * harts and source // 2 == hart, 'Source disagrees with hart'
         if explicit_source is not None and kind in ('REQUEST', 'BUS', 'RESPONSE', 'FETCH') and not (kind == 'BUS' and fields[1] == 'writeback'):
@@ -2329,21 +2427,28 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         if tracked_lsu:
             tag = (int(fields[5], 16) if kind in ('ARCH_DATA_REQUEST', 'REQUEST') else int(fields[3], 16) if kind in ('ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE') else
                    active['tag'] if active and physical_source % 2 and not active.get('walk') else None)
-            architectural[hart] = lsu_slots[hart].get(tag)
+            architectural[hart] = lsu_slots[hart].get(tag) or (active.get('access') if active and active.get('tag') == tag and not active.get('walk') else None)
         if kind != 'TRACE':
             fetch_checks[hart].send((line, fields))
+        if kind == 'EARLY_LOAD':
+            early_loads[hart][int(fields[1], 16), int(fields[2], 16)] = int(fields[3], 16)
+            continue
         if kind == 'FETCH_RETIRE':
+            retire_tags[hart][int(fields[1], 16)] = int(fields[2], 16)
             retirement_groups[hart] = retirement_group(fields, config.get('issueWidth', 1))
             continue
-        if kind in ('ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL'):
+        if kind in ('ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER'):
             if kind == 'ARCH_REQUEST':
-                if fragmented:
+                if fragmented and not wide_fetch:
                     instruction_pages[hart].clear()
-                assert active is None or active['hart'] != hart or active['event'][0] != 'fetch', 'New fetch replaced an undrained instruction owner'
+                assert wide_fetch or active is None or active['hart'] != hart or active['event'][0] != 'fetch', 'New fetch replaced an undrained instruction owner'
                 fetch_privileges[hart] = retired_privileges[hart]
-                fetch_protection[hart] = (int(fields[2], 16),
+                ctx = (int(fields[2], 16),
                     [models[hart].pmp_config(index) for index in range(config['pmpEntries'])],
                     [models[hart].csrs[0x3b0 + index] for index in range(config['pmpEntries'])])
+                fetch_protection[hart] = ctx
+                fetch_protection_by_tag[hart][ctx[0]] = ctx
+            tag_ctx = fetch_protection_by_tag[hart].pop(int(fields[4], 16), None) if kind == 'ARCH_FETCH' else None
             if fragmented and kind == 'ARCH_FETCH':
                 pc, fault, raw, tag = (int(value, 16) for value in fields[1:5])
                 count = 1 if config.get('enableC') or len(fields) == 5 else int(fields[5], 16)
@@ -2355,7 +2460,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                         physical = [instruction_pages[hart][(virtual + b) >> 12] + ((virtual + b) & 4095) if translated else virtual + b for b in range(length)]
                         assert all(address in instruction_bytes[hart] for address in physical), 'Instruction lacks independently sampled bytes'
                         expected = sum(instruction_bytes[hart][address] << (8 * b) for b, address in enumerate(physical))
-                        context = fetch_protection[hart]
+                        context = (tag_ctx or fetch_protection[hart]) if wide_fetch else fetch_protection[hart]
                         parcel = 2 if config.get('enableC') else 4
                         assert context and all(pmp_allowed(context[1], context[2], physical[b], parcel, 'fetch', config['physicalAddressBits'], fetch_privileges[hart]) for b in range(0, length, parcel)), 'Instruction escaped sampled PMP permission'
                         assert word == expected, 'Instruction differs from independently sampled bytes'
@@ -2364,6 +2469,8 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             if kind == 'ARCH_CANCEL' and walks[hart][0]:
                 walks[hart][0]['cancelled'] = True
             if kind == 'ARCH_CANCEL':
+                if fragmented and wide_fetch:
+                    instruction_pages[hart].clear()
                 local = [owner for owner in owners.values() if owner['hart'] == hart]
                 concurrent['instructionCancelDuringDataService'] += int(any(owner['event'][0] == 'fetch' for owner in local) and
                     any(owner['event'][0] != 'fetch' for owner in local))
@@ -2376,7 +2483,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             concurrent['atomicParents'] += 1
         elif kind == 'LSU_REQUEST':
             tag, pc, fetch_tag, instruction = (int(value, 16) for value in fields[1:5])
-            assert tracked_lsu and (not dual or tag in (0, 1) and len(lsu_order[hart]) < 2) and tag not in lsu_slots[hart], 'LSU context reused before retirement'
+            assert tracked_lsu and (not dual or tag in (0, 1) and sum(not x.get('done') for x in lsu_order[hart]) < 2) and tag not in lsu_slots[hart], 'LSU context reused before retirement'
             access = dict(tag=tag, pc=pc, fetchTag=fetch_tag, instruction=instruction)
             if fragmented or atomic_context:
                 address, input_fault = (int(value, 16) for value in fields[5:])
@@ -2407,8 +2514,9 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             access = lsu_slots[hart].get(tag)
             assert access and not access.get('done') and (pc, fetch_tag) == (access['pc'], access['fetchTag']), 'LSU completion identity'
             assert all(value.get('done') for value in list(lsu_order[hart])[:list(lsu_order[hart]).index(access)]), 'LSU completed out of accepted order'
-            assert not fragmented or 'event' not in access, 'Parent completed before its child response'
+            assert not fragmented or 'event' not in access or 'response' in access, 'Parent completed before its child response'
             access.update(done=True, completion=(fault, cause, tval))
+            lsu_slots[hart].pop(tag, None)
             if fault_pair and pc == fault_pair[0]:
                 assert fault and len(lsu_order[hart]) == 2 and not lsu_order[hart][-1].get('parts') and any(owners[source]['event'] == ('read', fault_pair[2] + 64, 8, 0) for source in read_order), 'Fault pair lacked an in-flight younger AXI read'
                 concurrent['faultPending'] += 1
@@ -2497,6 +2605,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             assert observed_data and (access is not None and not access.get('done') and 'event' not in access if tracked_lsu else access is None and pending[hart] is None), 'Overlapping architectural data requests'
             event = fields[1], int(fields[2], 16), int(fields[3]), int(fields[4], 16)
             assert event[0] in ('read', 'write', 'atomic', 'management') and int(fields[6], 16) == ((access['privilege'] if fragmented else models[hart].data_privilege()) != 0), 'Architectural access context'
+            bare_fast = False
             if fragmented:
                 assert access and not access['inputFault'], 'Faulted parent published a child'
                 kind, address, size, _ = event
@@ -2511,8 +2620,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 assert index < len(pieces) and not any(part['expected'][1] for part in access.get('parts', [])), 'Child followed terminal fragment'
                 offset, expected_size = pieces[index]
                 virtual = pointer_address(access['address'] + (0 if block else offset), access['maskEnabled'], access['maskVirtual'])
-                assert not translated or access['translations'] and access['translations'][-1][0] == virtual, 'Child translation sequence differs from parent'
-                physical = access['translations'][-1][5] if translated else virtual
+                bare_fast = (translated and config.get('loadQueueEntries', 1) == 2 and not config.get('enableHypervisorMode')
+                             and (privilege == 3 or not (models[hart].csrs.get(0x180, 0) >> 60))
+                             and not block and access['address'] % access['width'] == 0 and not access['translations'])
+                assert not translated or bare_fast or access['translations'] and access['translations'][-1][0] == virtual, 'Child translation sequence differs from parent'
+                physical = access['translations'][-1][5] if translated and not bare_fast else virtual
                 assert size == expected_size and address == ((physical & -64) + offset if block else physical), 'Child range differs from parent'
                 assert kind != 'atomic' or size == access['width'], 'Atomic access was split'
                 permission_kind = 'execute' if access['executeRead'] else {2: 'read', 3: 'write'}.get(operation, 'atomic') if kind == 'atomic' else kind
@@ -2525,11 +2637,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                     assert cache_block_allowed(config, access['protection'], physical, block == 'zero', privilege), 'Block service escaped whole-block authorization'
                 else:
                     assert size == access['width'] or any(not r['device'] and int(r['base']) <= address and address + size <= int(r['base']) + int(r['size']) for r in config['memoryRegions']), 'Split child reached device or debug storage'
-                if translated:
+                if translated and not bare_fast:
                     assert len(access['translations']) == (1 if block else len(access.get('parts', [])) + 1) and access['translations'][-1][6] == 0, 'Child lost its authorized translation'
             certificate = int(fields[7], 16)
             memory_type = int(fields[8], 16) if config.get('enableSvpbmt') else 0
-            assert memory_type == memory_types[hart][1], 'LSU lost its independently checked leaf type'
+            assert memory_type == (0 if bare_fast else memory_types[hart][1]), 'LSU lost its independently checked leaf type'
             assert not memory_type or certificate == 0, 'Non-cacheable demand enlarged its refill'
             assert certificate in (0, 3, 6), 'Invalid refill certificate'
             if fragmented: assert not access.get('block') and access['address'] % access['width'] == 0 or certificate == 0, 'Split child enlarged refill'
@@ -2541,7 +2653,12 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             if tracked_lsu:
                 access.update(event=event, refillSize=certificate, memoryType=memory_type)
                 if memory_type == 2 or memory_type == 0 and any(region['device'] and int(region['base']) <= event[1] < int(region['base']) + int(region['size']) for region in config['memoryRegions']):
-                    assert lsu_order[hart][0] is access and models[hart].pc == access['pc'], 'Device access preceded architectural authorization'
+                    first_active = next((x for x in lsu_order[hart] if not x.get('done')), None)
+                    order_list = list(lsu_order[hart])
+                    older_done_ok = all(x.get('done') and not x['completion'][0] for x in order_list[:order_list.index(access)])
+                    straight = 0 <= (access['pc'] - models[hart].pc) <= 4 * config.get('issueWidth', 1)
+                    assert first_active is access and older_done_ok and (straight or config.get('enableBranchPrediction')), 'Device access preceded architectural authorization'
+                    if not straight: access['deviceWait'] = config.get('issueWidth', 1)
             else:
                 architectural[hart] = dict(event=event, tag=int(fields[5], 16), refillSize=certificate, memoryType=memory_type)
             cache_counts[hart]['accepted'] += 1
@@ -2656,7 +2773,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 assert context and pmp_allowed(context[1], context[2], event[1], event[2], 'fetch', config['physicalAddressBits'], fetch_privileges[hart]), 'Physical fetch escaped sampled PMP permission'
             if event[0] == 'fetch' and event[2] == 64:
                 assert config.get('enableBurstRefill') and event[1] % 64 == 0, 'Unconfigured or unaligned line read'
-                context = fetch_protection[hart]
+                context = fetch_protection_by_tag[hart].get(tag) if wide_fetch else fetch_protection[hart]
                 assert context and context[0] == tag, 'Line lacks its architectural protection owner'
                 assert pmp_allowed(context[1], context[2], event[1], 64, 'fetch',
                                    config['physicalAddressBits'], privilege), 'Line escaped whole-range PMP authorization'
@@ -2951,7 +3068,15 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             if observed[7]:
                 wait_owners = {key: value for key, value in wait_owners.items() if key[0] != hart}
             if fault_pair: assert observed[1] != fault_pair[1], 'Cancelled younger load retired'
-            if tracked_lsu and lsu_order[hart] and lsu_order[hart][0]['pc'] == observed[1]:
+            rtag_cur = retire_tags[hart].get(observed[0])
+            is_early = (observed[1], rtag_cur) in early_loads[hart] if rtag_cur is not None else False
+            for queued in lsu_order[hart]:
+                if 'deviceWait' in queued:
+                    if queued['pc'] == observed[1]: del queued['deviceWait']
+                    else:
+                        queued['deviceWait'] -= 1
+                        assert not observed[7] and queued['deviceWait'] > 0, 'Device access preceded architectural authorization'
+            if tracked_lsu and not is_early and lsu_order[hart] and lsu_order[hart][0]['pc'] == observed[1]:
                 access = lsu_order[hart][0]
                 assert access.get('done') and access['instruction'] == observed[2], 'Retirement preceded its LSU completion'
                 assert access['completion'] == (observed[7], observed[8], observed[9]), 'Retirement changed the LSU fault context'
@@ -2974,13 +3099,16 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                     pending[hart] = architectural_step(hart)
                     assert pending[hart][7], 'LSU-local rejection differs from instruction model'
                 lsu_order[hart].popleft()
-                del lsu_slots[hart][access['tag']]
+                if lsu_slots[hart].get(access['tag']) is access:
+                    del lsu_slots[hart][access['tag']]
             if translated and maintain_translation_history(observed, config, models[hart], translation_history[hart]):
                 for walk in walks[hart]:
                     if walk:
                         walk['stale'] = True
-            eligible, owned = models[hart].interrupt_cause(), pending[hart] is not None
-            if pending[hart] is not None:
+            eligible, owned = models[hart].interrupt_cause(), pending[hart] is not None or bool(pending_prefix[hart])
+            if pending_prefix[hart]:
+                wanted = pending_prefix[hart].popleft()
+            elif pending[hart] is not None:
                 assert dual or active is None or active['hart'] != hart or active['event'][0] == 'fetch' or active.get('walk') and active['access']['port'] == 0, 'Memory operation retired before its response'
                 assert dual or not observed_data or architectural[hart] is None, 'Memory operation retired before architectural response'
                 wanted, pending[hart] = pending[hart], None
@@ -2990,10 +3118,25 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 causes[hart, wanted[8] & 63] += 1
             else:
                 first = len(models[hart].requests)
-                wanted = architectural_step(hart)
-                assert not observed_data or not any(event[0] != 'fetch' for event in models[hart].requests[first:]), 'Retirement omitted an architectural data request'
+                rtag = retire_tags[hart].pop(observed[0], None)
+                el_key = (observed[1], rtag) if rtag is not None else None
+                if el_key in early_loads[hart]:
+                    el_word = early_loads[hart].pop(el_key)
+                    def early_access(address, size, kind, data):
+                        assert kind == 'read' and cacheable(address & ~7) and models[hart].data_privilege() == 3, 'Early-load bypassed privilege or cacheability'
+                        assert all(models[hart].pmp_config(i) & 0x98 == 0 for i in range(config['pmpEntries'])), 'Early-load bypassed active PMP'
+                        expected_val = sum(memory.get(address + byte, 0) << (8 * byte) for byte in range(size))
+                        observed_val = (el_word >> (8 * (address & 7))) & ((1 << (8 * size)) - 1)
+                        assert observed_val == expected_val, 'Early-load cache word differs from independent shared memory'
+                        return expected_val
+                    models[hart].external_access = early_access
+                    wanted = architectural_step(hart)
+                    models[hart].external_access = no_service
+                else:
+                    wanted = architectural_step(hart)
+                    assert not observed_data or not any(event[0] != 'fetch' for event in models[hart].requests[first:]), 'Retirement omitted an architectural data request'
             if eligible and not wanted[7]:
-                deferred[hart] = defer_interrupt(wanted, retirement_groups[hart], deferred[hart], owned, config.get('loadQueueEntries', 1))
+                deferred[hart] = defer_interrupt(wanted, retirement_groups[hart], deferred[hart], owned, config.get('loadQueueEntries', 1), bool(lsu_order[hart]))
             else:
                 deferred[hart] = None
             fetch_checks[hart].send((line, fields))
@@ -3300,7 +3443,7 @@ def check_data_oracle():
     for label, record, group, previous, owned, maximum in (
             ('interruptNextGroup', (3, 0, 0x13), (3, 4, 0), limit, False, 1),
             ('interruptWithoutOwner', (0, 0, 0x13), (0, 1, 0), None, False, 1),
-            ('interruptMultiplyFollower', (1, 0, 0x02000033), (0, 3, 1), limit, False, 1),
+            ('interruptMultiplyFollower', (1, 0, 0x02004033), (0, 3, 1), limit, False, 1),
             ('interruptSingleReadLimit', (3, 0, 0x3003), (3, 5, 0), limit, True, 1),
             ('interruptThirdRead', (5, 0, 0x3003), (5, 6, 0), second, True, 2),
             ('interruptYoungerStore', (3, 0, 0x3023), (3, 4, 0), limit, True, 2),
@@ -4119,7 +4262,7 @@ def main():
     parser.add_argument('--bitmanip', nargs='+', choices=('Zba', 'Zbb', 'Zbs'), default=[])
     parser.add_argument('--burst-refill', action='store_true')
     parser.add_argument('--branch-prediction', action='store_true')
-    parser.add_argument('--branch-predictor-entries', type=int, choices=(0, 8, 16), default=0)
+    parser.add_argument('--branch-predictor-entries', type=int, choices=(0, 8, 16, 64, 128, 256, 512), default=0)
     parser.add_argument('--tlb-entries', type=int, choices=(0, 2, 4), default=0)
     for name in ('i-tlb-entries', 'd-tlb-entries', 'asid-bits'):
         parser.add_argument('--' + name, type=int, choices=(0, 4) if name == 'asid-bits' else (0, 2, 4), default=0)

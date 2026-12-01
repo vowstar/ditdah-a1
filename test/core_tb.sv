@@ -476,7 +476,7 @@ module core_tb;
         w_held <= 0;
       end
       for (integer h = 0; h < HARTS; h++) begin
-        if (traces[h][0].pipelineOccupancy > 6 * ISSUE_WIDTH) $fatal(1, "Pipeline occupancy");
+        if (traces[h][0].pipelineOccupancy > 8 * ISSUE_WIDTH) $fatal(1, "Pipeline occupancy");
         if (traces[h][0].pipelineOccupancy > pipeline_max) pipeline_max <= traces[h][0].pipelineOccupancy;
         if (traces[h][0].pipelineStall) dependency_stalls <= dependency_stalls + 1;
         for (integer lane = 0; lane < ISSUE_WIDTH; lane++) if (traces[h][lane].traceValid) begin

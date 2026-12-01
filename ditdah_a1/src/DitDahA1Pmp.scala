@@ -11,6 +11,7 @@ class DitDahA1PmpIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val state = Flipped(new PmpState(parameter))
   val address = Flipped(UInt(64))
   val size = Flipped(UInt(3))
+  val pageSize = Option.when(parameter.enableTranslation && parameter.fetchWords > 1 && !parameter.enableHypervisorMode)(Flipped(UInt(3)))
   val write = Flipped(Bool())
   val fetch = Flipped(Bool())
   val atomic = Flipped(Bool())
@@ -35,6 +36,13 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     end := start
     for size <- (0 to 3) ++ extraSizes do
       when(io.size === size.U(3)) { end := (start + (1 << size).U(65)).asBits.bits(64, 0).asUInt }
+    val pageCheck = io.pageSize.map(_ =/= 0.U(3)).getOrElse(false.B)
+    io.pageSize.foreach { ps =>
+      when(ps === 1.U(3)) { end := (start + (BigInt(1) << 12).U(65)).asBits.bits(64, 0).asUInt }
+      when(ps === 2.U(3)) { end := (start + (BigInt(1) << 16).U(65)).asBits.bits(64, 0).asUInt }
+      when(ps === 3.U(3)) { end := (start + (BigInt(1) << 21).U(65)).asBits.bits(64, 0).asUInt }
+      when(ps === 4.U(3)) { end := (start + (BigInt(1) << 30).U(65)).asBits.bits(64, 0).asUInt }
+    }
     val addresses = (0 until parameter.pmpEntries).map { index =>
       (0.B(64 - width) ## io.state.address.asBits.bits((index + 1) * width - 1, index * width)).asUInt
     }
@@ -71,5 +79,5 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       }
     val fetchSize = fetchSizes.map(size => io.size === size.U(3)).reduceOption(_ | _).getOrElse(false.B)
     val dataLine = if parameter.enableDataBurstRefill then !io.fetch & !io.write & !io.atomic & (io.size === 6.U(3)) else false.B
-    io.allowed := allowed & ((io.size <= 3.U(3)) | (io.fetch & !io.write & !io.atomic & fetchSize) | dataLine) &
+    io.allowed := allowed & (pageCheck | (io.size <= 3.U(3)) | (io.fetch & !io.write & !io.atomic & fetchSize) | dataLine) &
       (end <= (BigInt(1) << parameter.physicalAddressBits).U(65))

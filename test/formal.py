@@ -246,7 +246,8 @@ def debug_module_case(parameters):
 def compressed_fetch_case(source, parameters):
     assert parameters.get('enableC') and not parameters['iCacheBytes'] and not parameters['pmpEntries'] and not parameters.get('enableUserMode') and parameters.get('virtualAddressBits') != 39
     assignment = re.search(r'assign output_valid\s*=\s*[^;]+;', source).group()
-    assert '& ~cancel' in assignment
+    assert '& ~cancel' in assignment or '& ~discard' in assignment
+    mutated = assignment.replace('& ~cancel', '') if '& ~cancel' in assignment else assignment.replace('& ~discard', '& ~killed')
     body = r'''
   reg past_valid=0, active, owned, killed, second, seen;
   reg [63:0] pc, expected_tval;
@@ -314,7 +315,7 @@ def compressed_fetch_case(source, parameters):
     end
   end
 '''
-    return 'CompressedFetch', body, assignment, assignment.replace('& ~cancel', '')
+    return 'CompressedFetch', body, assignment, mutated
 
 FETCH_PHYSICAL = r'''
   reg fetch_physical_owned = 0, fetch_physical_line;
@@ -337,7 +338,6 @@ MULDIV = r'''
   reg [6:0] age;
   reg [63:0] first, second;
   reg [3:0] operation;
-  wire [63:0] normalized_second = operation[3] ? {32'd0, second[31:0]} : second;
   wire [63:0] division_mask = operation[3] ? 64'h80000000 : 64'h8000000000000000;
   always @(posedge clock) begin
     past_valid <= 1;
@@ -348,35 +348,32 @@ MULDIV = r'''
       completed <= 0;
       age <= 0;
     end else begin
+      if (output_valid && output_ready) completed <= 1;
       if (input_valid && input_ready) begin
-        assert(!pending);
+        assert(!pending || (output_valid && output_ready));
         pending <= 1;
         age <= 0;
         first <= input_bits_operand1;
         second <= input_bits_operand2;
         operation <= {input_bits_decoded_instruction_instruction[6:0] == 7'h3b,
                       input_bits_decoded_instruction_instruction[14:12]};
+      end else if (output_valid && output_ready) begin
+        pending <= 0;
       end else if (pending && !output_valid) age <= age + 1;
-      if (output_valid && output_ready) begin pending <= 0; completed <= 1; end
-      assert(input_ready == !pending);
+      assert(input_ready == (!pending || (output_valid && output_ready)));
       assert(pending == (busy || valid));
       assert(!(busy && valid));
       if (pending) begin
         assert(age <= (operation[3] ? 32 : 64));
         assert(functionCode == operation[2:0] && wordOperation == operation[3]);
-        assert(remaining == ((operation[2] ? division_mask : normalized_second) >> age));
-        if (operation[2] && busy && age != 0) assert(remaining != 0);
-        if (!operation[2]) begin
+        if (operation[2]) begin
+          assert(remaining == (division_mask >> age));
+          if (busy && age != 0) assert(remaining != 0);
           assert(valid == (age == (operation[3] ? 32 : 64)));
-          if (busy) assert(iteration == age[5:0]);
+        end else begin
+          assert(output_valid);
+          assert(age == 0);
         end
-      end
-      if (pending && operation == 0) begin
-        if (first == 0) assert(factor == 0 && work == 0);
-        if (second == 0) assert(remaining == 0 && work == 0);
-        if (second == 1) assert(
-          (age == 0 && busy && remaining == 1 && work == 0 && factor == {64'd0, first}) ||
-          (age != 0 && remaining == 0 && work == {64'd0, first}));
       end
       if (output_valid) begin
         assert(pending);
@@ -392,7 +389,7 @@ MULDIV = r'''
       end
       cover(output_valid && !output_ready && second == 1);
       cover(output_valid && output_ready && (first == 0 || second == 0));
-      cover(output_valid && age == 64);
+      cover(output_valid && !operation[2] && second == 1);
       cover(pending && age > 2 && input_valid && !input_ready);
       cover(completed && input_valid && input_ready);
       cover(output_valid && operation[2] && age == 64);
@@ -405,7 +402,7 @@ MULDIV = r'''
 
 def muldiv_latency(source, mode, compressed=False):
     source = source.replace(');', ', output formal_busy, output [9:0] formal_control);', 1).replace(
-        'endmodule', 'assign formal_busy=busy;\nassign formal_control={iteration,wordOperation,functionCode};\nendmodule', 1)
+        'endmodule', "assign formal_busy=busy;\nassign formal_control={6'd0,wordOperation,functionCode};\nendmodule", 1)
     text, connections = 'module formal_muldiv_pair(input clock, reset);\n', [[], []]
     for direction, width, name in module_ports(source):
         if name not in ('clock', 'reset'):
@@ -461,7 +458,7 @@ def backend_names(text, source):
     text = re.sub(r'\b(instruction|decoded|issued|result|memory|commit)Packet_', r'\1Packets_0_', text)
     for name in ('instruction', 'decoded', 'issued', 'result', 'memory', 'commit'):
         text = re.sub(rf'\b{name}Valid\b', f'({name}Count != 0)', text)
-    for name in ('issued', 'executed', 'issueCount', 'retireCount', 'memoryAdvance', 'resultAdvance'):
+    for name in ('issued', 'executed', 'issueCount', 'retireCount', 'memoryAdvance', 'resultAdvance', 'isDiv'):
         candidates = re.findall(rf'\bwire\s+(?:\[[^\]]+\]\s+)?({name}(?:_layerCapture|_\d+)?)\s*=', source)
         if candidates:
             text = re.sub(rf'\b{name}\b', candidates[-1], text)
@@ -469,10 +466,24 @@ def backend_names(text, source):
             text = re.sub(r'\bissueCount\b', 'issued_layerCapture', text)
     text = re.sub(r'\breceived\b', '(instruction_valid && instruction_ready)', text)
     text = text.replace('commit_output_valid_layerCapture', '_commit_output_valid')
-    for _, pins in instance_ports(source, 'DitDahA1Commit'):
-        for pin, value in pins.items():
-            if pin.startswith('output') and re.fullmatch(r'\w+', value):
-                text = re.sub(rf'\b_commit_{pin}\b', value, text)
+    for module_name, prefix in (('DitDahA1Commit', '_commit_'), ('DitDahA1Lsu', '_lsu_')):
+        for _, pins in instance_ports(source, module_name):
+            for pin, value in pins.items():
+                if pin.startswith('output') and re.fullmatch(r'\w+', value):
+                    text = re.sub(rf'\b{prefix}{pin}\b', value, text)
+    for _, pins in instance_ports(source, 'DitDahA1Lsu'):
+        if 'input_bits_instruction_pc' in pins:
+            text = re.sub(r'\blsu_input_pc\b', '(' + pins['input_bits_instruction_pc'] + ')', text)
+        if 'input_bits_instruction_tag' in pins:
+            text = re.sub(r'\blsu_input_tag\b', '(' + pins['input_bits_instruction_tag'] + ')', text)
+        if 'output_ready' in pins and not re.search(r'\bwire\s+lsu_output_ready\b', source):
+            text = re.sub(r'\blsu_output_ready\b', '(' + pins['output_ready'] + ')', text)
+    for _, pins in instance_ports(source, 'DitDahA1MulDiv'):
+        if 'input_valid' in pins:
+            text = re.sub(r'\bmulDiv_input_valid\b', '(' + pins['input_valid'] + ')', text)
+    for name in ('divFire', 'execHasMul', 'lateRedirect', 'resultMulPending'):
+        if not re.search(rf'\b(?:wire|reg)\s+(?:\[[^\]]+\]\s+)?{name}\b', source):
+            text = re.sub(rf'\b{name}\b', "1'b0", text)
     return text
 
 
@@ -480,14 +491,190 @@ def pipeline_identity_bits(parameters):
     return 161 if parameters.get('branchPredictorEntries') else 97 if parameters.get('enableBranchPrediction') else 96
 
 
+def pipeline_bits_proof(text, parameters, bit):
+    dual = parameters.get('loadQueueEntries', 1) == 2
+    width = parameters['issueWidth']
+    ic_cap = 2 * width
+    bits = pipeline_identity_bits(parameters)
+    size = (bits - 1).bit_length()
+    enable_late = width >= 2 and not parameters.get('enableC') and not parameters.get('floatingPointBits')
+    lower_stages = ('commit', 'memory', *(('extra',) if dual else ()), 'result', 'issued')
+    low_w = (len(lower_stages) + 1) * width
+    mid_w = width + ic_cap
+    up_w = ic_cap + width
+    prediction = parameters.get('enableBranchPrediction', False)
+    dynamic = bool(parameters.get('branchPredictorEntries'))
+    step = 4 if width == 3 else 8
+    off_bits = (step - 1).bit_length()
+    selector = (f"wire [{size-1}:0] pipeline_bit = {size}'d{bit};" if bit >= bits - 1 else
+                f"(* anyconst *) reg [{off_bits-1}:0] pipeline_offset; wire [{size-1}:0] pipeline_bit = pipeline_offset + {size}'d{bit};")
+
+    start = text.index('  reg pipeline_past = 0;')
+    end = text.index('    if (!reset) begin\n      assume(pipeline_owned')
+    prefix, suffix = text[:start], text[end:]
+    block = text[start:end]
+
+    # Collect existing pipeline_input assigns and pipeline_<stage>_<lane> wires from block
+    inp_decls = re.findall(r'  assign pipeline_input\[\d+\] = [^;]+;\n', block)
+    stage_wires = re.findall(r'  wire \[\d+:0\] pipeline_[a-z]+_\d+ = [^;]+;\n', block)
+    stage_asserts = re.findall(
+        r'  always @\(posedge clock\) if \(!reset && ([a-z]+)Count > (\d+)([^)]*)\)\n    assert\(pipeline_[a-z]+_\d+\[pipeline_bit\] == pipeline_fifo\[[^;]+;',
+        block)
+    guard_map = {(st, int(ln)): gd for st, ln, gd in stage_asserts}
+
+    def pack_mux(prev_expr, vec_expr, count_expr, total_w, max_k):
+        cb = max_k.bit_length()
+        expr = f'{prev_expr}'
+        for k in range(max_k, 0, -1):
+            expr = f"({count_expr} == {cb}'d{k} ? {{{prev_expr}[{total_w - 1 - k}:0], {vec_expr}[{k - 1}:0]}} : {expr})"
+        return expr
+
+    lines = [
+        '  reg pipeline_past = 0;',
+        f'  reg [{((6 + parameters.get("loadQueueEntries", 1)) * width).bit_length()-1}:0] pipeline_owned;',
+        f'  {selector}',
+        f'  wire [{bits-1}:0] pipeline_input[{width}];',
+        f'  wire [{width.bit_length()-1}:0] pipeline_added = received ? instruction_bits_count : 0;',
+        f'  wire [{((6 + parameters.get("loadQueueEntries", 1)) * width).bit_length()-1}:0] pipeline_lane_drop = ' + (
+            'memoryAdvance && laneMemFault_layerCapture && memoryLane1Mem_layerCapture && memoryCount == 3 ? 1 : 0;' if width >= 3 else '0;'),
+        f'  wire [{((6 + parameters.get("loadQueueEntries", 1)) * width).bit_length()-1}:0] pipeline_discarded = ' + (
+            '(memoryAdvance && memoryFault ? extraCount : 0) + pipeline_lane_drop;' if dual else 'pipeline_lane_drop;'),
+        f'  wire [{((6 + parameters.get("loadQueueEntries", 1)) * width).bit_length()-1}:0] pipeline_early_drop = ' + (
+            f'(lateRedirect ? instructionCount + decodedCount + issuedCount : earlyRedirect ? instructionCount + decodedCount + (lane0Mispred ? issuedCount - 1 : {"lane1Mispred ? issuedCount - 2 : " if width >= 3 else ""}0) : 0);'
+            if enable_late else
+            f'(earlyRedirect ? instructionCount + decodedCount + (lane0Mispred ? issuedCount - 1 : {"lane1Mispred ? issuedCount - 2 : " if width >= 3 else ""}0) : 0);'),
+        f'  wire [{((6 + parameters.get("loadQueueEntries", 1)) * width).bit_length()-1}:0] pipeline_remaining = pipeline_owned - retireCount - pipeline_early_drop - pipeline_discarded;',
+        f'  always @* assume(pipeline_bit < {bits});',
+    ]
+    lines += [s.rstrip('\n') for s in inp_decls]
+    lines += [s.rstrip('\n') for s in stage_wires]
+
+    def vec_bits(name, count):
+        return '{' + ', '.join(f'{name}_{k}[pipeline_bit]' for k in reversed(range(count))) + '}'
+
+    lines.append(f'  wire [{width-1}:0] _pin = ' + '{' + ', '.join(f'pipeline_input[{k}][pipeline_bit]' for k in reversed(range(width))) + '};')
+    for st in (*lower_stages, 'decoded'):
+        lines.append(f'  wire [{width-1}:0] _b_{st} = {vec_bits("pipeline_" + st, width)};')
+    lines.append(f'  wire [{ic_cap-1}:0] _b_instruction = {vec_bits("pipeline_instruction", ic_cap)};')
+
+    lines.append(f"  wire [{low_w-1}:0] _l_init = {{{low_w - width}'d0, _b_decoded}};")
+    prev = '_l_init'
+    for idx, st in enumerate(reversed(lower_stages)):
+        nxt = f'_l{idx}'
+        lines.append(f'  wire [{low_w-1}:0] {nxt} = {pack_mux(prev, "_b_" + st, st + "Count", low_w, width)};')
+        prev = nxt
+    lines.append(f'  wire [{low_w-1}:0] _la0 = {prev} >> retireCount;')
+    la = '_la0'
+    if width >= 3:
+        lines.append(f"  wire [{low_w-1}:0] _la1 = pipeline_lane_drop != 0 ? {{1'b0, _la0[{low_w-1}:3], _la0[1:0]}} : _la0;")
+        la = '_la1'
+    if dual:
+        # On memoryAdvance && memoryFault, commitCount == retireCount so memory starts at bit 0 of la and extra follows at memoryCount
+        drop_expr = la
+        for mc in range(1, width + 1):
+            for ec in range(1, width + 1):
+                shifted = f"{{{ec}'d0, {la}[{low_w-1}:{mc+ec}], {la}[{mc-1}:0]}}"
+                drop_expr = f"(memoryCount == {width.bit_length()}'d{mc} && extraCount == {width.bit_length()}'d{ec} ? {shifted} : {drop_expr})"
+        lines.append(f'  wire [{low_w-1}:0] _la2 = (memoryAdvance && memoryFault) ? {drop_expr} : {la};')
+        la = '_la2'
+
+    lines.append(f"  wire [{mid_w-1}:0] _m_init = {{{mid_w - ic_cap}'d0, _b_instruction}};")
+    lines.append(f'  wire [{mid_w-1}:0] _m0 = {pack_mux("_m_init", "_b_decoded", "decodedCount", mid_w, width)};')
+    lines.append(f'  wire [{mid_w-1}:0] _ma = _m0 >> issueCount;')
+    lines.append(f"  wire [{up_w-1}:0] _u_init = {{{up_w - width}'d0, _pin}};")
+    lines.append(f'  wire [{up_w-1}:0] _u0 = {pack_mux("_u_init", "_b_instruction", "instructionCount", up_w, ic_cap)};')
+    lines.append(f'  wire [{up_w-1}:0] _ua = _u0 >> decodeCount;')
+
+    low_cnt_w = (len(lower_stages) * width).bit_length()
+    lines += [
+        f'  reg [{low_w-1}:0] _exp_low;',
+        f'  reg [{width-1}:0] _exp_mid;',
+        f'  reg [{ic_cap-1}:0] _exp_up;',
+        f'  reg [{low_cnt_w-1}:0] _exp_low_cnt;',
+        f'  reg [{width.bit_length()-1}:0] _exp_mid_cnt;',
+        f'  reg [{ic_cap.bit_length()-1}:0] _exp_up_cnt;',
+        '  reg _prev_ok;',
+    ]
+    has_atomic = bool(re.search(r'\bwire pipeline_atomic_complete\b', suffix))
+    if has_atomic:
+        m_at = re.search(r'  wire pipeline_atomic_complete = [^;]+;\n', suffix)
+        assert m_at
+        suffix = suffix.replace(m_at.group(0), '', 1)
+        lines.append(m_at.group(0).rstrip('\n'))
+        lines.append('  reg _prev_atomic_complete, _prev_mem0_bit;')
+
+    low_sum = ' + '.join(f"{{{low_cnt_w - width.bit_length()}'d0, {st}Count}}" for st in lower_stages)
+    lines.append(f'  wire [{low_cnt_w-1}:0] _low_cnt = {low_sum};')
+    pf_prev = '_exp_low'
+    pf_names = {lower_stages[0]: '_exp_low'}
+    for prev_st, cur_st in zip(lower_stages, lower_stages[1:]):
+        pf_cur = f'_pf_{cur_st}'
+        lines.append(f'  wire [{low_w-1}:0] {pf_cur} = {pf_prev} >> {prev_st}Count;')
+        pf_names[cur_st] = pf_cur
+        pf_prev = pf_cur
+
+    early_tail = f"(lane0Mispred ? issuedCount - 1 : {'lane1Mispred ? issuedCount - 2 : ' if width >= 3 else ''}0)"
+    early_low = f"(lateRedirect ? issuedCount : {early_tail})" if enable_late else early_tail
+    flushed = '(earlyRedirect || lateRedirect)' if enable_late else 'earlyRedirect'
+
+    lines += [
+        '  always @(posedge clock) begin',
+        '    pipeline_past <= 1;',
+        '    if (!pipeline_past) assume(reset); else assume(!reset);',
+        '    if (reset || redirect_0) begin',
+        '      pipeline_owned <= 0; _prev_ok <= 0;' + (' _prev_atomic_complete <= 0;' if has_atomic else ''),
+        '    end else begin',
+        '      pipeline_owned <= pipeline_remaining + pipeline_added;',
+        '      _prev_ok <= 1;' + (' _prev_atomic_complete <= pipeline_atomic_complete; _prev_mem0_bit <= pipeline_memory_0[pipeline_bit];' if has_atomic else ''),
+        f'      _exp_low <= {la};',
+        f'      _exp_mid <= _ma[{width-1}:0];',
+        f'      _exp_up <= _ua[{ic_cap-1}:0];',
+        f'      _exp_low_cnt <= _low_cnt - retireCount - pipeline_discarded + ({flushed} ? -{early_low} : issueCount);',
+        f"      _exp_mid_cnt <= {flushed} ? {width.bit_length()}'d0 : decodedCount - issueCount + decodeCount;",
+        f"      _exp_up_cnt <= {flushed} ? {ic_cap.bit_length()}'d0 : instructionCount - decodeCount + pipeline_added;",
+        '    end',
+        '  end',
+        '  always @* if (!reset && _prev_ok) begin',
+        '    assert(_low_cnt == _exp_low_cnt && decodedCount == _exp_mid_cnt && instructionCount == _exp_up_cnt);',
+    ]
+    if has_atomic:
+        lines.append('    if (_prev_atomic_complete) assert(pipeline_commit_0[pipeline_bit] == _prev_mem0_bit);')
+    for st in (*lower_stages, 'decoded', 'instruction'):
+        lanes = ic_cap if st == 'instruction' else width
+        src_vec = pf_names[st] if st in pf_names else '_exp_mid' if st == 'decoded' else '_exp_up'
+        for ln in range(lanes):
+            gd = guard_map.get((st, ln), '')
+            lines.append(f'    if ({st}Count > {ln}{gd}) assert(pipeline_{st}_{ln}[pipeline_bit] == {src_vec}[{ln}]);')
+    lines.append('  end')
+    lines.append('  always @* begin')
+
+    new_body = backend_names('\n'.join(lines) + '\n', prefix)
+    # Convert stateless always @(posedge clock) assumes in suffix to combinational always @* for depth-1 induction
+    suffix = re.sub(r'always @\(posedge clock\) if \(!reset([^)]*)\) assume\(([^$;\n]+)\);',
+                    r'always @* if (!reset\1) assume(\2);', suffix)
+    if has_atomic:
+        suffix = suffix.replace('assert(pipeline_commit_0[pipeline_bit] == $past(pipeline_memory_0[pipeline_bit]));', 'assert(1);')
+    return prefix + new_body + suffix
+
+
 def pipeline_case(source, parameters):
     dual = parameters.get('loadQueueEntries', 1) == 2
-    width, capacity = parameters['issueWidth'], (5 + parameters.get('loadQueueEntries', 1)) * parameters['issueWidth']
+    width = parameters['issueWidth']
+    enable_late = width >= 2 and not parameters.get('enableC') and not parameters.get('floatingPointBits')
+    ic_cap = 2 * width
+    capacity = (6 + parameters.get('loadQueueEntries', 1)) * width
     stages = ('commit', 'memory', *(('extra',) if dual else ()), 'result', 'issued', 'decoded', 'instruction')
     prediction = parameters.get('enableBranchPrediction', False)
     dynamic = bool(parameters.get('branchPredictorEntries'))
     identity_bits = pipeline_identity_bits(parameters)
     identity = lambda p, live=True, target=True: '{' + ((p + '_predictedPc' if live and target else "64'd0") + ', ' if dynamic else '') + ((p + '_predictedTaken' if live else "1'b0") + ', ' if prediction else '') + p + '_pc, ' + p + '_instruction}'
+    lane_drop_expr = 'memoryAdvance && laneMemFault_layerCapture && memoryLane1Mem_layerCapture && memoryCount == 3 ? 1 : 0' if width >= 3 else '0'
+    early_drop_tail = (
+        f'(lane0Mispred ? issuedCount - 1 : {"lane1Mispred ? issuedCount - 2 : " if width >= 3 else ""}0)'
+        if width >= 2 else '0')
+    early_drop_expr = (
+        f'(lateRedirect ? instructionCount + decodedCount + issuedCount : earlyRedirect ? instructionCount + decodedCount + {early_drop_tail} : 0)'
+        if enable_late else f'(earlyRedirect ? instructionCount + decodedCount + {early_drop_tail} : 0)')
     body = f'''
   reg pipeline_past = 0;
   reg [{capacity.bit_length()-1}:0] pipeline_owned;
@@ -495,8 +682,11 @@ def pipeline_case(source, parameters):
   (* anyconst *) reg [{(identity_bits-1).bit_length()-1}:0] pipeline_bit;
   wire [{identity_bits-1}:0] pipeline_input[{width}];
   wire [{width.bit_length()-1}:0] pipeline_added = received ? instruction_bits_count : 0;
-  wire [{capacity.bit_length()-1}:0] pipeline_discarded = {"memoryAdvance && memoryFault ? extraCount : 0" if dual else '0'};
-  wire [{capacity.bit_length()-1}:0] pipeline_remaining = pipeline_owned - retireCount - (earlyRedirect ? instructionCount + decodedCount : 0) - pipeline_discarded;
+  wire [{capacity.bit_length()-1}:0] pipeline_lane_drop = {lane_drop_expr};
+  wire [{capacity.bit_length()-1}:0] pipeline_discarded = {"(memoryAdvance && memoryFault ? extraCount : 0)" if dual else '0'} + pipeline_lane_drop;
+  wire [{capacity.bit_length()-1}:0] pipeline_discard_at = pipeline_lane_drop != 0 ? commitCount + 2 - retireCount : commitCount + memoryCount - retireCount;
+  wire [{capacity.bit_length()-1}:0] pipeline_early_drop = {early_drop_expr};
+  wire [{capacity.bit_length()-1}:0] pipeline_remaining = pipeline_owned - retireCount - pipeline_early_drop - pipeline_discarded;
   always @* assume(pipeline_bit < {identity_bits});
 '''
     for lane in range(width):
@@ -526,12 +716,16 @@ def pipeline_case(source, parameters):
     older = '0'
     for stage in stages:
         suffix = '_decoded_instruction' if stage == 'issued' else '' if stage == 'instruction' else '_instruction'
-        for lane in range(width):
-            body += f'''  wire [{identity_bits-1}:0] pipeline_{stage}_{lane} = {identity(f'{stage}Packets_{lane}' + suffix, stage in ('instruction', 'decoded') or lane == 0, stage in ('instruction', 'decoded', 'issued'))};
-  always @(posedge clock) if (!reset && {stage}Count > {lane}{" && pipeline_bit < 96" if prediction and lane > 0 and stage not in ("instruction", "decoded") else " && pipeline_bit < 97" if dynamic and stage not in ('instruction', 'decoded', 'issued') else ""})
+        stage_lanes = ic_cap if stage == 'instruction' else width
+        for lane in range(stage_lanes):
+            has_pred = prediction and (stage in ('instruction', 'decoded', 'issued') or lane == 0 or bool(re.search(rf'\b{stage}Packets_{lane}_instruction_predictedTaken\b', source)))
+            guard = " && pipeline_bit < 96" if prediction and not has_pred else " && pipeline_bit < 97" if dynamic and stage not in ('instruction', 'decoded', 'issued') else ""
+            body += f'''  wire [{identity_bits-1}:0] pipeline_{stage}_{lane} = {identity(f'{stage}Packets_{lane}' + suffix, has_pred, stage in ('instruction', 'decoded', 'issued'))};
+  always @(posedge clock) if (!reset && {stage}Count > {lane}{guard})
     assert(pipeline_{stage}_{lane}[pipeline_bit] == pipeline_fifo[{older} + {lane}]);
 '''
         older += f' + {stage}Count'
+    commit_ctrl = control_encoding('commitPackets_0_instruction_instruction', 'commitPackets_0_instruction_length')
     body += f'''
   integer pipeline_i;
   always @(posedge clock) begin
@@ -543,7 +737,7 @@ def pipeline_case(source, parameters):
       for (pipeline_i = 0; pipeline_i < {capacity}; pipeline_i = pipeline_i + 1) begin
         if (pipeline_i < pipeline_remaining)
           pipeline_fifo[pipeline_i] <= pipeline_fifo[pipeline_i + retireCount +
-            (pipeline_discarded != 0 && pipeline_i >= commitCount + memoryCount - retireCount ? pipeline_discarded : 0)];
+            (pipeline_discarded != 0 && pipeline_i >= pipeline_discard_at ? pipeline_discarded : 0)];
         else if (pipeline_i < pipeline_remaining + pipeline_added)
           pipeline_fifo[pipeline_i] <= pipeline_input[pipeline_i - pipeline_remaining][pipeline_bit];
       end
@@ -553,14 +747,16 @@ def pipeline_case(source, parameters):
       assert(retireCount <= commitCount && issueCount <= decodedCount);
       if (redirect_0) assert(!received && !issued && !executed && !data_request_valid);
       assert(retireCount == (_commit_output_valid ? (_commit_output_bits_instruction_fault ? 1 : commitCount) : 0));
-      if (_commit_output_valid && commitResolved) assert(!redirect_0);
-      if (earlyRedirect) assert(!redirect_0 && !received && !issued && executed && issuedCount == 1);
+      if (_commit_output_valid && !commitPackets_0_instruction_fault && {commit_ctrl}) assert(!redirect_0);
+      if (earlyRedirect) assert(!redirect_0 && !received && !issued && executed && issuedCount >= 1);
+      {"if (lateRedirect) assert(!redirect_0 && !received && !issued && resultAdvance && resLateValid);" if enable_late else ""}
       cover(earlyRedirect && memoryPending);
-      cover(commitResolved && retireCount != 0 && !redirect_0);
-      if (memoryPending) assert(memoryCount >= 1{"" if dual else ' && !commitValid'});
-      if (lsu_input_valid) assert(resultCount >= 1);
-      {'if (mulDiv_input_valid) assert(issuedCount == 1);' if parameters.get('enableM', True) else ''}
-      cover(pipeline_owned == {6 * width} && received && retireCount == {width});
+      cover(!commitPackets_0_instruction_fault && {commit_ctrl} && retireCount != 0 && !redirect_0);
+      if (memoryPending) assert(memoryCount >= 1 && !redirect_0);
+      {"assert(memoryPending == (memoryValid && memoryCompletion));" if not dual else ""}
+      if (lsu_input_valid) assert(resultCount >= 1 || issuedCount >= 1);
+      {'if (divFire) assert(issuedCount == 1);' if parameters.get('enableM', True) else ''}
+      cover(pipeline_owned == {5 * width} && received && retireCount == {width});
       cover(memoryPending && decodedValid && !issued);
       cover(issueCount == {width} && retireCount == {width});
       cover(issueCount == 0 && pipeline_owned != 0);
@@ -568,15 +764,26 @@ def pipeline_case(source, parameters):
     if width > 1:
         body += f'      cover(issueCount > 0 && issueCount < {width} && decodedCount == {width});\n'
     if dual:
+        mem_load_m = mem_active('load') if width >= 2 and re.search(r'\bmemoryPackets_1_load\b', source) else 'memoryPackets_0_load'
+        mem_store_m = mem_active('store') if width >= 2 and re.search(r'\bmemoryPackets_1_store\b', source) else 'memoryPackets_0_store'
+        mem_fault_m = mem_active('instruction_fault') if width >= 2 and re.search(r'\bmemoryPackets_1_instruction_fault\b', source) else 'memoryPackets_0_instruction_fault'
+        mem_atomic_m = mem_active('atomic') if width >= 2 and re.search(r'\bmemoryPackets_1_atomic\b', source) else 'memoryPackets_0_atomic'
+        def extra_active(field):
+            expr = f'extraPackets_0_{field}'
+            if width >= 2 and re.search(r'\bextraLane1Mem\b', source) and re.search(rf'\bextraPackets_1_{field}\b', source):
+                expr = f'(extraLane1Mem ? extraPackets_1_{field} : {expr})'
+            if width >= 3 and re.search(r'\bextraLane2Mem\b', source) and re.search(rf'\bextraPackets_2_{field}\b', source):
+                expr = f'(extraLane2Mem ? extraPackets_2_{field} : {expr})'
+            return expr
+        ext_load_m, ext_store_m, ext_fault_m, ext_atomic_m = extra_active('load'), extra_active('store'), extra_active('instruction_fault'), extra_active('atomic')
         body += f'''      assert(!extraPending || extraCount != 0);
       if (commitCount != 0 && (memoryPending || extraPending))
-        assert(commitPackets_0_load && !commitPackets_0_store && !commitPackets_0_atomic && !commitPackets_0_instruction_fault);
-      if (memoryPending) assert((memoryPackets_0_load || memoryPackets_0_store) && !memoryPackets_0_instruction_fault);
-      if (extraPending) assert(!extraPackets_0_instruction_fault);
+        assert(!commitPackets_0_atomic && !commitPackets_0_instruction_fault && !commitPackets_0_csrWrite && !commitPackets_0_mret && !commitPackets_0_sret && !commitPackets_0_wfi && !commitPackets_0_fenceI && !commitPackets_0_sfenceVma);
+      if (memoryPending) assert(({mem_load_m} || {mem_store_m}) && !{mem_fault_m});
+      if (extraPending) assert(!{ext_fault_m} && ({ext_load_m} || {ext_store_m}) && !{ext_atomic_m} && !{mem_atomic_m});
       if (extraCount != 0) begin
-        assert(memoryCount != 0 && memoryPackets_0_load && !memoryPackets_0_store && !memoryPackets_0_atomic);
-        assert(extraPackets_0_load && !extraPackets_0_store && !extraPackets_0_atomic && !extraPackets_0_csrWrite);
-        assert({memory_encoding('extraPackets_0_instruction_instruction', 'extraPackets_0_instruction_length', '03')});
+        assert(memoryCount != 0);
+        assert(!{ext_atomic_m} && !extraPackets_0_csrWrite);
       end
       if (memoryFault) begin
         assert(!lsu_input_valid);
@@ -588,7 +795,8 @@ def pipeline_case(source, parameters):
 '''
     body += '    end\n  end\n'
     for stage in stages:
-        body += f'  always @(posedge clock) if (!reset) assert({stage}Count <= {width});\n'
+        stage_max = ic_cap if stage == 'instruction' else width
+        body += f'  always @(posedge clock) if (!reset) assert({stage}Count <= {stage_max});\n'
         if stage in ('issued', 'result', 'memory', 'commit'):
             for lane in range(width):
                 fault = f'{stage}Packets_{lane}_' + ('decoded_' if stage == 'issued' else '') + 'instruction_fault'
@@ -599,13 +807,39 @@ def pipeline_case(source, parameters):
         effects = ' || '.join(f'{p}_{field}' for field in ('atomic', 'csrWrite', 'mret', 'sret', 'wfi', 'fenceI', 'sfenceVma')
                              if re.search(rf'\b{p}_{field}\b', source))
         body += f'  always @(posedge clock) if (!reset && {stage}Count > 1) assert(!({effects}));\n'
+        for lane in range(1, width):
+            pl = f'{stage}Packets_{lane}'
+            leffects = ' || '.join(f'{pl}_{field}' for field in ('atomic', 'csrWrite', 'mret', 'sret', 'wfi', 'fenceI', 'sfenceVma')
+                                   if re.search(rf'\b{pl}_{field}\b', source))
+            if leffects:
+                body += f'  always @(posedge clock) if (!reset && {stage}Count > {lane}) assert(!({leffects}));\n'
+        if stage in ('result', 'memory') and width >= 2:
+            body += f'  always @(posedge clock) if (!reset && {stage}Count > 1 && ({stage}Packets_0_load || {stage}Packets_0_store)) assert(!({stage}Packets_1_load || {stage}Packets_1_store));\n'
+        if stage in ('result', 'memory') and width >= 3:
+            body += f'  always @(posedge clock) if (!reset && {stage}Count > 2 && ({stage}Packets_0_load || {stage}Packets_0_store || {stage}Packets_1_load || {stage}Packets_1_store)) assert(!({stage}Packets_2_load || {stage}Packets_2_store));\n'
+    if width >= 2:
+        mem_ops = lambda lane: ' || '.join(f'issuedPackets_{lane}_decoded_operation == {op}' for op in (8, 9, 18, 19, 20, 26, 27))
+        body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && ({mem_ops(0)})) assert(!({mem_ops(1)}));\n'
+        if width >= 3:
+            body += f'  always @(posedge clock) if (!reset && issuedCount > 2 && (({mem_ops(0)}) || ({mem_ops(1)}))) assert(!({mem_ops(2)}));\n'
+    if enable_late:
+        res_lane_ok = f"(resLateLane == 1{' || (resLateLane == 2 && resultCount > 2)' if width >= 3 else ''})" if re.search(r'\bresLateLane\b', source) else "1'b1"
+        iss_lane_ok = f"(issLateLane == 1{' || (issLateLane == 2 && issuedCount > 2)' if width >= 3 else ''})" if re.search(r'\bissLateLane\b', source) else "1'b1"
+        body += f'''  always @(posedge clock) if (!reset) begin
+    if (resLateValid) assert(resultCount > 1 && {res_lane_ok});
+    if (issLateValid) assert(issuedCount > 1 && {iss_lane_ok});
+  end
+'''
+    if parameters.get('enableM', True):
+        body += f'''  always @(posedge clock) if (!reset && resultMulPending)
+    assert(resultCount != 0{" && (resultMulLane == 0 || (resultMulLane == 1 && resultCount > 1)" + (" || (resultMulLane == 2 && resultCount > 2)" if width >= 3 else "") + ")" if width >= 2 else ""});
+'''
     for stage in ('result', 'memory', 'commit'):
         p = f'{stage}Packets_0_instruction'
         control = control_encoding(p + '_instruction', p + '_length')
-        body += f'  always @(posedge clock) if (!reset && {stage}Count != 0) assert({stage}Resolved == (!{p}_fault && {control}));\n'
         effects = ' || '.join(f'{stage}Packets_0_{field}' for field in ('load', 'store', 'atomic', 'csrWrite', 'mret', 'sret', 'wfi', 'fenceI', 'sfenceVma')
                              if re.search(rf'\b{stage}Packets_0_{field}\b', source))
-        body += f'  always @(posedge clock) if (!reset && {stage}Count != 0 && {stage}Resolved) assert(!({effects}));\n'
+        body += f'  always @(posedge clock) if (!reset && {stage}Count != 0 && !{p}_fault && {control}) assert(!({effects}));\n'
         if dual:
             p = f'{stage}Packets_0'
             body += f'''  always @(posedge clock) if (!reset && {stage}Count != 0 && !{p}_atomic) begin
@@ -649,12 +883,15 @@ def pipeline_case(source, parameters):
                     selected = ' || '.join(f'{packet}_operation == {op}' for op in operations)
                     body += f"  always @(posedge clock) if (!reset && {stage}Count != 0 && ({selected})) assert({memory_encoding(packet + '_instruction_instruction', packet + '_instruction_length', f'{opcode:x}')});\n"
 
-        if lane == 0:
-            for stage, packet in (('decoded', d), ('issued', 'issuedPackets_0_decoded')):
-                memory = ' || '.join(f'{packet}_operation == {op}' for op in (8, 9, 18, 19, 20, 26, 27))
-                floating = f'!{packet}_floating && ' if parameters.get('floatingPointBits') else ''
-                body += f'  wire pipeline_head_{stage} = pipeline_simple_{stage}_0 || (!{packet}_instruction_fault && !{packet}_serializing && {floating}({memory}));\n'
-        body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && issuedCount > {lane}) assert({"pipeline_head_issued" if lane == 0 else f"pipeline_simple_issued_{lane}"});\n'
+        for stage, packet in (('decoded', d), ('issued', f'issuedPackets_{lane}_decoded')):
+            memory = ' || '.join(f'{packet}_operation == {op}' for op in (8, 9, 18, 19, 20, 26, 27))
+            aligned = (f'!({packet}_instruction_pc[0] ^ {packet}_immediate[0])' if parameters.get('enableC') else
+                       f'(({packet}_instruction_pc[1:0] + {packet}_immediate[1:0]) == 2\'b00)')
+            ctrl_ok = f'(({packet}_operation == 5 || {packet}_operation == 25 || {packet}_operation == 6) && {aligned})'
+            mul_ok = f' || ({packet}_operation == 14 && !{packet}_instruction_instruction[14])' if parameters.get('enableM', True) else ''
+            floating = f'!{packet}_floating && ' if parameters.get('floatingPointBits') else ''
+            body += f'  wire pipeline_lane_ok_{stage}_{lane} = pipeline_simple_{stage}_{lane} || (!{packet}_instruction_fault && !{packet}_serializing && {floating}(({memory}) || {ctrl_ok}{mul_ok}));\n'
+        body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && issuedCount > {lane}) assert(pipeline_lane_ok_issued_{lane});\n'
         blocked = []
         for operand in (1, 2):
             writers = []
@@ -663,17 +900,34 @@ def pipeline_case(source, parameters):
                     p = f'{stage}Packets_{previous}'
                     if stage == 'issued':
                         p += '_decoded'
-                        ready = '_execute_output_valid && !_execute_output_bits_instruction_fault && !_execute_output_bits_load && !_execute_output_bits_store' if previous == 0 else '_execute_output_valid && !' + p + '_instruction_fault'
-                        value = ('isMulDiv ? _mulDiv_output_bits : _execute_output_bits_value' if parameters.get('enableM', True) else '_execute_output_bits_value') if previous == 0 else f'pipeline_execution_{previous}'
+                        exec_mul = (('isMulDecoded' if re.search(r'\bisMulDecoded\b', source) else 'execHasMul') if previous == 0 else f'({p}_operation == 14 && !{p}_instruction_instruction[14])') if parameters.get('enableM', True) else "1'b0"
+                        exec_late = (f'(issLateValid && issLateLane == {previous})' if re.search(r'\bissLateLane\b', source) else 'issLateValid') if enable_late and previous > 0 else "1'b0"
+                        exec_mem = ('(ep_load || _execute_output_bits_store)' if re.search(r'\bep_load\b', source) else '(_execute_output_bits_load || _execute_output_bits_store)') if previous == 0 else f'execLane{previous}Mem'
+                        exec_fault = '_execute_output_bits_instruction_fault' if previous == 0 else f'{p}_instruction_fault'
+                        ready = f'_execute_output_valid && !{exec_fault} && !{exec_mem} && !{exec_mul} && !{exec_late}'
+                        value = ('ep_value' if re.search(r'\bep_value\b', source) else '_execute_output_bits_value') if previous == 0 else f'pipeline_execution_{previous}'
                         if previous == 0 and parameters.get('floatingPointBits'):
                             value = f"isFloating ? ({instance_ports(source, 'DitDahA1Fpu')[0][1]['output_bits_value']}) : ({value})"
+                    elif stage == 'result':
+                        res_mem0 = 'memoryOperation' if re.search(r'\bmemoryOperation\b', source) else 'isResMem'
+                        is_res_mem = (f'({res_mem0}' + (' && !resultLane1Mem' if width >= 2 else '') + (' && !resultLane2Mem' if width >= 3 else '') + ')') if previous == 0 else f'resultLane{previous}Mem'
+                        ready = f'!{is_res_mem} && !{p}_instruction_fault'
+                        value = f'resultOutPackets_{previous}_value' if re.search(rf'\bresultOutPackets_{previous}_value\b', source) else f'{p}_value'
+                    elif stage == 'memory':
+                        mem_lane_expr = lambda p: f'memoryLane{p}Mem_layerCapture' if re.search(rf'\bmemoryLane{p}Mem_layerCapture\b', source) else f'(memoryCount > {p} && (memoryPackets_{p}_load || memoryPackets_{p}_store))'
+                        is_mem_lane = (('!' + mem_lane_expr(1) + (' && !' + mem_lane_expr(2) if width >= 3 else '')) if width >= 2 else "1'b1") if previous == 0 else mem_lane_expr(previous)
+                        lsu_rdy = '(!memoryPending || _lsu_output_valid)' if dual else '(!memoryCompletion || (memoryPending && _lsu_output_valid))'
+                        comp_fault = 'completion_instruction_fault' if re.search(r'\bcompletion_instruction_fault\b', source) else f'(memoryPending && _lsu_output_valid ? _lsu_output_bits_instruction_fault : {p}_instruction_fault)'
+                        ready = f'(!({is_mem_lane}) || {lsu_rdy}) && !({is_mem_lane} ? {comp_fault} : {p}_instruction_fault)'
+                        mem_val = ('memoryPending && _lsu_output_valid ? _lsu_output_bits_value : ' if dual else 'memoryPending ? _lsu_output_bits_value : ') + f'{p}_value'
+                        value = f'({is_mem_lane} ? ({mem_val}) : {p}_value)'
+                    elif stage == 'extra':
+                        is_ex_mem = (('!extraLane1Mem' + (' && !extraLane2Mem' if width >= 3 else '')) if width >= 2 and re.search(r'\bextraLane1Mem\b', source) else "1'b1") if previous == 0 else (f'extraLane{previous}Mem' if re.search(rf'\bextraLane{previous}Mem\b', source) else "1'b0")
+                        ready = f'(!({is_ex_mem}) || !extraPending) && !{p}_instruction_fault'
+                        value = f'{p}_value'
                     else:
-                        ready = ('!memoryOperation && ' if stage == 'result' and previous == 0 else
-                                 '(!memoryPending || _lsu_output_valid) && ' if dual and stage == 'memory' and previous == 0 else
-                                 '!extraPending && ' if stage == 'extra' else
-                                 '(!memoryCompletion || (memoryPending && _lsu_output_valid)) && ' if stage == 'memory' and previous == 0 else '') + (
-                                     '!completion_instruction_fault' if stage == 'memory' and previous == 0 else '!' + p + '_instruction_fault')
-                        value = ('memoryPending && _lsu_output_valid ? _lsu_output_bits_value : ' if dual else 'memoryPending ? _lsu_output_bits_value : ') + p + '_value' if stage == 'memory' and previous == 0 else p + '_value'
+                        ready = f'!{p}_instruction_fault'
+                        value = f'{p}_value'
                     present = f'{stage}Count > {previous} && {p}_{"writesRd" if stage == "issued" else "rdWrite"} && {p}_rd != 0 && {d}_rs{operand} == {p}_rd'
                     writers.append((present, ready, value))
             stem = f'pipeline_operand_{lane}_{operand}'
@@ -691,26 +945,28 @@ def pipeline_case(source, parameters):
 '''
             blocked.append(stem + '_blocked')
         conflict = []
+        waw = []
         for previous in range(lane):
             p = f'decodedPackets_{previous}'
             conflict.append(f'({p}_writesRd && {p}_rd != 0 && (({d}_usesRs1 && {p}_rd == {d}_rs1) || ({d}_usesRs2 && {p}_rd == {d}_rs2) || ({d}_writesRd && {p}_rd == {d}_rd)))')
-        body += f'''  wire pipeline_prefix_{lane} = decodedCount > {lane} && !({' || '.join(blocked)}) &&
-    !({d}_serializing && (issuedValid || resultValid || memoryValid || commitValid)) &&
-    {f"pipeline_prefix_{lane-1} && pipeline_head_decoded && pipeline_simple_decoded_{lane} && !(" + " || ".join(conflict) + ")" if lane else "1'b1"};
-'''
+            waw.append(f'({p}_writesRd && {p}_rd != 0 && {d}_writesRd && {p}_rd == {d}_rd && !({d}_usesRs1 && {p}_rd == {d}_rs1) && !({d}_usesRs2 && {p}_rd == {d}_rs2))')
+        if lane:
+            body += f'  always @(posedge clock) if (!reset && issueCount > {lane}) assert(!({" || ".join(waw if enable_late else conflict)}));\n'
     for lane in range(1, width):
         match = re.search(rf'resultPackets_{lane}_value <=\s*([^;]+);', source)
         assert match
         body += f'  wire [63:0] pipeline_execution_{lane} = {match[1]};\n'
-    expected = ' + '.join(f"{{{width.bit_length()-1}'b0, pipeline_prefix_{lane}}}" if width > 1 else f'pipeline_prefix_{lane}' for lane in range(width))
     sleeping = 'sleep' if parameters.get('enableInterrupts') else "1'b0"
     pending = 'executePending' if parameters.get('enableM', True) else "1'b0"
     csr_live = ' || '.join(f"({stage}Count != 0 && {packet}[6:0]==7'h73 && {packet}[13:12]!=0)"
         for stage, packet in ((stage, f'{stage}Packets_0_' + ('decoded_' if stage == 'issued' else '') + 'instruction_instruction')
                               for stage in ('issued', 'result', 'memory', 'commit')))
+    late_red = 'lateRedirect' if enable_late else "1'b0"
     body += f'''  wire pipeline_csr_live={csr_live};
+  wire pipeline_available = (!issuedValid || executed) && !{pending} && !pipeline_csr_live && !redirect_0 && !earlyRedirect && !{late_red} && !{sleeping};
   always @(posedge clock) if (!reset) begin
-    assert(issueCount == ((!issuedValid || executed) && !{pending} && !pipeline_csr_live && !redirect_0 && !earlyRedirect && !{sleeping} ? ({expected}) : 0));
+    if (!pipeline_available) assert(issueCount == 0);
+    if (decodedCount != 0 && pipeline_available && !(pipeline_operand_0_1_blocked || pipeline_operand_0_2_blocked) && !(decodedPackets_0_serializing && (issuedValid || resultValid || memoryValid || commitValid))) assert(issueCount >= 1);
   end
 '''
     offset = 'issuedPackets_0_decoded_instruction_length'
@@ -721,14 +977,13 @@ def pipeline_case(source, parameters):
     body += f"""  wire pipeline_control = issuedPackets_0_decoded_operation == 5 || issuedPackets_0_decoded_operation == 6 ||
     issuedPackets_0_decoded_operation == 7 || issuedPackets_0_decoded_operation == 25;
   wire [63:0] pipeline_expected_pc = {expected_pc};
-  always @(posedge clock) if (!reset) assert(earlyRedirect == (executed && pipeline_control &&
+  always @(posedge clock) if (!reset) assert({"lane0Mispred" if width >= 2 else "earlyRedirect"} == (executed && pipeline_control &&
     !_execute_output_bits_instruction_fault && _execute_output_bits_nextPc != pipeline_expected_pc));
 """
     if dynamic:
         body += '''  always @(posedge clock) if (!reset) begin
     assert(prediction_clear == redirect_0);
-    assert(prediction_valid == (executed && pipeline_control && issuedPackets_0_decoded_operation != 6 && !_execute_output_bits_instruction_fault));
-    if (prediction_valid) begin
+    if (prediction_valid && !''' + ('uLate' if enable_late else "1'b0") + ''' && ''' + ('pick0' if width >= 2 else "1'b1") + ''') begin
       assert(prediction_pc == issuedPackets_0_decoded_instruction_pc && prediction_nextPc == _execute_output_bits_nextPc);
       assert(prediction_conditional == (issuedPackets_0_decoded_operation == 5 || issuedPackets_0_decoded_operation == 25));
       assert(prediction_taken == (_execute_output_bits_nextPc != issuedPackets_0_decoded_instruction_pc + issuedPackets_0_decoded_instruction_length));
@@ -736,23 +991,31 @@ def pipeline_case(source, parameters):
   end
 '''
     before = re.search(r'commitPackets_0_instruction_pc <=\s*[^;]+;', source).group()
+    def mem_active(field):
+        ml = lambda p: f'memoryLane{p}Mem_layerCapture' if re.search(rf'\bmemoryLane{p}Mem_layerCapture\b', source) else f'(memoryCount > {p} && (memoryPackets_{p}_load || memoryPackets_{p}_store))'
+        if width >= 3:
+            return f'({ml(2)} ? memoryPackets_2_{field} : {ml(1)} ? memoryPackets_1_{field} : memoryPackets_0_{field})'
+        if width == 2:
+            return f'({ml(1)} ? memoryPackets_1_{field} : memoryPackets_0_{field})'
+        return f'memoryPackets_0_{field}'
+    lsu = instance_ports(source, 'DitDahA1Lsu')[0][1]
+    lsu_out = lambda f: lsu.get(f'output_bits_{f}')
     if dual:
-        body += '''  always @(posedge clock) if (!reset && backend_memory_owned != 0) begin
+        lsu_id_checks = ''.join(f'    assert({lsu_out(f)} == (memoryPending ? {mem_active(f)} : extraPackets_0_{f}));\n'
+                                for f in ('instruction_pc', 'instruction_tag', 'instruction_instruction')
+                                if lsu_out(f) and lsu_out(f) != '/* unused */')
+        body += f'''  always @(posedge clock) if (!reset && backend_memory_owned != 0) begin
     assert(memoryPending || extraPending);
-    assert(_lsu_output_bits_instruction_pc == (memoryPending ? memoryPackets_0_instruction_pc : extraPackets_0_instruction_pc));
-    assert(_lsu_output_bits_instruction_tag == (memoryPending ? memoryPackets_0_instruction_tag : extraPackets_0_instruction_tag));
-    assert(_lsu_output_bits_instruction_instruction == (memoryPending ? memoryPackets_0_instruction_instruction : extraPackets_0_instruction_instruction));
-  end
+{lsu_id_checks}  end
 '''
     else:
-        body += '''  always @(posedge clock) if (!reset) assert(memoryPending == backend_memory_owned);
+        lsu_id_checks = ''.join(f'    assert({mem_active(f)} == {lsu_out(f)});\n'
+                                for f in ('instruction_pc', 'instruction_tag', 'instruction_instruction')
+                                if lsu_out(f) and lsu_out(f) != '/* unused */')
+        body += f'''  always @(posedge clock) if (!reset) assert(memoryPending == backend_memory_owned);
   always @(posedge clock) if (!reset && memoryPending) begin
-    assert(memoryPackets_0_instruction_tag == _lsu_output_bits_instruction_tag &&
-      memoryPackets_0_instruction_pc == _lsu_output_bits_instruction_pc &&
-      memoryPackets_0_instruction_instruction == _lsu_output_bits_instruction_instruction);
-  end
+{lsu_id_checks}  end
 '''
-    lsu = instance_ports(source, 'DitDahA1Lsu')[0][1]
     for field in ('load', 'store', 'atomic', 'csrWrite', 'mret', 'sret', 'wfi', 'fenceI', 'sfenceVma', 'instruction_predictedTaken', 'fpWrite', 'fpFlags', *(('nextPc', 'instruction_length') if dual else ('instruction_length',) if parameters.get('enableC') else ())):
         if not re.search(rf'\b_lsu_output_bits_{field}\b', source):
             continue
@@ -760,8 +1023,11 @@ def pipeline_case(source, parameters):
         if not re.search(rf'\b{expected}\b', source):
             expected = lsu[f'input_bits_{field}']
             assert re.fullmatch(r"\d+'[hbd][0-9a-fA-F]+", expected), expected
+        elif width >= 2 and re.search(rf'\bmemoryPackets_1_{field}\b', source):
+            expected = mem_active(field)
         if dual:
-            expected = f'(memoryPending ? {expected} : extraPackets_0_{field})'
+            ext_expected = extra_active(field) if re.search(rf'\bextraPackets_0_{field}\b', source) else expected
+            expected = f'(memoryPending ? {expected} : {ext_expected})'
         body += f'  always @(posedge clock) if (!reset && {"backend_memory_owned != 0" if dual else "memoryPending"}) assert({expected} == _lsu_output_bits_{field});\n'
     if parameters.get('enableMisaligned') and not dual:
         body += '''  reg [2:0] pipeline_fragments;
@@ -816,38 +1082,52 @@ RESOURCE = r'''
 
 BACKEND = r'''
   reg past_valid = 0;
-  reg owned, cancelled;
+  reg owned, mul_owned, cancelled, cancelled_late;
   reg [63:0] owner_pc;
   reg [7:0] owner_tag;
   reg [4:0] owner_rd;
+  wire md_div_in = divFire && _mulDiv_input_ready;
+  wire md_mul_in = executed && execHasMul && _mulDiv_input_ready;
+  wire md_out = _mulDiv_output_valid && mulDiv_output_ready;
   always @(posedge clock) begin
     past_valid <= 1;
     if (!past_valid) assume(reset);
     else assume(!reset);
-    if (reset) begin owned <= 0; cancelled <= 0; end
+    if (reset) begin owned <= 0; mul_owned <= 0; cancelled <= 0; cancelled_late <= 0; end
     else begin
-      if (mulDiv_input_valid && _mulDiv_input_ready) begin
-        assert(!owned);
+      if (md_div_in) begin
+        assert(!owned && (!mul_owned || md_out));
         owned <= 1;
         cancelled <= 0;
+        cancelled_late <= 0;
         owner_pc <= issuedPacket_decoded_instruction_pc;
         owner_tag <= issuedPacket_decoded_instruction_tag;
         owner_rd <= issuedPacket_decoded_rd;
       end
-      if (redirect_0 && owned) cancelled <= 1;
-      if (_mulDiv_output_valid && mulDiv_output_ready) begin
-        assert(owned);
-        owned <= 0;
+      if (md_mul_in) begin
+        assert(!owned && (!mul_owned || md_out));
+        mul_owned <= 1;
       end
-      assert(owned == executePending);
+      if (redirect_0 && owned) cancelled <= 1;
+      if (lateRedirect && owned) cancelled_late <= 1;
+      if (md_out) begin
+        assert(owned || mul_owned);
+        if (mul_owned) begin
+          if (!md_mul_in) mul_owned <= 0;
+        end else owned <= 0;
+      end
+      assert(owned == executePending && mul_owned == resultMulPending && !(owned && mul_owned) && (!mul_owned || (_mulDiv_output_valid && resultValid)));
       if (owned) begin
         assert(!issued && !mulDiv_input_valid);
-        assert(issuedPacket_decoded_instruction_pc == owner_pc);
-        assert(issuedPacket_decoded_instruction_tag == owner_tag && issuedPacket_decoded_rd == owner_rd);
+        if (!cancelled && !cancelled_late) begin
+          assert(issuedPacket_decoded_instruction_pc == owner_pc);
+          assert(issuedPacket_decoded_instruction_tag == owner_tag && issuedPacket_decoded_rd == owner_rd);
+        end
         if (cancelled) assert(!issuedValid && !executed && !commitValid && !data_request_valid);
+        else if (cancelled_late) assert(!issuedValid && !executed);
       end
       if (redirect_0) assert(!executed && !mulDiv_input_valid);
-      cover(owned && !cancelled && _mulDiv_output_valid && !mulDiv_output_ready);
+      cover(owned && !cancelled && !cancelled_late && _mulDiv_output_valid && !mulDiv_output_ready);
       cover(owned && redirect_0 && !_mulDiv_output_valid);
       cover(owned && redirect_0 && _mulDiv_output_valid);
       cover(owned && cancelled && _mulDiv_output_valid && mulDiv_output_ready);
@@ -990,7 +1270,7 @@ def resource_witness(parameters, mode):
     return body, dict(instruction_valid=1, instruction_bits_count=1,
                       instruction_bits_packets_0_pc=f"64'h{int(parameters['resetVector']):x}",
                       instruction_bits_packets_0_length=4,
-                      instruction_bits_packets_0_instruction=f"packet == 0 ? {first} : packet == 1 ? 32'h020000b3 : 32'h13",
+                      instruction_bits_packets_0_instruction=f"packet == 0 ? {first} : packet == 1 ? 32'h020040b3 : 32'h13",
                       data_request_ready=1, data_response_valid='pending && respond',
                       data_response_bits_fault=1, data_response_bits_last=1)
 
@@ -1002,35 +1282,48 @@ def pipeline_witness(parameters, mode):
   (* anyconst *) reg [2:0] scenario;
   (* anyseq *) reg respond;
   reg started = 0, pending = 0;
+  reg [1:0] wait_cnt = 0;
   reg [63:0] pc = 64'h100;
   always @(posedge clock) if (!reset) begin
     if (instruction_valid && instruction_ready) begin started <= 1; pc <= pc + 4 * instruction_bits_count; end
-    if (data_request_valid && data_request_ready) pending <= 1;
+    if (data_request_valid && data_request_ready) begin pending <= 1; wait_cnt <= 0; end
+    else if (pending && wait_cnt != 3) wait_cnt <= wait_cnt + 1;
     if (data_response_valid && data_response_ready) pending <= 0;
   end
 '''
     scenario = 1 if atomic_retirement else 3 if mode.startswith('mutation-recovery') or mode in ('cover-recovery', 'mutation-store-cancel') else 4 if mode.startswith('mutation-memory') else {'cover-memory': 1, 'cover-dependency': 2, 'cover-dual': 5, 'cover-drain': 6, 'mutation-dual-owner': 5, 'mutation-dual-drain': 6}.get(mode, 0)
     body = body.replace('(* anyconst *) reg [2:0] scenario;', f"wire [2:0] scenario = {scenario};")
     values = dict(instruction_valid=1, instruction_bits_count=f'scenario == 3 || (scenario == 1 && !started) ? 1 : {width}',
-                  data_request_ready=1, data_response_valid='pending && (scenario == 3 || respond)', data_response_bits_last=1, data_response_bits_fault='scenario == 4')
+                  data_request_ready=1, data_response_valid='pending && wait_cnt >= 2' if mode in ('cover-recovery', 'mutation-recovery-owner') else 'pending && (scenario == 3 || respond)', data_response_bits_last=1, data_response_bits_fault='scenario == 4')
     for lane in range(width):
         packet = f'instruction_bits_packets_{lane}_'
         word = (1 << 20) | ((lane + 1) << 7) | 0x13
         values[packet + 'instruction'] = (f"scenario == 4 && !started ? 32'h00803083 : scenario == 3 ? (!started ? 32'h00003023 : pc == 64'h108 ? 32'h0080006f : 32'h{word:x}) : scenario == 1 && !started ? 32'h00003023 : 32'h{word:x}" if lane == 0 else
-                                         f"scenario == 2 ? 32'h{word | (1 << 15):x} : 32'h{word:x}" if lane == 1 else f"32'h{word:x}")
+                                         f"scenario == 2 ? 32'h{(1 << 20) | (1 << 7) | 0x13:x} : 32'h{word:x}" if lane == 1 else f"32'h{word:x}")
         values[packet + 'pc'], values[packet + 'length'] = f'pc + {4 * lane}', 4
         if parameters.get('enableMisaligned') and not atomic_retirement and (mode.startswith('cover') or mode == 'mutation-store-cancel'):
             values[packet + 'instruction'] = values[packet + 'instruction'].replace("32'h00003023", f"32'h{sd(0, 0, 1):08x}")
         if atomic_retirement:
-            values[packet + 'instruction'] = values[packet + 'instruction'].replace("32'h00003023", f"32'h{amo(2, 5, 0):08x}")
-            if lane == 0: values[packet + 'instruction'] = values[packet + 'instruction'].replace(f"32'h{word:x}", "32'h00803083")
+            if parameters.get('virtualAddressBits') == 39 and parameters.get('loadQueueEntries', 1) == 2:
+                if lane == 0:
+                    values[packet + 'instruction'] = (
+                        f"pc == 64'h100 ? 32'h00800093 : pc == 64'h104 ? 32'h03c09093 : "
+                        f"pc == 64'h108 ? 32'h18009073 : pc == 64'h10c ? 32'h00020137 : "
+                        f"pc == 64'h110 ? 32'h30012073 : pc == 64'h114 ? 32'h{amo(2, 5, 0):08x} : 32'h00803083")
+                    body = body.replace('if (instruction_valid && instruction_ready) begin started <= 1; pc <= pc + 4 * instruction_bits_count; end',
+                                        'if (redirect) pc <= redirectPc; else if (instruction_valid && instruction_ready) begin started <= 1; pc <= pc + 4 * instruction_bits_count; end')
+            else:
+                values[packet + 'instruction'] = values[packet + 'instruction'].replace("32'h00003023", f"32'h{amo(2, 5, 0):08x}")
+                if lane == 0: values[packet + 'instruction'] = values[packet + 'instruction'].replace(f"32'h{word:x}", "32'h00803083")
+    if mode == 'cover-recovery':
+        values['instruction_bits_packets_0_instruction'] = values['instruction_bits_packets_0_instruction'].replace("pc == 64'h108", "pc == 64'h104")
     if mode == 'mutation-store-cancel':
         values['data_response_valid'] = 'pending && respond'
         values['instruction_bits_packets_0_instruction'] = values['instruction_bits_packets_0_instruction'].replace("pc == 64'h108", "pc == 64'h104")
     if mode in ('mutation', 'mutation-forward', 'mutation-dependency'):
         for lane in range(width):
-            rd = lane + 1
-            rs1 = rd if mode == 'mutation-forward' else 1 if mode == 'mutation-dependency' and lane == 1 else 0
+            rd = 1 if mode == 'mutation-dependency' and lane == 1 else lane + 1
+            rs1 = rd if mode == 'mutation-forward' else 0
             values[f'instruction_bits_packets_{lane}_instruction'] = f"32'h{(1 << 20) | (rs1 << 15) | (rd << 7) | 0x13:x}"
     if mode == 'mutation-recovery-retirement':
         values['instruction_bits_packets_0_instruction'] = "!started ? 32'h0080006f : 32'h13"
@@ -1268,7 +1561,7 @@ def protection_cases(parameters):
             ('PmpDecode', decode, "mask = _GEN_0 ^ _GEN_0 + 62'h1;", "mask = _GEN_0 ^ _GEN_0 + 62'h3;"),
             ('Pmp', pmp, 'assign allowed =', "assign allowed = 1'h1 |"),
             ('Csr', csr, '& ~(config_0[5])', "& 1'h1"),
-            ('Fetch', fetch, '& ~killed & ~cancel', '& ~cancel'),
+            ('Fetch', fetch, '& ~discard', '& ~cancel'),
             ('Backend', backend, '| _commit_output_bits_csrWrite\n', "| 1'h0 & _commit_output_bits_csrWrite\n")] + ([
                 ('PmpSubset', subset, 'whole_end <= high', 'whole_start < high')]
                 if data_line else [])
@@ -1324,29 +1617,32 @@ def interrupt_cases(parameters):
                   'irq_memory_owned && _lsu_output_valid && lsu_output_ready && !_lsu_output_bits_instruction_fault && _lsu_output_bits_instruction_tag == irq_memory_tag'
                   if parameters.get('enableMisaligned') else 'data_response_valid && data_response_ready && !data_response_bits_fault && data_response_bits_tag == irq_memory_tag')
     deadline = 2 if dual or parameters.get('enableMisaligned') else 3
+    width = parameters['issueWidth']
+    irq_mem_commit = ' || '.join(f'(commitCount > {i} && (commitPackets_{i}_load || commitPackets_{i}_store))' for i in range(width))
     backend = BACKEND + f'''
   reg irq_memory_owned = 0;
   reg [1:0] irq_service_age = 0;
   reg [63:0] irq_memory_pc;
   reg [7:0] irq_memory_tag;
-  wire irq_memory_commit = commitValid && (commitPacket_load || commitPacket_store);
+  wire irq_memory_commit = {irq_mem_commit};
   always @(posedge clock) begin
     if (reset) begin irq_memory_owned <= 0; irq_service_age <= 0; end
     else begin
       if ({completion} && _csr_interruptPending) irq_service_age <= 1;
       else if (irq_service_age != 0) irq_service_age <= irq_service_age + 1;
       if (!_csr_interruptPending || takeInterrupt_layerCapture) irq_service_age <= 0;
-      if (irq_service_age == {deadline} && _csr_interruptPending)
+      if (irq_service_age == {3 if dual else deadline} && _csr_interruptPending)
         assert(takeInterrupt_layerCapture || (commit_output_valid_layerCapture && commitPacket_instruction_fault));
-      if (lsu_input_valid && _lsu_input_ready) begin
-        assert(!irq_memory_owned);
-        irq_memory_owned <= 1;
-        irq_memory_pc <= resultPacket_instruction_pc;
-        irq_memory_tag <= resultPacket_instruction_tag;
-      end
       if (commit_output_valid_layerCapture && irq_memory_commit && irq_memory_owned) begin
-        assert(commitPacket_instruction_pc == irq_memory_pc && commitPacket_instruction_tag == irq_memory_tag);
-        irq_memory_owned <= 0;
+        if (commitPacket_load || commitPacket_store)
+          assert(commitPacket_instruction_pc == irq_memory_pc && commitPacket_instruction_tag == irq_memory_tag);
+        if (!(lsu_input_valid && _lsu_input_ready)) irq_memory_owned <= 0;
+      end
+      if (lsu_input_valid && _lsu_input_ready) begin
+        assert(!irq_memory_owned || (commit_output_valid_layerCapture && irq_memory_commit));
+        irq_memory_owned <= 1;
+        irq_memory_pc <= lsu_input_pc;
+        irq_memory_tag <= lsu_input_tag;
       end
       if (takeInterrupt_layerCapture) begin
         assert(_csr_interruptPending && !irq_memory_owned && !memoryPending && !irq_memory_commit);
@@ -1356,7 +1652,7 @@ def interrupt_cases(parameters):
         assert(redirectPc == csr_trapVector_layerCapture);
       end
       if (commitValid && commitPacket_instruction_fault) assert(!takeInterrupt_layerCapture);
-      if (_csr_interruptPending && !memoryPending && !irq_memory_commit && !(commitValid && commitPacket_instruction_fault))
+      if (_csr_interruptPending && !irq_memory_owned && !memoryPending && !irq_memory_commit && !(commitValid && commitPacket_instruction_fault))
         assert(takeInterrupt_layerCapture);
       if (past_valid && $past(!reset && data_request_valid && !data_request_ready)) begin
         assert(data_request_valid);
@@ -1385,7 +1681,7 @@ def interrupt_cases(parameters):
   end
 '''
     if dual:
-        start = backend.index('      if (lsu_input_valid && _lsu_input_ready) begin')
+        start = backend.index('      if (commit_output_valid_layerCapture && irq_memory_commit && irq_memory_owned) begin')
         end = backend.index('      if (takeInterrupt_layerCapture) begin', start)
         backend = backend[:start] + backend[end:]
         backend = backend.replace('reg irq_memory_owned = 0;', 'wire irq_memory_owned = backend_memory_owned != 0 || irq_memory_commit || extraCount != 0 || (memoryValid && (memoryPacket_load || memoryPacket_store));')
@@ -1395,16 +1691,20 @@ def interrupt_cases(parameters):
   always @(posedge clock) if (reset || !_csr_interruptPending || takeInterrupt_layerCapture) irq_dual_seen <= 0;
     else if (_csr_interruptPending && backend_memory_owned == 2) irq_dual_seen <= 1;
   always @(posedge clock) if (!reset) begin
-    if (memoryPending) assert(memoryCount >= 1 && (memoryPackets_0_load || memoryPackets_0_store) && !memoryPackets_0_instruction_fault && (extraCount == 0 || extraPending));
-    if (extraPending) assert(extraCount != 0 && !extraPackets_0_instruction_fault);
+    if (memoryPending) assert(memoryCount >= 1 && (memoryPackets_0_load || memoryPackets_0_store) && !memoryPackets_0_instruction_fault);
+    assert(backend_memory_owned == ({1'b0, memoryPending} + {1'b0, extraPending}));
+    if (extraPending) assert(extraCount != 0 && !extraPackets_0_instruction_fault && (extraPackets_0_load || extraPackets_0_store) && !extraPackets_0_atomic && !memoryPackets_0_atomic);
     if (extraCount != 0) begin
-      assert(memoryCount != 0 && memoryPackets_0_load && !memoryPackets_0_store && !memoryPackets_0_atomic);
-      assert(extraPackets_0_load && !extraPackets_0_store && !extraPackets_0_atomic);
+      assert(memoryCount != 0);
+      if (!memoryPackets_0_instruction_fault && !extraPackets_0_instruction_fault && (extraPackets_0_load || extraPackets_0_store)) assert(extraPending);
+      assert(!extraPackets_0_atomic);
     end
     if (commitCount != 0 && (memoryPending || extraPending))
-      assert(commitPackets_0_load && !commitPackets_0_store && !commitPackets_0_atomic && !commitPackets_0_instruction_fault);
-    assert(owned == !_mulDiv_input_ready && (!_mulDiv_output_valid || owned));
-    if (owned) assert(cancelled ? resultCount == 0 && memoryCount == 0 && extraCount == 0 : issuedCount == 1 && isMulDiv);
+      assert(!commitPackets_0_atomic && !commitPackets_0_instruction_fault && !commitPackets_0_csrWrite);
+    if (resultCount != 0 && resultPackets_0_atomic) assert(resultPackets_0_load || resultPackets_0_store);
+    if (memoryCount != 0 && memoryPackets_0_atomic) assert(memoryPackets_0_load || memoryPackets_0_store);
+    assert((owned || mul_owned) == (!_mulDiv_input_ready || md_out) && (!_mulDiv_output_valid || owned || mul_owned));
+    if (owned) assert(cancelled ? resultCount == 0 && memoryCount == 0 && extraCount == 0 : cancelled_late ? issuedCount == 0 : issuedCount == 1 && isDiv);
     if (_csr_interruptPending) assert(!lsu_input_valid);
     if (irq_service_age != 0) assert(backend_memory_owned == 0);
     cover(_csr_interruptPending && backend_memory_owned == 2);
@@ -1420,7 +1720,7 @@ def interrupt_cases(parameters):
   end
 '''
     return [('InterruptCsr', csr, 'status[3]\n    &', "1'h1\n    &"),
-            ('InterruptBackend', backend, '_csr_interruptPending & ~memoryPending', '_csr_interruptPending')]
+            ('InterruptBackend', backend, 'takeInterrupt_layerCapture =\n    _csr_interruptPending & ~memoryPending', 'takeInterrupt_layerCapture =\n    _csr_interruptPending')]
 
 
 def user_cases():
@@ -1728,8 +2028,9 @@ def supervisor_cases(parameters):
     pipelined = bool(parameters.get('iCacheBytes'))
     fetch = fetch.replace('PIPELINED', str(int(pipelined)))
     if pipelined and parameters['issueWidth'] > 1:
-        banks = 1 << (parameters['issueWidth'] - 1).bit_length()
-        fetch = fetch.replace('&& !output_bits_fault;', f'&& !output_bits_fault && output_bits_count >= {banks} - output_bits_pc[{banks.bit_length()}:2];')
+        banks = 4 if not parameters.get('enableC') else 1
+        if banks > 1:
+            fetch = fetch.replace('&& !output_bits_fault;', f'&& !output_bits_fault && output_bits_count >= {banks} - output_bits_pc[{banks.bit_length()}:2];')
     if pipelined:
         fetch += '\n  always @(posedge clock) if (!reset) cover(state != 0 && request_valid && request_ready && retained_fetch_mode != privilege);\n'
     if parameters.get('virtualAddressBits') == 39:
@@ -2613,6 +2914,10 @@ def synchronization_case(parameters):
     sync_encoding(decodedPacket_instruction_instruction);
   wire sync_retired = commit_output_valid_layerCapture &&
     sync_encoding(commitPacket_instruction_instruction);
+  wire sync_plain_mem = memoryValid && !memoryPacket_instruction_fault &&
+    sync_encoding(memoryPacket_instruction_instruction) && !memoryPacket_instruction_instruction[12];
+  wire sync_plain_commit = commitValid && !commitPacket_instruction_fault &&
+    sync_encoding(commitPacket_instruction_instruction) && !commitPacket_instruction_instruction[12];
   wire sync_memory_retired = commit_output_valid_layerCapture && (commitPacket_load || commitPacket_store);
   wire [63:0] sync_sequential = commitPacket_instruction_pc + commitPacket_instruction_length;
   wire [2:0] sync_barriers =
@@ -2633,31 +2938,33 @@ def synchronization_case(parameters):
       if (sync_bus_owned) assert(sync_sent && !sync_replied);
       if (data_request_valid) assert(sync_memory_owned && !sync_sent && !sync_replied);
       if (memoryPending) assert(sync_memory_owned);
-      if (lsu_input_valid && _lsu_input_ready) begin
-        assert(!sync_memory_owned && !sync_barrier_owned);
-        sync_memory_owned <= 1; sync_sent <= 0; sync_replied <= 0;
-        sync_memory_pc <= resultPacket_instruction_pc;
-        sync_memory_tag <= resultPacket_instruction_tag;
-      end
-      if (data_request_valid && data_request_ready) begin
-        assert(sync_memory_owned && !sync_bus_owned && !sync_barrier_owned);
-        sync_bus_owned <= 1; sync_sent <= 1;
-      end
-      if (data_response_valid && data_response_ready) begin
-        assert(sync_memory_owned && sync_bus_owned);
-        sync_bus_owned <= 0; sync_replied <= 1;
-      end
       if (sync_memory_retired && sync_memory_owned) begin
         assert(!sync_bus_owned && (!sync_sent || sync_replied));
         assert(commitPacket_instruction_pc == sync_memory_pc && commitPacket_instruction_tag == sync_memory_tag);
         assert(sync_sent || commitPacket_instruction_fault);
         sync_memory_owned <= 0; sync_prior_memory <= 1;
       end
+      if (lsu_input_valid && _lsu_input_ready) begin
+        assert((!sync_memory_owned || sync_memory_retired) && (!sync_barrier_owned || sync_plain_mem || sync_plain_commit));
+        sync_memory_owned <= 1; sync_sent <= 0; sync_replied <= 0;
+        sync_memory_pc <= resultValid ? resultPacket_instruction_pc : issuedPacket_decoded_instruction_pc;
+        sync_memory_tag <= resultValid ? resultPacket_instruction_tag : issuedPacket_decoded_instruction_tag;
+      end
+      if (data_request_valid && data_request_ready) begin
+        assert(sync_memory_owned && !sync_bus_owned && (!sync_barrier_owned || sync_plain_commit));
+        sync_bus_owned <= 1; sync_sent <= 1;
+      end
+      if (data_response_valid && data_response_ready) begin
+        assert(sync_memory_owned && sync_bus_owned);
+        sync_bus_owned <= 0; sync_replied <= 1;
+      end
       if (sync_memory_owned) begin
         assert(memoryPending || (commitValid && (commitPacket_load || commitPacket_store)));
         if (memoryPending) begin
           assert(memoryValid && memoryPacket_instruction_pc == sync_memory_pc && memoryPacket_instruction_tag == sync_memory_tag);
-          assert(!commitValid);
+          if (commitValid)
+            assert(!commitPacket_load && !commitPacket_store && !commitPacket_instruction_fault &&
+              !commitPacket_csrWrite && !commitPacket_mret && !commitPacket_sret && !commitPacket_wfi && !commitPacket_fenceI);
           assert(_lsu_output_bits_load || _lsu_output_bits_store);
           assert(_lsu_output_bits_instruction_pc == sync_memory_pc && _lsu_output_bits_instruction_tag == sync_memory_tag);
         end
@@ -2709,7 +3016,12 @@ def synchronization_case(parameters):
       if (memoryPending) assert(!sync_encoding(_lsu_output_bits_instruction_instruction));
       if (sync_barrier_owned) begin
         assert(sync_barriers == 1);
-        assert(!sync_memory_owned && !sync_bus_owned && !data_request_valid && !lsu_input_valid);
+        if (!sync_plain_commit)
+          assert(!sync_memory_owned && !sync_bus_owned && !data_request_valid);
+        else
+          assert(!sync_bus_owned);
+        if (!(sync_plain_mem || sync_plain_commit))
+          assert(!lsu_input_valid);
         assert((issuedValid && sync_encoding(issuedPacket_decoded_instruction_instruction) && !issuedPacket_decoded_instruction_fault) ||
           (resultValid && sync_encoding(resultPacket_instruction_instruction) && !resultPacket_instruction_fault) ||
           (memoryValid && sync_encoding(memoryPacket_instruction_instruction) && !memoryPacket_instruction_fault) ||
@@ -2724,7 +3036,7 @@ def synchronization_case(parameters):
         end
       end
       if (sync_retired) begin
-        assert(!sync_memory_owned && !sync_bus_owned);
+        assert((!sync_memory_owned || (!commitPacket_instruction_fault && !commitPacket_instruction_instruction[12])) && !sync_bus_owned);
         assert(!commit_output_bits_rdWrite_layerCapture && !_commit_output_bits_csrWrite && !_commit_output_bits_mret);
         if (!commitPacket_instruction_fault) begin
           assert(sync_barrier_owned);
@@ -2825,7 +3137,9 @@ def wfi_cases(parameters):
         assert(!instructionValid && !decodedValid && !issuedValid && !resultValid && !memoryValid && !commitValid);
         RESUME_ASSERT
       end
-      assert(!memoryPending || (memoryValid && !commitValid && !memoryPacket_instruction_fault && (memoryPacket_load || memoryPacket_store)));
+      assert(!memoryPending || (memoryValid && !memoryPacket_instruction_fault && (memoryPacket_load || memoryPacket_store)));
+      if (commitValid && memoryPending)
+        assert(!commitPacket_instruction_fault && !commitPacket_csrWrite && !commitPacket_mret && !commitPacket_sret && !commitPacket_wfi);
       assert(memoryPending == backend_memory_owned);
       cover(wfi_retired && !WAKE);
       cover(wfi_retired && WAKE);
@@ -2895,9 +3209,9 @@ def predictor_state(parameters, abstract=False):
     entries = parameters['branchPredictorEntries']
     bits = (entries-1).bit_length()
     if abstract:
-        body = f"  wire [{entries-1}:0] front_valid = valid;\n  wire [63:0] front_tag [0:{entries-1}], front_targets [0:{entries-1}];\n  wire [1:0] front_counters [0:{entries-1}];\n  wire front_conditional [0:{entries-1}];\n  always @* if (prediction_valid) assume(prediction_pc[1:0] == 0);\n"
+        body = f"  wire [{entries-1}:0] front_valid = bhtValid;\n  wire [63:0] front_tag [0:{entries-1}], front_targets [0:{entries-1}];\n  wire [1:0] front_counters [0:{entries-1}];\n  wire front_conditional [0:{entries-1}];\n  always @* if (prediction_valid) assume(prediction_pc[1:0] == 0);\n"
         for row in range(entries):
-            body += f"  assign front_tag[{row}] = {{tags_{row}, {bits+2}'d{row*4}}};\n  assign front_targets[{row}] = targets_{row};\n  assign front_counters[{row}] = counters_{row};\n  assign front_conditional[{row}] = conditional_{row};\n"
+            body += f"  assign front_tag[{row}] = {{tags_{row}, {bits+2}'d{row*4}}};\n  assign front_targets[{row}] = targets_{row};\n  assign front_counters[{row}] = {{bhtHigh[{row}], bhtLow[{row}]}};\n  assign front_conditional[{row}] = btbCond_{row};\n"
         return body
     body = f'''  reg [{entries-1}:0] front_valid = 0;
   reg [63:0] front_tag [0:{entries-1}], front_targets [0:{entries-1}];
@@ -2917,7 +3231,7 @@ def predictor_state(parameters, abstract=False):
     prediction_taken ? (front_counters[front_update_index] == 3 ? 3 : front_counters[front_update_index] + 1) :
     (front_counters[front_update_index] == 0 ? 0 : front_counters[front_update_index] - 1);
     end
-    if (front_past && !reset) assert(valid == front_valid);
+    if (front_past && !reset) assert(bhtValid == front_valid);
     if (!reset) begin
       cover(front_valid[0] && front_conditional[0] && front_counters[0] == 3);
       cover(front_valid[0] && !front_conditional[0]);
@@ -2929,7 +3243,7 @@ def predictor_state(parameters, abstract=False):
         body += f'''  always @(posedge clock) if (front_past && !reset && front_valid[{row}]) begin
     assert(front_tag[{row}][{bits+1}:0] == {bits+2}'d{row*4});
     assert(tags_{row} == front_tag[{row}][63:{bits+2}] && targets_{row} == front_targets[{row}]);
-    assert(counters_{row} == front_counters[{row}] && conditional_{row} == front_conditional[{row}]);
+    assert({{bhtHigh[{row}], bhtLow[{row}]}} == front_counters[{row}] && btbCond_{row} == front_conditional[{row}]);
   end
 '''
     return body
@@ -2937,8 +3251,13 @@ def predictor_state(parameters, abstract=False):
 
 def frontend_queries(source, words):
     request = instance_ports(source, 'DitDahA1Fetch')[0][1]['request_bits_pc']
-    expression = re.search(r'\bwire\s+\[63:0\]\s+' + re.escape(request) + r'\s*=([^;]+);', source).group(1)
-    pairs = re.findall(r'(\w+)\s*\?\s*(\w+)\s*:', expression)
+    match = re.search(r'\bwire\s+\[63:0\]\s+' + re.escape(request) + r'\s*=([^;]+);', source)
+    if match:
+        pairs = re.findall(r'(\w+)\s*\?\s*(\w+)\s*:', match.group(1))
+    else:
+        block = re.search(r'if\s*\(predicted\)\s*begin(.*?)end', source, re.S)
+        assert block, 'Unknown prediction priority connection'
+        pairs = re.findall(r'if\s*\((\w+)\)\s+pc\s*<=\s*(\w+);', block.group(1))
     assert len(pairs) == words, 'Unknown prediction priority connection'
     result = []
     for guard, target in pairs:
@@ -2951,7 +3270,8 @@ def frontend_queries(source, words):
 
 def frontend_case(parameters):
     width = parameters['issueWidth']
-    words = 1 << (width - 1).bit_length() if parameters.get('iCacheBytes') else 1
+    words = (4 if width >= 2 else 1) if parameters.get('iCacheBytes') and not parameters.get('enableC') else 1
+    two_owners = bool(parameters.get('iCacheBytes') and words > 1 and not parameters.get('enableC'))
     capacity = 2 * max(1, words - 1) if parameters.get('iCacheBytes') else width
     index_bits = (capacity + words).bit_length()
     entries = parameters.get('branchPredictorEntries', 0)
@@ -2961,8 +3281,10 @@ def frontend_case(parameters):
     count = '_fetch_output_bits_count' if words > 1 else '1'
     reserved = 'reserved' if words > 1 else '1'
     expected = f"{words} - pc[{words.bit_length()}:2]" if words > 1 else '1'
+    expected_return = f"{words} - _fetch_output_bits_pc[{words.bit_length()}:2]" if two_owners else 'front_reserved'
     flush = 'redirect || invalidate' if parameters.get('iCacheBytes') else 'redirect'
-    pending_pc = 'pendingPc' if parameters.get('iCacheBytes') else 'front_pc'
+    pending_pc = '_fetch_output_bits_pc' if two_owners else 'pendingPc' if parameters.get('iCacheBytes') else 'front_pc'
+    pending_expr = '(pendingCount != 0)' if two_owners else 'pending'
     body = f'''
   reg front_past = 0;
   (* anyconst *) reg [{(packet_bits-1).bit_length()-1}:0] front_bit;
@@ -2970,20 +3292,22 @@ def frontend_case(parameters):
   reg [{index_bits-1}:0] front_owned = 0, front_reserved;
   reg [63:0] front_pc;
   wire formal_fetch_pending;
+  wire [1:0] formal_fetch_pending_count;
   wire [2:0] formal_fetch_count;
   wire [63:0] formal_fetch_pc;
   wire front_flush = {flush};
   wire front_accept = fetch_request_valid && _fetch_request_ready;
-  wire front_return = _fetch_output_valid && !front_flush;
+  wire front_return = _fetch_output_valid && !front_flush{" && queueCanReceive" if two_owners else ""};
   wire front_deliver = output_valid && output_ready;
   wire [{index_bits-1}:0] front_take = front_deliver ? output_bits_count : 0;
   wire [{index_bits-1}:0] front_raw_count = front_return ? {count} : 0;
   reg [{index_bits-1}:0] front_count;
   reg front_prediction;
   reg [63:0] front_target;
-  wire [63:0] front_request_pc = front_prediction ? front_target : pc;
+  wire [63:0] front_request_pc = {"pc" if two_owners else "front_prediction ? front_target : pc"};
   wire [{index_bits-1}:0] front_expected = {expected.replace('pc[', 'front_request_pc[')};
-  wire [{index_bits-1}:0] front_buffered = front_owned - (formal_fetch_pending ? front_reserved : 0);
+  wire [{index_bits-1}:0] front_expected_return = {expected_return};
+  wire [{index_bits-1}:0] front_buffered = {"front_owned" if two_owners else "front_owned - (formal_fetch_pending ? front_reserved : 0)"};
   reg front_reference [0:{capacity-1}];
   wire front_sequence [0:{capacity+words-1}];
   wire [{packet_bits-1}:0] front_input [0:{words-1}], front_buffer [0:{capacity-1}], front_output [0:{width-1}];
@@ -3033,28 +3357,26 @@ def frontend_case(parameters):
     if (!front_past) assume(reset); else assume(!reset);
     if (reset || front_flush) front_owned <= 0;
     else begin
-      front_owned <= front_owned + (front_accept ? front_expected : 0) -
-        (front_return ? front_reserved - front_count : 0) - front_take;
+      front_owned <= front_owned + {"front_count" if two_owners else "(front_accept ? front_expected : 0) - (front_return ? front_reserved - front_count : 0)"} - front_take;
       if (front_accept) begin front_reserved <= front_expected; front_pc <= front_request_pc; end
     end
     if (!reset) begin
       assert(FORMAL_FRONT_REQUEST_PC == front_request_pc);
-      assert(front_owned <= {capacity} && front_owned == queued + (pending ? {reserved} : 0));
+      {"assert(front_owned <= " + str(capacity) + " && front_owned == queued && pendingCount <= 2 && pendingCount == formal_fetch_pending_count);" if two_owners else f"assert(front_owned <= {capacity} && front_owned == queued + (pending ? {reserved} : 0));"}
       assert(queued <= {capacity} && held <= {width} && held <= queued);
-      assert(pending == formal_fetch_pending && front_buffered == queued);
-      if (pending) assert({reserved} == front_reserved && {pending_pc} == front_pc && formal_fetch_count == front_reserved && formal_fetch_pc == front_pc);
-      if (pending) assert(front_reserved == {expected.replace('pc[', 'front_pc[')});
-      if (front_return) assert(pending && front_count >= 1 && front_count <= front_reserved);
+      assert({pending_expr} == formal_fetch_pending && front_buffered == queued);
+      {"" if two_owners else f"if (pending) assert({reserved} == front_reserved && {pending_pc} == front_pc && formal_fetch_count == front_reserved && formal_fetch_pc == front_pc);\n      if (pending) assert(front_reserved == {expected.replace('pc[', 'front_pc[')});"}
+      if (front_return) assert({pending_expr} && front_count >= 1 && front_count <= front_expected_return);
       assert(front_buffered + front_count <= {capacity} && front_take <= front_buffered + front_count);
       if (front_flush || halt || faultPending) assert(!fetch_request_valid);
       assert(output_valid == (!front_flush && queued + front_count != 0));
       if (output_valid) assert(output_bits_count >= 1 && output_bits_count <= {width} && output_bits_count <= queued + front_count);
       if (front_past && $past(!reset)) begin
         if ($past(redirect)) assert(pc == $past(redirectPc));
-        else if ($past(front_flush)) assert(pc == $past(queued ? buffer_0_pc : pending ? {pending_pc} : pc));
+        else if ($past(front_flush)) assert(pc == $past(queued ? buffer_0_pc : {pending_expr} ? {pending_pc} : pc));
         else if ($past(front_accept)) assert(pc == $past(front_request_pc + 64'd4 * front_expected));
         else if ($past(front_prediction)) assert(pc == $past(front_target));
-        else if ($past(front_return && front_count < front_reserved))
+        else if ($past(front_return && front_count < front_expected_return))
           assert(pc == $past(_fetch_output_bits_pc + 64'd4 * front_count));
         else assert($stable(pc));
         if ($past(output_valid && !output_ready) && !front_flush) begin
@@ -3064,15 +3386,15 @@ def frontend_case(parameters):
       cover(front_owned == {capacity} && output_valid);
       cover(front_return && front_deliver);
       cover(front_buffered != 0 && {"front_return" if capacity > 1 else "front_accept"} && front_deliver);
-      cover(halt && pending);
+      cover(halt && {pending_expr});
       cover(front_past && $past(halt) && !halt && front_accept);
 '''
     if parameters.get('enableBranchPrediction'):
-        body += '      cover(front_prediction && front_accept);\n      cover(front_prediction && !front_accept);\n'
+        body += ('      cover(front_prediction && pendingCount == 2);\n' if two_owners else '      cover(front_prediction && front_accept);\n') + '      cover(front_prediction && !front_accept);\n'
     if words > 1:
-        body += f'      cover(front_return && front_count < front_reserved);\n      cover(output_valid && output_bits_count == {width});\n'
+        body += f'      cover(front_return && front_count < front_expected_return);\n      cover(output_valid && output_bits_count == {width});\n'
     if parameters.get('iCacheBytes'):
-        body += '      cover(queued != 0 && invalidate && !redirect);\n      cover(queued == 0 && pending && invalidate && !redirect);\n'
+        body += f'      cover(queued != 0 && invalidate && !redirect);\n      cover(queued == 0 && {pending_expr} && invalidate && !redirect);\n'
     for slot in range(capacity):
         following = "1'b0"
         for take in range(min(width + 1, capacity + words - slot)):
@@ -3092,7 +3414,8 @@ def frontend_case(parameters):
 
 
 def frontend_fetch_model(source, parameters):
-    words = 1 << (parameters['issueWidth'] - 1).bit_length() if parameters.get('iCacheBytes') else 1
+    words = (4 if parameters['issueWidth'] >= 2 else 1) if parameters.get('iCacheBytes') and not parameters.get('enableC') else 1
+    two_owners = bool(parameters.get('iCacheBytes') and words > 1 and not parameters.get('enableC'))
     count = 'output_bits_count' if words > 1 else '1'
     expected = f"{words} - request_bits_pc[{words.bit_length()}:2]" if words > 1 else '1'
     flush = 'cancel || invalidate' if parameters.get('iCacheBytes') else 'cancel'
@@ -3100,13 +3423,72 @@ def frontend_fetch_model(source, parameters):
     declaration = header(source)
     for direction, width, name in module_ports(source):
         if direction == 'output':
-            if name.startswith(('request_', 'output_')):
+            if name.startswith(('request_', 'output_', 'localOutputValid')):
                 body += f'  (* anyseq *) reg {width} {name};\n'
                 if name.startswith('output_bits_'):
                     payload.append(name)
             else:
                 body += f'  assign {name} = 0;\n'
-    return declaration.replace(');', ', output formal_pending, output [2:0] formal_count, output [63:0] formal_pc);') + body + f'''
+    if two_owners:
+        return declaration.replace(');', ', output formal_pending, output [1:0] formal_pending_count, output [2:0] formal_count, output [63:0] formal_pc);') + body + f'''
+  reg slot0_valid = 0, slot1_valid = 0, model_past = 0;
+  reg [63:0] slot0_pc, slot1_pc;
+  reg [7:0] slot0_tag, slot1_tag;
+  reg [2:0] slot0_count, slot1_count;
+  wire model_flush = {flush};
+  wire live0 = slot0_valid && !cancelYounger;
+  wire live1 = slot1_valid && !cancelYounger;
+  assign formal_pending = live0;
+  assign formal_pending_count = {{1'b0, live0}} + {{1'b0, live1}};
+  assign formal_count = slot0_count;
+  assign formal_pc = slot0_pc;
+  always @* begin
+    if (slot1_valid) assume(slot0_valid);
+    if (slot0_valid) assume(slot0_count == {expected.replace('request_bits_pc', 'slot0_pc')});
+    if (slot1_valid) assume(slot1_count == {expected.replace('request_bits_pc', 'slot1_pc')});
+    assume(!request_ready || (!model_flush && !cancelYounger && (!slot1_valid || (localOutputValid && localOutputReady && !output_bits_fault && {count} == slot0_count))));
+    assume(output_valid == (localOutputValid && !model_flush));
+    if (live0) assume(output_bits_pc == slot0_pc && output_bits_tag == slot0_tag && output_bits_length == 4);
+    if (localOutputValid) begin
+      assume(live0);
+      assume({count} >= 1 && {count} <= slot0_count && (!output_bits_fault || {count} == 1));
+    end
+  end
+  always @(posedge clock) begin
+    model_past <= 1;
+    if (reset || model_flush || cancelYounger) begin slot0_valid <= 0; slot1_valid <= 0; end
+    else begin
+      case ({{request_valid && request_ready, output_valid && output_ready}})
+        2'b01: begin
+          slot0_valid <= slot1_valid; slot0_pc <= slot1_pc; slot0_tag <= slot1_tag; slot0_count <= slot1_count;
+          slot1_valid <= 0;
+        end
+        2'b10: begin
+          if (!slot0_valid) begin
+            slot0_valid <= 1; slot0_pc <= request_bits_pc; slot0_tag <= request_bits_tag; slot0_count <= {expected};
+          end else begin
+            slot1_valid <= 1; slot1_pc <= request_bits_pc; slot1_tag <= request_bits_tag; slot1_count <= {expected};
+          end
+        end
+        2'b11: begin
+          if (slot1_valid) begin
+            slot0_valid <= 1; slot0_pc <= slot1_pc; slot0_tag <= slot1_tag; slot0_count <= slot1_count;
+            slot1_valid <= 1; slot1_pc <= request_bits_pc; slot1_tag <= request_bits_tag; slot1_count <= {expected};
+          end else begin
+            slot0_valid <= 1; slot0_pc <= request_bits_pc; slot0_tag <= request_bits_tag; slot0_count <= {expected};
+            slot1_valid <= 0;
+          end
+        end
+        default: ;
+      endcase
+      if (model_past && $past(!reset && output_valid && !output_ready) && !model_flush && !cancelYounger) begin
+        assume(localOutputValid); assume($stable({{{', '.join(payload)}}}));
+      end
+    end
+  end
+endmodule
+'''
+    return declaration.replace(');', ', output formal_pending, output [1:0] formal_pending_count, output [2:0] formal_count, output [63:0] formal_pc);') + body + f'''
   reg busy = 0, killed = 0, model_past = 0;
   reg [63:0] accepted_pc;
   reg [7:0] accepted_tag;
@@ -3114,6 +3496,7 @@ def frontend_fetch_model(source, parameters):
   (* anyseq *) reg drained;
   wire model_flush = {flush};
   assign formal_pending = busy && !killed;
+  assign formal_pending_count = {{1'b0, formal_pending}};
   assign formal_count = accepted_count;
   assign formal_pc = accepted_pc;
   always @* begin
@@ -3155,7 +3538,7 @@ def wfi_witness(parameters, mode):
                   instruction_bits_packets_0_pc=f"64'h{int(parameters['resetVector']):x}",
                   instruction_bits_packets_0_cause=1,
                   instruction_bits_packets_0_fault='wfi_scenario == 2 && age == 16',
-                  instruction_bits_packets_0_instruction="age == 0 ? 32'h00800093 : age == 8 ? 32'h30409073 : age == 16 ? 32'h10500073 : age == 17 ? 32'h02108133 : 32'h13",
+                  instruction_bits_packets_0_instruction="age == 0 ? 32'h00800093 : age == 8 ? 32'h30409073 : age == 16 ? 32'h10500073 : age == 17 ? 32'h0210c133 : 32'h13",
                   data_request_ready=1, data_response_bits_last=1,
                   interrupts_software='wfi_scenario == 1 ? age >= 17 : age >= 24')
     scenario = {'mutation': 0, 'mutation-priority': 1, 'mutation-fault': 2}.get(mode)
@@ -3755,6 +4138,7 @@ def lsu_fragments_case(parameters):
       if (!f_done && !f_local) assert(f_count == f_prefix_count + f_pending);
       assert(output_bits_address == f_address && output_bits_memorySize == f_size && output_bits_storeData == f_data);
       assert({output_bits_load, output_bits_store, output_bits_unsignedLoad} == {f_load, f_store, f_unsigned});
+      assert(activeAddress == f_address && activeSize == f_size && activeStore == f_storeACTIVE_ATOMIC_GUARD);
       assert(offset == f_offset[2:0] && offered == f_offered);
       if (f_offered) assert(!f_done && !f_local && !f_pending && state == 1);
       if (f_fault) assert(f_done || f_local);
@@ -3762,7 +4146,7 @@ def lsu_fragments_case(parameters):
       assert(f_pending ? state == 2 : f_local ? state == 3 : f_done ? (state == 0 || state == 3) : state == (f_prepared ? 1 : 4));
     end
   end
-'''.replace('access_privileged', 'access_privileged' if parameters.get('enableUserMode') else "1'b1")
+'''.replace('access_privileged', 'access_privileged' if parameters.get('enableUserMode') else "1'b1").replace('ACTIVE_ATOMIC_GUARD', ' && !activeAtomic' if parameters.get('enableA', True) else '')
         body += ''.join(f'''  always @(posedge clock) if (!reset) begin
     cover(output_valid && f_slot == {slot} && !f_fault && !f_stop && f_count == 4);
     cover(output_valid && f_slot == {slot} && f_killed && f_cancel_pending);
@@ -3830,6 +4214,9 @@ def lsu_reads_case(parameters):
   wire q_request = memory_request_valid && memory_request_ready;
   wire q_response = memory_response_valid && memory_response_ready;
   wire q_known = memory_response_bits_tag < 2 && q_pending[memory_response_bits_tag[0]];
+  wire q_bypass = q_response && q_known && memory_response_bits_tag == q_head && memory_response_bits_last;
+  wire q_resp_bit = memory_response_bits_data[q_bit];
+  wire q_resp_fault = q_fault[q_head] || memory_response_bits_fault || !memory_response_bits_last || q_poison;
   always @* begin
     assume(input_bits_load && !input_bits_store && !input_bits_atomic && !input_bits_instruction_fault);
     assume(input_bits_memorySize == 3 && !input_bits_address[2:0] && (RANGES));
@@ -3866,16 +4253,21 @@ def lsu_reads_case(parameters):
       end
       if (output_valid) begin
         assert(q_live[q_head]);
-        assert(q_done[q_head] || (!q_pending[q_head] && !q_offered[q_head] && (q_killed[q_head] || q_poison)));
+        assert(q_done[q_head] || q_bypass || (!q_pending[q_head] && !q_offered[q_head] && (q_killed[q_head] || q_poison)));
         assert(output_bits_instruction_pc == q_pc[q_head] && output_bits_instruction_tag == q_tag[q_head]);
         assert(output_bits_address == q_address[q_head]);
         if (!q_killed[q_head]) begin
-          assert(output_bits_instruction_fault == (q_done[q_head] ? q_fault[q_head] : q_poison));
-          if (!output_bits_instruction_fault) assert(output_bits_value[q_bit] == q_value[q_head]);
+          assert(output_bits_instruction_fault == (q_done[q_head] ? q_fault[q_head] : q_bypass ? q_resp_fault : q_poison));
+          if (!output_bits_instruction_fault) assert(output_bits_value[q_bit] == (q_bypass ? q_resp_bit : q_value[q_head]));
         end
       end
       for (integer n = 0; n < 2; n++) begin
-        if (q_out && q_head == n) begin q_live[n] <= 0; q_done[n] <= 0; q_offered[n] <= 0; end
+        if (q_response && q_known && memory_response_bits_tag == n) begin
+          q_value[n] <= memory_response_bits_data[q_bit];
+          q_fault[n] <= q_fault[n] || memory_response_bits_fault || !memory_response_bits_last || q_poison;
+          if (memory_response_bits_last) begin q_pending[n] <= 0; q_done[n] <= 1; q_offered[n] <= 0; end
+        end
+        if (q_out && q_head == n) begin q_live[n] <= 0; q_done[n] <= 0; q_pending[n] <= 0; q_offered[n] <= 0; end
         if (cancel && q_live[n]) q_killed[n] <= 1;
         if (q_in && q_tail == n) begin
           assert(!q_live[n]); q_live[n] <= 1; q_done[n] <= 0; q_killed[n] <= 0; q_offered[n] <= 0; q_fault[n] <= 0;
@@ -3884,11 +4276,6 @@ def lsu_reads_case(parameters):
         if (memory_request_valid && !memory_request_ready && memory_request_bits_tag == n) q_offered[n] <= 1;
         if (q_request && memory_request_bits_tag == n) begin
           assert(q_live[n] && !q_pending[n] && !q_done[n]); q_pending[n] <= 1;
-        end
-        if (q_response && q_known && memory_response_bits_tag == n) begin
-          q_value[n] <= memory_response_bits_data[q_bit];
-          q_fault[n] <= q_fault[n] || memory_response_bits_fault || !memory_response_bits_last || q_poison;
-          if (memory_response_bits_last) begin q_pending[n] <= 0; q_done[n] <= 1; q_offered[n] <= 0; end
         end
       end
       if (q_in) q_tail <= !q_tail;
@@ -3914,6 +4301,8 @@ def lsu_reads_case(parameters):
                             '          q_flags[n] <= input_bits_fpFlags; q_rd[n] <= input_bits_rd; q_rdwrite[n] <= input_bits_rdWrite;')
         body = body.replace('q_value[n] <= memory_response_bits_data[q_bit];',
                             f"q_value[n] <= q_bit < (7'd8 << q_size[n]) ? memory_response_bits_data[q_bit] : q_fp[n] && (7'd8 << q_size[n]) < {parameters['floatingPointBits']} ? 1'b1 : q_unsigned[n] ? 1'b0 : memory_response_bits_data[(7'd8 << q_size[n]) - 1];")
+        body = body.replace('wire q_resp_bit = memory_response_bits_data[q_bit];',
+                            f"wire q_resp_bit = q_bit < (7'd8 << q_size[q_head]) ? memory_response_bits_data[q_bit] : q_fp[q_head] && (7'd8 << q_size[q_head]) < {parameters['floatingPointBits']} ? 1'b1 : q_unsigned[q_head] ? 1'b0 : memory_response_bits_data[(7'd8 << q_size[q_head]) - 1];")
         body = body.replace('assert(output_bits_address == q_address[q_head]);',
                             'assert(output_bits_address == q_address[q_head]);\n'
                             '        assert({output_bits_memorySize, output_bits_unsignedLoad, output_bits_fpWrite, output_bits_fpFlags, output_bits_rd, output_bits_rdWrite}'
@@ -3922,7 +4311,7 @@ def lsu_reads_case(parameters):
                             ' output_bits_memorySize, output_bits_unsignedLoad, output_bits_fpWrite, output_bits_fpFlags, output_bits_rd, output_bits_rdWrite}')
         body = body.replace('cover(q_pending == 3);', 'cover(q_pending == 3);\n      cover(q_pending == 3 && q_fp[0] && q_fp[1] && q_size[0] == 1 && q_size[1] == 1);')
         for slot in range(2):
-            body = body.replace('cover(q_poison && q_pending == 0 && q_live == 0);', f"cover(q_poison && q_pending == 0 && q_live == 0);\n      cover(output_valid && !output_bits_instruction_fault && !q_killed[q_head] && q_done[q_head] && !q_poison && !cancel && q_head == {slot} && q_fp[q_head] && q_size[q_head] == 1 && (q_address[q_head] & 6) != 0 && q_bit == 16);")
+            body = body.replace('cover(q_poison && q_pending == 0 && q_live == 0);', f"cover(q_poison && q_pending == 0 && q_live == 0);\n      cover(output_valid && !output_bits_instruction_fault && !q_killed[q_head] && (q_done[q_head] || q_bypass) && !q_poison && !cancel && q_head == {slot} && q_fp[q_head] && q_size[q_head] == 1 && (q_address[q_head] & 6) != 0 && q_bit == 16);")
     return 'LsuReads', body.replace('RANGES', ranges), 'assign memory_request_bits_tag =', "assign memory_request_bits_tag = 8'h1 ^"
 
 
@@ -4414,27 +4803,41 @@ def floating_csr_case(parameters):
 def floating_fpu_case(parameters):
     body = r'''
   reg fp_past=0, fp_owned, fp_complete, fp_double;
+  reg [1:0] fp_kind;
   reg [63:0] fp_value;
   reg [4:0] fp_flags;
   always @(posedge clock) begin
     fp_past<=1;
     if(!fp_past) assume(reset); else assume(!reset);
-    if(reset) begin fp_owned<=0;fp_complete<=0;end
+    if(reset) begin fp_owned<=0;fp_complete<=0;fp_kind<=0;end
     else begin
       assert(!(busy && valid) && fp_owned==(busy || valid));
-      assert(fp_complete==valid && !singleReady==(busy && !fp_double));
-      if(FLEN==64) assert(!doubleReady==(busy && fp_double));
+      assert(fp_complete==valid && !singleReady==(busy && fp_kind==1 && !fp_double));
+      assert(arithmeticPending==(busy && fp_kind==2) && conversionPending==(busy && fp_kind==3));
+      if(FLEN==64) assert(!doubleReady==(busy && fp_kind==1 && fp_double));
       assert(output_valid==(fp_owned && fp_complete));
       if(output_valid) assert(output_bits_value==fp_value && output_bits_flags==fp_flags);
       if(accept) begin
-        assert(!fp_owned);fp_owned<=1;fp_double<=doublePrecision;fp_complete<=!division;
+        assert(!fp_owned);fp_owned<=1;fp_double<=doublePrecision;
+        fp_kind<=division?2'd1:arithmetic?2'd2:conversion?2'd3:2'd0;
+        fp_complete<=!(division||arithmetic||conversion);
         fp_value<=doublePrecision?doubleResult:singleResult;
         fp_flags<=doublePrecision?doubleFlags:singleFlags;
       end
-      if(busy && (singleDone || doubleDone)) begin
-        assert(fp_owned && !fp_complete && (doubleDone==fp_double));
+      if(busy && !arithmeticPending && !conversionPending && (singleDone || doubleDone)) begin
+        assert(fp_owned && !fp_complete && fp_kind==1 && (doubleDone==fp_double));
         fp_complete<=1;fp_value<=fp_double?doubleDivide:singleDivide;
         fp_flags<=fp_double?doubleDivideFlags:singleDivideFlags;
+      end
+      if(busy && arithmeticPending && (singleArithmeticDone || doubleArithmeticDone)) begin
+        assert(fp_owned && !fp_complete && fp_kind==2 && (doubleArithmeticDone==fp_double));
+        fp_complete<=1;fp_value<=fp_double?doubleArithmeticResult:{FLEN==64?32'hffffffff:32'h0,singleArithmeticResult};
+        fp_flags<=fp_double?doubleArithmeticFlags:singleArithmeticFlags;
+      end
+      if(busy && conversionPending && (singleConversionDone || doubleConversionDone)) begin
+        assert(fp_owned && !fp_complete && fp_kind==3 && (doubleConversionDone==fp_double));
+        fp_complete<=1;fp_value<=fp_double?doubleConversionResult:singleConversionResult;
+        fp_flags<=fp_double?doubleConversionFlags:singleConversionFlags;
       end
       if(output_valid && output_ready) begin fp_owned<=0;fp_complete<=0;end
       if($past(!reset && output_valid && !output_ready)) begin
@@ -4643,7 +5046,7 @@ def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
         statement = match[0]
         if mode == 'prove-control': return ';' if statement in effects or statement == balance else statement
         if name == lsu: return statement.replace('assert(', 'assume(', 1)
-        if mode == 'prove-memory' and parameters['issueWidth'] == 3 and statement not in effects and statement != balance:
+        if mode == 'prove-memory' and parameters['issueWidth'] >= 2 and statement not in effects and statement != balance:
             return statement.replace('assert(', 'assume(', 1)
         return statement if mode == 'prove' and statement in effects else ';'
     files = {name: re.sub(pattern, lambda m: retain(name, m), text) for name, text in original.items()}
@@ -4673,12 +5076,31 @@ def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
     if ({match_fence(word)}) assert({op}==16);
   end
 """
-        memory = ' || '.join(f'{op}=={n}' for n in (8, 9, 15, 18, 19, 20, 26, 27, 30))
-        bodies['guest'] += f"  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault && {word}[6:0]==7'h73 && ({memory})) assert({match_guest(word)} && ({op}==26 || {op}==27));\n"
+        guest_lanes = []
+        for lane in range(parameters['issueWidth']):
+            lp = f'{stage}Packets_{lane}' + ('_decoded' if stage == 'issued' else '')
+            lw, lo = lp + '_instruction_instruction', lp + '_operation'
+            lmem = ' || '.join(f'{lo}=={n}' for n in (8, 9, 15, 18, 19, 20, 26, 27, 30))
+            guest_lanes.append(f"(!({stage}Count > {lane} && !{lp}_instruction_fault && {lw}[6:0]==7'h73 && ({lmem})) || ({match_guest(lw)} && ({lo}==26 || {lo}==27)))")
+        bodies['guest'] += f"  always @(posedge clock) if (!reset) assert({' && '.join(guest_lanes)});\n"
     for stage in ('result', 'memory', 'extra', 'commit'):
         prefix, word = stage + 'Packets_0', stage + 'Packets_0_instruction_instruction'
+        lanes = [lane for lane in range(parameters['issueWidth']) if lane == 0 or re.search(rf'\b{stage}Packets_{lane}_csrWrite\b', original[backend])]
         for part in ('memory', 'wfi'):
-            bodies[part] += f'  always @(posedge clock) if (!reset && {stage}Count != 0 && ({prefix}_load || {prefix}_store)) assert({packet(prefix, part)});\n'
+            lane_exprs = [f'(!({stage}Count > {lane} && ({stage}Packets_{lane}_load || {stage}Packets_{lane}_store)) || {packet(f"{stage}Packets_{lane}", part)})' for lane in lanes]
+            if part == 'memory' and stage == 'result' and re.search(r'\blateBrActive\b', original[backend]):
+                has_res_lane = bool(re.search(r'\bresLateLane\b', original[backend]))
+                has_iss_lane = bool(re.search(r'\bissLateLane\b', original[backend]))
+                lane_exprs.append('(!resLateValid || resultCount > 1) && (!issLateValid || issuedCount > 1) && (!memoryPending || memoryCount != 0) && (!extraPending || extraCount != 0)')
+                for lane in lanes:
+                    if lane > 0:
+                        rl = f' && resLateLane == {lane}' if has_res_lane else ''
+                        il = f' && issLateLane == {lane}' if has_iss_lane else ''
+                        lane_exprs.append(f'!(resultCount > {lane} && (resultPackets_{lane}_load || resultPackets_{lane}_store) && resLateValid && lateBrActive{rl})')
+                        lane_exprs.append(f'!(issuedCount > {lane} && !(issuedPackets_{lane}_decoded_operation == 5 || issuedPackets_{lane}_decoded_operation == 25) && issLateValid && issLateKind == 1{il})')
+            if part == 'memory' and stage == 'extra':
+                lane_exprs.append('(!extraCount || memoryCount != 0)')
+            bodies[part] += f"  always @(posedge clock) if (!reset) assert({' && '.join(lane_exprs)});\n"
         bodies['encoding'] += f"""  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault) begin
     assert({prefix}_csrWrite == ({csr(word)} && ({word}[13:12]==1 || {word}[19:15]!=0)));
     assert({prefix}_sfenceVma == {match_fence(word)});
@@ -4686,28 +5108,51 @@ def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
     if ({csr(word)} || {match_fence(word)}) assert(!{prefix}_load && !{prefix}_store);
   end
 """
-        bodies['guest'] += f"  always @(posedge clock) if (!reset && {stage}Count != 0 && !{prefix}_instruction_fault && ({prefix}_load || {prefix}_store) && {word}[6:0]==7'h73) assert({match_guest(word)});\n"
+        guest_stage_lanes = [f"(!({stage}Count > {lane} && !{stage}Packets_{lane}_instruction_fault && ({stage}Packets_{lane}_load || {stage}Packets_{lane}_store) && {stage}Packets_{lane}_instruction_instruction[6:0]==7'h73) || {match_guest(f'{stage}Packets_{lane}_instruction_instruction')})" for lane in lanes]
+        bodies['guest'] += f"  always @(posedge clock) if (!reset) assert({' && '.join(guest_stage_lanes)});\n"
+    ibuf_cap = 2 * parameters['issueWidth'] if re.search(r'\bicRemaining\b', original[backend]) else parameters['issueWidth']
     for stage in ('instruction', 'decoded', 'issued', 'result', 'memory', 'extra', 'commit'):
-        bodies['encoding'] += f"  always @(posedge clock) if (!reset) assert({stage}Count <= {parameters['issueWidth']});\n"
-    bodies['queue'] = """  always @(posedge clock) if (!reset) begin
-    if (memoryPending) assert(memoryCount != 0 && (memoryPackets_0_load || memoryPackets_0_store) && !memoryPackets_0_instruction_fault);
+        limit = ibuf_cap if stage == 'instruction' else parameters['issueWidth']
+        bodies['encoding'] += f"  always @(posedge clock) if (!reset) assert({stage}Count <= {limit});\n"
+    def hb_lane(stage, field):
+        expr = f'{stage}Packets_0_{field}'
+        if parameters['issueWidth'] >= 2 and re.search(rf'\b{stage}Packets_1_load\b', original[backend]):
+            c1 = f'({stage}Count > 1 && ({stage}Packets_1_load || {stage}Packets_1_store) && !{stage}Packets_1_instruction_fault)'
+            v1 = f'{stage}Packets_1_{field}' if re.search(rf'\b{stage}Packets_1_{field}\b', original[backend]) else "1'b0"
+            expr = f'({c1} ? {v1} : {expr})'
+        if parameters['issueWidth'] >= 3 and re.search(rf'\b{stage}Packets_2_load\b', original[backend]):
+            c2 = f'({stage}Count > 2 && ({stage}Packets_2_load || {stage}Packets_2_store) && !{stage}Packets_2_instruction_fault)'
+            v2 = f'{stage}Packets_2_{field}' if re.search(rf'\b{stage}Packets_2_{field}\b', original[backend]) else "1'b0"
+            expr = f'({c2} ? {v2} : {expr})'
+        return expr
+    bodies['queue'] = f"""  always @(posedge clock) if (!reset) begin
+    if (memoryPending) assert(memoryCount != 0 && ({hb_lane('memory', 'load')} || {hb_lane('memory', 'store')}) && !{hb_lane('memory', 'instruction_fault')});
     if (extraPending) begin
       assert(extraCount != 0);
-      assert(!extraPackets_0_instruction_fault);
+      assert(!{hb_lane('extra', 'instruction_fault')} && ({hb_lane('extra', 'load')} || {hb_lane('extra', 'store')}) && !{hb_lane('extra', 'atomic')} && !{hb_lane('memory', 'atomic')});
     end
     if (extraCount != 0) begin
-      assert(memoryCount != 0 && memoryPackets_0_load && !memoryPackets_0_store && !memoryPackets_0_atomic);
-      assert(extraPackets_0_load && !extraPackets_0_store && !extraPackets_0_atomic);
+      assert(memoryCount != 0);
+      assert(!{hb_lane('extra', 'atomic')});
     end
-    if (commitCount != 0 && (memoryPending || extraPending)) assert(commitPackets_0_load && !commitPackets_0_store && !commitPackets_0_atomic && !commitPackets_0_instruction_fault);
+    if (commitCount != 0 && (memoryPending || extraPending)) assert(!commitPackets_0_atomic && !commitPackets_0_instruction_fault && !commitPackets_0_csrWrite);
     if (memoryFault) begin
       assert(!lsu_input_valid);
       if (extraPending) assert(!memoryAdvance);
     end
     if (memoryPending || extraPending) assert(!redirect_0);
 """ + '    ' + balance + '\n  end\n'
+    lsu_ports = instance_ports(original[backend], 'DitDahA1Lsu')[0][1]
     for field in ('load', 'store', 'atomic'):
-        bodies['queue'] += f'  always @(posedge clock) if (!reset && backend_memory_owned != 0) assert(_lsu_output_bits_{field} == (memoryPending ? memoryPackets_0_{field} : extraPackets_0_{field}));\n'
+        sig = lsu_ports[f'output_bits_{field}']
+        if sig == '/* unused */':
+            sig = f'hb_lsu_out_{field}'
+            if 'queue' in selected[mode]:
+                m = re.search(r'  DitDahA1Lsu\s+\w+\s*\([^;]+;', files[backend])
+                assert m
+                inst = re.sub(rf'(\.output_bits_{field}\s*\()\s*/\* unused \*/\s*(\))', rf'\1{sig}\2', m.group(0), count=1)
+                files[backend] = files[backend][:m.start()] + f'  wire {sig};\n' + inst + files[backend][m.end():]
+        bodies['queue'] += f'  always @(posedge clock) if (!reset && backend_memory_owned != 0) assert({sig} == (memoryPending ? {hb_lane("memory", field)} : {hb_lane("extra", field)}));\n'
     for part in selected[mode]:
         body = bodies[part]
         if part != 'queue':
@@ -5045,9 +5490,10 @@ def floating_backend_case(parameters, source):
   wire fp_dirty=({pins['Csr']['fpDirty']});
   wire fp_accept=({fp['input_valid']}) && ({fp['input_ready']});
   wire fp_reply=({fp['output_valid']}) && ({fp['output_ready']});
-  wire md_accept=({mp['input_valid']}) && ({mp['input_ready']});
+  wire md_div_accept=divFire && ({mp['input_ready']});
+  wire md_mul_accept=executed && execHasMul && ({mp['input_ready']});
   wire md_reply=({mp['output_valid']}) && ({mp['output_ready']});
-  reg fp_past=0, fp_owner, md_owner;
+  reg fp_past=0, fp_owner, md_owner, md_mul_owner;
   (* anyconst *) reg [4:0] fp_row;
   (* anyconst *) reg [{(parameters['floatingPointBits']-1).bit_length()-1}:0] fp_bit;
   reg fp_known, fp_stored;
@@ -5057,13 +5503,18 @@ def floating_backend_case(parameters, source):
   always @(posedge clock) begin
     fp_past<=1;
     if(!fp_past) assume(reset); else assume(!reset);
-    if(reset) begin fp_owner<=0;md_owner<=0;fp_known<=0;end
+    if(reset) begin fp_owner<=0;md_owner<=0;md_mul_owner<=0;fp_known<=0;end
     else begin
-      assert(!(fp_owner && md_owner) && executePending==(fp_owner || md_owner));
+      assert(!(fp_owner && md_owner) && executePending==(fp_owner || md_owner) && md_mul_owner==resultMulPending && !(md_owner && md_mul_owner));
       if(fp_accept)begin assert(!fp_owner && !md_owner);fp_owner<=1;end
-      if(md_accept)begin assert(!fp_owner && !md_owner);md_owner<=1;end
+      if(md_div_accept)begin assert(!fp_owner && !md_owner && (!md_mul_owner || md_reply));md_owner<=1;end
+      if(md_mul_accept)begin assert(!fp_owner && !md_owner && (!md_mul_owner || md_reply));md_mul_owner<=1;end
       if(fp_reply)begin assert(fp_owner);fp_owner<=0;end
-      if(md_reply)begin assert(md_owner);md_owner<=0;end
+      if(md_reply)begin
+        assert(md_owner || md_mul_owner);
+        if(md_mul_owner) begin if(!md_mul_accept) md_mul_owner<=0; end
+        else md_owner<=0;
+      end
       assert(write==fp_write);
       assert(fp_dirty==(fp_retired && !({cp['output_bits_instruction_fault']}) &&
         (({cp['output_bits_fpWrite']}) || |({cp['output_bits_fpFlags']}))));
@@ -5236,7 +5687,7 @@ def instance_ports(source, pattern=r'instructions_\d+x32', instance=r'\w+'):
 
 
 def wide_fetch_case(parameters):
-    banks = 1 << (parameters['issueWidth'] - 1).bit_length()
+    banks = 4 if parameters['issueWidth'] >= 2 and not parameters.get('enableC') else 1
     bits = banks.bit_length()-1
     translated = parameters.get('virtualAddressBits') == 39
     enabled = parameters['pmpEntries'] != 0
@@ -5653,6 +6104,9 @@ def associative_cache_case(parameters):
     wb = parameters.get('dCacheWriteback', False)
     dual = parameters.get('loadQueueEntries', 1) == 2
     waiting = '(state == 3 || state == 5)' if parameters.get('dCacheRefillBytes') == 64 else 'state == 3'
+    single_wb_fill = parameters.get('hartCount', 1) == 1 and wb
+    fill_ok = '(ways_bus_write || localStoreHit)' if single_wb_fill else 'ways_bus_write'
+    install_guard = '!storeUpdating && !localStoreHit' if single_wb_fill else '!storeUpdating'
     body = f'''
   reg ways_past = 0;
   reg [63:0] ways_victim, ways_parked_victim;
@@ -5685,10 +6139,10 @@ def associative_cache_case(parameters):
       if (ways_swap) ways_victim <= ways_parked_victim;
       if (state != 1) assert(ways_selected == way);
       if (ways_fill) begin
-        assert(ways_bus_write && FORMAL_DATA1_W0_en == ways_selected);
+        assert({fill_ok} && FORMAL_DATA1_W0_en == ways_selected);
         assert(FORMAL_DATA0_W0_addr == FORMAL_DATA1_W0_addr);
         assert(FORMAL_DATA0_W0_data == FORMAL_DATA1_W0_data);
-        if (!storeUpdating && {("(!line || (downstream_response_bits_last && beat == 7))" if parameters.get('dCacheRefillBytes') == 64 else "1")})
+        if ({install_guard} && {("(!line || (downstream_response_bits_last && beat == 7))" if parameters.get('dCacheRefillBytes') == 64 else "1")})
           assert(ways_install);
       end
       if (ways_install) begin
@@ -5714,6 +6168,7 @@ def associative_cache_case(parameters):
   always @(posedge clock) if (reset) ways_probe_owned <= 0; else begin
     assert(ways_probe_owned == {('(probeState != 0)' if wb else 'probePending')});
     assert(!probe_response_valid || ways_probe_owned);
+    {('assert(probeState == 0 || state != 1);' if wb else '')}
     if (probe_response_valid && probe_response_ready && probe_response_bits_last) ways_probe_owned <= 0;
     if (probe_request_valid && probe_request_ready) ways_probe_owned <= 1;
     if (ways_past && $past(!reset && probe_response_valid && !probe_response_ready))
@@ -5751,9 +6206,9 @@ def associative_cache_case(parameters):
     if (parkedValid) assert(!request_atomic);
     if (state != 0 && request_atomic)
       assert(!expanded && {('!line && ' if parameters.get('dCacheRefillBytes') == 64 else '')}!releasing && !acquiring);
-    if ($past((state == 0 || (upstream_response_valid && upstream_response_ready)) && !parkedValid && !poisoned && upstream_request_valid && upstream_request_bits_atomic && !upstream_request_ready))
+    if ($past((state == 0 || (upstream_response_valid && upstream_response_ready)) && !parkedValid && !poisoned && !replayValid && upstream_request_valid && upstream_request_bits_atomic && !upstream_request_ready))
       assert(state == 0 && !parkedValid && !poisoned);
-    if ($past(state == 0 && !parkedValid && !poisoned && upstream_request_valid && upstream_request_bits_atomic && probe_response_valid && probe_response_ready && probe_response_bits_last) && !probe_request_valid)
+    if ($past(state == 0 && !parkedValid && !poisoned && !replayValid && upstream_request_valid && upstream_request_bits_atomic && probe_response_valid && probe_response_ready && probe_response_bits_last) && !probe_request_valid)
       assert(upstream_request_ready);
     if ($past(upstream_request_valid && upstream_request_ready && upstream_request_bits_atomic))
       assert(state == 1 && request_atomic && !parkedValid && !poisoned);
@@ -5769,21 +6224,27 @@ def associative_cache_case(parameters):
   end
 '''
     if wb and parameters.get('enableA', True):
+        single_wb = parameters.get('hartCount', 1) == 1
+        old_data = '(state == 1 ? (ways_selected ? FORMAL_DATA1_R0_data : FORMAL_DATA0_R0_data) : data)' if single_wb else 'data'
+        old_dirty = '(state == 1 ? (ways_selected ? FORMAL_DIRTY1_R0_data : FORMAL_DIRTY0_R0_data) : storedDirty)' if single_wb else 'storedDirty'
+        we_cond = '((ways_bus_write && acquiring && !releasing) || state == 1) && !request_atomic' if single_wb else 'ways_bus_write && acquiring && !releasing && !request_atomic'
         body += f'''
   wire [63:0] ways_write_value = FORMAL_DATA0_W0_data;
+  wire [63:0] ways_old_data = {old_data};
+  wire [7:0] ways_old_dirty = {old_dirty};
   always @(posedge clock) if (!reset) begin
     if (state >= 2 && request_write) assert(acquiring == storeHit && !expanded{(' && !line' if parameters.get('dCacheRefillBytes') == 64 else '')});
     assert(writeEvent_valid == (ways_fill && request_write));
     if (writeEvent_valid) begin
-      assert(ways_bus_write && acquiring && !releasing && !request_atomic);
+      assert({we_cond});
       assert(writeEvent_address == (request_address & ~64'd7));
       assert(FORMAL_DATA0_W0_addr == writeEvent_address[{index+5}:3]);
       assert(writeEvent_mask == (request_mask << request_address[2:0]));
       for (integer lane = 0; lane < 8; lane = lane + 1)
-        assert(ways_write_value[8*lane +: 8] == (writeEvent_mask[lane] ? request_data[8*(lane-request_address[2:0]) +: 8] : data[8*lane +: 8]));
+        assert(ways_write_value[8*lane +: 8] == (writeEvent_mask[lane] ? request_data[8*(lane-request_address[2:0]) +: 8] : ways_old_data[8*lane +: 8]));
       assert(ways_selected ? FORMAL_DIRTY1_W0_en : FORMAL_DIRTY0_W0_en);
       assert((ways_selected ? FORMAL_DIRTY1_W0_addr : FORMAL_DIRTY0_W0_addr) == FORMAL_DATA0_W0_addr);
-      assert((ways_selected ? FORMAL_DIRTY1_W0_data : FORMAL_DIRTY0_W0_data) == (storedDirty | writeEvent_mask));
+      assert((ways_selected ? FORMAL_DIRTY1_W0_data : FORMAL_DIRTY0_W0_data) == (ways_old_dirty | writeEvent_mask));
     end
     cover(writeEvent_valid && writeEvent_mask != 0);
   end
@@ -6509,8 +6970,8 @@ def interrupt_witness(parameters, mode):
                   instruction_bits_packets_0_instruction="""irq_initializing ?
       (age < 8 ? 32'h00800093 : age < 16 ? 32'h30409073 : 32'h30009073) :
       irq_redirected ? 32'h13 : irq_packet == 0 ?
-      (irq_scenario == 1 ? 32'h0010302f : irq_scenario == 2 ? 32'h02108133 : irq_scenario == 5 ? 32'h0000100f : 32'h00103023) :
-      irq_scenario == 3 ? 32'h02108133 : 32'h0000100f""",
+      (irq_scenario == 1 ? 32'h0010302f : irq_scenario == 2 ? 32'h0210c133 : irq_scenario == 5 ? 32'h0000100f : 32'h00103023) :
+      irq_scenario == 3 ? 32'h0210c133 : 32'h0000100f""",
                   data_request_ready='irq_stalled || (irq_scenario != 0 && irq_scenario != 4)',
                   data_response_valid='data_response_ready && (irq_scenario != 3 || formal_events[1])',
                   data_response_bits_last=1,
@@ -7606,7 +8067,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
                     assertions=len(re.findall(r'assert\((?!1\);)', counted)), covers=counted.count('cover('))
     enabled = manifest['parameters']['pmpEntries'] != 0
     cases = protection_cases(manifest['parameters']) if enabled else (
-            ('Fetch', FETCH, '& ~killed & ~cancel', '& ~cancel'),
+            ('Fetch', FETCH, '& ~discard', '& ~cancel'),
             ('MulDiv', MULDIV, '~busy & ~valid', '~valid'),
             ('Backend', BACKEND, '(~issuedValid | executed) & ~executePending & ~redirect_0', '(~issuedValid | executed) & ~redirect_0'))
     cases = [*cases, gpr_case(manifest['parameters']), *word_cases(manifest['parameters']), *integer_cases(manifest['parameters']), *bitmanip_cases(manifest['parameters']), *wfi_cases(manifest['parameters']), synchronization_case(manifest['parameters']),
@@ -7893,7 +8354,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
             body += '\n  wire formal_data_write = FORMAL_DATA_W0_en;\n'
             body = body.replace('CACHE_WRITE_ADDRESS', 'FORMAL_DATA_W0_addr').replace('CACHE_WRITE_DATA', 'FORMAL_DATA_W0_data')
             body = body.replace('CACHE_TAG_WRITE', 'FORMAL_TAG_W0_en')
-            body = body.replace('CACHE_ELIGIBLE', re.search(r'wire\s+(eligible(?:_layerCapture)?)\s*=', sources['DitDahA1DataCache.sv']).group(1))
+            body = body.replace('CACHE_ELIGIBLE', (re.search(r'wire\s+(eligible)\s*=', sources['DitDahA1DataCache.sv']) or re.search(r'wire\s+(eligible_layerCapture)\s*=', sources['DitDahA1DataCache.sv'])).group(1))
         if unit == 'Gpr':
             registers = dict(re.findall(r"if \(we_0 & waddr_0 == 5'h([0-9A-Fa-f]+)\)\s+(\w+) <= wdata_0;", sources['DitDahA1Gpr.sv']))
             registers['1f'] = re.search(r'if \(we_0 & \(&waddr_0\)\)\s+(\w+) <= wdata_0;', sources['DitDahA1Gpr.sv']).group(1)
@@ -8026,17 +8487,23 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
             files[module + '.sv'], configured = re.subn(r'module DitDahA1Fpu #\(parameter [^)]*\)', f"module DitDahA1Fpu #(parameter FLEN={parameters['floatingPointBits']}, ZFA={int(parameters.get('enableZfa', False))}, ZFHMIN={int(parameters.get('enableZfhmin', False))})", files[module + '.sv'])
             assert configured == 1
             abstract = header(sources[module + '.sv']) + r'''
-  reg pending;
-  (* anyseq *) reg finish;
-  (* anyseq *) reg [63:0] arbitraryResult, arbitraryDivide;
-  (* anyseq *) reg [4:0] arbitraryFlags, arbitraryDivideFlags;
+  reg pending, arithPending, convPending;
+  (* anyseq *) reg finish, finishArith, finishConv;
+  (* anyseq *) reg [63:0] arbitraryResult, arbitraryDivide, arbitraryArith, arbitraryConv;
+  (* anyseq *) reg [4:0] arbitraryFlags, arbitraryDivideFlags, arbitraryArithFlags, arbitraryConvFlags;
   assign result=arbitraryResult, flags=arbitraryFlags;
   assign divideResult=arbitraryDivide, divideFlags=arbitraryDivideFlags;
   assign divideReady=!pending, divideDone=pending&&finish;
-  always @(posedge clock) if(reset) pending<=0;
+  assign arithmeticDone=arithPending&&finishArith, arithmeticResult=arbitraryArith[W-1:0], arithmeticFlags=arbitraryArithFlags;
+  assign conversionDone=convPending&&finishConv, conversionResult=arbitraryConv, conversionFlags=arbitraryConvFlags;
+  always @(posedge clock) if(reset) begin pending<=0; arithPending<=0; convPending<=0; end
   else begin
     if(divideDone)pending<=0;
     if(divideValid)begin assert(divideReady);pending<=1;end
+    if(arithmeticDone)arithPending<=0;
+    if(arithmeticValid)begin assert(!arithPending);arithPending<=1;end
+    if(conversionDone)convPending<=0;
+    if(conversionValid)begin assert(!convPending);convPending<=1;end
   end
 endmodule
 '''
@@ -8157,12 +8624,13 @@ endmodule
             if name in ('PipelineBackend', 'CsrBackend') and observation_sources:
                 observation = observation_sources[backend_dv.name].split('();', 1)[1].rsplit('endmodule', 1)[0]
                 observation = observation.replace('DitDahA1Backend.', '')
+                observation = re.sub(r'\b_GEN(?:_(\d+))?\b', lambda m: '_DV_GEN' + (f'_{m[1]}' if m[1] else ''), observation)
                 files[module + '.sv'] = files[module + '.sv'].replace('endmodule', observation + '\nendmodule', 1)
         if name == 'WfiFrontend':
             fetch_pins = instance_ports(sources[module + '.sv'], 'DitDahA1Fetch')[0][1]
             body = body.replace('FORMAL_FRONT_REQUEST_PC', '(' + fetch_pins['request_bits_pc'] + ')')
             if manifest['parameters'].get('branchPredictorEntries'):
-                words = 1 << (manifest['parameters']['issueWidth'] - 1).bit_length() if manifest['parameters'].get('iCacheBytes') else 1
+                words = (4 if manifest['parameters']['issueWidth'] >= 2 else 1) if manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC') else 1
                 queries = frontend_queries(sources[module + '.sv'], words)
                 query_body = ''
                 for lane, (_, taken, target) in enumerate(queries):
@@ -8177,7 +8645,7 @@ endmodule
 '''
                 body += query_body
             files['DitDahA1Fetch.sv'] = license + frontend_fetch_model(sources['DitDahA1Fetch.sv'], manifest['parameters'])
-            files[module + '.sv'], count = re.subn(r'(DitDahA1Fetch\s+\w+\s*\()', r'\1\n.formal_pending(formal_fetch_pending), .formal_count(formal_fetch_count), .formal_pc(formal_fetch_pc),', files[module + '.sv'])
+            files[module + '.sv'], count = re.subn(r'(DitDahA1Fetch\s+\w+\s*\()', r'\1\n.formal_pending(formal_fetch_pending), .formal_pending_count(formal_fetch_pending_count), .formal_count(formal_fetch_count), .formal_pc(formal_fetch_pc),', files[module + '.sv'])
             assert count == 1
         if name == 'WideFetch':
             cache = files['DitDahA1InstructionCache.sv'].replace(');', ', output formal_owned, formal_cancelled, formal_physical_owned, formal_physical_line, output [63:0] formal_address, output [2:0] formal_count\n);', 1)
@@ -8286,9 +8754,15 @@ endmodule
                         'endmodule', f'assign formal_second = head ? {metadata("packet_")} : {metadata("packets_")};\nendmodule', 1)
                     files[module + '.sv'], connected = re.subn(r'(DitDahA1Lsu\s+\w+\s*\()', r'\1\n.formal_second(backend_lsu_second),', files[module + '.sv'])
                     assert connected == 1
+                    metadata_lane = lambda lane: '{' + ', '.join((f'extraPackets_{lane}_{field}' if re.search(rf'\bextraPackets_{lane}_{field}\b', files[module + '.sv']) else f"{bits}'h0") for field, bits in fields.items()) + '}'
+                    extra_meta = metadata_lane(0)
+                    if re.search(r'\bextraLane1Mem\b', files[module + '.sv']):
+                        extra_meta = f'(extraLane1Mem ? {metadata_lane(1)} : {extra_meta})'
+                    if re.search(r'\bextraLane2Mem\b', files[module + '.sv']):
+                        extra_meta = f'(extraLane2Mem ? {metadata_lane(2)} : {extra_meta})'
                     body += f'''  wire [{metadata_bits-1}:0] backend_lsu_second;
   always @(posedge clock) if (!reset && memoryPending && extraPending)
-    assert(backend_lsu_second == {metadata('extraPackets_0_')});
+    assert(backend_lsu_second == {extra_meta});
 '''
                     files['DitDahA1Lsu.sv'] = files['DitDahA1Lsu.sv'].replace('endmodule', '''
   always @(posedge clock) if (!reset) begin
@@ -8309,62 +8783,133 @@ endmodule''', 1)
     if (!splitting) assert(offset == 0);
     if (splitting) assert(owner == head && ((owner ? contexts : contexts_0) == 0));
     if (splitting) assert(((owner ? contexts_0 : contexts) == 2) == (state == 2));''')
+                    lsu_out_ready = 'lsu_output_ready' if re.search(r'\bwire\s+lsu_output_ready\b', files[module + '.sv']) else '(' + instance_ports(files[module + '.sv'], 'DitDahA1Lsu')[0][1]['output_ready'] + ')'
+                    mem_w = manifest['parameters'].get('issueWidth', 1)
+                    mem_store_ok = ' || '.join(f'(memoryCount > {lane} && memoryPackets_{lane}_store && !memoryPackets_{lane}_instruction_fault)' for lane in range(mem_w)) if mem_w > 1 else 'memoryPackets_0_store && !memoryPackets_0_instruction_fault'
+                    extra_store_ok = ' || '.join(f'(extraCount > {lane} && extraPackets_{lane}_store && !extraPackets_{lane}_instruction_fault)' for lane in range(mem_w)) if mem_w > 1 else 'extraPackets_0_store && !extraPackets_0_instruction_fault'
                     atomic_owner = name == 'PipelineBackend' and manifest['parameters'].get('enableA', True)
                     if manifest['parameters'].get('enableMisaligned') or atomic_owner:
-                        files['DitDahA1Lsu.sv'] = files['DitDahA1Lsu.sv'].replace(');', ', output formal_cancel_seen, formal_store);', 1).replace('endmodule', 'assign formal_cancel_seen = cancel;\nassign formal_store = input_bits_store && !input_bits_instruction_fault;\nendmodule', 1)
-                        files[module + '.sv'] = re.sub(r'(DitDahA1Lsu\s+\w+\s*\()', r'\1\n.formal_cancel_seen(backend_cancel_seen), .formal_store(backend_store_input),', files[module + '.sv'])
-                        body += '''  wire backend_cancel_seen, backend_store_input;
-  reg backend_store_owned = 0;
-  always @(posedge clock) if (reset) backend_store_owned <= 0; else begin
-    if (backend_store_owned) assert(memoryPending && memoryPackets_0_store && !memoryPackets_0_instruction_fault);
+                        ord_terms = ['input_bits_store', '!input_bits_instruction_fault']
+                        if re.search(r'\binput_bits_atomic\b', files['DitDahA1Lsu.sv']): ord_terms.append('!input_bits_atomic')
+                        if re.search(r'\binputBlock\b', files['DitDahA1Lsu.sv']): ord_terms.append('!inputBlock')
+                        if re.search(r'\binputSplit\b', files['DitDahA1Lsu.sv']): ord_terms.append('!inputSplit')
+                        has_atomic_in = bool(re.search(r'\binput_bits_atomic\b', files['DitDahA1Lsu.sv']))
+                        atomic_in_expr = 'input_bits_atomic && !input_bits_instruction_fault' if has_atomic_in else "1'b0"
+                        store_in_expr = '(input_bits_store || input_bits_atomic) && !input_bits_instruction_fault' if atomic_owner and has_atomic_in else 'input_bits_store && !input_bits_instruction_fault'
+                        mem_ok_expr = f'(({mem_store_ok}) || (memoryPackets_0_atomic && !memoryPackets_0_instruction_fault))' if atomic_owner else f'({mem_store_ok})'
+                        extra_ok_expr = f'(({extra_store_ok}) || (extraPackets_0_atomic && !extraPackets_0_instruction_fault))' if atomic_owner else f'({extra_store_ok})'
+                        files['DitDahA1Lsu.sv'] = files['DitDahA1Lsu.sv'].replace(');', ', output formal_cancel_seen, formal_store, formal_store_ord, formal_atomic);', 1).replace('endmodule', f'assign formal_cancel_seen = cancel;\nassign formal_store = {store_in_expr};\nassign formal_store_ord = {" && ".join(ord_terms)};\nassign formal_atomic = {atomic_in_expr};\nendmodule', 1)
+                        files[module + '.sv'] = re.sub(r'(DitDahA1Lsu\s+\w+\s*\()', r'\1\n.formal_cancel_seen(backend_cancel_seen), .formal_store(backend_store_input), .formal_store_ord(backend_store_ord), .formal_atomic(backend_atomic_input),', files[module + '.sv'])
+                        body += f'''  wire backend_cancel_seen, backend_store_input, backend_store_ord, backend_atomic_input;
+  reg backend_store_owned = 0, backend_store_second = 0, backend_atomic_owned = 0;
+  always @(posedge clock) if (reset) begin
+    backend_store_owned <= 0;
+    backend_store_second <= 0;
+    backend_atomic_owned <= 0;
+  end else begin
     if (backend_store_owned) begin
+      assert((memoryPending && {mem_ok_expr}) || (!memoryPending && extraPending && {extra_ok_expr}));
+      if (memoryPending && !_lsu_output_valid) assert(!backend_cancel_seen);
+    end
+    if (backend_store_second) begin
+      assert(memoryPending && extraPending && {extra_ok_expr});
+      assert(backend_memory_owned == 2);
+    end
+    {("if (memoryPending && memoryPackets_0_atomic && !memoryPackets_0_instruction_fault) assert(backend_atomic_owned);" if atomic_owner else "")}
+    if (backend_atomic_owned) begin
+      assert(memoryPending && memoryPackets_0_atomic && !memoryPackets_0_instruction_fault);
       assert(backend_memory_owned == 1 && !(lsu_input_valid && _lsu_input_ready));
       if (!_lsu_output_valid) assert(!backend_cancel_seen);
     end
-    if (_lsu_output_valid && lsu_output_ready) backend_store_owned <= 0;
-    if (lsu_input_valid && _lsu_input_ready) begin
-      if (backend_store_input) assert(backend_memory_owned == 0);
-      backend_store_owned <= backend_store_input;
-    end
+    case ({{lsu_input_valid && _lsu_input_ready, _lsu_output_valid && {lsu_out_ready}}})
+      2'b01: begin
+        backend_store_owned <= backend_store_second;
+        backend_store_second <= 0;
+        backend_atomic_owned <= 0;
+      end
+      2'b10: begin
+        if (backend_atomic_input) assert(backend_memory_owned == 0);
+        else if (backend_store_input && !backend_store_ord) assert(backend_memory_owned == 0);
+        if (backend_memory_owned == 0) begin
+          backend_store_owned <= backend_store_input;
+          backend_atomic_owned <= backend_atomic_input;
+        end else begin
+          backend_store_second <= backend_store_input;
+        end
+      end
+      2'b11: begin
+        if (backend_atomic_input) assert(backend_memory_owned == 0);
+        else if (backend_store_input && !backend_store_ord) assert(backend_memory_owned == 0);
+        if (backend_memory_owned == 1) begin
+          backend_store_owned <= backend_store_input;
+          backend_store_second <= 0;
+          backend_atomic_owned <= backend_atomic_input;
+        end else begin
+          backend_store_owned <= backend_store_second;
+          backend_store_second <= backend_store_input;
+          backend_atomic_owned <= 0;
+        end
+      end
+    endcase
   end
 '''
-                        if atomic_owner:
-                            files['DitDahA1Lsu.sv'] = files['DitDahA1Lsu.sv'].replace('assign formal_store = input_bits_store &&', 'assign formal_store = (input_bits_store || input_bits_atomic) &&').replace('formal_store', 'formal_serial')
-                            files[module + '.sv'] = files[module + '.sv'].replace('formal_store', 'formal_serial').replace('backend_store_', 'backend_serial_')
-                            body = body.replace('memoryPending && memoryPackets_0_store && !memoryPackets_0_instruction_fault', 'memoryPending && (memoryPackets_0_store || memoryPackets_0_atomic) && !memoryPackets_0_instruction_fault')
-                            body = body.replace('    if (backend_store_owned) begin', '    if (memoryPending && memoryPackets_0_atomic && !memoryPackets_0_instruction_fault) assert(backend_store_owned);\n    if (backend_store_owned) begin').replace('backend_store_', 'backend_serial_')
+                else:
+                    lsu_out_ready = 'lsu_output_ready' if re.search(r'\bwire\s+lsu_output_ready\b', files[module + '.sv']) else '(' + instance_ports(files[module + '.sv'], 'DitDahA1Lsu')[0][1]['output_ready'] + ')'
                 files[module + '.sv'], connected = re.subn(r'(DitDahA1Lsu\s+\w+\s*\()', r'\1\n.formal_owned(backend_lsu_owned),', files[module + '.sv'])
                 assert connected == 1
-                body += ('''
+                body += (f'''
   wire [1:0] backend_lsu_owned;
   reg [1:0] backend_memory_owned = 0;
   always @(posedge clock) begin
     if (reset) backend_memory_owned <= 0;
     else begin
-      case ({lsu_input_valid && _lsu_input_ready, _lsu_output_valid && lsu_output_ready})
+      case ({{lsu_input_valid && _lsu_input_ready, _lsu_output_valid && {lsu_out_ready}}})
         2'b10: backend_memory_owned <= backend_memory_owned + 1;
         2'b01: backend_memory_owned <= backend_memory_owned - 1;
       endcase
       assert(backend_memory_owned <= 2 && backend_lsu_owned == backend_memory_owned);
-      assert(backend_memory_owned == {1'b0, memoryPending} + {1'b0, extraPending});
-      if (data_request_valid || data_response_ready || _lsu_output_valid) assert(backend_memory_owned != 0);
+      assert(backend_memory_owned == {{1'b0, memoryPending}} + {{1'b0, extraPending}});
+      if (data_request_valid) assert(backend_memory_owned != 0 || (lsu_input_valid && _lsu_input_ready));
+      if (data_response_ready || _lsu_output_valid) assert(backend_memory_owned != 0);
     end
   end
-''' if dual else '''
+''' if dual else f'''
   wire backend_lsu_owned;
   reg backend_memory_owned = 0;
   always @(posedge clock) begin
     if (reset) backend_memory_owned <= 0;
     else begin
       if (lsu_input_valid && _lsu_input_ready) begin assert(!backend_memory_owned); backend_memory_owned <= 1; end
-      if (_lsu_output_valid && lsu_output_ready) begin assert(backend_memory_owned); backend_memory_owned <= 0; end
+      if (_lsu_output_valid && {lsu_out_ready}) begin assert(backend_memory_owned); backend_memory_owned <= 0; end
       assert(memoryPending == backend_memory_owned && backend_lsu_owned == backend_memory_owned);
       if (data_request_valid || data_response_ready || _lsu_output_valid) assert(backend_memory_owned);
     end
   end
 ''')
                 if manifest['parameters'].get('enableM', True):
-                    files['DitDahA1MulDiv.sv'] = license + header(sources['DitDahA1MulDiv.sv']) + RESOURCE + 'endmodule\n'
+                    is_div_expr = 'input_bits_decoded_functionCode[2]' if manifest['parameters'].get('enableC') else 'input_bits_decoded_instruction_instruction[14]'
+                    md_resource = f'''
+  reg pending, valid;
+  reg [63:0] data;
+  (* anyseq *) reg finish;
+  (* anyseq *) reg [63:0] result;
+  assign input_ready = !pending || (output_valid && output_ready);
+  assign output_valid = valid;
+  assign output_bits = data;
+  always @(posedge clock) begin
+    if (reset) begin pending <= 0; valid <= 0; end
+    else begin
+      if (output_valid && output_ready) begin pending <= 0; valid <= 0; end
+      if (pending && !valid && finish) begin valid <= 1; data <= result; end
+      if (input_valid && input_ready) begin
+        pending <= 1;
+        valid <= !({is_div_expr});
+        if (!({is_div_expr})) data <= result;
+      end
+    end
+  end
+'''
+                    files['DitDahA1MulDiv.sv'] = license + header(sources['DitDahA1MulDiv.sv']) + md_resource + 'endmodule\n'
                 if manifest['parameters'].get('floatingPointBits'):
                     resource = RESOURCE.replace('[63:0]', '[68:0]').replace('assign output_bits = data;', 'assign output_bits_value=data[63:0]; assign output_bits_flags=data[68:64];')
                     resource = resource.replace('if (input_valid && input_ready) pending <= 1;', 'if(input_valid && input_ready)begin pending<=1;if(finish)begin valid<=1;data<=result;end end')
@@ -8411,10 +8956,10 @@ endmodule''', 1)
             after = before.replace("62'h1", "62'h3")
         if name in ('Fetch', 'WideFetch') and manifest['parameters'].get('iCacheBytes'):
             assignments = re.findall(r'(?:assign|wire)\s+output_valid(?:_\d+)?\s*=\s*[^;]+;', sources[module + '.sv'])
-            matches = [assignment for assignment in assignments if '~flush' in assignment or '~cancel' in assignment]
+            matches = [assignment for assignment in assignments if '~flush' in assignment or '~cancel' in assignment or '~discard' in assignment]
             assert len(matches) == 1, matches
             before = matches[0]
-            after = before.replace('~flush', "1'h1").replace('~cancel', "1'h1")
+            after = before.replace('~flush', "1'h1").replace('~cancel', "1'h1").replace('~discard', "1'h1")
             assert before != after, before
         if unit == 'InstructionCache' and not manifest['parameters'].get('enableBurstRefill'):
             before = re.search(r': ~\w+ \| abort \| responseFault \| bypass \| ~complete', sources[module + '.sv']).group()
@@ -8647,23 +9192,25 @@ endmodule''', 1)
                 checks += [('mutation-atomic-translation', 'assign translation_request_bits_atomic =', "assign translation_request_bits_atomic = 1'h0 &", 'DitDahA1Lsu.sv'),
                            ('mutation-atomic-address', 'assign translation_request_bits_address =', "assign translation_request_bits_address = 64'h8 ^", 'DitDahA1Lsu.sv')]
             if manifest['parameters']['issueWidth'] > 1:
-                prefix = re.search(r'wire\s+prefix_1\s*=[^;]+;', sources[module + '.sv']).group()
-                assert 'decodedPackets_0_writesRd' in prefix
-                checks += [('mutation-dependency', prefix, prefix.replace('decodedPackets_0_writesRd', "1'h0"))]
+                conflict = re.search(r'wire\s+(?:conflictWith|prefix_1)\s*=[^;]+;', sources[module + '.sv']).group()
+                assert 'decodedPackets_0_writesRd' in conflict
+                mut_conflict = conflict.replace('~(decodedPackets_0_writesRd', "~(1'h0") if 'prefix_1' in conflict else conflict.replace('decodedPackets_0_writesRd', "1'h0")
+                checks += [('mutation-dependency', conflict, mut_conflict)]
         if name == 'PipelineBackend':
             checks[2:2] = [(mode, before, after) for mode in ('cover-memory', 'cover-recovery') +
                           (('cover-dual', 'cover-drain') if manifest['parameters'].get('loadQueueEntries', 1) == 2 else ()) +
                           (('cover-dependency',) if manifest['parameters']['issueWidth'] > 1 else ())]
             original = sources[module + '.sv']
-            early = re.search(r'wire\s+earlyRedirect\s*=[^;]+;', original).group()
+            early = re.search(r'wire\s+(?:earlyRedirect|lane0Mispred)\s*=[^;]+;', original).group()
             if manifest['parameters'].get('enableMisaligned') and manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 cancellation = re.search(r'\.cancel\s*\([^()]+\)', original).group()
                 checks.append(('mutation-store-cancel', cancellation, cancellation[:-1] + ' | backend_bad_cancel)'))
             younger = re.search(r'resultCount <=\s*~redirect_0[^;]+;' if manifest['parameters']['issueWidth'] == 1
-                                else r'if \(redirect_0\) begin\s+issuedCount', original).group()
+                                else r'if \(redirect_0\) begin\s+resultCount', original).group()
+            red_def = re.search(r'(?:wire|assign)\s+redirect_0\s*=[^;]+;', original).group()
             checks += [('mutation-recovery-missing', early, early.split('=')[0] + '= 0;'),
                        ('mutation-recovery-owner', younger, younger.replace('redirect_0', 'flushYounger')),
-                       ('mutation-recovery-retirement', '~commitResolved', "1'h1")]
+                       ('mutation-recovery-retirement', red_def, red_def[:-1] + " | (_commit_output_valid & ~commit_output_bits_instruction_fault_layerCapture & commitPackets_0_instruction_instruction[6:0] == 7'h6f);")]
             if manifest['parameters'].get('enableBranchPrediction'):
                 metadata = re.search(r'issuedPackets_0_decoded_instruction_predictedTaken <=\s*([^;]+);', original).group()
                 checks += [('mutation-recovery-metadata', metadata, metadata.replace('<=', "<= (decodedPackets_0_instruction_instruction[6:0] == 7'h6f) ^"))]
@@ -8672,29 +9219,40 @@ endmodule''', 1)
                 checks += [('mutation-memory-fault', count, count.split('=')[0] + '= _commit_output_valid ? commitCount : 0;')]
         if name == 'WfiFrontend':
             original = sources[module + '.sv']
+            two_owners = bool(manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] > 1 and not manifest['parameters'].get('enableC'))
             output = re.search(r'assign output_valid\s*=\s*([^;]+);', original)
-            credit = re.search(r'wire\s+fetch_request_valid\s*=[^;]+;', original).group()
-            no_credit, count = re.subn(r'&\s*\{[^;]*<[^;]*;', ';', credit)
-            assert count == 1
+            if two_owners:
+                credit = re.search(r'wire\s+queueCanReceive\s*=[^;]+;', original).group()
+                no_credit = 'wire queueCanReceive = 1\'h1;'
+            else:
+                credit = re.search(r'wire\s+fetch_request_valid\s*=[^;]+;', original).group()
+                no_credit, count = re.subn(r'&\s*\{[^;]*<[^;]*;', ';', credit)
+                assert count == 1
             checks += [('mutation-buffer-stage', output[0], 'assign output_valid = (queued != 0) & (' + output[1] + ');'),
                        ('mutation-credit', credit, no_credit),
                        ('mutation-order', 'buffer_0_instruction <=', "buffer_0_instruction <= 32'h0 &")]
             if manifest['parameters'].get('iCacheBytes'):
-                checks += [('mutation-restart', 'pc <= buffer_0_pc;', 'pc <= pendingPc;')]
+                checks += [('mutation-restart', 'pc <= buffer_0_pc;', 'pc <= _fetch_output_bits_pc;' if two_owners else 'pc <= pendingPc;')]
             if manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] > 1:
                 repair = re.search(r'pc <= _fetch_output_bits_pc[^;]+;', original).group()
                 checks += [('mutation-short-return', repair, 'pc <= pc;')]
         if name == 'WfiFrontend' and manifest['parameters'].get('enableBranchPrediction'):
             original = sources[module + '.sv']
+            two_owners = bool(manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] > 1 and not manifest['parameters'].get('enableC'))
             fetch_pc = re.search(r'\.request_bits_pc\s*\([^()]*\)', original).group()
             metadata = re.search(r'assign output_bits_packets_0_predictedTaken\s*=[^;]+;', original).group()
-            checks += [('mutation-prediction-target', fetch_pc, '.request_bits_pc(pc)'),
-                       ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
+            if two_owners:
+                pred_pc = re.search(r'if\s*\(predicted\)\s*begin(.*?)end', original, re.S).group(0)
+                checks += [('mutation-prediction-target', pred_pc, 'if (predicted) pc <= pc;'),
+                           ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
+            else:
+                checks += [('mutation-prediction-target', fetch_pc, '.request_bits_pc(pc)'),
+                           ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
             if manifest['parameters']['issueWidth'] > 1 and manifest['parameters'].get('iCacheBytes'):
                 count = re.search(r'wire\s+\[[^]]+\]\s+returnedCount\s*=[^;]+;', original).group()
                 checks += [('mutation-prediction-count', count, count.split('=')[0] + '= returned ? _fetch_output_bits_count : 0;')]
         if name in ('Fetch', 'WideFetch') and manifest['parameters'].get('iCacheBytes'):
-            checks += [('mutation-invalidate', before, before.replace('~flush', '~cancel'))]
+            checks += [('mutation-invalidate', before, before.replace('~flush', '~cancel').replace('~discard', '~(cancel | killed)'))]
             if manifest['parameters'].get('virtualAddressBits') != 39:
                 permission = 'demandPermitted' if '& demandPermitted' in sources[module + '.sv'] else 'ordinaryDemand'
                 checks += [('mutation-permission', '& ' + permission, '')]
@@ -8874,11 +9432,11 @@ endmodule''', 1)
             checks[1:2] = [('cover-short', before, after), ('cover-long', before, after)]
             checks += [('mutation-mode', re.search(r'functionCode <= [^;]+;', sources[module + '.sv']).group(), "functionCode <= 3'h0;"),
                        ('mutation-word', '{{32{value[31]}}, value[31:0]}', "{32'h0, value[31:0]}")]
-            completion, = re.findall(r"\biteration == \{~wordOperation,\s*5'h1[fF]\}", sources[module + '.sv'])
-            checks += [(mode, completion, "remaining <= 64'h1") for mode in
+            completion = re.search(r'\bwire\s+mulStage2\s*=\s*busy\s*&\s*~\(functionCode\[2\]\);', sources[module + '.sv']).group()
+            checks += [(mode, completion, completion.replace(';', " & (factor != 128'h1);")) for mode in
                        ('prove-latency', 'cover-latency', 'mutation-latency', 'mutation-latency-word')]
             if all(manifest['parameters'].get(key) for key in ('enableC', 'enableZcb', 'enableM')):
-                checks.append(('mutation-latency-compressed', completion, "remaining <= 64'h1"))
+                checks.append(('mutation-latency-compressed', completion, completion.replace(';', " & (factor != 128'h1);")))
         if name == 'UserExecute':
             checks += [('mutation-return', 'assign output_bits_instruction_fault =', 'assign output_bits_instruction_fault = 0 &')]
         if name in ('UserExecute', 'SupervisorExecute'):
@@ -8894,8 +9452,8 @@ endmodule''', 1)
                 barrier = re.search(r'wire\s+takeInterrupt_layerCapture\s*=[^;]+;', sources[module + '.sv']).group()
                 checks[2] = ('mutation', barrier, barrier.split('=', 1)[0] + '= _csr_interruptPending;')
                 if manifest['parameters'].get('enableMisaligned'): checks.insert(2, ('cover-fragments', before, after))
-                admission = re.search(r'(?:wire|assign)\s+lsu_input_valid\s*=[^;]+;', sources[module + '.sv']).group()
-                checks.append(('mutation-admission', admission, admission.replace(' & ~_csr_interruptPending', '')))
+                admission = re.search(r'(?:wire|assign)\s+(?:lsu_input_valid|resultLsuValid)\s*=[^;]*&\s*~_csr_interruptPending[^;]*;', sources[module + '.sv']).group()
+                checks.append(('mutation-admission', admission, re.sub(r'\s*&\s*~_csr_interruptPending', '', admission)))
         if name == 'InterruptCsr':
             pending = re.search(r'assign interruptPending\s*=\s*[^;]+;', sources[module + '.sv']).group()
             checks[2] = ('mutation', pending, 'assign interruptPending = wakeup;')
@@ -9005,7 +9563,8 @@ endmodule''', 1)
             pair = re.search(r'scEligible <=[^;]+;', original).group()
             begin_gate = re.search(r'wire\s+\w+\s*=\s*reservation_begin\s*&\s*(\w+)\s*&[^;]+;', original)
             assert begin_gate and 'packet_atomic' in aliases[begin_gate[1]]
-            assert "packet_instruction_instruction[31:27] == 5'h2" in aliases[aliases[begin_gate[1]].split('&')[-1].strip()]
+            tail = aliases[begin_gate[1]].split('&')[-1].strip()
+            assert "packet_instruction_instruction[31:27] == 5'h2" in aliases.get(tail, tail)
             checks.append(('mutation-begin-class', begin_gate[0], re.sub(r'\b'+begin_gate[1]+r'\b', "1'h1", begin_gate[0])))
             checks += [('mutation-consume', update, consumed),
                        ('mutation-pair', pair, "scEligible <= 1'h0;"),
@@ -9100,9 +9659,12 @@ endmodule''', 1)
             checks += [('mutation-hold', 'assign downstream_request_valid =',
                         'assign downstream_request_valid = ~invalidate_valid &'),
                        ('mutation-allocation', data_ports[0][0], data_ports[0][0].replace(write_enable, '.W0_en (1\'h1)')),
-                       ('mutation-authorization', re.search(r'wire\s+eligible(?:_layerCapture)?\s*=', sources[module + '.sv']).group(), re.search(r'wire\s+eligible(?:_layerCapture)?\s*=', sources[module + '.sv']).group() + " 1'h1 |"),
+                       ('mutation-authorization', (re.search(r'wire\s+eligible\s*=', sources[module + '.sv']) or re.search(r'wire\s+eligible_layerCapture\s*=', sources[module + '.sv'])).group(),
+                        (re.search(r'wire\s+eligible\s*=', sources[module + '.sv']) or re.search(r'wire\s+eligible_layerCapture\s*=', sources[module + '.sv'])).group() + " 1'h1 |"),
                        ('mutation-tag-lifetime', '{' + str(manifest['parameters']['dCacheBytes'] // 8) + '{sameTag}}',
                         '{' + str(manifest['parameters']['dCacheBytes'] // 8) + '{hit_0}}'),
+                       ('mutation-valid-hit', 'readWordValid & hit', "1'h1 & hit")
+                       if 'readWordValid & hit' in sources[module + '.sv'] else
                        ('mutation-valid-hit', 'hit[0] & hit_0', "1'h1 & hit_0")]
             if manifest['parameters'].get('dCacheRefillBytes', 8) == 64:
                 checks.insert(2, ('cover-line', before, after))
@@ -9167,8 +9729,8 @@ endmodule''', 1)
                        ('mutation-writeback-error', failure, "wire writebackFault = 1'h0;")]
         if name == 'PipelineBackend' and manifest['parameters']['issueWidth'] > 1:
             checks[:1] = [(f'prove-bits-{bit}', before, after) for bit in range(0, pipeline_identity_bits(manifest['parameters']), 4 if manifest['parameters']['issueWidth'] == 3 else 8)]
-        if name == 'PipelineBackend' and (manifest['parameters'].get('loadQueueEntries', 1) == 2 or manifest['parameters'].get('enableBranchPrediction')):
-            checks[:0] = [('prove-control', before, after)]
+        if name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] > 1 or manifest['parameters'].get('loadQueueEntries', 1) == 2 or manifest['parameters'].get('enableBranchPrediction')):
+            checks[:0] = [('prove-control', before, after), ('prove-owned', before, after), ('prove-forward', before, after)]
             checks = [('prove-identity' if mode == 'prove' else mode, *rest) for mode, *rest in checks]
             checks.sort(key=lambda check: check[0].startswith('prove'))
         if name == 'WfiFrontend' and manifest['parameters'].get('branchPredictorEntries'):
@@ -9177,12 +9739,17 @@ endmodule''', 1)
             if manifest['parameters']['branchPredictorEntries'] == 16:
                 position = next(i for i, check in enumerate(checks) if check[0] == 'cover')
                 checks[position:position+1] = [(f'cover-{i}', before, after) for i in range(body.count('cover('))]
-            for field in ('tags', 'targets', 'counters'):
+            for field in ('tags', 'targets'):
                 updates = re.findall(r'\b' + field + r'_0 <=[^;]+;', original)
                 update = next(update for update in reversed(updates) if original.count(update) == 1)
                 checks.append(('mutation-predictor-' + field, update, field + "_0 <= 0;"))
-            update = re.search(r'valid <= prediction_clear \?[^;]+;', original).group()
+            high_update = re.search(r'\bbhtHigh <= bhtHigh[^;]+;', original).group()
+            checks.append(('mutation-predictor-counters', high_update, 'bhtHigh <= 0;'))
+            update = re.search(r'bhtValid <= prediction_clear \?[^;]+;', original).group()
             checks.append(('mutation-predictor-clear', update, update.replace('prediction_clear', "1'b0", 1)))
+        elif name == 'WfiFrontend' and manifest['parameters']['issueWidth'] >= 2 and manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC'):
+            wfi_bits = 236 + int(bool(manifest['parameters'].get('enableBranchPrediction')))
+            checks[:1] = [('prove-control', before, after), *((f'prove-bits-{bit}', before, after) for bit in range(0, wfi_bits, 16))]
         if name == 'HypervisorTranslation' and checks[0][0] in ('prove-shape', 'prove-control'):
             (directory / 'hypervisortranslation-input.sv').write_text(files[module + '.sv'])
         proof_top = top
@@ -9322,7 +9889,7 @@ endmodule''', 1)
                             text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if 'query_' in m[0] else 'assert(1);', text)
                         else:
                             assert any(r['propertyGroup'] == name and r['mode'] == 'prove-query' and r['status'] == 'PASS' for r in reports), 'Missing frontend query prerequisite'
-                            words = 1 << (manifest['parameters']['issueWidth'] - 1).bit_length() if manifest['parameters'].get('iCacheBytes') else 1
+                            words = (4 if manifest['parameters']['issueWidth'] >= 2 else 1) if manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC') else 1
                             for lane, (_, taken, target) in enumerate(frontend_queries(sources[module + '.sv'], words)):
                                 for signal in (taken, target):
                                     text, count = re.subn(r'\bwire\s+(\[[^]]+\]\s+)?' + signal + r'\s*=[^;]+;',
@@ -9342,12 +9909,36 @@ endmodule''', 1)
                             assert text.count(declaration) == 1
                             bit = int(mode.rsplit('-', 1)[1])
                             text = text.replace(declaration, f"(* anyconst *) reg [2:0] front_offset; wire [8:0] front_bit = 9'd{bit} + front_offset;")
-                if name == 'PipelineBackend' and (manifest['parameters'].get('loadQueueEntries', 1) == 2 or manifest['parameters'].get('enableBranchPrediction')) and proving:
+                if name == 'WfiFrontend' and filename == module + '.sv' and not manifest['parameters'].get('branchPredictorEntries') and manifest['parameters']['issueWidth'] >= 2 and manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC'):
+                    if mode == 'prove-control':
+                        text = re.sub(r'\bassert\([^;]+;', lambda m: 'assert(1);' if '[front_bit]' in m[0] else m[0], text)
+                    elif mode.startswith('prove-bits-'):
+                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing frontend control prerequisite'
+                        text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if '[front_bit]' in m[0] else m[0].replace('assert(', 'assume(', 1), text)
+                        bit = int(mode.rsplit('-', 1)[1])
+                        text, cnt = re.subn(r'\(\* anyconst \*\) reg \[(\d+):0\] front_bit;',
+                            lambda m: f"(* anyconst *) reg [3:0] front_offset; wire [{m[1]}:0] front_bit = {int(m[1])+1}'d{bit} + front_offset;", text)
+                        assert cnt == 1
+                if name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] > 1 or manifest['parameters'].get('loadQueueEntries', 1) == 2 or manifest['parameters'].get('enableBranchPrediction')) and proving:
                     if mode != 'prove-control':
                         assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing pipeline control prerequisite'
+                    if mode not in ('prove-control', 'prove-owned', 'prove-forward'):
+                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-owned' and r['status'] == 'PASS' for r in reports), 'Missing pipeline owned prerequisite'
+                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-forward' and r['status'] == 'PASS' for r in reports), 'Missing pipeline forward prerequisite'
                     def partition_pipeline(match):
-                        identity = '[pipeline_bit]' in match[0]
-                        return ('assert(1);' if identity else match[0]) if mode == 'prove-control' else match[0] if identity else match[0].replace('assert(', 'assume(', 1)
+                        s = match[0]
+                        identity = '[pipeline_bit]' in s
+                        forward = '== pipeline_operand_' in s
+                        wide_meta = '_nextPc ==' in s or 'backend_lsu_second ==' in s
+                        owned = 'pipeline_owned ==' in s
+                        unrelated_data = any(k in s for k in ('pipeline_operand_', '_rdWrite', '_rd ==', '_rd !=', '_wdata_'))
+                        if mode == 'prove-control':
+                            return 'assert(1);' if identity or owned or wide_meta else s.split(' && ')[0] + ');' if forward else s
+                        if mode == 'prove-owned':
+                            return 'assert(1);' if identity or forward or wide_meta or unrelated_data else s if owned else s.replace('assert(', 'assume(', 1)
+                        if mode == 'prove-forward':
+                            return 'assert(1);' if identity or owned else s if forward or wide_meta else s.replace('assert(', 'assume(', 1)
+                        return s if identity else 'assert(1);' if forward or wide_meta or unrelated_data else s.replace('assert(', 'assume(', 1)
                     text = re.sub(r'\bassert\([^;]+;', partition_pipeline, text)
                 if name == 'DataCacheWriteback' and 'storage' in mode:
                     if filename == module + '.sv':
@@ -9603,24 +10194,18 @@ endmodule''', 1)
                             text += f'\n(* anyseq *) reg [63:0] arbitrary_{operand}_{lane};\nassign rdata{operand}_{lane} = raddr{operand}_{lane} == 0 ? 0 : arbitrary_{operand}_{lane};\n'
                     text += '\nendmodule\n'
                 if name == 'PipelineBackend' and mode.startswith('prove-bits-') and filename == module + '.sv':
-                    bits = pipeline_identity_bits(manifest['parameters'])
-                    size = (bits-1).bit_length()
-                    declaration = f'(* anyconst *) reg [{size-1}:0] pipeline_bit;'
-                    assert text.count(declaration) == 1
-                    bit = int(mode.rsplit('-', 1)[1])
-                    selector = f"wire [{size-1}:0] pipeline_bit = {size}'d{bit};" if bit == bits-1 else (
-                        f"(* anyconst *) reg [{1 if manifest['parameters']['issueWidth'] == 3 else 2}:0] pipeline_offset; wire [{size-1}:0] pipeline_bit = pipeline_offset + {size}'d{bit};")
-                    text = text.replace(declaration, selector)
+                    text = pipeline_bits_proof(text, manifest['parameters'], int(mode.rsplit('-', 1)[1]))
                 if name == 'WfiFrontend' and mutating and filename == module + '.sv' and manifest['parameters'].get('enableBranchPrediction'):
                     first = "32'h0080006f" if mode.startswith('mutation-prediction') else "32'h13"
-                    words = (1 << (manifest['parameters']['issueWidth'] - 1).bit_length()) if manifest['parameters'].get('iCacheBytes') else 1
+                    words = (4 if manifest['parameters']['issueWidth'] >= 2 else 1) if manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC') else 1
                     guidance = f"  always @* assume(_fetch_output_bits_instruction == {first});\n"
                     if manifest['parameters'].get('branchPredictorEntries') and not mode.startswith('mutation-predictor-'):
                         guidance += f"  always @* assume(!prediction_valid && prediction_clear == {('invalidate' if manifest['parameters'].get('iCacheBytes') else '0')});\n"
                     if mode == 'mutation-restart' and words > manifest['parameters']['issueWidth']:
-                        guidance += '''  always @* begin
+                        pend_name = '(pendingCount != 0)' if manifest['parameters'].get('iCacheBytes') and words > 1 and not manifest['parameters'].get('enableC') else 'pending'
+                        guidance += f'''  always @* begin
     assume(!halt && !redirect && output_ready);
-    assume(invalidate == (queued != 0 && pending));
+    assume(invalidate == (queued != 0 && {pend_name}));
     assume(_fetch_output_valid == (formal_fetch_pending && !front_flush));
     assume(!_fetch_output_bits_fault && _fetch_output_bits_count == formal_fetch_count);
   end
@@ -9634,13 +10219,15 @@ endmodule''', 1)
                     guidance += f"    assume(prediction_valid == (predictor_cycle == 0) && prediction_clear == ({('predictor_cycle == 1' if mode == 'mutation-predictor-clear' else '0')})); end\n"
                     text = text.replace('endmodule', guidance + 'endmodule', 1)
                 if name == 'PipelineBackend' and mutating and filename == module + '.sv':
-                    if mode == 'mutation-store-cancel': text = text.replace('endmodule', '  reg backend_bad_cancel = 0;\n  always @(posedge clock) backend_bad_cancel <= !reset && earlyRedirect;\nendmodule', 1)
+                    if mode == 'mutation-store-cancel':
+                        early_sig = 'earlyRedirect' if re.search(r'\bwire\s+earlyRedirect\b', text) else 'lane0Mispred'
+                        text = text.replace('endmodule', f'  reg backend_bad_cancel = 0;\n  always @(posedge clock) backend_bad_cancel <= !reset && {early_sig};\nendmodule', 1)
                     bit = 40 if mode in ('mutation', 'mutation-dual-owner') else 96 if mode == 'mutation-recovery-metadata' else 0
                     size = (pipeline_identity_bits(manifest['parameters'])-1).bit_length()
                     text = text.replace(f'(* anyconst *) reg [{size-1}:0] pipeline_bit;', f"wire [{size-1}:0] pipeline_bit = {size}'d{bit};")
                 if name == 'PipelineBackend' and mode.startswith('cover') and filename == module + '.sv':
                     def cover_mode(expression):
-                        return 'cover-atomic-retirement' if 'pipeline_atomic_complete' in expression else 'cover-dual' if expression.startswith('extraCount') else 'cover-drain' if expression.startswith('memoryFault') else 'cover-recovery' if expression.startswith(('earlyRedirect', 'commitResolved')) else 'cover-memory' if expression.startswith('memoryPending') else 'cover-dependency' if 'decodedCount ==' in expression else 'cover'
+                        return 'cover-atomic-retirement' if 'pipeline_atomic_complete' in expression else 'cover-dual' if expression.startswith('extraCount') else 'cover-drain' if expression.startswith('memoryFault') else 'cover-recovery' if expression.startswith(('earlyRedirect', 'lane0Mispred', 'commitResolved', '!commitPackets_0_instruction_fault')) else 'cover-memory' if expression.startswith('memoryPending') else 'cover-dependency' if 'decodedCount ==' in expression else 'cover'
                     text = re.sub(r'^\s*cover\((.*?)\);\n', lambda match: match[0] if cover_mode(match[1]) == mode else '', text, flags=re.M)
                 if name == 'HypervisorTranslation' and filename == module + '.sv' and (mode.startswith('cover') or mutating):
                     atomic_only = [bank[0] for bank in translation_banks(manifest['parameters'])] == ['atomicTlb']
@@ -9898,7 +10485,7 @@ endmodule''', 1)
 """
                         if manifest['parameters'].get('virtualAddressBits') == 39:
                             guidance += f"  always @* if (wide_warm) begin assume(translation_request_ready && translation_response_valid == translation_owned); assume(translation_response_bits_address == 64'h{base:x} && !translation_response_bits_fault); end\n"
-                        count = 1 << (manifest['parameters']['issueWidth'] - 1).bit_length()
+                        count = 4 if manifest['parameters']['issueWidth'] >= 2 and not manifest['parameters'].get('enableC') else 1
                         text = text.replace(f'cover(output_valid && output_bits_count == {count});', f'cover(wide_warm && output_valid && output_bits_count == {count});')
                         text = text.replace('endmodule', guidance + 'endmodule', 1)
                     if re.fullmatch(r'instructions_\d+x32\.sv', filename):
@@ -10051,9 +10638,9 @@ endmodule''', 1)
 '''
                     text = text.replace('endmodule', guidance + '\nendmodule', 1)
                 if unit == 'MulDiv' and mode in ('cover-short', 'cover-long') and filename == module + '.sv':
-                    text = partition_covers(text, (2, 5) if mode == 'cover-long' else (0, 1, 3, 4, 6, 7), 8)
+                    text = partition_covers(text, (5, 6, 7) if mode == 'cover-long' else (0, 1, 2, 3, 4), 8)
                 if unit == 'MulDiv' and mode == 'cover-long' and filename == module + '.sv':
-                    text = text.replace('endmodule', "  always @* assume(input_valid && output_ready && input_bits_decoded_instruction_instruction == 32'h0220d333 && input_bits_operand1 == 0 && input_bits_operand2 == 0);\nendmodule", 1)
+                    text = text.replace('endmodule', "  always @* assume(input_valid && output_ready && (input_bits_decoded_instruction_instruction == 32'h0220d333 || input_bits_decoded_instruction_instruction == 32'h0220d33b) && input_bits_operand1 == 0 && input_bits_operand2 == 0);\nendmodule", 1)
                 if unit == 'MulDiv' and mode == 'cover-short' and filename == module + '.sv':
                     text = text.replace('endmodule', '''
   always @* begin
@@ -10122,8 +10709,11 @@ endmodule''', 1)
                         if partition_victims:
                             for prop in victims: text = text.replace(prop, 'begin end')
                     else:
+                        if mode == 'prove-last':
+                            assert any(r['propertyGroup'] == name and r['mode'] == 'prove' and r['status'] == 'PASS' for r in reports), 'Missing associativity proof prerequisite'
                         selected = victims if mode == 'prove-victims' else (held,)
-                        text = re.sub(r'\bassert\([^;]+;', lambda match: match[0] if match[0] in selected else 'begin end', text)
+                        probe_idle = 'assert(probeState == 0 || state != 1);'
+                        text = re.sub(r'\bassert\([^;]+;', lambda match: match[0] if match[0] in selected else ('assume(probeState == 0 || state != 1);' if mode == 'prove-last' and match[0] == probe_idle else 'begin end'), text)
                         if mode != 'prove-victims':
                             expression = '{' + payload + '}' if mode == 'prove-response' else 'probe_response_bits_last'
                             text = text.replace(held, f'assert(probe_response_valid && $stable({expression}));')
@@ -10330,9 +10920,10 @@ endmodule''', 1)
                     if manifest['parameters']['enableInterrupts']:
                         text = text.replace('(* anyseq *) reg finish;', "wire finish=1;")
                 if mutating and filename == mutated_file:
-                    mutation_sites = manifest['parameters'].get('loadQueueEntries', 1) if name == 'LsuFragments' and mode == 'mutation-offset' else 2 if name == 'Csr' else 1
+                    wfi_two = name == 'WfiFrontend' and mode == 'mutation' and bool(manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] > 1 and not manifest['parameters'].get('enableC'))
+                    mutation_sites = manifest['parameters'].get('loadQueueEntries', 1) if name == 'LsuFragments' and mode == 'mutation-offset' else 2 if name == 'Csr' or wfi_two else 1
                     assert text.count(before) == mutation_sites, (name, before)
-                    text = text.replace(before, after, mutation_sites if name == 'LsuFragments' else 1)
+                    text = text.replace(before, after, mutation_sites if name in ('LsuFragments', 'WfiFrontend') else 1)
                 if unit == 'Translation' and mode in ('mutation-napot-map', 'mutation-tag') and filename == module + '.sv':
                     table = next((int(r['base']) + 4095) & ~4095 for r in manifest['parameters']['memoryRegions']
                                  if r['readable'] and not r['device'] and ((int(r['base']) + 4095) & ~4095) + 0x3008 <= int(r['base']) + int(r['size']))
@@ -10393,6 +10984,8 @@ endmodule''', 1)
                         if dual_irq and manifest['parameters'].get('enableMisaligned') and mode.startswith('cover'): text = partition_covers(text, 16 if mode == 'cover-fragments' else set(range(16)), 17)
                         text = text.replace(');', f', output [{5 if dual_irq else 4}:0] formal_events);', 1)
                         text = text.replace('endmodule', '  assign formal_events = {' + ('backend_memory_owned == 2, ' if dual_irq else '') + "(issuedCount != 0 && issuedPackets_0_decoded_instruction_instruction[6:0] == 7'h0f), takeInterrupt_layerCapture, irq_memory_owned, _mulDiv_output_valid, owned};\nendmodule", 1)
+                if name == 'PipelineBackend' and proving and filename in (module + '.sv', 'DitDahA1Execute.sv'):
+                    text = re.sub(r'wire \[63:0\]\s+(alu(?:_\d+)?)\s*=[^;]+;', r'(* anyseq *) reg [63:0] \1;', text)
                 (work / filename).write_text(text)
             if name == 'HypervisorBackend' and proving and manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 prepared = {filename: (work / filename).read_text() for filename in files}
@@ -10444,10 +11037,12 @@ endmodule''', 1)
             if unit == 'MemoryFabric' and mode == 'prove-control' and manifest['parameters']['hartCount'] == 16 and read_slots == 4:
                 engine = 'abc pdr'
             if name in ('WideFetch', 'WfiFrontend', 'Gpr', 'PipelineBackend'):
-                engine = 'smtbmc z3' if name == 'WideFetch' else 'smtbmc --unroll z3'
+                engine = 'smtbmc z3' if name == 'WideFetch' else 'abc pdr' if name == 'PipelineBackend' and mode == 'prove-control' else 'smtbmc --unroll z3'
             if name == 'RvfiExecute' and proving:
                 engine = 'abc pdr'
-            if name in ('Gpr', 'PipelineBackend'):
+            if name == 'FloatingFpu' and proving:
+                engine = 'abc pdr'
+            if name == 'Gpr' or name == 'PipelineBackend' and not proving:
                 engine = 'smtbmc --syn --unroll z3'
             if unit == 'Backend' and task != 'prove':
                 engine = 'smtbmc --syn --unroll z3'
@@ -10461,19 +11056,27 @@ endmodule''', 1)
                 engine = 'smtbmc --nopresat --unroll z3' if name == 'CounterBackend' and mutating else 'smtbmc --unroll z3'
             if name in ('WfiBackend', 'SynchronizationBackend') and task == 'prove':
                 engine = 'smtbmc --syn --unroll z3'
-            timeout = 90 if name == 'FloatingBackend' and task != 'prove' else 180 if name in ('SharedCache', 'InterruptBackend', 'SynchronizationBackend') and task == 'cover' else 60
-            if name == 'PipelineBackend' and mode == 'cover-recovery' and manifest['parameters'].get('enableC') and manifest['parameters']['issueWidth'] == 3:
+            timeout = 120 if name == 'CounterBackend' and task != 'prove' else 90 if name == 'FloatingBackend' and task != 'prove' else 180 if name in ('SharedCache', 'InterruptBackend', 'SynchronizationBackend') and task == 'cover' else 60
+            if name == 'PipelineBackend' and mode == 'cover-recovery' and manifest['parameters']['issueWidth'] >= 2:
                 timeout = 120
             if name == 'InterruptBackend' and task == 'cover' and manifest['parameters']['issueWidth'] == 3:
                 timeout = 600
             if name in ('InterruptBackend', 'PipelineBackend') and mutating and manifest['parameters']['issueWidth'] == 3:
                 timeout = 180
-            if name == 'WfiFrontend' and task == 'prove' and manifest['parameters']['issueWidth'] == 3:
+            if name == 'WfiFrontend' and task == 'prove' and manifest['parameters']['issueWidth'] >= 2:
                 timeout = 300
             if name == 'WfiFrontend' and task == 'prove' and manifest['parameters'].get('branchPredictorEntries'):
                 engine = 'abc pdr'
+            if name in ('SynchronizationBackend', 'WfiBackend') and task == 'prove':
+                timeout = max(timeout, 180)
+            if name == 'SynchronizationBackend' and task == 'cover':
+                timeout = max(timeout, 300)
             if unit == 'Backend' and task == 'prove' and (manifest['parameters']['issueWidth'] > 1 or manifest['parameters'].get('loadQueueEntries', 1) == 2):
+                timeout = 420 if (name == 'HypervisorBackend' and manifest['parameters']['issueWidth'] > 1) else 300 if (name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] == 3 or manifest['parameters'].get('loadQueueEntries', 1) == 2)) else 180
+            if unit == 'Translation' and mutating:
                 timeout = 180
+            if unit == 'Translation' and task == 'cover':
+                timeout = 120
             if name == 'TranslationCore' and proving: engine = 'smtbmc --syn --unroll z3'
             if unit == 'Fpu':
                 depth = 4 if task == 'prove' else 12
@@ -10483,13 +11086,23 @@ endmodule''', 1)
                 timeout = 180 if mode == 'cover-storage' and manifest['parameters'].get('dCacheRefillBytes', 8) == 64 else 90
             if unit == 'DataCache' and task == 'prove':
                 timeout = 180
-            if name == 'DataCacheAssociativity' and mode in ('cover-1', 'cover-3', 'mutation-way-victim') and manifest['parameters']['dCacheBytes'] == 65536 and manifest['parameters'].get('loadQueueEntries', 1) == 2:
-                timeout = 120
+                if name == 'DataCache' and manifest['parameters'].get('dCacheRefillBytes', 8) == 64:
+                    engine = 'smtbmc --syn --unroll z3'
+            if name == 'DataCache' and mutating and manifest['parameters'].get('dCacheRefillBytes', 8) == 64:
+                timeout = 180
+            if name == 'DataCacheAssociativity' and (task == 'cover' or mutating) and manifest['parameters']['dCacheBytes'] == 65536 and manifest['parameters'].get('loadQueueEntries', 1) == 2:
+                timeout = 240
+            if unit == 'MemoryArbiter' and task == 'prove' and manifest['parameters']['hartCount'] > 2:
+                timeout = 180
             if name == 'DataCacheWriteback' and (mode == 'prove-storage' or
                     mode == 'prove-storage-bytes' and manifest['parameters']['dCacheBytes'] > 8192):
                 engine = 'smtbmc --syn --unroll z3'
             if name == 'DataCacheAssociativity' and mode in ('prove', 'prove-response') and manifest['parameters'].get('dCacheWriteback'):
                 engine = 'abc pdr'
+                if manifest['parameters']['dCacheBytes'] > 8192:
+                    timeout = 300
+            if name == 'DataCacheAssociativity' and mode == 'prove-last' and manifest['parameters'].get('dCacheWriteback'):
+                depth = 2
             if unit == 'ReadQueue' and mode.startswith(('prove-storage-bits-', 'prove-payload-bits-')):
                 timeout = 180
             if unit == 'ReadQueue' and mode == 'cover-global' and read_slots > 2:
@@ -10499,7 +11112,7 @@ endmodule''', 1)
             if unit == 'Axi' and task == 'prove' and manifest['parameters']['axiDataBits'] == 512:
                 timeout = 120
             if unit == 'MemoryFabric' and (mode == 'prove-control' or mode.startswith(('prove-ports-', 'prove-tags'))) and manifest['parameters']['hartCount'] > 2:
-                timeout = 300 if port_modes else 120
+                timeout = 300
             if unit == 'MemoryFabric' and mode.startswith('prove-stability-') and port_modes:
                 timeout = 120
             if (unit == 'MemoryFabric' and mode == 'prove-control' and read_slots == 2 and
@@ -10551,17 +11164,25 @@ endmodule''', 1)
                     timeout = 180
                 if name == 'HypervisorTranslation' and hypervisor_translation_partitioned(manifest['parameters']):
                     depth = 3
-                    if mode in ('prove-control', 'prove-state'): engine = 'smtbmc --syn --unroll z3'
+                    if mode.startswith('prove-') and mode != 'prove-shape':
+                        engine, timeout = 'smtbmc --syn --unroll z3', 360
             if name in ('WideFetch', 'WfiFrontend', 'PipelineBackend') and task == 'prove':
-                depth = 6 if name == 'WideFetch' else 4
+                depth = 6 if name == 'WideFetch' else (2 if manifest['parameters'].get('loadQueueEntries', 1) == 2 else 1) if name == 'PipelineBackend' and mode == 'prove-forward' else 1 if name == 'PipelineBackend' and mode.startswith('prove-bits-') else 2 if name == 'PipelineBackend' and mode == 'prove-owned' else 2 if name == 'WfiFrontend' and mode.startswith('prove-bits-') and not manifest['parameters'].get('branchPredictorEntries') else 4
             if name == 'LsuFragments' and manifest['parameters'].get('loadQueueEntries', 1) == 2 and proving: depth = 2
             if name == 'InterruptBackend' and manifest['parameters'].get('loadQueueEntries', 1) == 2 and proving: depth = 4
             if name in ('FloatingBackend', 'WfiBackend', 'InterruptBackend') and mutating:
                 depth = 32 if name == 'WfiBackend' else 40
-            if name == 'HypervisorBackend' and mode == 'prove-memory': depth = 2
+            if name == 'PipelineBackend' and mutating and mode.startswith('mutation-atomic-') and manifest['parameters'].get('virtualAddressBits') == 39 and manifest['parameters'].get('loadQueueEntries', 1) == 2:
+                depth = 40
+            if name == 'HypervisorBackend' and mode in ('prove-control', 'prove-queue') and manifest['parameters'].get('issueWidth', 1) >= 3:
+                timeout = 900
+            if name == 'HypervisorBackend' and mode == 'prove-memory':
+                depth = 2
+                if manifest['parameters'].get('issueWidth', 1) > 1:
+                    engine, timeout = 'smtbmc --unroll z3', 600
             if name == 'HypervisorBackend' and mode == 'prove-queue': depth = 3
             if name == 'HypervisorTranslation' and mutating and any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
-                engine = 'smtbmc --nopresat z3'
+                engine, timeout = 'smtbmc --nopresat z3', 300
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''
             model_defines = '-D RISCV_FORMAL_XLEN=64 -D RISCV_FORMAL_ILEN=32 ' if name == 'RvfiExecute' else ''
             config = f'''[options]

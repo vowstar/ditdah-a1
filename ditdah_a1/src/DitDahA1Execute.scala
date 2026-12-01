@@ -76,10 +76,103 @@ object DitDahA1Alu:
       out.asRecord.field[UInt](name) := 0.U
     (addImm, pcImm, sequential)
 
+  def lane1ControlAndMemory(parameter: DitDahA1Parameter, active: Referable[Bool], pkt1: Referable[IssuedPacket],
+      out1: Referable[ResultPacket], addImm1: Referable[UInt])(using Arena, Context, Block, InstanceContext):
+      (Referable[Bool], Referable[Bool], Referable[Bool], Referable[Bool], Referable[UInt], Referable[UInt]) =
+    import DitDahA1Isa.*
+    val op1 = pkt1.decoded.operation
+    val isBeq1 = op1 === Beq.U(operationBits)
+    val isBr1 = op1 === Branch.U(operationBits)
+    val isJal1 = op1 === Jal.U(operationBits)
+    val isCond1 = isBeq1 | isBr1
+    val isCtrl1 = active & (isCond1 | isJal1) & !out1.instruction.fault
+    val fn1 = if parameter.enableC then pkt1.decoded.functionCode.get.asBits.bits(2, 0).asUInt else pkt1.decoded.instruction.instruction.asBits.bits(14, 12).asUInt
+    val isLd1 = active & ((op1 === Ld.U(operationBits)) | (op1 === Lw.U(operationBits)) | (op1 === Lwu.U(operationBits)) | (op1 === Load.U(operationBits)))
+    val isSt1 = active & ((op1 === Sd.U(operationBits)) | (op1 === Sw.U(operationBits)) | (op1 === Store.U(operationBits)))
+    out1.load := isLd1
+    out1.store := isSt1
+    out1.memorySize := ((op1 === Lw.U(operationBits)) | (op1 === Lwu.U(operationBits)) | (op1 === Sw.U(operationBits))).?(2.U(3), 3.U(3))
+    when((op1 === Load.U(operationBits)) | (op1 === Store.U(operationBits))) { out1.memorySize := fn1.asBits.bits(1, 0).asUInt }
+    out1.unsignedLoad := (op1 === Lwu.U(operationBits)) | ((op1 === Load.U(operationBits)) & fn1.asBits.bit(2))
+    out1.address := addImm1
+    out1.storeData := pkt1.operand2
+    val a1 = pkt1.operand1; val b1 = pkt1.operand2
+    val eq1 = a1 === b1
+    val ltU1 = a1 < b1
+    val ltS1 = (a1.asBits.bit(63) =/= b1.asBits.bit(63)).?(a1.asBits.bit(63), ltU1)
+    val brTaken1 = isBeq1.?(eq1, (fn1 === 0.U(3)).?(eq1, (fn1 === 1.U(3)).?(!eq1,
+      (fn1 === 4.U(3)).?(ltS1, (fn1 === 5.U(3)).?(!ltS1, (fn1 === 6.U(3)).?(ltU1, !ltU1))))))
+    val t1 = isJal1 | (isCond1 & brTaken1)
+    val seqPc1 = (pkt1.decoded.instruction.pc + pkt1.decoded.instruction.length).asBits.bits(63, 0).asUInt
+    val tgt1 = (pkt1.decoded.instruction.pc + pkt1.decoded.immediate).asBits.bits(63, 0).asUInt
+    val npc1 = t1.?(tgt1, seqPc1)
+    when(isCtrl1) {
+      out1.nextPc := npc1
+      when(isJal1) { out1.value := seqPc1 }
+    }
+    val predT1 = if parameter.enableBranchPrediction then pkt1.decoded.instruction.predictedTaken else false.B
+    val predPc1 = if parameter.branchPredictorEntries != 0 then
+      predT1.?(pkt1.decoded.instruction.predictedPc.get, seqPc1)
+      else (pkt1.decoded.instruction.pc + predT1.?(pkt1.decoded.immediate, pkt1.decoded.instruction.length)).asBits.bits(63, 0).asUInt
+    val mis1 = isCond1.?(t1 =/= predT1, tgt1 =/= predPc1)
+    (isCtrl1, mis1, isCond1, t1, npc1, pkt1.decoded.instruction.pc)
+
+  def lateEval(parameter: DitDahA1Parameter, op: Referable[UInt], insnWord: Referable[UInt], pc: Referable[UInt],
+      len: Referable[UInt], imm: Referable[UInt], a: Referable[UInt], b: Referable[UInt],
+      predTaken: Referable[Bool], predPc: Referable[UInt])(using Arena, Context, Block, InstanceContext):
+      (Referable[UInt], Referable[Bool], Referable[Bool], Referable[UInt]) =
+    import DitDahA1Isa.*
+    val fake = Wire(new IssuedPacket(parameter))
+    fake.operand3.foreach(_ := 0.U(parameter.floatingPointBits))
+    fake.operand1 := a
+    fake.operand2 := b
+    fake.decoded.floating.foreach(_ := false.B)
+    fake.decoded.fpWrite.foreach(_ := false.B)
+    fake.decoded.functionCode.foreach(_ := (insnWord.asBits.bits(30, 30) ## insnWord.asBits.bits(14, 12)).asUInt)
+    fake.decoded.instruction.guestValue.foreach(_ := 0.U(62))
+    fake.decoded.instruction.implicitRead.foreach(_ := false.B)
+    fake.decoded.instruction.gva.foreach(_ := false.B)
+    fake.decoded.instruction.pc := pc
+    fake.decoded.instruction.tag := 0.U(8)
+    fake.decoded.instruction.predictedTaken := predTaken
+    fake.decoded.instruction.predictedPc.foreach(_ := predPc)
+    fake.decoded.instruction.predictedHistory.foreach(_ := 0.U(20))
+    fake.decoded.instruction.instruction := insnWord
+    fake.decoded.instruction.length := len
+    fake.decoded.instruction.fault := false.B
+    fake.decoded.instruction.cause := 0.U(64)
+    fake.decoded.instruction.tval := 0.U(64)
+    fake.decoded.operation := op
+    fake.decoded.rs1 := insnWord.asBits.bits(19, 15).asUInt
+    fake.decoded.rs2 := insnWord.asBits.bits(24, 20).asUInt
+    fake.decoded.usesRs1 := true.B
+    fake.decoded.usesRs2 := true.B
+    fake.decoded.writesRd := true.B
+    fake.decoded.serializing := false.B
+    fake.decoded.rd := insnWord.asBits.bits(11, 7).asUInt
+    fake.decoded.immediate := imm
+    val (aluVal, _, _) = apply(parameter, fake)
+    val fn = insnWord.asBits.bits(14, 12).asUInt
+    val eq = a === b
+    val ltU = a < b
+    val ltS = (a.asBits.bit(63) =/= b.asBits.bit(63)).?(a.asBits.bit(63), ltU)
+    val brTaken = (op === Beq.U(operationBits)).?(eq,
+      (fn === 0.U(3)).?(eq, (fn === 1.U(3)).?(!eq,
+      (fn === 4.U(3)).?(ltS, (fn === 5.U(3)).?(!ltS, (fn === 6.U(3)).?(ltU, !ltU))))))
+    val seqPc = (pc + len).asBits.bits(63, 0).asUInt
+    val tgt = (pc + imm).asBits.bits(63, 0).asUInt
+    val nextPc = brTaken.?(tgt, seqPc)
+    val mispred = if parameter.branchPredictorEntries != 0 then
+      brTaken.?(tgt =/= predTaken.?(predPc, seqPc), predTaken & (predPc =/= seqPc))
+    else (brTaken =/= predTaken) & (imm =/= len)
+    (aluVal, brTaken, mispred, nextPc)
+
 class DitDahA1ExecuteIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val debugMode = Option.when(parameter.enableJtag)(Flipped(Bool()))
   val input = Flipped(new Decoupled(new IssuedPacket(parameter)))
   val output = Aligned(new Decoupled(new ResultPacket(parameter)))
+  val conditionalRedirect = Aligned(Bool())
+  val jumpTarget = Aligned(UInt(64))
   val fpEnabled = Option.when(parameter.floatingPointBits != 0)(Flipped(Bool()))
   val roundingMode = Option.when(parameter.floatingPointBits != 0)(Flipped(UInt(3)))
   val csrAddress = Aligned(UInt(12))
@@ -181,7 +274,14 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     when(funct3.bits(2, 1) === 3.B(2)) { branchCondition := a < b }
     val taken = jump | ((op === Beq.U(operationBits)) & (a === b)) | ((op === Branch.U(operationBits)) & (branchCondition ^ funct3.bit(0)))
     val target = (op === Jalr.U(operationBits)).?((addImm.asBits.bits(63, 1) ## 0.B(1)).asUInt, pcImm)
+    io.jumpTarget := target
     when(taken) { out.nextPc := target }
+    val predictedTaken = if parameter.enableBranchPrediction then insn.predictedTaken else false.B
+    io.conditionalRedirect := (if parameter.branchPredictorEntries == 0 then
+      (taken ^ predictedTaken) & (d.immediate =/= insn.length)
+    else
+      taken.?(pcImm =/= predictedTaken.?(insn.predictedPc.get, sequential),
+        predictedTaken & (insn.predictedPc.get =/= sequential)))
     when(jump) { out.value := sequential }
     val fpIllegal = if parameter.floatingPointBits == 0 then false.B else
       val function = encoding.bits(31, 27)

@@ -174,7 +174,7 @@ object DitDahA1ParameterCheck:
       val selected = rtl.copy(loadQueueEntries = entries, fabricReadSlots = Some(entries + 1))
       selected.validateRtl()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
-      assert(selected.backendCapacity == (5 + entries) * selected.issueWidth)
+      assert(selected.backendCapacity == (6 + entries) * selected.issueWidth)
       assert(DitDahA1Config.document(selected)("implementation")("loadQueueEntries").num == entries)
     rejects { rtl.copy(loadQueueEntries = 0); () }
     rejects { rtl.copy(loadQueueEntries = 3); () }
@@ -276,13 +276,13 @@ object DitDahA1ParameterCheck:
       val predicted = cached.copy(enableBranchPrediction = true)
       predicted.validateRtl()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(predicted)) == predicted)
-      for entries <- Seq(0, 8, 16) do
+      for entries <- Seq(0, 8, 16, 64, 128, 256, 512) do
         val dynamic = predicted.copy(branchPredictorEntries = entries)
         dynamic.validateRtl()
         dynamic.copy(iCacheBytes = 0).validateRtl()
         assert(DitDahA1Config.parameter(DitDahA1Config.document(dynamic)) == dynamic)
         assert(DitDahA1Config.document(dynamic)("implementation")("branchPredictorEntries").num == entries)
-      assert(cached.fetchWords == Seq(1, 2, 4)(width - 1))
+      assert(cached.fetchWords == Seq(1, 4, 4)(width - 1))
       assert((1 << cached.fetchCountBits) > cached.fetchWords)
       assert(cached.copy(iCacheBytes = 0).fetchWords == 1)
     for entries <- Seq(-1, 1, 4, 32) do rejects { rtl.copy(enableBranchPrediction = true, branchPredictorEntries = entries); () }
@@ -311,8 +311,8 @@ object DitDahA1ParameterCheck:
     rejects { DitDahA1Config.parameter(ujson.Obj("resetAddress" -> 4, "resetVector" -> 8)); () }
     assert(DitDahA1Config.document(rtl)("parameters")("resetVector").str == "0")
     assert(DitDahA1Config.document(rtl)("parameters")("memoryRegions")(0)("readable").bool)
-    assert(DitDahA1Config.document(rtl)("implementation")("maxInflight").num == 7)
-    assert(DitDahA1Config.document(rtl.copy(iCacheBytes = 8192))("implementation")("maxInflight").num == 8)
+    assert(DitDahA1Config.document(rtl)("implementation")("maxInflight").num == 8)
+    assert(DitDahA1Config.document(rtl.copy(iCacheBytes = 8192))("implementation")("maxInflight").num == 9)
     assert(DitDahA1Config.document(rtl)("implementation")("pipelineStages").num == 8)
     rejects { DitDahA1Config.parameter(ujson.Obj("memoryRegions" -> ujson.Arr(ujson.Obj("execute" -> false)))); () }
     rejects { rtl.copy(virtualAddressBits = 39).validateRtl() }

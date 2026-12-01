@@ -15,8 +15,15 @@ class DitDahA1InstructionCacheIO(parameter: DitDahA1Parameter) extends HWBundle(
   val downstream = Aligned(new MemoryPort(parameter))
   val cancel = Flipped(Bool())
   val invalidate = Flipped(Bool())
+  val localResponseReady = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
+  val deferRefill = Option.when(parameter.fetchWords > 1 && parameter.hartCount > 1)(Flipped(Bool()))
+  val localRequestReady = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
+  val localResponseValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
+  val discardedPending = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val checkAddress = Aligned(UInt(64))
   val checkSize = Aligned(UInt(3))
+  val checkValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
+  val localCheckValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val allowed = Flipped(Bool())
 
 @generator
@@ -53,16 +60,50 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val terminal = Option.when(parameter.enableBurstRefill)(Reg(Bool()))
     val up = io.upstream
     val down = io.downstream
+    val pending = Option.when(banks > 1)(Reg(new MemoryRequest(parameter)))
+    val pendingValid = pending.map(_ => RegInit(false.B))
+    val idle = state === 0.U(3)
+    val lookup = state === 1.U(3)
+    val completeResponse = state === 5.U(3)
+    val firstHeldCycle = Option.when(banks > 2)(RegInit(false.B))
+    firstHeldCycle.foreach(_ := !completeResponse)
+    val accepted = up.request.valid & up.request.ready
+    val completed = up.response.valid & up.response.ready
+    val readAhead = lookup | (completeResponse & (firstHeldCycle.getOrElse(false.B) | completed))
+    val pendingPromote = pendingValid.map(pv => pv & (idle | (readAhead & completed))).getOrElse(false.B)
+    val directAccept = pendingValid.map(pv => accepted & !pv & (idle | (readAhead & completed))).getOrElse(false.B)
+    val offered = pending.map { p =>
+      val sel = Wire(new MemoryRequest(parameter))
+      sel :<= up.request.bits
+      when(pendingValid.get) { sel :<= p }
+      sel
+    }.getOrElse(up.request.bits)
+    val promote = pendingValid.map(_ => pendingPromote | directAccept).getOrElse(accepted)
+    val readArray = pendingValid.map(pv => (pv & (idle | readAhead)) | (accepted & !pv & (idle | readAhead))).getOrElse(accepted)
+    val cancel = io.cancel | io.invalidate
+    io.discardedPending.foreach(_ := pendingValid.get & cancel)
+    val pendingWide = pending.map(_ => Reg(Bool()))
+    val fullRead = pendingValid.map(pv => pv.?(pendingWide.get, up.request.bits.size === (bankBits + 2).U(3))).getOrElse(false.B)
+    pending.foreach { request =>
+      when(promote | cancel) { pendingValid.get := false.B }
+      when(accepted & !directAccept) {
+        request :<= up.request.bits
+        pendingWide.get := up.request.bits.size === (bankBits + 2).U(3)
+        pendingValid.get := true.B
+      }
+    }
     val index = address.asBits.bits(indexBits + 5, 6).asUInt
     val mask = (1.U(lines) << index).asBits.bits(lines - 1, 0)
     val demandWord = address.asBits.bits(5, 2).asUInt
     val burst = if parameter.enableBurstRefill then !bypass else false.B
     val refillWord = if parameter.enableBurstRefill then 0.U(4) else word
     val candidate = bypass.?(address, (address.asBits.bits(63, 6) ## refillWord.asBits ## 0.B(2)).asUInt)
-    val abort = killed | io.cancel | io.invalidate
+    val abort = killed | cancel
     up.response.bits.tag := tag
     up.response.bits.last := true.B
     io.checkAddress := candidate
+    io.checkValid.foreach(_ := (state === 2.U(3)) & !abort)
+    io.localCheckValid.foreach(_ := (state === 2.U(3)) & !killed)
     val narrow = if parameter.enableC then (bypass & halfword.get).?(1.U(3), 2.U(3)) else 2.U(3)
     io.checkSize := burst.?(6.U(3), narrow)
     down.request.valid := state === 3.U(3)
@@ -82,7 +123,6 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     down.request.bits.pbmt.foreach(_ := pbmt.get)
     down.request.bits.debug.foreach(_ := debugOrigin.get)
     down.response.ready := state === 4.U(3)
-    val reading = up.request.valid & up.request.ready
     val responseFault = down.response.bits.fault | (down.response.bits.tag =/= tag)
     val received = down.response.valid & down.response.ready
     val lineFault = fault | responseFault | (down.response.bits.last =/= (word === 14.U(4)))
@@ -92,15 +132,15 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val writeData = upperWord.map(value => (state === 6.U(3)).?(value, down.response.bits.data.asBits.bits(31, 0).asUInt))
       .getOrElse(down.response.bits.data.asBits.bits(31, 0).asUInt)
     val complete = word === 15.U(4)
+    val refillPair = if banks == 2 && parameter.enableBurstRefill then wide.get & !address.asBits.bit(2) else false.B
 
     val wordReads = (0 until banks).map { bank =>
-      val selected = if banks == 1 then true.B else up.request.bits.address.asBits.bits(bankBits + 1, 2).asUInt === bank.U(bankBits)
+      val selected = if banks == 1 then true.B else offered.address.asBits.bits(bankBits + 1, 2).asUInt === bank.U(bankBits)
       val writing = if banks == 1 then filling else filling & (word.asBits.bits(bankBits - 1, 0).asUInt === bank.U(bankBits))
       val writeWord = if banks == 1 then word else word.asBits.bits(3, bankBits).asUInt
-      val full = if banks == 1 then false.B else up.request.bits.size === (bankBits + 2).U(3)
       StorageArray("instructions", parameter.iCacheBytes / (4 * banks), 32,
-        up.request.bits.address.asBits.bits(indexBits + 5, bankBits + 2).asUInt,
-        (index.asBits ## writeWord.asBits).asUInt, writeData, writing, reading & (full | selected), io.clock)
+        offered.address.asBits.bits(indexBits + 5, bankBits + 2).asUInt,
+        (index.asBits ## writeWord.asBits).asUInt, writeData, writing, readArray & (fullRead | selected), io.clock)
     }
     val wordRead = if banks == 1 then wordReads.head else
       val block = wordReads.reverse.map(_.asBits).reduce(_ ## _).asUInt
@@ -111,18 +151,24 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       (banks.U(parameter.fetchCountBits) - address.asBits.bits(bankBits + 1, 2).asUInt).asBits.bits(parameter.fetchCountBits - 1, 0).asUInt,
       1.U(parameter.fetchCountBits))
     val tagRead = StorageArray("tags", lines, tagBits,
-      up.request.bits.address.asBits.bits(indexBits + 5, 6).asUInt, index,
-      address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt, filling & complete, reading, io.clock)
+      offered.address.asBits.bits(indexBits + 5, 6).asUInt, index,
+      address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt, filling & complete, readArray, io.clock)
     val hit = (pbmt.getOrElse(0.U(2)) === 0.U(2)) & !DitDahA1Memory.debugWindow(parameter, address, 0.U(3)) & (valid.asUInt >> index).asBits.bit(0) &
       (tagRead === address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt)
-    val lookupHit = (state === 1.U(3)) & hit & !abort
+    val lookupHit = lookup & hit & !abort
+    val localLookupHit = lookup & hit & !killed
     up.response.valid := lookupHit | (state === 5.U(3))
+    io.localResponseValid.foreach(_ := localLookupHit | (state === 5.U(3)))
     up.response.bits.data := lookupHit.?(parcel(wordRead), data)
     up.response.bits.fault := !lookupHit & fault
     up.response.bits.count.foreach(_ := lookupHit.?(lookupCount, count.get))
-    up.request.ready := !io.cancel & !io.invalidate & ((state === 0.U(3)) | (!killed & up.response.valid & up.response.ready))
+    up.request.ready := !cancel & pendingValid.map(value => !value | pendingPromote).getOrElse(idle | (!killed & completed))
+    io.localRequestReady.foreach { ready =>
+      val localPromote = pendingValid.get & (idle | (readAhead & io.localResponseValid.get & io.localResponseReady.get))
+      ready := !pendingValid.get | localPromote
+    }
 
-    when(state === 1.U(3)) {
+    when(lookup) {
       when(abort) { state := 5.U(3) }.otherwise {
         when(hit) {
           data := parcel(wordRead)
@@ -136,7 +182,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     }
     when(state === 2.U(3)) {
       when(abort) { state := 5.U(3) }.otherwise {
-        when(io.allowed) { state := 3.U(3) }.otherwise {
+        when(io.allowed) { when(!io.deferRefill.getOrElse(false.B)) { state := 3.U(3) } }.otherwise {
           if parameter.enableBurstRefill then
             when(bypass) { fault := true.B; state := 5.U(3) }.otherwise { bypass := true.B }
           else
@@ -171,7 +217,10 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
         terminal.get := down.response.bits.last
         fault := lineFault
         when(word =/= 15.U(4)) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
-        when((word === demandWord) & !abort & !lineFault) { data := parcel(down.response.bits.data.asBits.bits(31, 0).asUInt) }
+        when((word === demandWord) & !abort & !lineFault) {
+          val low = parcel(down.response.bits.data.asBits.bits(31, 0).asUInt)
+          data := (if banks == 2 then refillPair.?(down.response.bits.data, low) else low)
+        }
         state := 6.U(3)
       }
       when(state === 6.U(3)) {
@@ -182,26 +231,29 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
           state := 5.U(3)
           when(!abort) {
             when(fault) { bypass := true.B; fault := false.B; state := 2.U(3) }
-              .otherwise { valid := valid | mask }
+              .otherwise {
+                valid := valid | mask
+                if banks == 2 then when(refillPair) { count.get := 2.U(parameter.fetchCountBits) }
+              }
           }
         }
       }
-    when(up.response.valid & up.response.ready) { state := 0.U(3) }
-    when((io.cancel | io.invalidate) & (state =/= 0.U(3))) { killed := true.B }
+    when(completed) { state := 0.U(3) }
+    when(cancel & !idle) { killed := true.B }
     when(io.invalidate) { valid := 0.B(lines) }
-    when(reading) {
-      pbmt.foreach(_ := up.request.bits.pbmt.get)
-      privileged.foreach(_ := up.request.bits.privileged)
-      debugOrigin.foreach(_ := up.request.bits.debug.get)
-      address := up.request.bits.address
-      tag := up.request.bits.tag
+    when(promote & !cancel) {
+      pbmt.foreach(_ := offered.pbmt.get)
+      privileged.foreach(_ := offered.privileged)
+      debugOrigin.foreach(_ := offered.debug.get)
+      address := offered.address
+      tag := offered.tag
       data := 0.U(32 * banks)
       count.foreach(_ := 1.U(parameter.fetchCountBits))
-      wide.foreach(_ := up.request.bits.size === (bankBits + 2).U(3))
+      wide.foreach(_ := fullRead)
       fault := false.B
       word := 0.U(4)
-      bypass := (up.request.bits.pbmt.getOrElse(0.U(2)) =/= 0.U(2)) | DitDahA1Memory.debugWindow(parameter, up.request.bits.address, up.request.bits.size)
-      halfword.foreach(_ := up.request.bits.size === 1.U(3))
+      bypass := (offered.pbmt.getOrElse(0.U(2)) =/= 0.U(2)) | DitDahA1Memory.debugWindow(parameter, offered.address, offered.size)
+      halfword.foreach(_ := offered.size === 1.U(3))
       killed := false.B
       state := 1.U(3)
     }

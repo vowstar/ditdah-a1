@@ -56,6 +56,7 @@ main:
     li a2, 1
     sd a2, 0(t1)
     li a3, 4
+.balign 64
 .Ldelay:
     addi a3, a3, -1
     bnez a3, .Ldelay

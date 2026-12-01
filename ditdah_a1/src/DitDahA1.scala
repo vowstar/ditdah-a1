@@ -70,6 +70,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         cache.io.clock := io.clock
         cache.io.reset := processorReset
         cache.io.upstream :<>= core.io.data
+        cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
         fabric.io.data(hart) :<>= cache.io.downstream
         cache.io.probe :<>= fabric.io.probe.get(hart)
         cache.io.writeEvent.foreach(event => writes.get(hart + 1) :<= event)
