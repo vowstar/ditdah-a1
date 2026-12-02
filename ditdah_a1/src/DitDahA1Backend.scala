@@ -87,6 +87,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
             when((packet.operation === DitDahA1Isa.Arithmetic.U(5)) & !packet.usesRs1) { unit.io.rdata1 := floatingOperands.get(0) }
             unit.io.rdata2 := floatingOperands.get(1)
           }
+          if parameter.enableVector then
+            when(packet.vector.get) { unit.io.rdata3.get := floatingOperands.get(0) }
       val blocked = blocked1 | blocked2 | (packet.serializing & older & !(if lane == 0 then independentFma else false.B))
       def conflictWith(prev: Int): Referable[Bool] =
         val writer = decodedPackets(prev)
@@ -194,6 +196,152 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       when(divFire & resource.io.input.ready) { executePending.get := true.B }
       when(!resultMulPending.get & resource.io.output.valid & resource.io.output.ready) { executePending.get := false.B }
     }
+  private def connectVector(parameter: DitDahA1Parameter,
+      vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
+      csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
+      execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe],
+      issuedValid: Referable[Bool], issuedPacket: Referable[IssuedPacket],
+      isVector: Referable[Bool], executePending: Option[Reg[Bool]],
+      memoryValid: Referable[Bool], commitValid: Referable[Bool], extraValid: Referable[Bool],
+      redirect: Referable[Bool], lateRedirect: Referable[Bool], debugging: Referable[Bool],
+      execution0: Referable[ResultPacket])
+      (using Arena, Context, Block, InstanceContext): Unit =
+    vector.foreach { v =>
+      v.io.flush := redirect
+      v.io.storeAllowed := !memoryValid & !commitValid & !extraValid & !redirect
+      v.io.dispatch.valid := issuedValid & isVector & !executePending.get & !redirect & !lateRedirect
+      v.io.dispatch.bits.tag := 0.U(parameter.vectorQueueIdBits)
+      v.io.dispatch.bits.instruction := issuedPacket.decoded.instruction.instruction
+      v.io.dispatch.bits.pc := issuedPacket.decoded.instruction.pc
+      v.io.dispatch.bits.scalar1 := issuedPacket.operand1
+      v.io.dispatch.bits.scalar2 := issuedPacket.operand2
+      v.io.dispatch.bits.fpScalar.foreach(_ := issuedPacket.operand3.get)
+      v.io.dispatch.bits.csr :<= csr.io.vector.get.view
+      v.io.dispatch.bits.privilege := csr.io.dataPrivilege
+      v.io.dispatch.bits.virtualMode.foreach(_ := csr.io.dataVirtualMode.get)
+      v.io.dispatch.bits.pointerMask.foreach(_ := csr.io.pointerMask.get)
+      v.io.dispatch.bits.virtualPointers.foreach(_ := csr.io.dataVirtualMode.getOrElse(false.B).?(
+        csr.io.translationState.get.vsatp.getOrElse(0.U(64)), csr.io.translationState.get.satp).asBits.bits(63, 60) =/= 0.B(4))
+      v.io.dispatch.bits.debugMode.foreach(_ := debugging)
+      v.io.commit.ready := !issuedValid | (isVector & execute.io.output.ready)
+      when(v.io.dispatch.valid & v.io.dispatch.ready) { executePending.get := true.B }
+      when(v.io.commit.valid & v.io.commit.ready) { executePending.get := false.B }
+      v.io.wideMem.request.ready := false.B
+      v.io.wideMem.response.valid := false.B
+      v.io.wideMem.response.bits.data := 0.U(parameter.vectorMemBits)
+      v.io.wideMem.response.bits.fault := false.B
+      v.io.wideMem.response.bits.tag := 0.U(8)
+      val c = v.io.commit.bits
+      when(isVector) {
+        execution0.rd := c.rd
+        execution0.rdWrite := c.rdWrite
+        execution0.value := c.scalarResult
+        execution0.fpWrite.foreach(_ := c.fpWrite.get)
+        execution0.fpFlags.foreach(_ := c.fpFlags.get)
+        execution0.instruction.fault := c.fault
+        execution0.instruction.cause := c.cause
+        execution0.instruction.tval := c.tval
+        execution0.instruction.guestValue.foreach(_ := c.guestValue.get)
+        execution0.instruction.implicitRead.foreach(_ := c.implicitRead.get)
+        execution0.instruction.gva.foreach(_ := c.gva.get)
+        val u = execution0.vectorCsrUpdate.get
+        u.valid := c.writeVtypeVl | c.writeVstart | c.setVxsat | c.setVsDirty
+        u.writeVtypeVl := c.writeVtypeVl
+        u.nextVl := c.nextVl
+        u.nextVtype := c.nextVtype
+        u.writeVstart := c.writeVstart
+        u.nextVstart := c.nextVstart
+        u.setVxsat := c.setVxsat
+        u.setVsDirty := c.setVsDirty
+      }
+    }
+  private def computeEarlyLoad(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
+      csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe], gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe],
+      concurrent: Boolean, enableLate: Boolean,
+      decodedCount: Referable[UInt], decodedPackets: Referable[Vec[DecodedPacket]],
+      issuedValid: Referable[Bool], issuedCount: Referable[UInt], issuedPackets: Referable[Vec[IssuedPacket]],
+      resultValid: Referable[Bool], resultCount: Referable[UInt], resultPackets: Referable[Vec[ResultPacket]],
+      resultPacket: Referable[ResultPacket], resultActiveMem: Referable[ResultPacket],
+      memoryOperation: Referable[Bool], resultLane1Mem: Referable[Bool], resultLane2Mem: Referable[Bool],
+      resultMulPending: Option[Reg[Bool]], resultMulLane: Option[Reg[UInt]],
+      resLateValid: Option[Reg[Bool]], resLateLane: Option[Reg[UInt]],
+      memoryValid: Referable[Bool], memoryCount: Referable[UInt], memoryPackets: Referable[Vec[ResultPacket]],
+      memoryPacket: Referable[ResultPacket], memoryActiveMem: Referable[ResultPacket],
+      memoryPending: Referable[Bool], memoryLane1Mem: Referable[Bool], memoryLane2Mem: Referable[Bool],
+      extraValid: Referable[Bool], extraCount: Option[Reg[UInt]], extraPackets: Option[Reg[Vec[ResultPacket]]],
+      extraPending: Option[Reg[Bool]], extraLane1Mem: Referable[Bool], extraLane2Mem: Referable[Bool],
+      commitCount: Referable[UInt], commitPackets: Referable[Vec[ResultPacket]],
+      issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
+      execLane1Late: Referable[Bool], execLane2Late: Referable[Bool],
+      sleeping: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt], Referable[UInt]) =
+    val width = parameter.issueWidth
+    val noOlderStoreDff = !(issuedValid & (0 until width).map { l =>
+      val op = issuedPackets(l).decoded.operation
+      (l.U < issuedCount) & (issuedPackets(l).decoded.serializing | Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store, DitDahA1Isa.Atomic)
+        .map(s => op === s.U(DitDahA1Isa.operationBits)).reduce(_ | _))
+    }.reduce(_ | _)) &
+      !(resultValid & (resultActiveMem.store | resultActiveMem.atomic | resultPacket.fenceI | (resultPacket.instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)))) &
+      !(memoryValid & (memoryActiveMem.store | memoryActiveMem.atomic | memoryPacket.fenceI | (memoryPacket.instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)))) &
+      !(if concurrent then extraValid & (extraPackets.get(0).store | extraPackets.get(0).atomic | extraPackets.get(0).fenceI | (extraPackets.get(0).instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)) |
+        (if width >= 2 then extraLane1Mem & (extraPackets.get(1).store | extraPackets.get(1).atomic) else false.B) |
+        (if width >= 3 then extraLane2Mem & (extraPackets.get(2).store | extraPackets.get(2).atomic) else false.B)) else false.B)
+    val earlyExFast = (0 until width).map { l =>
+      val ip = issuedPackets(l)
+      val d = ip.decoded
+      val op = d.operation
+      val insn = d.instruction.instruction.asBits
+      val f3 = insn.bits(14, 12)
+      val f7 = insn.bits(31, 25)
+      val isAddi = (op === DitDahA1Isa.Addi.U(DitDahA1Isa.operationBits)) | ((op === DitDahA1Isa.AluWordImmediate.U(DitDahA1Isa.operationBits)) & (f3 === 0.B(3)))
+      val isAdd = (op === DitDahA1Isa.Add.U(DitDahA1Isa.operationBits)) | ((op === DitDahA1Isa.AluWordRegister.U(DitDahA1Isa.operationBits)) & (f3 === 0.B(3)) & (f7 === 0.B(7)))
+      val isShAdd = (op === DitDahA1Isa.AluRegister.U(DitDahA1Isa.operationBits)) & (f7 === 0x10.B(7)) & ((f3 === 2.B(3)) | (f3 === 4.B(3)) | (f3 === 6.B(3)))
+      val isLui = op === DitDahA1Isa.Lui.U(DitDahA1Isa.operationBits)
+      val isAuipc = op === DitDahA1Isa.Auipc.U(DitDahA1Isa.operationBits)
+      val isEarlyLd = issEarlyValid.map(v => v & (issEarlyLane.get === l.U(2))).getOrElse(false.B)
+      val isExecLate = if l == 1 then execLane1Late else if l == 2 then execLane2Late else false.B
+      val fastOk = !isExecLate & (isAddi | isAdd | isShAdd | isLui | isAuipc | isEarlyLd)
+      val op1Low = ip.operand1.asBits.bits(15, 0)
+      val op2Low = ip.operand2.asBits.bits(15, 0)
+      val immLow = d.immediate.asBits.bits(15, 0)
+      val pcLow = d.instruction.pc.asBits.bits(15, 0)
+      val shOp1 = (f3 === 2.B(3)).?((op1Low.bits(14, 0) ## 0.B(1)).asUInt,
+        (f3 === 4.B(3)).?((op1Low.bits(13, 0) ## 0.B(2)).asUInt, (op1Low.bits(12, 0) ## 0.B(3)).asUInt))
+      val addA = isAuipc.?(pcLow.asUInt, isShAdd.?(shOp1, op1Low.asUInt))
+      val addB = (isAddi | isAuipc).?(immLow.asUInt, op2Low.asUInt)
+      val fastSum = (addA + addB).asBits.bits(15, 0).asUInt
+      val earlyResp16 = io.earlyLoad.map { e =>
+        val sh = (issEarlyAddr.get.asBits.bits(2, 0) ## 0.B(3)).asUInt
+        (e.respData >> sh).asBits.bits(15, 0).asUInt
+      }.getOrElse(0.U(16))
+      val fastVal = isEarlyLd.?(earlyResp16, isLui.?(immLow.asUInt, fastSum))
+      ((l.U < issuedCount) & d.writesRd & fastOk, d.rd, fastVal, fastOk)
+    }
+    val earlyDffDests = (0 until width).map { l =>
+      ((l.U < commitCount) & commitPackets(l).rdWrite, commitPackets(l).rd, commitPackets(l).value.asBits.bits(15, 0).asUInt)
+    } ++ (0 until width).map { l =>
+      ((l.U < memoryCount) & memoryPackets(l).rdWrite, memoryPackets(l).rd, memoryPackets(l).value.asBits.bits(15, 0).asUInt)
+    } ++ (if !concurrent then Seq.empty else (0 until width).map { l =>
+      ((l.U < extraCount.get) & extraPackets.get(l).rdWrite, extraPackets.get(l).rd, extraPackets.get(l).value.asBits.bits(15, 0).asUInt)
+    }) ++ (0 until width).map { l =>
+      ((l.U < resultCount) & resultPackets(l).rdWrite, resultPackets(l).rd, resultPackets(l).value.asBits.bits(15, 0).asUInt)
+    } ++ earlyExFast.map { case (v, rd, v16, _) => (v, rd, v16) }
+    val earlyLiveDests = (0 until width).map { l =>
+      ((l.U < issuedCount) & issuedPackets(l).decoded.writesRd & !earlyExFast(l)._4, issuedPackets(l).decoded.rd)
+    } ++ (0 until width).map { l =>
+      val isResLate = if enableLate then resLateValid.get & (resLateLane.get === l.U(2)) else false.B
+      val isResMul = resultMulPending.getOrElse(false.B) & (resultMulLane.getOrElse(0.U(2)) === l.U(2))
+      val isResMem = if l == 0 then memoryOperation & !resultLane1Mem & !resultLane2Mem else if l == 1 then resultLane1Mem else if l == 2 then resultLane2Mem else false.B
+      ((l.U < resultCount) & resultPackets(l).rdWrite & (isResLate | isResMul | isResMem), resultPackets(l).rd)
+    } ++ (0 until width).map { l =>
+      val isMemL = if l == 0 then !memoryLane1Mem & !memoryLane2Mem else if l == 1 then memoryLane1Mem else if l == 2 then memoryLane2Mem else false.B
+      ((l.U < memoryCount) & memoryPackets(l).rdWrite & isMemL & memoryPending, memoryPackets(l).rd)
+    } ++ (if !concurrent then Seq.empty else (0 until width).map { l =>
+      val isExtL = if l == 0 then !extraLane1Mem & !extraLane2Mem else if l == 1 then extraLane1Mem else if l == 2 then extraLane2Mem else false.B
+      ((l.U < extraCount.get) & extraPackets.get(l).rdWrite & isExtL & extraPending.get, extraPackets.get(l).rd)
+    })
+    driveEarlyLoadIssue(parameter, io, csr, gpr, decodedCount, decodedPackets,
+      earlyDffDests, earlyLiveDests, sleeping, debugging, stepping, noOlderStoreDff)
   private def applyEarlyLoadEx(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
       execution: Referable[Vec[ResultPacket]], lane0Mispred: Referable[Bool], lane1Mispred: Referable[Bool])
@@ -349,16 +497,18 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
   private def isMulDecoded(parameter: DitDahA1Parameter, d: Referable[DecodedPacket])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     val fn = if parameter.enableC then d.functionCode.get.asBits.bits(2, 0) else d.instruction.instruction.asBits.bits(14, 12)
     parameter.enableM.B & (d.operation === DitDahA1Isa.Arithmetic.U(DitDahA1Isa.operationBits)) &
-      !d.floating.getOrElse(false.B) & !d.instruction.fault & !fn.bit(2)
+      !d.floating.getOrElse(false.B) & !d.vector.getOrElse(false.B) & !d.instruction.fault & !fn.bit(2)
   private def connectExecuteAndLsu(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe], csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       lsu: Instance[DitDahA1LsuIO, DitDahA1UnitProbe], gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe],
       mulDiv: Option[Instance[DitDahA1MulDivIO, DitDahA1UnitProbe]], fpu: Option[Instance[DitDahA1FpuIO, DitDahA1UnitProbe]],
+      vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
       issuedPacket: Referable[IssuedPacket], commitCsr: Referable[Bool], commitPacket: Referable[ResultPacket])
-      (using Arena, Context, Block, InstanceContext): Unit =
+      (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
     if parameter.pmpEntries != 0 then
       io.pmp.get :<= csr.io.pmp.get
       lsu.io.pmp.get :<= csr.io.pmp.get
+      vector.foreach(_.io.pmp.get :<= csr.io.pmp.get)
     gpr.io.clock := io.clock
     gpr.io.reset := io.reset
     csr.io.clock := io.clock
@@ -371,8 +521,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     lsu.io.reset := io.reset
     mulDiv.foreach { resource => resource.io.clock := io.clock; resource.io.reset := io.reset }
     fpu.foreach { resource => resource.io.clock := io.clock; resource.io.reset := io.reset }
+    vector.foreach { resource => resource.io.clock := io.clock; resource.io.reset := io.reset }
     execute.io.fpEnabled.foreach(_ := csr.io.fpEnabled.get)
     execute.io.roundingMode.foreach(_ := csr.io.roundingMode.get)
+    execute.io.vectorEnabled.foreach(_ := csr.io.vector.get.view.vectorEnabled)
     execute.io.input.bits :<= issuedPacket
     execute.io.csrValue := csr.io.readData
     execute.io.csrLegal := csr.io.legal
@@ -394,7 +546,27 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     execute.io.sfenceLegal := csr.io.sfenceLegal
     if parameter.enableTranslation then
       io.translationState.get :<= csr.io.translationState.get
-      io.translation.get :<>= lsu.io.translation.get
+      if !parameter.enableVector then
+        io.translation.get :<>= lsu.io.translation.get
+      else
+        val xBusy = RegInit(false.B)
+        val xOwner = RegInit(false.B) // false: lsu, true: vector
+        val lsuX = lsu.io.translation.get
+        val vecX = vector.get.io.translation.get
+        val downX = io.translation.get
+        val pickVec = !lsuX.request.valid & vecX.request.valid
+        downX.request.valid := !xBusy & (lsuX.request.valid | vecX.request.valid)
+        downX.request.bits :<= lsuX.request.bits
+        when(pickVec) { downX.request.bits :<= vecX.request.bits }
+        lsuX.request.ready := !xBusy & lsuX.request.valid & downX.request.ready
+        vecX.request.ready := !xBusy & pickVec & downX.request.ready
+        when(downX.request.valid & downX.request.ready) { xBusy := true.B; xOwner := pickVec }
+        lsuX.response.valid := xBusy & !xOwner & downX.response.valid
+        lsuX.response.bits :<= downX.response.bits
+        vecX.response.valid := xBusy & xOwner & downX.response.valid
+        vecX.response.bits :<= downX.response.bits
+        downX.response.ready := xBusy & xOwner.?(vecX.response.ready, lsuX.response.ready)
+        when(downX.response.valid & downX.response.ready) { xBusy := false.B }
       lsu.io.bare.foreach(_ := (csr.io.dataPrivilege === 3.U(2)) | (csr.io.translationState.get.satp.asBits.bits(63, 60) === 0.B(4)))
     io.privilege := csr.io.privilege
     io.virtualMode.foreach(_ := csr.io.virtualMode.get)
@@ -539,13 +711,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
   private def connectRetireAndCsr(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe], csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       lsu: Instance[DitDahA1LsuIO, DitDahA1UnitProbe],
+      vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
       retire: Referable[Decoupled[ResultPacket]], retired: Referable[Bool], retireCount: Referable[UInt],
       retirement: Referable[Vec[ResultPacket]], debugging: Referable[Bool], debugBreak: Referable[Bool],
       debugReturn: Referable[Bool], enterWfi: Referable[Bool], enterDebug: Referable[Bool],
       takeInterrupt: Referable[Bool], interruptCause: Referable[UInt], issued: Referable[Bool],
       stepping: Referable[Bool], sleeping: Referable[Bool],
       resumePc: Option[Reg[UInt]], stepIssued: Option[Reg[Bool]], sleep: Option[Reg[Bool]])
-      (using Arena, Context, Block, InstanceContext): Unit =
+      (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
     for lane <- 0 until parameter.issueWidth do
       gpr.io.we(lane) := (lane.U < retireCount) & retirement(lane).rdWrite
       gpr.io.waddr(lane) := retirement(lane).rd
@@ -553,6 +726,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.write := retired & retire.bits.csrWrite
     csr.io.writeAddress := retire.bits.csrAddress
     csr.io.writeData := retire.bits.csrData
+    csr.io.vector.foreach { port =>
+      val u = retire.bits.vectorCsrUpdate.get
+      port.update :<= u
+      port.update.valid := retired & u.valid
+    }
     csr.io.trap := retired & retire.bits.instruction.fault & !debugging & !debugBreak
     csr.io.trapPc := retire.bits.instruction.pc
     csr.io.trapCause := retire.bits.instruction.cause
@@ -585,7 +763,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     io.status.trap := csr.io.trap
     io.status.busy := true.B
     io.status.sleep := sleeping
-    io.data :<>= lsu.io.memory
+    if !parameter.enableVector then io.data :<>= lsu.io.memory
+    else DitDahA1MemoryArbiter.arbitrate(parameter, Seq(lsu.io.memory, vector.get.io.slowMem), io.data)
   private def connectTranslationMaintenance(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       retire: Referable[Decoupled[ResultPacket]], retired: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[Bool]) =
@@ -609,8 +788,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       maintenance.asid := (if parameter.asidBits == 0 then 0.U(1) else retire.bits.storeData.asBits.bits(parameter.asidBits - 1, 0).asUInt)
     }
     (pmpUpdate, translationUpdate)
-  private def connectDvProbe(parameter: DitDahA1Parameter,
+  private def connectDvProbe(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       probe: ProbeInterface[DitDahA1Probe], csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
+      vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
       debugging: Referable[Bool], debugBreak: Referable[Bool], takeInterrupt: Referable[Bool],
       retireCount: Referable[UInt], issueCount: Referable[UInt],
       counts: Seq[Referable[UInt]], decodedValid: Referable[Bool], stalled: Referable[Bool],
@@ -682,6 +862,50 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       probe.tval <== traceTval.asBits.asUInt
       probe.pipelineOccupancy <== pipelineOccupancy
       probe.pipelineStall <== pipelineStall
+      if parameter.enableVector then
+        val traceFpWrite = Wire(Vec(width, Bool()))
+        val traceFpValue = Wire(Vec(width, UInt(64)))
+        val traceFpFlags = Wire(Vec(width, UInt(5)))
+        for lane <- 0 until width do
+          val packet = retirement(lane)
+          val fpw = packet.fpWrite.getOrElse(false.B)
+          traceFpWrite(lane) := fpw
+          traceFpValue(lane) := fpw.?(packet.value, 0.U(64))
+          traceFpFlags(lane) := packet.fpFlags.getOrElse(0.U(5))
+        if parameter.enableInterrupts then
+          when(takeInterrupt) {
+            traceFpWrite(0) := false.B
+            traceFpValue(0) := 0.U(64)
+            traceFpFlags(0) := 0.U(5)
+          }
+        val vview = csr.io.vector.get.view
+        probe.priv.get <== csr.io.privilege
+        probe.fpWrite.get <== traceFpWrite.asBits.asUInt
+        probe.fpValue.get <== traceFpValue.asBits.asUInt
+        probe.fpFlags.get <== traceFpFlags.asBits.asUInt
+        probe.vecVs.get <== vview.vsState
+        probe.vecFs.get <== vview.fsState
+        probe.vecVl.get <== (0.B(64 - parameter.vectorVlBits) ## vview.vl.asBits).asUInt
+        probe.vecVtype.get <== vview.vtype
+        probe.vecVstart.get <== (0.B(64 - parameter.vectorVstartBits) ## vview.vstart.asBits).asUInt
+        probe.vecVxrm.get <== vview.vxrm
+        probe.vecVxsat.get <== vview.vxsat
+        probe.vecFflags.get <== vview.fflags
+        probe.dataMemFire.get <== (io.data.request.valid & io.data.request.ready)
+        probe.dataMemWrite.get <== io.data.request.bits.write
+        probe.dataMemAddr.get <== io.data.request.bits.address
+        probe.dataMemMask.get <== io.data.request.bits.mask
+        probe.dataMemData.get <== io.data.request.bits.data
+        vector.get.io.vrfWriteTrace.foreach { tr =>
+          probe.vecVrfWriteValid.get <== tr.writeValid
+          probe.vecVrfWriteAddr.get <== tr.writeAddr
+          probe.vecVrfWriteMask.get <== tr.writeMask
+          probe.vecVrfWriteData.get <== tr.writeData
+          probe.vecVrfAuxWriteValid.get <== tr.auxWriteValid
+          probe.vecVrfAuxWriteAddr.get <== tr.auxWriteAddr
+          probe.vecVrfAuxWriteMask.get <== tr.auxWriteMask
+          probe.vecVrfAuxWriteData.get <== tr.auxWriteData
+        }
   def architecture(parameter: DitDahA1Parameter) =
     parameter.validateBackend()
     val io = summon[Interface[DitDahA1BackendIO]]
@@ -751,9 +975,6 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val issEarlyValid = Option.when(parameter.enableEarlyLoad)(RegInit(false.B))
     val issEarlyLane = Option.when(parameter.enableEarlyLoad)(Reg(UInt(2)))
     val issEarlyAddr = Option.when(parameter.enableEarlyLoad)(Reg(UInt(16)))
-    io.idle.foreach(_ := (instructionCount === 0.U) & !decodedValid & !issuedValid & !resultValid &
-      !memoryValid & !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
-      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B))
     val resumePc = Option.when(parameter.enableInterrupts || parameter.enableJtag)(RegInit(parameter.resetVector.U(64)))
     val debugBreakPending = Option.when(parameter.enableJtag)(RegInit(false.B))
     val stepIssued = Option.when(parameter.enableJtag)(RegInit(false.B))
@@ -766,6 +987,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val execute = DitDahA1Execute.instantiate(parameter)
     val mulDiv = Option.when(parameter.enableM)(DitDahA1MulDiv.instantiate(parameter))
     val fpu = Option.when(parameter.floatingPointBits != 0)(DitDahA1Fpu.instantiate(parameter))
+    val vector = Option.when(parameter.enableVector)(DitDahA1VectorTop.instantiate(parameter))
+    val vectorIdle = vector.map(_.io.idle).getOrElse(true.B)
     val commit = DitDahA1Commit.instantiate(parameter)
     val gpr = DitDahA1Gpr.instantiate(parameter)
     val csr = DitDahA1Csr.instantiate(parameter)
@@ -776,11 +999,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val stopDispatch = if parameter.enableJtag then !debugging & (haltReq | debugBreakPending.get | stepIssued.get) else false.B
     val enterDebug = if parameter.enableJtag then stopDispatch & !issuedValid & !resultValid & !memoryValid &
       !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
-      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get else false.B
+      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get & vectorIdle else false.B
+    io.idle.foreach(_ := (instructionCount === 0.U) & !decodedValid & !issuedValid & !resultValid &
+      !memoryValid & !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
+      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle)
     io.debug.foreach(_.mode := debugging)
     execute.io.debugMode.foreach(_ := debugging)
     lsu.io.debugMode.foreach(_ := debugging)
-    connectExecuteAndLsu(parameter, io, execute, csr, lsu, gpr, mulDiv, fpu, issuedPacket, commitCsr, commitPacket)
+    connectExecuteAndLsu(parameter, io, execute, csr, lsu, gpr, mulDiv, fpu, vector, issuedPacket, commitCsr, commitPacket)
     // Completed data operations keep ownership until their architectural event.
     val interruptEligible = if parameter.enableInterrupts then
       csr.io.interruptPending.get & !debugging & !stepping & !stopDispatch
@@ -794,7 +1020,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val commitLane1Mem = if width >= 2 then (commitCount > 1.U) & (commitPackets(1).load | commitPackets(1).store) & !commitPackets(1).instruction.fault else false.B
     val commitLane2Mem = if width >= 3 then (commitCount > 2.U) & (commitPackets(2).load | commitPackets(2).store) & !commitPackets(2).instruction.fault else false.B
     val memorySplitFault = Option.when(!concurrent && width >= 2)(RegInit(false.B))
-    val takeInterrupt = interruptEligible & !memoryPending &
+    val takeInterrupt = interruptEligible & !memoryPending & vectorIdle &
       (if concurrent then !extraValid & !(memoryValid & (memoryPacket.load | memoryPacket.store | memoryLane1Mem | memoryLane2Mem))
        else !memorySplitFault.getOrElse(false.B)) &
       !(commitValid & (commitPacket.load | commitPacket.store | commitLane1Mem | commitLane2Mem | commitPacket.instruction.fault))
@@ -880,13 +1106,16 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val lateRedirect = if enableLate then resultAdvance & lateBrActive & lateBrMispred else false.B
     def isMulDecoded(d: Referable[DecodedPacket]): Referable[Bool] = DitDahA1Backend.isMulDecoded(parameter, d)
     val floating = issuedPacket.decoded.floating.getOrElse(false.B)
+    val vecFlag = issuedPacket.decoded.vector.getOrElse(false.B)
     val arithmetic = issuedPacket.decoded.operation === DitDahA1Isa.Arithmetic.U(DitDahA1Isa.operationBits)
     val issuedFn2 = if parameter.enableC then issuedPacket.decoded.functionCode.get.asBits.bit(2) else issuedPacket.decoded.instruction.instruction.asBits.bit(14)
-    val isDiv = parameter.enableM.B & arithmetic & !floating & !issuedPacket.decoded.instruction.fault & issuedFn2
+    val isDiv = parameter.enableM.B & arithmetic & !floating & !vecFlag & !issuedPacket.decoded.instruction.fault & issuedFn2
     val isFloating = floating & arithmetic & !execute.io.output.bits.instruction.fault
-    val longOperation = isDiv | isFloating
+    val isVector = vecFlag & !execute.io.output.bits.instruction.fault
+    val longOperation = isDiv | isFloating | isVector
     val longReady = (isDiv & !resultMulPending.getOrElse(false.B) & mulDiv.map(_.io.output.valid).getOrElse(false.B)) |
-      (isFloating & fpu.map(_.io.output.valid).getOrElse(false.B))
+      (isFloating & fpu.map(_.io.output.valid).getOrElse(false.B)) |
+      (isVector & vector.map(_.io.commit.valid).getOrElse(false.B))
     execute.io.input.valid := issuedValid & (!longOperation | (executePending.getOrElse(false.B) & longReady)) & !redirect & !lateRedirect
     execute.io.output.ready := (!resultValid | resultAdvance) & !redirect
     val executed = execute.io.output.valid & execute.io.output.ready
@@ -894,6 +1123,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     execution(0) :<= execute.io.output.bits
     mulDiv.foreach { resource => when(isDiv) { execution(0).value := resource.io.output.bits } }
     fpu.foreach { resource => when(isFloating) { execution(0).value := resource.io.output.bits.value; execution(0).fpFlags.get := resource.io.output.bits.flags } }
+    connectVector(parameter, vector, csr, execute, issuedValid, issuedPacket, isVector, executePending,
+      memoryValid, commitValid, extraValid, redirect, lateRedirect, debugging, execution(0))
     val lane1AddImm = Wire(UInt(64)); lane1AddImm := 0.U(64)
     val lane2AddImm = Wire(UInt(64)); lane2AddImm := 0.U(64)
     for lane <- 1 until width do
@@ -988,72 +1219,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       connectIssueStage(parameter, enableLate, decodedCount, decodedPackets, issues, gpr,
         destinations, floatingOperands, older, independentFma, available, flushYounger, sleeping, stepping, debugging)
     val issued = issueCount =/= 0.U
-    val noOlderStoreDff = !(issuedValid & (0 until width).map { l =>
-      val op = issuedPackets(l).decoded.operation
-      (l.U < issuedCount) & (issuedPackets(l).decoded.serializing | Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store, DitDahA1Isa.Atomic)
-        .map(s => op === s.U(DitDahA1Isa.operationBits)).reduce(_ | _))
-    }.reduce(_ | _)) &
-      !(resultValid & (resultActiveMem.store | resultActiveMem.atomic | resultPacket.fenceI | (resultPacket.instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)))) &
-      !(memoryValid & (memoryActiveMem.store | memoryActiveMem.atomic | memoryPacket.fenceI | (memoryPacket.instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)))) &
-      !(if concurrent then extraValid & (extraPackets.get(0).store | extraPackets.get(0).atomic | extraPackets.get(0).fenceI | (extraPackets.get(0).instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)) |
-        (if width >= 2 then extraLane1Mem & (extraPackets.get(1).store | extraPackets.get(1).atomic) else false.B) |
-        (if width >= 3 then extraLane2Mem & (extraPackets.get(2).store | extraPackets.get(2).atomic) else false.B)) else false.B)
-    val earlyExFast = (0 until width).map { l =>
-      val ip = issuedPackets(l)
-      val d = ip.decoded
-      val op = d.operation
-      val insn = d.instruction.instruction.asBits
-      val f3 = insn.bits(14, 12)
-      val f7 = insn.bits(31, 25)
-      val isAddi = (op === DitDahA1Isa.Addi.U(DitDahA1Isa.operationBits)) | ((op === DitDahA1Isa.AluWordImmediate.U(DitDahA1Isa.operationBits)) & (f3 === 0.B(3)))
-      val isAdd = (op === DitDahA1Isa.Add.U(DitDahA1Isa.operationBits)) | ((op === DitDahA1Isa.AluWordRegister.U(DitDahA1Isa.operationBits)) & (f3 === 0.B(3)) & (f7 === 0.B(7)))
-      val isShAdd = (op === DitDahA1Isa.AluRegister.U(DitDahA1Isa.operationBits)) & (f7 === 0x10.B(7)) & ((f3 === 2.B(3)) | (f3 === 4.B(3)) | (f3 === 6.B(3)))
-      val isLui = op === DitDahA1Isa.Lui.U(DitDahA1Isa.operationBits)
-      val isAuipc = op === DitDahA1Isa.Auipc.U(DitDahA1Isa.operationBits)
-      val isEarlyLd = issEarlyValid.map(v => v & (issEarlyLane.get === l.U(2))).getOrElse(false.B)
-      val isExecLate = if l == 1 then execLane1Late else if l == 2 then execLane2Late else false.B
-      val fastOk = !isExecLate & (isAddi | isAdd | isShAdd | isLui | isAuipc | isEarlyLd)
-      val op1Low = ip.operand1.asBits.bits(15, 0)
-      val op2Low = ip.operand2.asBits.bits(15, 0)
-      val immLow = d.immediate.asBits.bits(15, 0)
-      val pcLow = d.instruction.pc.asBits.bits(15, 0)
-      val shOp1 = (f3 === 2.B(3)).?((op1Low.bits(14, 0) ## 0.B(1)).asUInt,
-        (f3 === 4.B(3)).?((op1Low.bits(13, 0) ## 0.B(2)).asUInt, (op1Low.bits(12, 0) ## 0.B(3)).asUInt))
-      val addA = isAuipc.?(pcLow.asUInt, isShAdd.?(shOp1, op1Low.asUInt))
-      val addB = (isAddi | isAuipc).?(immLow.asUInt, op2Low.asUInt)
-      val fastSum = (addA + addB).asBits.bits(15, 0).asUInt
-      val earlyResp16 = io.earlyLoad.map { e =>
-        val sh = (issEarlyAddr.get.asBits.bits(2, 0) ## 0.B(3)).asUInt
-        (e.respData >> sh).asBits.bits(15, 0).asUInt
-      }.getOrElse(0.U(16))
-      val fastVal = isEarlyLd.?(earlyResp16, isLui.?(immLow.asUInt, fastSum))
-      ((l.U < issuedCount) & d.writesRd & fastOk, d.rd, fastVal, fastOk)
-    }
-    val earlyDffDests = (0 until width).map { l =>
-      ((l.U < commitCount) & commitPackets(l).rdWrite, commitPackets(l).rd, commitPackets(l).value.asBits.bits(15, 0).asUInt)
-    } ++ (0 until width).map { l =>
-      ((l.U < memoryCount) & memoryPackets(l).rdWrite, memoryPackets(l).rd, memoryPackets(l).value.asBits.bits(15, 0).asUInt)
-    } ++ (if !concurrent then Seq.empty else (0 until width).map { l =>
-      ((l.U < extraCount.get) & extraPackets.get(l).rdWrite, extraPackets.get(l).rd, extraPackets.get(l).value.asBits.bits(15, 0).asUInt)
-    }) ++ (0 until width).map { l =>
-      ((l.U < resultCount) & resultPackets(l).rdWrite, resultPackets(l).rd, resultPackets(l).value.asBits.bits(15, 0).asUInt)
-    } ++ earlyExFast.map { case (v, rd, v16, _) => (v, rd, v16) }
-    val earlyLiveDests = (0 until width).map { l =>
-      ((l.U < issuedCount) & issuedPackets(l).decoded.writesRd & !earlyExFast(l)._4, issuedPackets(l).decoded.rd)
-    } ++ (0 until width).map { l =>
-      val isResLate = if enableLate then resLateValid.get & (resLateLane.get === l.U(2)) else false.B
-      val isResMul = resultMulPending.getOrElse(false.B) & (resultMulLane.getOrElse(0.U(2)) === l.U(2))
-      val isResMem = if l == 0 then memoryOperation & !resultLane1Mem & !resultLane2Mem else if l == 1 then resultLane1Mem else if l == 2 then resultLane2Mem else false.B
-      ((l.U < resultCount) & resultPackets(l).rdWrite & (isResLate | isResMul | isResMem), resultPackets(l).rd)
-    } ++ (0 until width).map { l =>
-      val isMemL = if l == 0 then !memoryLane1Mem & !memoryLane2Mem else if l == 1 then memoryLane1Mem else if l == 2 then memoryLane2Mem else false.B
-      ((l.U < memoryCount) & memoryPackets(l).rdWrite & isMemL & memoryPending, memoryPackets(l).rd)
-    } ++ (if !concurrent then Seq.empty else (0 until width).map { l =>
-      val isExtL = if l == 0 then !extraLane1Mem & !extraLane2Mem else if l == 1 then extraLane1Mem else if l == 2 then extraLane2Mem else false.B
-      ((l.U < extraCount.get) & extraPackets.get(l).rdWrite & isExtL & extraPending.get, extraPackets.get(l).rd)
-    })
-    val (earlyLoadFired, earlyLoadLane, earlyLoadAddr) = driveEarlyLoadIssue(parameter, io, csr, gpr, decodedCount, decodedPackets,
-      earlyDffDests, earlyLiveDests, sleeping, debugging, stepping, noOlderStoreDff)
+    val (earlyLoadFired, earlyLoadLane, earlyLoadAddr) = computeEarlyLoad(parameter, io, csr, gpr,
+      concurrent, enableLate, decodedCount, decodedPackets, issuedValid, issuedCount, issuedPackets,
+      resultValid, resultCount, resultPackets, resultPacket, resultActiveMem, memoryOperation,
+      resultLane1Mem, resultLane2Mem, resultMulPending, resultMulLane, resLateValid, resLateLane,
+      memoryValid, memoryCount, memoryPackets, memoryPacket, memoryActiveMem, memoryPending,
+      memoryLane1Mem, memoryLane2Mem, extraValid, extraCount, extraPackets, extraPending,
+      extraLane1Mem, extraLane2Mem, commitCount, commitPackets, issEarlyValid, issEarlyLane, issEarlyAddr,
+      execLane1Late, execLane2Late, sleeping, debugging, stepping)
     connectDecodeAndFetchQueues(parameter, io, decodes, instructionCount, instructionPackets,
       decodedCount, decodedPackets, issueCount, redirect, flushYounger, sleeping, stopDispatch)
     io.redirect := flushYounger
@@ -1078,7 +1251,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFault
        else !memoryPending & memoryClear)
     val laneMemFault = (memoryLane1Mem | memoryLane2Mem) & completion.instruction.fault
-    val execSimpleOk = !execMemOp & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
+    val execSimpleOk = !execMemOp & !isVector & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
       !execution(0).sfenceVma & !execution(0).mret & !execution(0).sret & !execution(0).wfi
     val execSimpleAppend = if !concurrent then false.B else memoryValid & memoryPending & !extraValid & !memoryFault & !memoryClear & execSimpleOk
     val execDirectSimple = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & execute.io.output.valid & execSimpleOk & !redirect & !lateRedirect &
@@ -1096,7 +1269,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     if parameter.enableJtag then
       when((debugging | stopDispatch) & !memoryPending & !extraPending.getOrElse(false.B) & !redirect) { lsu.io.output.ready := true.B }
     lsu.io.cancel.foreach(_ := memoryFaultReg | redirect)
-    connectRetireAndCsr(parameter, io, gpr, csr, lsu, retire, retired, retireCount, retirement,
+    connectRetireAndCsr(parameter, io, gpr, csr, lsu, vector, retire, retired, retireCount, retirement,
       debugging, debugBreak, debugReturn, enterWfi, enterDebug, takeInterrupt, interruptCause,
       issued, stepping, sleeping, resumePc, stepIssued, sleep)
     when(retired) { commitCount := 0.U }
@@ -1233,7 +1406,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       commitCount := 0.U
       if concurrent then { extraCount.get := 0.U; extraPending.get := false.B; memoryPending := false.B }
     }
-    connectDvProbe(parameter, probe, csr, debugging, debugBreak, takeInterrupt, retireCount, issueCount,
+    connectDvProbe(parameter, io, probe, csr, vector, debugging, debugBreak, takeInterrupt, retireCount, issueCount,
       Seq(instructionCount, decodedCount, issuedCount, resultCount, memoryCount, commitCount) ++ extraCount.toSeq,
       decodedValid, stalled, retirement, resumePc, interruptCause)
 

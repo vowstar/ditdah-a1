@@ -69,6 +69,16 @@ object DitDahA1Alu:
     out.value := value
     out.fpWrite.foreach(_ := in.decoded.fpWrite.get)
     out.fpFlags.foreach(_ := 0.U)
+    out.vectorCsrUpdate.foreach { u =>
+      u.valid := false.B
+      u.writeVtypeVl := false.B
+      u.nextVl := 0.U(parameter.vectorVlBits)
+      u.nextVtype := 0.U(64)
+      u.writeVstart := false.B
+      u.nextVstart := 0.U(parameter.vectorVstartBits)
+      u.setVxsat := false.B
+      u.setVsDirty := false.B
+    }
     out.nextPc := sequential
     for name <- Seq("load", "store", "atomic", "unsignedLoad", "csrWrite", "mret", "sret", "fenceI", "sfenceVma", "wfi") do
       out.asRecord.field[Bool](name) := false.B
@@ -128,6 +138,7 @@ object DitDahA1Alu:
     fake.operand2 := b
     fake.decoded.floating.foreach(_ := false.B)
     fake.decoded.fpWrite.foreach(_ := false.B)
+    fake.decoded.vector.foreach(_ := false.B)
     fake.decoded.functionCode.foreach(_ := (insnWord.asBits.bits(30, 30) ## insnWord.asBits.bits(14, 12)).asUInt)
     fake.decoded.instruction.guestValue.foreach(_ := 0.U(62))
     fake.decoded.instruction.implicitRead.foreach(_ := false.B)
@@ -175,6 +186,7 @@ class DitDahA1ExecuteIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val jumpTarget = Aligned(UInt(64))
   val fpEnabled = Option.when(parameter.floatingPointBits != 0)(Flipped(Bool()))
   val roundingMode = Option.when(parameter.floatingPointBits != 0)(Flipped(UInt(3)))
+  val vectorEnabled = Option.when(parameter.enableVector)(Flipped(Bool()))
   val csrAddress = Aligned(UInt(12))
   val csrValue = Flipped(UInt(64))
   val csrLegal = Flipped(Bool())
@@ -288,10 +300,11 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
       val rounded = (encoding.bits(6, 0) =/= 0x53.B(7)) | Seq(0, 1, 2, 3, 8, 11, 24, 26).map(f => function === f.B(5)).reduce(_ | _)
       d.floating.get & (!io.fpEnabled.get | ((op === Arithmetic.U(operationBits)) & rounded &
         (funct3 === 7.B(3)) & (io.roundingMode.get > 4.U(3))))
+    val vecIllegal = if !parameter.enableVector then false.B else d.vector.get & !io.vectorEnabled.get
     when(!insn.fault) {
       val returnLegal = if parameter.enableJtag then
         (encoding === 0x7b200073L.B(32)).?(io.debugMode.get, machine) else machine
-      when((op === Illegal.U(operationBits)) | fpIllegal | (guestAccess & !io.guestAccessLegal.getOrElse(false.B)) | (out.sfenceVma & !fenceLegal) |
+      when((op === Illegal.U(operationBits)) | fpIllegal | vecIllegal | (guestAccess & !io.guestAccessLegal.getOrElse(false.B)) | (out.sfenceVma & !fenceLegal) |
         (invalidateOrder & !machine & (io.privilege =/= 1.U(2))) | ((op === Mret.U(operationBits)) & !returnLegal) |
         (out.wfi & !wfiLegal) | (zero & !io.zeroLegal.getOrElse(true.B)) |
         (management & !managementLegal) |

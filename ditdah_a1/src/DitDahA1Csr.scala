@@ -24,6 +24,7 @@ class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val roundingMode = Option.when(parameter.floatingPointBits != 0)(Aligned(UInt(3)))
   val fpDirty = Option.when(parameter.floatingPointBits != 0)(Flipped(Bool()))
   val fpFlags = Option.when(parameter.floatingPointBits != 0)(Flipped(UInt(5)))
+  val vector = Option.when(parameter.enableVector)(Aligned(new VectorCsrPort(parameter)))
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(new InterruptBundle))
   val interruptPending = Option.when(parameter.enableInterrupts)(Aligned(Bool()))
   val wakeup = Option.when(parameter.enableInterrupts)(Aligned(Bool()))
@@ -112,10 +113,20 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val guestFpStatus = Wire(UInt(64))
     fpStatus := 0.U(64)
     guestFpStatus := 0.U(64)
+    val vectorStatus = Wire(UInt(64))
+    val guestVectorStatus = Wire(UInt(64))
+    vectorStatus := 0.U(64)
+    guestVectorStatus := 0.U(64)
+    val vecFsTrace = Option.when(parameter.enableVector)(Wire(UInt(2)))
+    val vecFflagsTrace = Option.when(parameter.enableVector)(Wire(UInt(5)))
+    vecFsTrace.foreach(_ := 0.U(2))
+    vecFflagsTrace.foreach(_ := 0.U(5))
     if parameter.floatingPointBits != 0 then
       val fs = RegInit(0.U(2))
       val guestFs = Option.when(parameter.enableHypervisorMode)(RegInit(0.U(2)))
       val fcsr = RegInit(0.U(8))
+      vecFsTrace.foreach(_ := virtualMode.?(guestFs.getOrElse(fs), fs))
+      vecFflagsTrace.foreach(_ := fcsr.asBits.bits(4, 0).asUInt)
       fpStatus := ((fs === 3.U(2)).asBits ## 0.B(48) ## fs.asBits ## 0.B(13)).asUInt
       guestFpStatus := ((guestFs.getOrElse(0.U(2)) === 3.U(2)).asBits ## 0.B(48) ## guestFs.getOrElse(0.U(2)).asBits ## 0.B(13)).asUInt
       io.fpEnabled.get := (fs =/= 0.U(2)) & (!virtualMode | (guestFs.getOrElse(0.U(2)) =/= 0.U(2)))
@@ -137,6 +148,71 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           fs := 3.U(2)
           guestFs.foreach(value => when(virtualMode) { value := 3.U(2) })
         }
+    if parameter.enableVector then
+      val vs = RegInit(0.U(2))
+      val guestVs = Option.when(parameter.enableHypervisorMode)(RegInit(0.U(2)))
+      val vstart = RegInit(0.U(parameter.vectorVstartBits))
+      val vxsat = RegInit(false.B)
+      val vxrm = RegInit(0.U(2))
+      val vl = RegInit(0.U(parameter.vectorVlBits))
+      val vtype = RegInit((BigInt(1) << 63).U(64))
+      val vecEnabled = (vs =/= 0.U(2)) & (!virtualMode | (guestVs.getOrElse(0.U(2)) =/= 0.U(2)))
+      vectorStatus := ((vs === 3.U(2)).asBits ## 0.B(52) ## vs.asBits ## 0.B(9)).asUInt
+      guestVectorStatus := ((guestVs.getOrElse(0.U(2)) === 3.U(2)).asBits ## 0.B(52) ## guestVs.getOrElse(0.U(2)).asBits ## 0.B(9)).asUInt
+      when(io.write & ((writeAddress === 0x300.U(12)) | (parameter.enableSupervisorMode.B & (writeAddress === 0x100.U(12))))) {
+        vs := io.writeData.asBits.bits(10, 9).asUInt
+      }
+      guestVs.foreach(value => when(io.write & (writeAddress === 0x200.U(12))) { value := io.writeData.asBits.bits(10, 9).asUInt })
+      val vport = io.vector.get
+      vport.view.vstart := vstart
+      vport.view.vxsat := vxsat
+      vport.view.vxrm := vxrm
+      vport.view.vl := vl
+      vport.view.vtype := vtype
+      vport.view.vlenb := parameter.vectorVlenBytes.U(16)
+      vport.view.vsState := virtualMode.?(guestVs.getOrElse(vs), vs)
+      vport.view.fsState := vecFsTrace.get
+      vport.view.fflags := vecFflagsTrace.get
+      vport.view.vectorEnabled := vecEnabled
+      vport.view.fpEnabled := io.fpEnabled.get
+      vport.view.frm := io.roundingMode.get
+      val u = vport.update
+      when(u.valid) {
+        when(u.writeVtypeVl) { vl := u.nextVl; vtype := u.nextVtype }
+        when(u.writeVstart) { vstart := u.nextVstart }
+        when(u.setVxsat) { vxsat := true.B }
+        when(u.setVsDirty) {
+          vs := 3.U(2)
+          guestVs.foreach(value => when(virtualMode) { value := 3.U(2) })
+        }
+      }
+      val vstartPad = 64 - parameter.vectorVstartBits
+      val vlPad = 64 - parameter.vectorVlBits
+      when(readAddress === 0x008.U(12)) { io.readData := (0.B(vstartPad) ## vstart.asBits).asUInt; implementedLegal := vecEnabled }
+      when(readAddress === 0x009.U(12)) { io.readData := (0.B(63) ## vxsat.asBits).asUInt; implementedLegal := vecEnabled }
+      when(readAddress === 0x00a.U(12)) { io.readData := (0.B(62) ## vxrm.asBits).asUInt; implementedLegal := vecEnabled }
+      when(readAddress === 0x00f.U(12)) { io.readData := (0.B(61) ## vxrm.asBits ## vxsat.asBits).asUInt; implementedLegal := vecEnabled }
+      when(readAddress === 0xc20.U(12)) { io.readData := (0.B(vlPad) ## vl.asBits).asUInt; implementedLegal := vecEnabled }
+      when(readAddress === 0xc21.U(12)) { io.readData := vtype; implementedLegal := vecEnabled }
+      when(readAddress === 0xc22.U(12)) { io.readData := parameter.vectorVlenBytes.U(64); implementedLegal := vecEnabled }
+      val vecCsrWrite = io.write & vecEnabled
+      when(vecCsrWrite & (writeAddress === 0x008.U(12))) {
+        vstart := io.writeData.asBits.bits(parameter.vectorVstartBits - 1, 0).asUInt
+        vs := 3.U(2); guestVs.foreach(value => when(virtualMode) { value := 3.U(2) })
+      }
+      when(vecCsrWrite & (writeAddress === 0x009.U(12))) {
+        vxsat := io.writeData.asBits.bit(0)
+        vs := 3.U(2); guestVs.foreach(value => when(virtualMode) { value := 3.U(2) })
+      }
+      when(vecCsrWrite & (writeAddress === 0x00a.U(12))) {
+        vxrm := io.writeData.asBits.bits(1, 0).asUInt
+        vs := 3.U(2); guestVs.foreach(value => when(virtualMode) { value := 3.U(2) })
+      }
+      when(vecCsrWrite & (writeAddress === 0x00f.U(12))) {
+        vxsat := io.writeData.asBits.bit(0)
+        vxrm := io.writeData.asBits.bits(2, 1).asUInt
+        vs := 3.U(2); guestVs.foreach(value => when(virtualMode) { value := 3.U(2) })
+      }
     val satp = Option.when(parameter.enableTranslation)(RegInit(0.U(64)))
     val vsatp = Option.when(parameter.enableHypervisorMode)(RegInit(0.U(64)))
     val hgatp = Option.when(parameter.enableHypervisorMode)(RegInit(0.U(64)))
@@ -456,7 +532,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     if parameter.enableJtag then
       val extensions = Seq(0 -> parameter.enableA, 1 -> (parameter.enableZba && parameter.enableZbb && parameter.enableZbs),
         2 -> parameter.enableC, 3 -> (parameter.floatingPointBits == 64), 5 -> (parameter.floatingPointBits != 0),
-        7 -> parameter.enableHypervisorMode, 8 -> true, 12 -> parameter.enableM, 18 -> parameter.enableSupervisorMode, 20 -> parameter.enableUserMode)
+        7 -> parameter.enableHypervisorMode, 8 -> true, 12 -> parameter.enableM, 18 -> parameter.enableSupervisorMode,
+        20 -> parameter.enableUserMode, 21 -> parameter.enableVector)
       val misa = extensions.foldLeft(BigInt(2) << 62) { case (value, (bit, enabled)) => if enabled then value.setBit(bit) else value }
       when(readAddress === 0x301.U(12)) { io.readData := misa.U(64) }
     when(readAddress === 0xf14.U(12)) { io.readData := io.hartId }
@@ -478,7 +555,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     }
     val fixedStatus = if parameter.enableSupervisorMode then BigInt("a00000000", 16)
       else if parameter.enableUserMode then BigInt("200000000", 16) else BigInt(0x1800)
-    when(readAddress === 0x300.U(12)) { io.readData := (status.asBits | fixedStatus.B(64) | fpStatus.asBits).asUInt; implementedLegal := true.B }
+    when(readAddress === 0x300.U(12)) { io.readData := (status.asBits | fixedStatus.B(64) | fpStatus.asBits | vectorStatus.asBits).asUInt; implementedLegal := true.B }
     when(io.write & (writeAddress === 0x300.U(12))) {
       if parameter.enableUserMode then
         val mpp = io.writeData.asBits.bits(12, 11)
@@ -493,7 +570,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     if parameter.enableSupervisorMode then
       val supervisorMask = (if parameter.enableTranslation then 0xc0122 else 0x122) | (if parameter.enableSsnpm then 0x80000 else 0)
       when(readAddress === 0x100.U(12)) {
-        io.readData := ((status.asBits & supervisorMask.B(64)) | BigInt("200000000", 16).B(64) | fpStatus.asBits).asUInt
+        io.readData := ((status.asBits & supervisorMask.B(64)) | BigInt("200000000", 16).B(64) | fpStatus.asBits | vectorStatus.asBits).asUInt
         implementedLegal := true.B
       }
       when(io.write & (writeAddress === 0x100.U(12))) {
@@ -541,7 +618,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           (0x200, vsstatus.get, BigInt(0xc0122))) do
         val fixed = if address == 0x600 || address == 0x200 then BigInt(2) << 32 else BigInt(0)
         when(readAddress === address.U(12)) {
-          io.readData := (register.asBits | fixed.B(64) | (if address == 0x200 then guestFpStatus.asBits else 0.B(64))).asUInt
+          io.readData := (register.asBits | fixed.B(64) | (if address == 0x200 then guestFpStatus.asBits | guestVectorStatus.asBits else 0.B(64))).asUInt
           implementedLegal := true.B
         }
         when(io.write & (writeAddress === address.U(12))) { register := (io.writeData.asBits & mask.B(64)).asUInt }

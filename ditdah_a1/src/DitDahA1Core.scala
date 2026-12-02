@@ -85,4 +85,31 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       probe.tval <== backend.probe.tval
       probe.pipelineOccupancy <== backend.probe.pipelineOccupancy
       probe.pipelineStall <== backend.probe.pipelineStall
+      if parameter.enableVector then
+        probe.priv.get <== backend.probe.priv.get
+        probe.fpWrite.get <== backend.probe.fpWrite.get
+        probe.fpValue.get <== backend.probe.fpValue.get
+        probe.fpFlags.get <== backend.probe.fpFlags.get
+        probe.vecVs.get <== backend.probe.vecVs.get
+        probe.vecFs.get <== backend.probe.vecFs.get
+        probe.vecVl.get <== backend.probe.vecVl.get
+        probe.vecVtype.get <== backend.probe.vecVtype.get
+        probe.vecVstart.get <== backend.probe.vecVstart.get
+        probe.vecVxrm.get <== backend.probe.vecVxrm.get
+        probe.vecVxsat.get <== backend.probe.vecVxsat.get
+        probe.vecFflags.get <== backend.probe.vecFflags.get
+        probe.dataMemFire.get <== backend.probe.dataMemFire.get
+        probe.dataMemWrite.get <== backend.probe.dataMemWrite.get
+        probe.dataMemAddr.get <== backend.probe.dataMemAddr.get
+        probe.dataMemMask.get <== backend.probe.dataMemMask.get
+        probe.dataMemData.get <== backend.probe.dataMemData.get
+        if parameter.enableTrace then
+          probe.vecVrfWriteValid.get <== backend.probe.vecVrfWriteValid.get
+          probe.vecVrfWriteAddr.get <== backend.probe.vecVrfWriteAddr.get
+          probe.vecVrfWriteMask.get <== backend.probe.vecVrfWriteMask.get
+          probe.vecVrfWriteData.get <== backend.probe.vecVrfWriteData.get
+          probe.vecVrfAuxWriteValid.get <== backend.probe.vecVrfAuxWriteValid.get
+          probe.vecVrfAuxWriteAddr.get <== backend.probe.vecVrfAuxWriteAddr.get
+          probe.vecVrfAuxWriteMask.get <== backend.probe.vecVrfAuxWriteMask.get
+          probe.vecVrfAuxWriteData.get <== backend.probe.vecVrfAuxWriteData.get
 

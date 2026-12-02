@@ -25,7 +25,7 @@ def main():
     trace_options = parser.add_mutually_exclusive_group()
     trace_options.add_argument("--trace", action="store_true", default=None)
     trace_options.add_argument("--no-trace", action="store_false", dest="trace")
-    parser.add_argument("--top", choices=["DitDahA1", "DitDahA1Core", "DitDahA1Backend", "DitDahA1Gpr", "DitDahA1Frontend", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue", "DitDahA1Fetch", "DitDahA1Lsu", "DitDahA1Translation", "DitDahA1LocalInterrupts", "DitDahA1DataCache", "DitDahA1Coherence", "DitDahA1SharedCache", "DitDahA1JtagDtm", "DitDahA1DmiBridge", "DitDahA1DebugModule"], default="DitDahA1")
+    parser.add_argument("--top", choices=["DitDahA1", "DitDahA1Core", "DitDahA1Backend", "DitDahA1Gpr", "DitDahA1Frontend", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue", "DitDahA1Fetch", "DitDahA1Lsu", "DitDahA1Translation", "DitDahA1LocalInterrupts", "DitDahA1DataCache", "DitDahA1Coherence", "DitDahA1SharedCache", "DitDahA1JtagDtm", "DitDahA1DmiBridge", "DitDahA1DebugModule", "DitDahA1VectorVrf", "DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorTop"], default="DitDahA1")
     args = parser.parse_args()
     hashes = source_hashes()
     output = args.output.resolve()
@@ -34,7 +34,7 @@ def main():
     scratch = scratch if scratch and Path(scratch).is_dir() and os.access(scratch, os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="ditdah-a1-", dir=scratch) as directory:
         work = Path(directory)
-        scope = {"DitDahA1Core": "core", "DitDahA1Backend": "backend", "DitDahA1Gpr": "gpr", "DitDahA1Frontend": "frontend", "DitDahA1MemoryFabric": "fabric", "DitDahA1MemoryArbiter": "fabric", "DitDahA1ReadQueue": "fabric", "DitDahA1LocalInterrupts": "localInterrupts", "DitDahA1DataCache": "dataCache", "DitDahA1Coherence": "coherence", "DitDahA1SharedCache": "sharedCache"}.get(args.top, "system")
+        scope = {"DitDahA1Core": "core", "DitDahA1Backend": "backend", "DitDahA1Gpr": "gpr", "DitDahA1Frontend": "frontend", "DitDahA1MemoryFabric": "fabric", "DitDahA1MemoryArbiter": "fabric", "DitDahA1ReadQueue": "fabric", "DitDahA1LocalInterrupts": "localInterrupts", "DitDahA1DataCache": "dataCache", "DitDahA1Coherence": "coherence", "DitDahA1SharedCache": "sharedCache", "DitDahA1VectorVrf": "vector", "DitDahA1VectorInt": "vector", "DitDahA1VectorFp": "vector", "DitDahA1VectorPerm": "vector", "DitDahA1VectorLsu": "vector", "DitDahA1VectorTop": "vector"}.get(args.top, "system")
         if args.top in ("DitDahA1JtagDtm", "DitDahA1DmiBridge"):
             scope = "debugTransport"
         if args.top == "DitDahA1DebugModule":
@@ -99,7 +99,13 @@ def main():
             for path in generated.iterdir():
                 if "DV" in path.name or path.name.startswith("ref_"):
                     path.unlink()
-        if manifest["parameters"]["floatingPointBits"] and (generated / "DitDahA1Backend.sv").exists():
+        need_scalar_fpu = manifest["parameters"]["floatingPointBits"] and (generated / "DitDahA1Backend.sv").exists()
+        need_vector_fpu = manifest["parameters"]["enableVector"] and (
+            (generated / "DitDahA1VectorFp.sv").exists()
+            or (generated / "DitDahA1VectorTop.sv").exists()
+            or (generated / "DitDahA1Backend.sv").exists()
+        )
+        if need_scalar_fpu or need_vector_fpu:
             library = Path("rtl/ieee754")
             def inline(path):
                 def header(match):
@@ -107,7 +113,10 @@ def main():
                     assert include is not None, "Missing arithmetic header"
                     return inline(include)
                 return re.sub(r'`include "([^"]+)"', header, path.read_text())
-            (generated / "DitDahA1Fpu.sv").write_bytes(Path("rtl/DitDahA1Fpu.sv").read_bytes())
+            if need_scalar_fpu:
+                (generated / "DitDahA1Fpu.sv").write_bytes(Path("rtl/DitDahA1Fpu.sv").read_bytes())
+            if need_vector_fpu:
+                (generated / "DitDahA1VectorFpu.sv").write_bytes(Path("rtl/DitDahA1VectorFpu.sv").read_bytes())
             (generated / "DitDahA1FloatLibrary.sv").write_text("\n".join(inline(path) for path in sorted(library.rglob("*.v"))))
         files = sorted(path.name for path in generated.glob("*.sv"))
         # Remove only files owned by the previous generated manifest.

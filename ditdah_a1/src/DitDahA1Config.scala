@@ -36,7 +36,9 @@ object DitDahA1Config:
           "Sstc" -> (parameter.enableSstc && parameter.enableCounters && parameter.enableSupervisorMode && parameter.enableInterrupts),
           "H" -> parameter.enableHypervisorMode, "Svinval" -> parameter.enableSvinval, "Svpbmt" -> parameter.enableSvpbmt,
           "Svnapot" -> parameter.enableSvnapot, "Ssnpm" -> parameter.enableSsnpm,
-          "Supm" -> parameter.enableSsnpm).collect { case (name, true) => name }),
+          "Supm" -> parameter.enableSsnpm,
+          "V" -> parameter.enableVector, "Zvkt" -> parameter.enableVector,
+          "Zvfhmin" -> parameter.enableZvfhmin, "Zvbb" -> parameter.enableZvbb).collect { case (name, true) => name }),
         "instructions" -> ujson.Arr.from(DitDahA1Isa.instructions(parameter) ++ (if parameter.enableSupervisorMode then DitDahA1Isa.supervisorInstructions else Seq.empty) ++ (if parameter.enableTranslation || parameter.enableSvinval then Seq("sfence.vma") else Seq.empty) ++ (if parameter.enableSvinval then Seq("sinval.vma", "sfence.w.inval", "sfence.inval.ir") else Seq.empty) ++ (if parameter.enableJtag then DitDahA1Isa.debugInstructions else Seq.empty)),
         "privilege" -> (if parameter.enableSupervisorMode then "MSU" else if parameter.enableUserMode then "MU" else "M"), "issueWidth" -> parameter.issueWidth, "maxInflight" -> parameter.maxInflight,
         "pipelineStages" -> parameter.pipelineStages, "backendCapacity" -> parameter.backendCapacity, "frontendCapacity" -> parameter.frontendCapacity,
@@ -53,7 +55,14 @@ object DitDahA1Config:
         "enableBranchPrediction" -> parameter.enableBranchPrediction,
         "branchPredictorEntries" -> parameter.branchPredictorEntries,
         "dCacheRefillBytes" -> (if parameter.dCacheBytes != 0 then parameter.dCacheRefillBytes else 0),
-        "enableBurstRefill" -> parameter.enableBurstRefill, "isaComplete" -> false
+        "enableBurstRefill" -> parameter.enableBurstRefill,
+        "enableVector" -> parameter.enableVector,
+        "vectorVlen" -> (if parameter.enableVector then parameter.vectorVlen else 0),
+        "vectorDlen" -> (if parameter.enableVector then parameter.vectorDlen else 0),
+        "vectorLanes" -> parameter.vectorLanes,
+        "vectorQueueEntries" -> (if parameter.enableVector then parameter.vectorQueueEntries else 0),
+        "vectorMemBits" -> (if parameter.enableVector then parameter.vectorMemBits else 0),
+        "isaComplete" -> false
       ),
       "target" -> ujson.Obj(
         "isa" -> "RV64GCB", "maxHartCount" -> 16,

@@ -22,6 +22,7 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     val insn = if parameter.enableC then (in.length === 2.U(3)).?(DitDahA1Compressed(in.instruction, parameter), in.instruction.asBits) else in.instruction.asBits
     out.floating.foreach(_ := false.B)
     out.fpWrite.foreach(_ := false.B)
+    out.vector.foreach(_ := false.B)
     out.functionCode.foreach(_ := (insn.bits(30, 30) ## insn.bits(14, 12)).asUInt)
     val opcode = insn.bits(6, 0)
     val funct3 = insn.bits(14, 12)
@@ -189,5 +190,25 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         out.usesRs2 := false.B
         when(arithmetic) { out.usesRs1 := !in.fault & ((insn.bits(31, 27) === 26.B(5)) | ((insn.bits(31, 27) === 30.B(5)) & (insn.bits(24, 20) === 0.B(5)))) & (opcode === 0x53.B(7)) }
         out.writesRd := !in.fault & arithmetic & !out.fpWrite.get
+        out.serializing := !in.fault
+      }
+    if parameter.enableVector then
+      val vecMemWidth = (funct3 === 0.B(3)) | (funct3 === 5.B(3)) | (funct3 === 6.B(3)) | (funct3 === 7.B(3))
+      val vecLoad = (opcode === 0x07.B(7)) & vecMemWidth
+      val vecStore = (opcode === 0x27.B(7)) & vecMemWidth
+      val vecOp = (opcode === 0x57.B(7)) | vecLoad | vecStore
+      val isVset = (opcode === 0x57.B(7)) & (funct3 === 7.B(3))
+      val isVsetivli = isVset & (insn.bits(31, 30) === 3.B(2))
+      val isVsetvl = isVset & (insn.bits(31, 25) === 0x40.B(7))
+      val isStrided = (vecLoad | vecStore) & (insn.bits(27, 26) === 2.B(2))
+      val usesScalar1 = vecLoad | vecStore | ((opcode === 0x57.B(7)) & ((funct3 === 4.B(3)) | (funct3 === 6.B(3)) | (isVset & !isVsetivli)))
+      val usesScalar2 = isStrided | isVsetvl
+      val writesScalarRd = isVset | ((opcode === 0x57.B(7)) & (funct3 === 2.B(3)) & ((insn.bits(31, 26) === 0x10.B(6)) & (insn.bits(24, 20) === 0.B(5))))
+      when(vecOp) {
+        out.vector.get := true.B
+        out.operation := Arithmetic.U(operationBits)
+        out.usesRs1 := !in.fault & usesScalar1
+        out.usesRs2 := !in.fault & usesScalar2
+        out.writesRd := !in.fault & writesScalarRd
         out.serializing := !in.fault
       }

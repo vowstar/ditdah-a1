@@ -42,6 +42,13 @@ case class DitDahA1Parameter(
   enableZcmop: Boolean = false,
   enableZfa: Boolean = false,
   enableZfhmin: Boolean = false,
+  enableVector: Boolean = false,
+  vectorVlen: Int = 512,
+  vectorDlen: Int = 512,
+  vectorQueueEntries: Int = 8,
+  vectorMemBits: Int = 256,
+  enableZvfhmin: Boolean = false,
+  enableZvbb: Boolean = false,
   enableCounters: Boolean = false,
   hpmCounters: Int = 0,
   enableSstc: Boolean = false,
@@ -94,6 +101,14 @@ case class DitDahA1Parameter(
   require(!(enableZcb || enableZcmop) || enableC, "Compressed extensions require C")
   require(!enableZawrs || enableA, "Zawrs requires A")
   require(!(enableZfa || enableZfhmin) || floatingPointBits != 0, "Floating extensions require F")
+  require(Set(128, 256, 512, 1024, 2048).contains(vectorVlen), "vectorVlen must be 128, 256, 512, 1024, or 2048")
+  require(Set(64, 128, 256, 512, 1024, 2048).contains(vectorDlen), "vectorDlen must be 64, 128, 256, 512, 1024, or 2048")
+  require(vectorDlen <= vectorVlen, "vectorDlen must not exceed vectorVlen")
+  require(Set(1, 4, 8).contains(vectorQueueEntries), "vectorQueueEntries must be 1, 4, or 8")
+  require(Set(64, 128, 256, 512).contains(vectorMemBits), "vectorMemBits must be 64, 128, 256, or 512")
+  require(!enableVector || vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
+  require(!enableZvfhmin || enableVector, "Zvfhmin requires V")
+  require(!enableZvbb || enableVector, "Zvbb requires V")
   require(issueWidth >= 1 && issueWidth <= 3, "issueWidth must be between 1 and 3")
   require(Set(0, 8, 16, 64, 128, 256, 512).contains(branchPredictorEntries), "branchPredictorEntries must be zero, 8, 16, 64, 128, 256 or 512")
   memoryRegions.foreach(r => require(r.base + r.size <= (BigInt(1) << physicalAddressBits), "Memory region exceeds physical address space"))
@@ -112,6 +127,16 @@ case class DitDahA1Parameter(
     validateProtection()
     validatePrediction()
     validateCounters()
+    validateVector()
+
+  def validateVector(): Unit =
+    if enableVector then
+      require(floatingPointBits == 64, "V requires double-precision floating-point")
+      require(vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
+
+  def validateVectorUnit(): Unit =
+    require(enableVector, "Vector unit requires enableVector")
+    require(vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
 
   def validateCounters(): Unit =
     require(hpmCounters == 0 || (enableCounters && enableInterrupts), "HPM counters require counters and interrupts")
@@ -186,6 +211,23 @@ case class DitDahA1Parameter(
   def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && !enableHypervisorMode && !enableC
 
   val xlen: Int = 64
+  val vectorElen: Int = 64
+  def vectorLanes: Int = if enableVector then vectorDlen / 64 else 0
+  def vectorVlenBytes: Int = if enableVector then vectorVlen / 8 else 0
+  def vectorDlenBytes: Int = if enableVector then vectorDlen / 8 else 0
+  def vectorWordsPerRegPerLane: Int = if enableVector then vectorVlen / vectorDlen else 0
+  def vectorLaneDepth: Int = if enableVector then 32 * vectorWordsPerRegPerLane else 0
+  def vectorLaneAddrBits: Int = if enableVector then Integer.numberOfTrailingZeros(vectorLaneDepth) else 1
+  def vectorVlBits: Int = if enableVector then Integer.numberOfTrailingZeros(vectorVlen) + 1 else 1
+  def vectorVstartBits: Int = if enableVector then Integer.numberOfTrailingZeros(vectorVlen) else 1
+  def vectorClusters: Int = if enableVector then math.max(1, vectorLanes / 4) else 0
+  def vectorLanesPerCluster: Int = if enableVector then math.min(4, vectorLanes) else 0
+  def vectorBeatBits: Int = if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorWordsPerRegPerLane))) else 1
+  def vectorGroupBeatBits: Int = if enableVector then 3 + Integer.numberOfTrailingZeros(vectorWordsPerRegPerLane) else 1
+  def vectorQueueIdBits: Int = if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorQueueEntries))) else 1
+  def vectorMemBytes: Int = if enableVector then vectorMemBits / 8 else 0
+  def vectorVrfBytesPerHart: Int = if enableVector then 32 * vectorVlenBytes else 0
+  def vectorVrfBanksPerLane: Int = if !enableVector then 0 else if vectorLaneDepth >= 128 then 4 else if vectorLaneDepth >= 64 then 2 else 1
   val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(hartCount, resolvedFabricReadSlots) - 1))
   def axiParameter: AxiParameter = AxiParameter(physicalAddressBits, axiDataBits, axiIdBits)
   val registerCount: Int = 32

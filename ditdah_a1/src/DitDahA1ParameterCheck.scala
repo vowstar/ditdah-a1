@@ -345,4 +345,35 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(memoryRegions = Seq.empty).validateRtl() }
     rejects { rtl.copy(memoryRegions = Seq(MemoryRegion(executable = false))).validateRtl() }
     rejects { rtl.copy(memoryRegions = Seq(MemoryRegion(base = (BigInt(1) << 56) - 8, size = 16))); () }
+    // Vector configuration contracts
+    assert(!baseline.enableVector)
+    assert(baseline.vectorLanes == 0)
+    assert(!DitDahA1Config.document(baseline)("implementation")("extensions").arr.exists(_.str == "V"))
+    val vecBase = rtl.copy(floatingPointBits = 64, enableVector = true)
+    assert(vecBase.vectorVlen == 512 && vecBase.vectorDlen == 512 && vecBase.vectorLanes == 8)
+    assert(vecBase.vectorQueueEntries == 8 && vecBase.vectorMemBits == 256)
+    vecBase.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(vecBase)) == vecBase)
+    val vecExts = DitDahA1Config.document(vecBase.copy(enableZvfhmin = true, enableZvbb = true))("implementation")("extensions").arr.map(_.str).toSet
+    assert(Set("V", "Zvkt", "Zvfhmin", "Zvbb").subsetOf(vecExts))
+    for vlen <- Seq(128, 256, 512, 1024, 2048); dlen <- Seq(64, 128, 256, 512, 1024, 2048) if dlen <= vlen do
+      val memBits = Seq(64, 128, 256, 512).filter(_ <= dlen).last
+      for q <- Seq(1, 4, 8) do
+        val cfg = rtl.copy(floatingPointBits = 64, enableVector = true, vectorVlen = vlen, vectorDlen = dlen, vectorQueueEntries = q, vectorMemBits = memBits)
+        cfg.validateRtl()
+        assert(cfg.vectorLanes == dlen / 64)
+        assert(cfg.vectorLaneDepth == 32 * (vlen / dlen))
+        assert(StorageArray.addressBits(cfg.vectorLaneDepth, 64) == cfg.vectorLaneAddrBits)
+        assert(DitDahA1Config.parameter(DitDahA1Config.document(cfg)) == cfg)
+    rejects { rtl.copy(floatingPointBits = 0, enableVector = true).validateBackend() }
+    rejects { rtl.copy(floatingPointBits = 32, enableVector = true).validateBackend() }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorVlen = 64); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorVlen = 4096); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorDlen = 32); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorVlen = 256, vectorDlen = 512); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorVlen = 128, vectorDlen = 64, vectorMemBits = 128); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorQueueEntries = 2); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorMemBits = 32); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableZvfhmin = true); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableZvbb = true); () }
     println("Configuration contracts passed")
