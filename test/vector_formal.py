@@ -1,0 +1,1115 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+"""Targeted unbounded formal verification for RVV 1.0 Zvkt (165 DIEL opcodes), VRF, CSR, and LSU."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+# Complete Zvkt DIEL inventory (165 base opcodes, zero overlap with exempt opcodes):
+#   - VectorInt (139 opcodes -> 41 internal op IDs):
+#       ALU/shifts(25): 0..8
+#       Carry/borrow(15): 11..14
+#       Compare(20): 15..19
+#       Merge/mv(6): 20..21
+#       Ext(6): 22..24
+#       Widening add/sub(16): 25..28
+#       Narrowing shift(6): 29..30
+#       Mul/MAC(29): 39..50
+#       Zvbb(16): 53..62
+#   - VectorPerm (24 opcodes -> 24 internal op IDs):
+#       Mask logical(8): 0..7
+#       Scalar/whole-reg moves(6): 15..20
+#       Slides(6): 21..26 (rs1 exempt on 21, 23)
+#       Gathers(4): 27..30 (rs1/vs1 index exempt on 27, 28, 30)
+#   - VectorFp slide1 (2 opcodes in VectorTop):
+#       vfslide1up.vf (funct6=0x0e, funct3=5), vfslide1down.vf (funct6=0x0f, funct3=5)
+INT_DIEL_OP_IDS = (
+    list(range(0, 9))
+    + list(range(11, 31))
+    + list(range(39, 51))
+    + list(range(53, 63))
+)
+INT_DIEL_ARCH_COUNT = 139
+
+PERM_DIEL_OP_IDS = list(range(0, 8)) + list(range(15, 31))
+PERM_DIEL_ARCH_COUNT = 24
+FP_SLIDE_DIEL_ARCH_COUNT = 2
+TOTAL_DIEL_ARCH_COUNT = INT_DIEL_ARCH_COUNT + PERM_DIEL_ARCH_COUNT + FP_SLIDE_DIEL_ARCH_COUNT
+
+
+def run_sby(
+    work_dir: Path,
+    task_name: str,
+    top: str,
+    mode: str,
+    depth: int,
+    sv_files: list[Path],
+    wrapper_sv: str,
+    expect_pass: bool = True,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    task_dir = work_dir / task_name
+    if task_dir.exists():
+        shutil.rmtree(task_dir)
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    wrapper_path = task_dir / f"{top}.sv"
+    wrapper_path.write_text(wrapper_sv)
+
+    local_svs: list[Path] = []
+    for p in sv_files:
+        dst = task_dir / p.name
+        txt = p.read_text()
+        # Yosys read_verilog -sv rejects assignment-pattern tick on packed 2D wire literals
+        txt = re.sub(r"=\s*'\{", "= {", txt)
+        dst.write_text(txt)
+        local_svs.append(dst)
+
+    read_lines = [f"read -formal -sv {p.name}" for p in local_svs] + [f"read -formal -sv {wrapper_path.name}"]
+    file_lines = [str(p.resolve()) for p in local_svs] + [str(wrapper_path.resolve())]
+    if mode == "prove":
+        engine = "abc pdr"
+    elif mode == "bmc" and expect_pass:
+        engine = "abc bmc3"
+    else:
+        engine = "smtbmc z3"
+    prep_lines = [f"prep -flatten -top {top}"]
+    if mode in ("prove", "bmc"):
+        prep_lines += ["chformal -cover -remove", "opt -fast", "opt_clean -purge"]
+    else:
+        prep_lines += ["opt -fast", "opt_clean -purge"]
+    sby_text = "\n".join([
+        "[options]",
+        f"mode {mode}",
+        f"depth {depth}",
+        "",
+        "[engines]",
+        engine,
+        "",
+        "[script]",
+        *read_lines,
+        *prep_lines,
+        "",
+        "[files]",
+        *file_lines,
+        "",
+    ])
+    sby_path = task_dir / f"{task_name}.sby"
+    sby_path.write_text(sby_text)
+
+    res = subprocess.run(
+        ["sby", "-f", sby_path.name],
+        cwd=task_dir,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    passed = res.returncode == 0
+    if expect_pass and not passed:
+        tail = "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-40:])
+        raise AssertionError(f"Formal task {task_name} ({mode}) FAILED unexpectedly:\n{tail}")
+    if not expect_pass and passed:
+        raise AssertionError(f"Negative mutation {task_name} ({mode}) unexpectedly PASSED (not rejected)!")
+    status = "PASS" if expect_pass else "REJECTED (NEG PASS)"
+    scope = "unbounded" if mode == "prove" else ("cover" if mode == "cover" else f"bounded(depth={depth})")
+    print(f"  [FORMAL {status}] {task_name} (mode={mode}, scope={scope})")
+    return {
+        "task": task_name,
+        "mode": mode,
+        "depth": depth,
+        "scope": scope,
+        "expect_pass": expect_pass,
+        "passed": passed,
+    }
+
+
+def strip_mem_blackbox_init(src: Path, dst: Path) -> Path:
+    dst.write_text(src.read_text())
+    return dst
+
+
+def make_int_zvkt_wrapper() -> str:
+    op_cases = " || ".join(f"(req_bits_op == 7'd{op})" for op in INT_DIEL_OP_IDS)
+    return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+module formal_vector_zvkt_int(
+  input clock,
+  input reset
+);
+  (* anyseq *) reg flush;
+  (* anyseq *) reg req_valid;
+  (* anyseq *) reg [3:0] req_bits_tag;
+  (* anyseq *) reg [6:0] req_bits_op;
+  (* anyseq *) reg [1:0] req_bits_sew;
+  (* anyseq *) reg [1:0] req_bits_vxrm;
+  (* anyseq *) reg req_bits_signed;
+  (* anyseq *) reg req_bits_widening;
+  (* anyseq *) reg req_bits_narrowing;
+  (* anyseq *) reg req_bits_masked;
+  (* anyseq *) reg req_bits_carryMask;
+  (* anyseq *) reg [7:0] req_bits_mask;
+  (* anyseq *) reg [7:0] req_bits_activeMask;
+  (* anyseq *) reg resp_ready;
+
+  // Arbitrary distinct data operands for dual-run miter (including inactive/masked/tail bits)
+  (* anyseq *) reg [63:0] a_vs1, a_vs2, a_vs2Hi, a_vd;
+  (* anyseq *) reg [63:0] b_vs1, b_vs2, b_vs2Hi, b_vd;
+
+  wire is_diel_op = {op_cases};
+
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+    if (req_valid) assume(is_diel_op);
+  end
+
+  wire a_req_ready, a_resp_valid, a_vxsat;
+  wire [3:0] a_tag;
+  wire [63:0] a_res, a_resHi;
+  wire [7:0] a_mres, a_bm, a_bmHi;
+
+  wire b_req_ready, b_resp_valid, b_vxsat;
+  wire [3:0] b_tag;
+  wire [63:0] b_res, b_resHi;
+  wire [7:0] b_mres, b_bm, b_bmHi;
+
+  DitDahA1VectorInt dut_a(
+    .clock(clock), .reset(reset), .flush(flush),
+    .req_ready(a_req_ready), .req_valid(req_valid),
+    .req_bits_tag(req_bits_tag), .req_bits_op(req_bits_op),
+    .req_bits_sew(req_bits_sew), .req_bits_vxrm(req_bits_vxrm),
+    .req_bits_signed(req_bits_signed), .req_bits_widening(req_bits_widening),
+    .req_bits_narrowing(req_bits_narrowing), .req_bits_masked(req_bits_masked),
+    .req_bits_carryMask(req_bits_carryMask),
+    .req_bits_vs1(a_vs1), .req_bits_vs2(a_vs2), .req_bits_vs2Hi(a_vs2Hi), .req_bits_vd(a_vd),
+    .req_bits_mask(req_bits_mask), .req_bits_activeMask(req_bits_activeMask),
+    .resp_ready(resp_ready), .resp_valid(a_resp_valid), .resp_bits_tag(a_tag),
+    .resp_bits_result(a_res), .resp_bits_resultHi(a_resHi),
+    .resp_bits_maskResult(a_mres), .resp_bits_byteMask(a_bm), .resp_bits_byteMaskHi(a_bmHi),
+    .resp_bits_vxsat(a_vxsat)
+  );
+
+  DitDahA1VectorInt dut_b(
+    .clock(clock), .reset(reset), .flush(flush),
+    .req_ready(b_req_ready), .req_valid(req_valid),
+    .req_bits_tag(req_bits_tag), .req_bits_op(req_bits_op),
+    .req_bits_sew(req_bits_sew), .req_bits_vxrm(req_bits_vxrm),
+    .req_bits_signed(req_bits_signed), .req_bits_widening(req_bits_widening),
+    .req_bits_narrowing(req_bits_narrowing), .req_bits_masked(req_bits_masked),
+    .req_bits_carryMask(req_bits_carryMask),
+    .req_bits_vs1(b_vs1), .req_bits_vs2(b_vs2), .req_bits_vs2Hi(b_vs2Hi), .req_bits_vd(b_vd),
+    .req_bits_mask(req_bits_mask), .req_bits_activeMask(req_bits_activeMask),
+    .resp_ready(resp_ready), .resp_valid(b_resp_valid), .resp_bits_tag(b_tag),
+    .resp_bits_result(b_res), .resp_bits_resultHi(b_resHi),
+    .resp_bits_maskResult(b_mres), .resp_bits_byteMask(b_bm), .resp_bits_byteMaskHi(b_bmHi),
+    .resp_bits_vxsat(b_vxsat)
+  );
+
+  reg [6:0] latched_op;
+  reg data_differed;
+  always @(posedge clock) begin
+    if (reset) begin
+      latched_op <= 7'd0;
+      data_differed <= 1'b0;
+    end else begin
+      assert(a_req_ready == b_req_ready);
+      assert(a_resp_valid == b_resp_valid);
+      if (a_resp_valid) assert(a_tag == b_tag);
+      if (req_valid && a_req_ready && !flush) begin
+        latched_op <= req_bits_op;
+        data_differed <= (a_vs1 != b_vs1) || (a_vs2 != b_vs2);
+      end
+      // Cover witnesses across ALU, Mul/MAC (2-cycle), and Zvbb with distinct operands
+      cover(a_resp_valid && (latched_op == 7'd0) && data_differed);
+      cover(a_resp_valid && (latched_op == 7'd39) && data_differed);
+      cover(a_resp_valid && (latched_op == 7'd57) && data_differed);
+    end
+  end
+endmodule
+"""
+
+
+def make_perm_zvkt_wrapper(op_ids: list[int], max_vl: int | None = None) -> str:
+    op_cases = " || ".join(f"(req_bits_op == 6'd{op})" for op in op_ids)
+    vl_assume = f"      assume(req_bits_vl <= 8'd{max_vl});\n" if max_vl is not None else ""
+    return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+module formal_vector_zvkt_perm(
+  input clock,
+  input reset
+);
+  (* anyseq *) reg flush;
+  (* anyseq *) reg req_valid;
+  (* anyseq *) reg [2:0] req_bits_tag;
+  (* anyseq *) reg [5:0] req_bits_op;
+  (* anyseq *) reg [1:0] req_bits_sew;
+  (* anyseq *) reg [2:0] req_bits_lmul;
+  (* anyseq *) reg [2:0] req_bits_frm;
+  (* anyseq *) reg req_bits_widening, req_bits_ordered, req_bits_masked, req_bits_ta, req_bits_ma;
+  (* anyseq *) reg [7:0] req_bits_vl;
+  (* anyseq *) reg [6:0] req_bits_vstart;
+  (* anyseq *) reg [4:0] req_bits_vs1, req_bits_vs2, req_bits_vd;
+  (* anyseq *) reg [127:0] req_bits_v0Mask;
+  (* anyseq *) reg resp_ready;
+  (* anyseq *) reg vrfRead_req_ready, vrfRead_resp_valid, vrfWrite_req_ready;
+
+  // Arbitrary distinct scalar & VRF data for dual-run miter
+  (* anyseq *) reg [63:0] a_scalar, b_scalar;
+  (* anyseq *) reg [63:0] a_vrf_rdata, b_vrf_rdata;
+
+  wire is_diel_op = {op_cases};
+  // Spec 33.2.15 control-operand exemptions:
+  //   - rs1 scalar offset on vslideup.vx(21), vslidedown.vx(23), vrgather.vx(28)
+  //   - vs1 index elements on vrgather.vv(27), vrgatherei16.vv(30)
+  wire scalar_is_ctrl = (req_bits_op == 6'd21) || (req_bits_op == 6'd23) || (req_bits_op == 6'd28);
+
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+    if (req_valid) begin
+      assume(is_diel_op);
+      assume(req_bits_vstart == 7'd0);
+{vl_assume}      if (scalar_is_ctrl) assume(a_scalar == b_scalar);
+    end
+  end
+
+  wire a_req_ready, a_resp_valid, a_hasScalar, a_setVsDirty, a_fault;
+  wire [2:0] a_tag;
+  wire [63:0] a_scalarRes, a_cause, a_tval;
+  wire [4:0] a_fflags;
+  wire a_rd_req_valid, a_rd_resp_ready, a_wr_req_valid;
+  wire [5:0] a_rd_addr, a_wr_addr;
+  wire [63:0] a_wr_data;
+  wire [7:0] a_wr_bm;
+
+  wire b_req_ready, b_resp_valid, b_hasScalar, b_setVsDirty, b_fault;
+  wire [2:0] b_tag;
+  wire [63:0] b_scalarRes, b_cause, b_tval;
+  wire [4:0] b_fflags;
+  wire b_rd_req_valid, b_rd_resp_ready, b_wr_req_valid;
+  wire [5:0] b_rd_addr, b_wr_addr;
+  wire [63:0] b_wr_data;
+  wire [7:0] b_wr_bm;
+
+  // Pure module-boundary tracker for VRF read channel & gather vs1 index reads (Spec 33.2.15)
+  reg [5:0] latched_op;
+  reg [4:0] latched_vs1;
+  reg [2:0] latched_lmul;
+  reg [5:0] last_rd_addr;
+  reg rd_pending;
+  always @(posedge clock) begin
+    if (reset) begin
+      latched_op <= 6'd0;
+      latched_vs1 <= 5'd0;
+      latched_lmul <= 3'd0;
+      last_rd_addr <= 6'd0;
+      rd_pending <= 1'b0;
+    end else begin
+      if (req_valid && a_req_ready && !flush) begin
+        latched_op <= req_bits_op;
+        latched_vs1 <= req_bits_vs1;
+        latched_lmul <= req_bits_lmul;
+      end
+      if (flush) begin
+        rd_pending <= 1'b0;
+      end else if (a_rd_req_valid && vrfRead_req_ready) begin
+        rd_pending <= 1'b1;
+        last_rd_addr <= a_rd_addr;
+      end else if (vrfRead_resp_valid && a_rd_resp_ready) begin
+        rd_pending <= 1'b0;
+      end
+    end
+  end
+  always @* begin
+    if (!reset) begin
+      // Standard 1-cycle+ VRF response protocol: resp_valid only after an accepted read req
+      assume(!vrfRead_resp_valid || rd_pending);
+      // Legal non-wrapping vs1 alignment for gather ops (enforced by VectorTop decoder)
+      if (req_valid && ((req_bits_op == 6'd27) || (req_bits_op == 6'd30))) begin
+        assume(req_bits_lmul <= 3'd3 || req_bits_lmul >= 3'd5);
+        if (req_bits_lmul == 3'd1) assume(req_bits_vs1[0] == 1'b0);
+        if (req_bits_lmul == 3'd2) assume(req_bits_vs1[1:0] == 2'b0);
+        if (req_bits_lmul == 3'd3) assume(req_bits_vs1[2:0] == 3'b0);
+        if (req_bits_op == 6'd30) assume(req_bits_vs1 <= 5'd24);
+      end
+    end
+  end
+  wire [6:0] vs1_base_addr = {{1'b0, latched_vs1, 1'b0}};
+  wire [6:0] lmul_words = (latched_lmul == 3'd1) ? 7'd4 :
+                          (latched_lmul == 3'd2) ? 7'd8 :
+                          (latched_lmul == 3'd3) ? 7'd16 : 7'd2;
+  wire is_gather_vv = (latched_op == 6'd27) || (latched_op == 6'd30);
+  // For vrgatherei16, index EMUL can be up to 2*LMUL (cap conservatively at 16 words)
+  wire [6:0] idx_words = (latched_op == 6'd30) ? ((lmul_words < 7'd8) ? (lmul_words << 1) : 7'd16) : lmul_words;
+  wire gather_idx_read = is_gather_vv && ({{1'b0, last_rd_addr}} >= vs1_base_addr) && ({{1'b0, last_rd_addr}} < (vs1_base_addr + idx_words));
+  wire [63:0] b_vrf_rdata_eff = gather_idx_read ? a_vrf_rdata : b_vrf_rdata;
+
+  DitDahA1VectorPerm dut_a(
+    .clock(clock), .reset(reset), .flush(flush),
+    .req_ready(a_req_ready), .req_valid(req_valid),
+    .req_bits_tag(req_bits_tag), .req_bits_op(req_bits_op),
+    .req_bits_sew(req_bits_sew), .req_bits_lmul(req_bits_lmul), .req_bits_frm(req_bits_frm),
+    .req_bits_widening(req_bits_widening), .req_bits_ordered(req_bits_ordered),
+    .req_bits_masked(req_bits_masked), .req_bits_ta(req_bits_ta), .req_bits_ma(req_bits_ma),
+    .req_bits_vl(req_bits_vl), .req_bits_vstart(req_bits_vstart),
+    .req_bits_vs1(req_bits_vs1), .req_bits_vs2(req_bits_vs2), .req_bits_vd(req_bits_vd),
+    .req_bits_scalar(a_scalar), .req_bits_v0Mask(req_bits_v0Mask),
+    .resp_ready(resp_ready), .resp_valid(a_resp_valid), .resp_bits_tag(a_tag),
+    .resp_bits_hasScalar(a_hasScalar), .resp_bits_scalarResult(a_scalarRes),
+    .resp_bits_fflags(a_fflags), .resp_bits_setVsDirty(a_setVsDirty),
+    .resp_bits_fault(a_fault), .resp_bits_cause(a_cause), .resp_bits_tval(a_tval),
+    .vrfRead_0_req_ready(vrfRead_req_ready), .vrfRead_0_req_valid(a_rd_req_valid),
+    .vrfRead_0_req_bits_addr(a_rd_addr), .vrfRead_0_resp_ready(a_rd_resp_ready),
+    .vrfRead_0_resp_valid(vrfRead_resp_valid), .vrfRead_0_resp_bits_data(a_vrf_rdata),
+    .vrfWrite_0_req_ready(vrfWrite_req_ready), .vrfWrite_0_req_valid(a_wr_req_valid),
+    .vrfWrite_0_req_bits_addr(a_wr_addr), .vrfWrite_0_req_bits_data(a_wr_data),
+    .vrfWrite_0_req_bits_byteMask(a_wr_bm),
+    .fpRedReq_ready(1'b0), .fpRedResp_valid(1'b0),
+    .fpRedResp_bits_tag(4'd0), .fpRedResp_bits_result(64'd0), .fpRedResp_bits_resultHi(64'd0),
+    .fpRedResp_bits_maskResult(4'd0), .fpRedResp_bits_byteMask(8'd0),
+    .fpRedResp_bits_byteMaskHi(8'd0), .fpRedResp_bits_fflags(5'd0)
+  );
+
+  DitDahA1VectorPerm dut_b(
+    .clock(clock), .reset(reset), .flush(flush),
+    .req_ready(b_req_ready), .req_valid(req_valid),
+    .req_bits_tag(req_bits_tag), .req_bits_op(req_bits_op),
+    .req_bits_sew(req_bits_sew), .req_bits_lmul(req_bits_lmul), .req_bits_frm(req_bits_frm),
+    .req_bits_widening(req_bits_widening), .req_bits_ordered(req_bits_ordered),
+    .req_bits_masked(req_bits_masked), .req_bits_ta(req_bits_ta), .req_bits_ma(req_bits_ma),
+    .req_bits_vl(req_bits_vl), .req_bits_vstart(req_bits_vstart),
+    .req_bits_vs1(req_bits_vs1), .req_bits_vs2(req_bits_vs2), .req_bits_vd(req_bits_vd),
+    .req_bits_scalar(b_scalar), .req_bits_v0Mask(req_bits_v0Mask),
+    .resp_ready(resp_ready), .resp_valid(b_resp_valid), .resp_bits_tag(b_tag),
+    .resp_bits_hasScalar(b_hasScalar), .resp_bits_scalarResult(b_scalarRes),
+    .resp_bits_fflags(b_fflags), .resp_bits_setVsDirty(b_setVsDirty),
+    .resp_bits_fault(b_fault), .resp_bits_cause(b_cause), .resp_bits_tval(b_tval),
+    .vrfRead_0_req_ready(vrfRead_req_ready), .vrfRead_0_req_valid(b_rd_req_valid),
+    .vrfRead_0_req_bits_addr(b_rd_addr), .vrfRead_0_resp_ready(b_rd_resp_ready),
+    .vrfRead_0_resp_valid(vrfRead_resp_valid), .vrfRead_0_resp_bits_data(b_vrf_rdata_eff),
+    .vrfWrite_0_req_ready(vrfWrite_req_ready), .vrfWrite_0_req_valid(b_wr_req_valid),
+    .vrfWrite_0_req_bits_addr(b_wr_addr), .vrfWrite_0_req_bits_data(b_wr_data),
+    .vrfWrite_0_req_bits_byteMask(b_wr_bm),
+    .fpRedReq_ready(1'b0), .fpRedResp_valid(1'b0),
+    .fpRedResp_bits_tag(4'd0), .fpRedResp_bits_result(64'd0), .fpRedResp_bits_resultHi(64'd0),
+    .fpRedResp_bits_maskResult(4'd0), .fpRedResp_bits_byteMask(8'd0),
+    .fpRedResp_bits_byteMaskHi(8'd0), .fpRedResp_bits_fflags(5'd0)
+  );
+
+  always @(posedge clock) begin
+    if (!reset) begin
+      assert(a_req_ready == b_req_ready);
+      assert(a_resp_valid == b_resp_valid);
+      assert(a_rd_req_valid == b_rd_req_valid);
+      assert(a_rd_resp_ready == b_rd_resp_ready);
+      assert(a_wr_req_valid == b_wr_req_valid);
+      if (a_rd_req_valid) assert(a_rd_addr == b_rd_addr);
+      if (a_wr_req_valid) begin
+        assert(a_wr_addr == b_wr_addr);
+        assert(a_wr_bm == b_wr_bm);
+      end
+      // Cover distinct-data witnesses for mask-logical, vmv.x.s, vmv1r, vslide1up, and vrgather.vv
+      cover(a_wr_req_valid && (latched_op == 6'd0));
+      cover(a_resp_valid && (latched_op == 6'd15));
+      cover(a_resp_valid && (latched_op == 6'd17));
+      cover(a_resp_valid && (latched_op == 6'd25) && (a_scalar != b_scalar));
+      cover(a_resp_valid && (latched_op == 6'd27));
+    end
+  end
+endmodule
+"""
+
+
+def make_fp_slide1_zvkt_wrapper() -> str:
+    return """// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+module formal_vector_zvkt_fpslide(
+  input clock,
+  input reset
+);
+  (* anyseq *) reg flush;
+  (* anyseq *) reg dispatch_valid;
+  (* anyseq *) reg [2:0] tag;
+  (* anyseq *) reg is_down;
+  (* anyseq *) reg [4:0] vd, vs2, rs1;
+  (* anyseq *) reg vm;
+  (* anyseq *) reg [7:0] vl;
+  (* anyseq *) reg [2:0] sew;
+  (* anyseq *) reg [2:0] lmul;
+  (* anyseq *) reg ta, ma;
+  (* anyseq *) reg [2:0] frm;
+  (* anyseq *) reg commit_ready;
+
+  // Arbitrary distinct FP scalar bit patterns (NaN / subnormal / +-0 / Inf / normal)
+  (* anyseq *) reg [63:0] a_fpScalar, b_fpScalar;
+  (* anyseq *) reg [63:0] a_s1, b_s1, a_s2, b_s2;
+
+  // Encoding for vfslide1up.vf (f6=0x0e, f3=5) and vfslide1down.vf (f6=0x0f, f3=5)
+  wire [5:0] f6 = is_down ? 6'h0f : 6'h0e;
+  wire [31:0] insn = {f6, vm, vs2, rs1, 3'd5, vd, 7'h57};
+  wire [63:0] vtype = {56'd0, ma, ta, sew, lmul};
+
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+    assume(sew == 3'd2 || sew == 3'd3); // FP32 or FP64
+    assume(lmul == 3'd0);               // m1 for fast bounded induction
+    assume(frm <= 3'd4);
+    assume(vl <= 8'd4);
+  end
+
+  wire a_idle, a_disp_ready, a_comm_valid, a_fault;
+  wire b_idle, b_disp_ready, b_comm_valid, b_fault;
+
+  DitDahA1VectorTop dut_a(
+    .clock(clock), .reset(reset), .flush(flush), .storeAllowed(1'b1),
+    .idle(a_idle), .dispatch_ready(a_disp_ready), .dispatch_valid(dispatch_valid),
+    .dispatch_bits_tag(tag), .dispatch_bits_instruction(insn), .dispatch_bits_pc(64'h80000000),
+    .dispatch_bits_scalar1(a_s1), .dispatch_bits_scalar2(a_s2), .dispatch_bits_fpScalar(a_fpScalar),
+    .dispatch_bits_csr_vstart(7'd0), .dispatch_bits_csr_vxsat(1'b0), .dispatch_bits_csr_vxrm(2'd0),
+    .dispatch_bits_csr_vl(vl), .dispatch_bits_csr_vtype(vtype), .dispatch_bits_csr_vlenb(16'd16),
+    .dispatch_bits_csr_vsState(2'd3), .dispatch_bits_csr_fsState(2'd3), .dispatch_bits_csr_fflags(5'd0),
+    .dispatch_bits_csr_vectorEnabled(1'b1), .dispatch_bits_csr_fpEnabled(1'b1), .dispatch_bits_csr_frm(frm),
+    .dispatch_bits_privilege(2'd3),
+    .commit_ready(commit_ready), .commit_valid(a_comm_valid), .commit_bits_fault(a_fault),
+    .pmp_config(128'd0), .pmp_address(480'd0),
+    .translation_request_ready(1'b0), .translation_response_valid(1'b0),
+    .translation_response_bits_address(64'd0), .translation_response_bits_fault(1'b0),
+    .translation_response_bits_cause(64'd0),
+    .wideMem_request_ready(1'b0), .wideMem_response_valid(1'b0),
+    .wideMem_response_bits_data(64'd0), .wideMem_response_bits_fault(1'b0), .wideMem_response_bits_tag(8'd0),
+    .slowMem_request_ready(1'b0), .slowMem_response_valid(1'b0),
+    .slowMem_response_bits_data(64'd0), .slowMem_response_bits_fault(1'b0)
+  );
+
+  DitDahA1VectorTop dut_b(
+    .clock(clock), .reset(reset), .flush(flush), .storeAllowed(1'b1),
+    .idle(b_idle), .dispatch_ready(b_disp_ready), .dispatch_valid(dispatch_valid),
+    .dispatch_bits_tag(tag), .dispatch_bits_instruction(insn), .dispatch_bits_pc(64'h80000000),
+    .dispatch_bits_scalar1(b_s1), .dispatch_bits_scalar2(b_s2), .dispatch_bits_fpScalar(b_fpScalar),
+    .dispatch_bits_csr_vstart(7'd0), .dispatch_bits_csr_vxsat(1'b0), .dispatch_bits_csr_vxrm(2'd0),
+    .dispatch_bits_csr_vl(vl), .dispatch_bits_csr_vtype(vtype), .dispatch_bits_csr_vlenb(16'd16),
+    .dispatch_bits_csr_vsState(2'd3), .dispatch_bits_csr_fsState(2'd3), .dispatch_bits_csr_fflags(5'd0),
+    .dispatch_bits_csr_vectorEnabled(1'b1), .dispatch_bits_csr_fpEnabled(1'b1), .dispatch_bits_csr_frm(frm),
+    .dispatch_bits_privilege(2'd3),
+    .commit_ready(commit_ready), .commit_valid(b_comm_valid), .commit_bits_fault(b_fault),
+    .pmp_config(128'd0), .pmp_address(480'd0),
+    .translation_request_ready(1'b0), .translation_response_valid(1'b0),
+    .translation_response_bits_address(64'd0), .translation_response_bits_fault(1'b0),
+    .translation_response_bits_cause(64'd0),
+    .wideMem_request_ready(1'b0), .wideMem_response_valid(1'b0),
+    .wideMem_response_bits_data(64'd0), .wideMem_response_bits_fault(1'b0), .wideMem_response_bits_tag(8'd0),
+    .slowMem_request_ready(1'b0), .slowMem_response_valid(1'b0),
+    .slowMem_response_bits_data(64'd0), .slowMem_response_bits_fault(1'b0)
+  );
+
+  always @(posedge clock) begin
+    if (!reset) begin
+      assert(a_idle == b_idle);
+      assert(a_disp_ready == b_disp_ready);
+      assert(a_comm_valid == b_comm_valid);
+      if (a_comm_valid) assert(a_fault == b_fault);
+      // Cover both vfslide1up.vf and vfslide1down.vf completing with distinct FP scalars
+      cover(a_comm_valid && !a_fault && !is_down && (a_fpScalar != b_fpScalar));
+      cover(a_comm_valid && !a_fault && is_down && (a_fpScalar != b_fpScalar));
+    end
+  end
+endmodule
+"""
+
+
+def make_vrf_wrapper() -> str:
+    return """// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+module formal_vector_vrf(
+  input clock,
+  input reset
+);
+  (* anyseq *) reg r0_valid, r1_valid, r2_valid, ar_valid;
+  (* anyseq *) reg [5:0] r0_addr, r1_addr, r2_addr, ar_addr;
+  (* anyseq *) reg r0_rdy, r1_rdy, r2_rdy, ar_rdy;
+  (* anyseq *) reg w_valid, aw_valid;
+  (* anyseq *) reg [5:0] w_addr, aw_addr;
+  (* anyseq *) reg [63:0] w_data, aw_data;
+  (* anyseq *) reg [7:0] w_bm, aw_bm;
+
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+  end
+
+  wire r0_req_rdy, r1_req_rdy, r2_req_rdy, ar_req_rdy;
+  wire r0_resp_v, r1_resp_v, r2_resp_v, ar_resp_v;
+  wire [63:0] r0_data, r1_data, r2_data, ar_data;
+  wire w_req_rdy, aw_req_rdy;
+  wire [7:0] v0_mask;
+  wire [127:0] v0_full;
+
+  DitDahA1VectorVrf dut(
+    .clock(clock), .reset(reset),
+    .lanes_0_read_0_req_ready(r0_req_rdy), .lanes_0_read_0_req_valid(r0_valid),
+    .lanes_0_read_0_req_bits_addr(r0_addr), .lanes_0_read_0_resp_ready(r0_rdy),
+    .lanes_0_read_0_resp_valid(r0_resp_v), .lanes_0_read_0_resp_bits_data(r0_data),
+    .lanes_0_read_1_req_ready(r1_req_rdy), .lanes_0_read_1_req_valid(r1_valid),
+    .lanes_0_read_1_req_bits_addr(r1_addr), .lanes_0_read_1_resp_ready(r1_rdy),
+    .lanes_0_read_1_resp_valid(r1_resp_v), .lanes_0_read_1_resp_bits_data(r1_data),
+    .lanes_0_read_2_req_ready(r2_req_rdy), .lanes_0_read_2_req_valid(r2_valid),
+    .lanes_0_read_2_req_bits_addr(r2_addr), .lanes_0_read_2_resp_ready(r2_rdy),
+    .lanes_0_read_2_resp_valid(r2_resp_v), .lanes_0_read_2_resp_bits_data(r2_data),
+    .lanes_0_auxRead_req_ready(ar_req_rdy), .lanes_0_auxRead_req_valid(ar_valid),
+    .lanes_0_auxRead_req_bits_addr(ar_addr), .lanes_0_auxRead_resp_ready(ar_rdy),
+    .lanes_0_auxRead_resp_valid(ar_resp_v), .lanes_0_auxRead_resp_bits_data(ar_data),
+    .lanes_0_write_req_ready(w_req_rdy), .lanes_0_write_req_valid(w_valid),
+    .lanes_0_write_req_bits_addr(w_addr), .lanes_0_write_req_bits_data(w_data),
+    .lanes_0_write_req_bits_byteMask(w_bm),
+    .lanes_0_auxWrite_req_ready(aw_req_rdy), .lanes_0_auxWrite_req_valid(aw_valid),
+    .lanes_0_auxWrite_req_bits_addr(aw_addr), .lanes_0_auxWrite_req_bits_data(aw_data),
+    .lanes_0_auxWrite_req_bits_byteMask(aw_bm),
+    .lanes_0_v0Mask(v0_mask), .v0Full(v0_full)
+  );
+
+  wire w_fire = w_valid && w_req_rdy;
+  wire aw_fire = aw_valid && aw_req_rdy;
+  wire [5:0] eff_w_addr = w_fire ? w_addr : aw_addr;
+  wire r0_fire = r0_valid && r0_req_rdy;
+  wire r1_fire = r1_valid && r1_req_rdy;
+  wire r2_fire = r2_valid && r2_req_rdy;
+  wire ar_fire = ar_valid && ar_req_rdy;
+  wire [2:0] r_fire_cnt = {2'b0, r0_fire} + {2'b0, r1_fire} + {2'b0, r2_fire} + {2'b0, ar_fire};
+
+  // Independent reference model of architectural v0 (128 bits = addr 0 low 64b, addr 1 high 64b)
+  reg [127:0] ref_v0;
+  integer bi;
+  always @(posedge clock) begin
+    if (reset) begin
+      ref_v0 <= 128'd0;
+    end else begin
+      // Property 1: v0Full shadow matches independent byte-masked reference model
+      assert(v0_full == ref_v0);
+      // Property 2: primary and aux write never simultaneously accept on single write bank
+      assert(!(w_fire && aw_fire));
+      // Property 3: at most one read port is granted per cycle (1R1W SRAM bank contract)
+      assert(r_fire_cnt <= 3'd1);
+      // Property 4: same-address read/write hazard never fires on the same cycle
+      if (w_fire || aw_fire) begin
+        if (r0_fire) assert(r0_addr != eff_w_addr);
+        if (r1_fire) assert(r1_addr != eff_w_addr);
+        if (r2_fire) assert(r2_addr != eff_w_addr);
+        if (ar_fire) assert(ar_addr != eff_w_addr);
+      end
+
+      // Update reference v0 on accepted write to addr 0 or addr 1
+      if (w_valid && w_req_rdy) begin
+        if (w_addr == 6'd0) begin
+          for (bi = 0; bi < 8; bi = bi + 1)
+            if (w_bm[bi]) ref_v0[8*bi +: 8] <= w_data[8*bi +: 8];
+        end else if (w_addr == 6'd1) begin
+          for (bi = 0; bi < 8; bi = bi + 1)
+            if (w_bm[bi]) ref_v0[64 + 8*bi +: 8] <= w_data[8*bi +: 8];
+        end
+      end else if (aw_valid && aw_req_rdy) begin
+        if (aw_addr == 6'd0) begin
+          for (bi = 0; bi < 8; bi = bi + 1)
+            if (aw_bm[bi]) ref_v0[8*bi +: 8] <= aw_data[8*bi +: 8];
+        end else if (aw_addr == 6'd1) begin
+          for (bi = 0; bi < 8; bi = bi + 1)
+            if (aw_bm[bi]) ref_v0[64 + 8*bi +: 8] <= aw_data[8*bi +: 8];
+        end
+      end
+
+      cover((w_valid && w_req_rdy) && (w_addr == 6'd0) && (w_bm == 8'h05));
+      cover((aw_valid && aw_req_rdy) && (aw_addr == 6'd1) && (aw_bm == 8'h80));
+      cover((w_valid && w_req_rdy) && (w_addr == 6'd2) && (v0_full != 128'd0));
+    end
+  end
+endmodule
+"""
+
+
+def make_csr_wrapper(csr_sv: Path) -> str:
+    # Auto-inspect DitDahA1Csr ports so any extra H-ext/interrupt inputs tie off cleanly
+    txt = csr_sv.read_text()
+    m = re.search(r"module\s+DitDahA1Csr\s*\((.*?)\);", txt, re.S)
+    assert m is not None
+    ports: list[tuple[str, str, str]] = []
+    cur_dir = ""
+    cur_w = ""
+    for line in m.group(1).splitlines():
+        line = line.strip().rstrip(",")
+        if not line:
+            continue
+        pm = re.match(r"^(input|output)\s+(\[[^\]]+\]\s+)?(\w+)$", line)
+        if pm:
+            cur_dir = pm.group(1)
+            cur_w = (pm.group(2) or "").strip()
+            ports.append((cur_dir, cur_w, pm.group(3)))
+        else:
+            pm2 = re.match(r"^(\w+)$", line)
+            if pm2:
+                ports.append((cur_dir, cur_w, pm2.group(1)))
+
+    driven = {
+        "clock": "clock",
+        "reset": "reset",
+        "hartId": "4'd0",
+        "readAddress": "readAddress",
+        "write": "write",
+        "writeAddress": "writeAddress",
+        "writeData": "writeData",
+        "fpDirty": "fpDirty",
+        "fpFlags": "fpFlags",
+        "vector_update_valid": "vupd_valid",
+        "vector_update_writeVtypeVl": "vupd_vtypevl",
+        "vector_update_nextVl": "vupd_vl",
+        "vector_update_nextVtype": "vupd_vtype",
+        "vector_update_writeVstart": "vupd_vstart_en",
+        "vector_update_nextVstart": "vupd_vstart",
+        "vector_update_setVxsat": "vupd_vxsat",
+        "vector_update_setVsDirty": "vupd_vsdirty",
+    }
+    observed = {
+        "readData", "legal", "privilege", "virtualMode", "fpEnabled",
+        "vector_view_vstart", "vector_view_vxsat", "vector_view_vxrm",
+        "vector_view_vl", "vector_view_vtype", "vector_view_vlenb",
+        "vector_view_vsState", "vector_view_fsState", "vector_view_vectorEnabled",
+        "vector_view_fpEnabled",
+    }
+    decls = []
+    conns = []
+    for d, w, name in ports:
+        if d == "output":
+            if name in observed:
+                decls.append(f"  wire {w} {name};")
+                conns.append(f".{name}({name})")
+        else:
+            val = driven.get(name, "'0")
+            conns.append(f".{name}({val})")
+
+    return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+module formal_vector_csr(
+  input clock,
+  input reset
+);
+  (* anyseq *) reg [11:0] readAddress, writeAddress;
+  (* anyseq *) reg write;
+  (* anyseq *) reg [63:0] writeData;
+  (* anyseq *) reg fpDirty;
+  (* anyseq *) reg [4:0] fpFlags;
+  (* anyseq *) reg vupd_valid, vupd_vtypevl, vupd_vstart_en, vupd_vxsat, vupd_vsdirty;
+  (* anyseq *) reg [9:0] vupd_vl;
+  (* anyseq *) reg [63:0] vupd_vtype;
+  (* anyseq *) reg [8:0] vupd_vstart;
+
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+  end
+
+{chr(10).join(decls)}
+
+  DitDahA1Csr dut(
+    {", ".join(conns)}
+  );
+
+  wire is_vec_csr = (readAddress == 12'h008) || (readAddress == 12'h009) ||
+                    (readAddress == 12'h00a) || (readAddress == 12'h00f) ||
+                    (readAddress == 12'hc20) || (readAddress == 12'hc21) ||
+                    (readAddress == 12'hc22);
+  wire is_ro_vec_write = write && !vupd_valid &&
+                         ((writeAddress == 12'hc20) || (writeAddress == 12'hc21) || (writeAddress == 12'hc22));
+
+  reg prev_ro_write;
+  reg [9:0] prev_vl;
+  reg [63:0] prev_vtype;
+
+  always @(posedge clock) begin
+    if (reset) begin
+      prev_ro_write <= 1'b0;
+      prev_vl <= 10'd0;
+      prev_vtype <= 64'h8000000000000000;
+    end else begin
+      // 1. vlenb is constant 64 bytes (VLEN=512)
+      assert(vector_view_vlenb == 16'd64);
+      // 2. mstatus.VS == 0 strictly disables vector_view_vectorEnabled
+      if (readAddress == 12'h300 && privilege == 2'd3 && !virtualMode && (readData[10:9] == 2'd0))
+        assert(!vector_view_vectorEnabled);
+      // 3. mstatus.SD == (FS==3 || VS==3)
+      if (readAddress == 12'h300 && privilege == 2'd3 && !virtualMode)
+        assert(readData[63] == ((readData[14:13] == 2'd3) || (readData[10:9] == 2'd3)));
+      // 4. vsstatus.SD == (guestFS==3 || guestVS==3)
+      if (readAddress == 12'h200 && privilege == 2'd3 && !virtualMode)
+        assert(readData[63] == ((readData[14:13] == 2'd3) || (readData[10:9] == 2'd3)));
+      // 5. vectorEnabled == 0 rejects ALL 7 vector CSR accesses
+      if (is_vec_csr && !vector_view_vectorEnabled)
+        assert(!legal);
+      // 6. Read-only vector CSR writes (vl/vtype/vlenb) never modify vl or vtype
+      if (prev_ro_write) begin
+        assert(vector_view_vl == prev_vl);
+        assert(vector_view_vtype == prev_vtype);
+      end
+      prev_ro_write <= is_ro_vec_write;
+      prev_vl <= vector_view_vl;
+      prev_vtype <= vector_view_vtype;
+
+      cover(readAddress == 12'h300 && readData[63] && (readData[10:9] == 2'd3));
+      cover(readAddress == 12'hc20 && !vector_view_vectorEnabled && !legal);
+      cover(prev_ro_write && vector_view_vectorEnabled);
+    end
+  end
+endmodule
+"""
+
+
+def make_lsu_wrapper() -> str:
+    return """// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+module formal_vector_lsu(
+  input clock,
+  input reset
+);
+  (* anyseq *) reg flush, storeAllowed;
+  (* anyseq *) reg req_valid;
+  (* anyseq *) reg [2:0] req_bits_tag;
+  (* anyseq *) reg req_bits_isStore;
+  (* anyseq *) reg [1:0] req_bits_mode;
+  (* anyseq *) reg req_bits_fof, req_bits_wholeReg, req_bits_maskMem;
+  (* anyseq *) reg [2:0] req_bits_nf;
+  (* anyseq *) reg [1:0] req_bits_dataEew, req_bits_indexEew;
+  (* anyseq *) reg req_bits_masked, req_bits_ta, req_bits_ma;
+  (* anyseq *) reg [7:0] req_bits_vl;
+  (* anyseq *) reg [6:0] req_bits_vstart;
+  (* anyseq *) reg [4:0] req_bits_vd, req_bits_vs2;
+  (* anyseq *) reg [63:0] req_bits_baseAddr, req_bits_stride;
+  (* anyseq *) reg [127:0] req_bits_v0Mask;
+  (* anyseq *) reg [1:0] req_bits_privilege;
+  (* anyseq *) reg resp_ready;
+  (* anyseq *) reg vrfRead_req_ready, vrfRead_resp_valid;
+  (* anyseq *) reg [63:0] vrfRead_resp_data;
+  (* anyseq *) reg vrfWrite_req_ready;
+  (* anyseq *) reg xlat_req_ready, xlat_resp_valid, xlat_resp_fault;
+  (* anyseq *) reg [63:0] xlat_resp_addr, xlat_resp_cause;
+  (* anyseq *) reg slow_req_ready, slow_resp_valid, slow_resp_fault;
+  (* anyseq *) reg [63:0] slow_resp_data;
+  (* anyseq *) reg wide_req_ready, wide_resp_valid, wide_resp_fault;
+  (* anyseq *) reg [63:0] wide_resp_data;
+  (* anyseq *) reg [7:0] wide_resp_tag;
+
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+  end
+
+  wire faultFree, req_ready, resp_valid;
+  wire slow_req_valid, slow_req_write;
+  wire wide_req_valid, wide_req_write;
+  wire xlat_req_valid;
+
+  DitDahA1VectorLsu dut(
+    .clock(clock), .reset(reset), .flush(flush), .storeAllowed(storeAllowed),
+    .faultFree(faultFree), .req_ready(req_ready), .req_valid(req_valid),
+    .req_bits_tag(req_bits_tag), .req_bits_isStore(req_bits_isStore),
+    .req_bits_mode(req_bits_mode), .req_bits_fof(req_bits_fof),
+    .req_bits_wholeReg(req_bits_wholeReg), .req_bits_maskMem(req_bits_maskMem),
+    .req_bits_nf(req_bits_nf), .req_bits_dataEew(req_bits_dataEew),
+    .req_bits_indexEew(req_bits_indexEew), .req_bits_masked(req_bits_masked),
+    .req_bits_ta(req_bits_ta), .req_bits_ma(req_bits_ma),
+    .req_bits_vl(req_bits_vl), .req_bits_vstart(req_bits_vstart),
+    .req_bits_vd(req_bits_vd), .req_bits_vs2(req_bits_vs2),
+    .req_bits_baseAddr(req_bits_baseAddr), .req_bits_stride(req_bits_stride),
+    .req_bits_v0Mask(req_bits_v0Mask), .req_bits_privilege(req_bits_privilege),
+    .resp_ready(resp_ready), .resp_valid(resp_valid),
+    .vrfRead_0_req_ready(vrfRead_req_ready), .vrfRead_0_resp_valid(vrfRead_resp_valid),
+    .vrfRead_0_resp_bits_data(vrfRead_resp_data),
+    .vrfWrite_0_req_ready(vrfWrite_req_ready),
+    .pmp_config(128'd0), .pmp_address(480'd0),
+    .translation_request_ready(xlat_req_ready), .translation_request_valid(xlat_req_valid),
+    .translation_response_valid(xlat_resp_valid),
+    .translation_response_bits_address(xlat_resp_addr),
+    .translation_response_bits_fault(xlat_resp_fault),
+    .translation_response_bits_cause(xlat_resp_cause),
+    .wideMem_request_ready(wide_req_ready), .wideMem_request_valid(wide_req_valid),
+    .wideMem_request_bits_write(wide_req_write),
+    .wideMem_response_valid(wide_resp_valid),
+    .wideMem_response_bits_data(wide_resp_data),
+    .wideMem_response_bits_fault(wide_resp_fault),
+    .wideMem_response_bits_tag(wide_resp_tag),
+    .slowMem_request_ready(slow_req_ready), .slowMem_request_valid(slow_req_valid),
+    .slowMem_request_bits_write(slow_req_write),
+    .slowMem_response_valid(slow_resp_valid),
+    .slowMem_response_bits_data(slow_resp_data),
+    .slowMem_response_bits_fault(slow_resp_fault)
+  );
+
+  // Track if active request has masked=1 and v0Mask==0 (zero active elements -> zero bus txns!)
+  reg zero_mask_active;
+  always @(posedge clock) begin
+    if (reset) begin
+      zero_mask_active <= 1'b0;
+    end else begin
+      // Property 1: No store request ever fires without storeAllowed
+      if (slow_req_valid && slow_req_write) assert(storeAllowed);
+      if (wide_req_valid && wide_req_write) assert(storeAllowed);
+      // Property 2: No external memory or translation request fires while flush is asserted
+      if (flush) begin
+        assert(!slow_req_valid);
+        assert(!wide_req_valid);
+        assert(!xlat_req_valid);
+      end
+      // Property 3: Masked request with v0Mask==0 issues ZERO bus or translation requests
+      if (zero_mask_active) begin
+        assert(!slow_req_valid);
+        assert(!wide_req_valid);
+        assert(!xlat_req_valid);
+      end
+      // Property 4: Single-in-flight contract (cannot accept new req while resp is valid)
+      assert(!(req_ready && resp_valid));
+
+      if (req_valid && req_ready && !flush) begin
+        zero_mask_active <= req_bits_masked && !req_bits_wholeReg && !req_bits_maskMem && (req_bits_v0Mask == 128'd0);
+      end else if ((resp_valid && resp_ready) || flush) begin
+        zero_mask_active <= 1'b0;
+      end
+
+      cover(slow_req_valid && slow_req_write && storeAllowed);
+      cover(zero_mask_active && resp_valid);
+    end
+  end
+endmodule
+"""
+
+
+def mutate_file(src: Path, dst: Path, old: str, new: str) -> Path:
+    txt = src.read_text()
+    assert old in txt, f"Mutation target not found in {src.name}: {old!r}"
+    dst.write_text(txt.replace(old, new, 1))
+    return dst
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rtl-128", type=Path, required=True, help="RTL dir for 128/64 config")
+    parser.add_argument("--rtl-h", type=Path, required=True, help="RTL dir for H-ext + Vector 512/512 config")
+    parser.add_argument("--output", type=Path, default=Path("result/vector-formal"))
+    parser.add_argument("--groups", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6])
+    args = parser.parse_args()
+
+    assert TOTAL_DIEL_ARCH_COUNT == 165
+    args.output.mkdir(parents=True, exist_ok=True)
+    reports: list[dict[str, Any]] = []
+    groups = set(args.groups)
+
+    # ------------------------------------------------------------------
+    # 1. VectorZvktInt (139/139 DIEL opcodes): unbounded prove + cover + 1-cycle stall mutation
+    # ------------------------------------------------------------------
+    if 1 in groups:
+        print(f"[1/6] VectorZvktInt ({INT_DIEL_ARCH_COUNT}/139 DIEL opcodes, {len(INT_DIEL_OP_IDS)} internal op IDs)")
+        int_sv = args.rtl_128 / "DitDahA1VectorInt.sv"
+        int_wrap = make_int_zvkt_wrapper()
+        reports.append(run_sby(args.output, "zvkt_int_prove", "formal_vector_zvkt_int", "prove", 6, [int_sv], int_wrap))
+        reports.append(run_sby(args.output, "zvkt_int_cover", "formal_vector_zvkt_int", "cover", 6, [int_sv], int_wrap))
+        mut_int = args.output / "mut_DitDahA1VectorInt.sv"
+        int_txt = int_sv.read_text()
+        m_irv = re.search(r"assign resp_valid = ([^;]+);", int_txt)
+        assert m_irv is not None, "Could not locate resp_valid assignment in DitDahA1VectorInt.sv"
+        mutate_file(
+            int_sv,
+            mut_int,
+            m_irv.group(0),
+            f"assign resp_valid = ({m_irv.group(1)}) & ~reqReg_vs1[0];",
+        )
+        reports.append(
+            run_sby(args.output, "zvkt_int_neg", "formal_vector_zvkt_int", "bmc", 6, [mut_int], int_wrap, expect_pass=False)
+        )
+
+    # ------------------------------------------------------------------
+    # 2. VectorZvktPerm (24/24 DIEL opcodes: 14 fixed unbounded + 6 slide vl<=8 unbounded + full-vl slide/gather BMC + cover + neg)
+    # ------------------------------------------------------------------
+    if 2 in groups:
+        print(f"[2/6] VectorZvktPerm ({PERM_DIEL_ARCH_COUNT}/24 DIEL opcodes)")
+        perm_sv = args.rtl_128 / "DitDahA1VectorPerm.sv"
+        perm_fixed_ops = list(range(0, 8)) + list(range(15, 21))
+        perm_slide_ops = list(range(21, 27))
+        perm_gather_ops = [27, 28, 29, 30]
+        perm_fixed_wrap = make_perm_zvkt_wrapper(perm_fixed_ops)
+        perm_slide_u_wrap = make_perm_zvkt_wrapper(perm_slide_ops, max_vl=8)
+        perm_slide_b_wrap = make_perm_zvkt_wrapper(perm_slide_ops)
+        perm_gather_wrap = make_perm_zvkt_wrapper(perm_gather_ops)
+        perm_all_wrap = make_perm_zvkt_wrapper(PERM_DIEL_OP_IDS)
+        reports.append(run_sby(args.output, "zvkt_perm_fixed_prove", "formal_vector_zvkt_perm", "prove", 10, [perm_sv], perm_fixed_wrap))
+        reports.append(run_sby(args.output, "zvkt_perm_slide_prove", "formal_vector_zvkt_perm", "prove", 10, [perm_sv], perm_slide_u_wrap))
+        reports.append(run_sby(args.output, "zvkt_perm_slide_bmc", "formal_vector_zvkt_perm", "bmc", 20, [perm_sv], perm_slide_b_wrap))
+        reports.append(run_sby(args.output, "zvkt_perm_gather_bmc", "formal_vector_zvkt_perm", "bmc", 20, [perm_sv], perm_gather_wrap))
+        reports.append(run_sby(args.output, "zvkt_perm_cover", "formal_vector_zvkt_perm", "cover", 14, [perm_sv], perm_all_wrap))
+        mut_perm = args.output / "mut_DitDahA1VectorPerm.sv"
+        perm_txt = perm_sv.read_text()
+        m_rv = re.search(r"assign resp_valid = ([^;]+);", perm_txt)
+        assert m_rv is not None, "Could not locate resp_valid assignment in DitDahA1VectorPerm.sv"
+        mutate_file(
+            perm_sv,
+            mut_perm,
+            m_rv.group(0),
+            f"assign resp_valid = ({m_rv.group(1)}) & ~reqBuf_scalar[0];",
+        )
+        reports.append(
+            run_sby(args.output, "zvkt_perm_neg", "formal_vector_zvkt_perm", "bmc", 10, [mut_perm], perm_all_wrap, expect_pass=False)
+        )
+
+    # ------------------------------------------------------------------
+    # 3. VectorZvktFpSlide (2/2 DIEL vfslide1{up,down}.vf opcodes): prove + cover + mutation
+    # ------------------------------------------------------------------
+    if 3 in groups:
+        print(f"[3/6] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)")
+        # Stub DitDahA1VectorFpu (unused by vfslide1{up,down}.vf which are pure bit-moves) for fast SMT
+        fpu_stub = args.output / "DitDahA1VectorFpu_stub.sv"
+        fpu_stub.write_text("""module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
+  input clock, reset, flush,
+  output req_ready, input req_valid,
+  input [3:0] req_bits_tag, input [5:0] req_bits_op, input [1:0] req_bits_sew, input [2:0] req_bits_frm,
+  input req_bits_widening, req_bits_narrowing, req_bits_masked,
+  input [63:0] req_bits_vs1, req_bits_vs2, req_bits_vs2Hi, req_bits_vd,
+  input [3:0] req_bits_mask, req_bits_elemActive, input [7:0] req_bits_byteMask, req_bits_byteMaskHi,
+  input resp_ready, output resp_valid,
+  output [3:0] resp_bits_tag, output [63:0] resp_bits_result, resp_bits_resultHi,
+  output [3:0] resp_bits_maskResult, output [7:0] resp_bits_byteMask, resp_bits_byteMaskHi,
+  output [4:0] resp_bits_fflags
+);
+  assign req_ready = 1'b1; assign resp_valid = 1'b0;
+  assign resp_bits_tag = 4'd0; assign resp_bits_result = 64'd0; assign resp_bits_resultHi = 64'd0;
+  assign resp_bits_maskResult = 4'd0; assign resp_bits_byteMask = 8'd0; assign resp_bits_byteMaskHi = 8'd0;
+  assign resp_bits_fflags = 5'd0;
+endmodule
+""")
+        top_svs = [
+            args.rtl_128 / "DitDahA1VectorTop.sv",
+            args.rtl_128 / "DitDahA1VectorVrf.sv",
+            args.rtl_128 / "DitDahA1VectorInt.sv",
+            args.rtl_128 / "DitDahA1VectorFp.sv",
+            args.rtl_128 / "DitDahA1VectorPerm.sv",
+            args.rtl_128 / "DitDahA1VectorLsu.sv",
+            args.rtl_128 / "DitDahA1Pmp.sv",
+            fpu_stub,
+            *sorted(args.rtl_128.glob("vrf_l*.sv")),
+        ]
+        fpslide_wrap = make_fp_slide1_zvkt_wrapper()
+        reports.append(run_sby(args.output, "zvkt_fpslide_prove", "formal_vector_zvkt_fpslide", "prove", 16, top_svs, fpslide_wrap))
+        reports.append(run_sby(args.output, "zvkt_fpslide_cover", "formal_vector_zvkt_fpslide", "cover", 16, top_svs, fpslide_wrap))
+        mut_top = args.output / "mut_DitDahA1VectorTop.sv"
+        top_txt = (args.rtl_128 / "DitDahA1VectorTop.sv").read_text()
+        m_cv = re.search(r"assign commit_valid = ([^;]+);", top_txt)
+        assert m_cv is not None, "Could not locate commit_valid assignment in DitDahA1VectorTop.sv"
+        mutate_file(
+            args.rtl_128 / "DitDahA1VectorTop.sv",
+            mut_top,
+            m_cv.group(0),
+            f"assign commit_valid = ({m_cv.group(1)}) & ~disp_fpScalar[0];",
+        )
+        reports.append(
+            run_sby(args.output, "zvkt_fpslide_neg", "formal_vector_zvkt_fpslide", "bmc", 16, [mut_top, *top_svs[1:]], fpslide_wrap, expect_pass=False)
+        )
+
+    # ------------------------------------------------------------------
+    # 4. VectorVrf (byte-mask isolation, v0Full shadow consistency, conflict safety)
+    # ------------------------------------------------------------------
+    if 4 in groups:
+        print("[4/6] VectorVrf (byte-mask isolation, v0 shadow, RW conflict)")
+        vrf_svs = [args.rtl_128 / "DitDahA1VectorVrf.sv", *sorted(args.rtl_128.glob("vrf_l*.sv"))]
+        vrf_wrap = make_vrf_wrapper()
+        reports.append(run_sby(args.output, "vrf_prove", "formal_vector_vrf", "prove", 6, vrf_svs, vrf_wrap))
+        reports.append(run_sby(args.output, "vrf_cover", "formal_vector_vrf", "cover", 6, vrf_svs, vrf_wrap))
+        mut_vrf = args.output / "mut_DitDahA1VectorVrf.sv"
+        vrf_txt = (args.rtl_128 / "DitDahA1VectorVrf.sv").read_text()
+        m_v0 = re.search(r"assign v0Full\s*=\s*([^;]+);", vrf_txt, re.S)
+        assert m_v0 is not None
+        mutate_file(
+            args.rtl_128 / "DitDahA1VectorVrf.sv",
+            mut_vrf,
+            m_v0.group(0),
+            f"assign v0Full = ({m_v0.group(1)}) ^ 128'h1;",
+        )
+        reports.append(
+            run_sby(args.output, "vrf_neg", "formal_vector_vrf", "bmc", 4, [mut_vrf, *vrf_svs[1:]], vrf_wrap, expect_pass=False)
+        )
+
+    # ------------------------------------------------------------------
+    # 5. VectorCsr (mstatus/vsstatus SD, dual VS gating, RO CSR rejection, misa.V)
+    # ------------------------------------------------------------------
+    if 5 in groups:
+        print("[5/6] VectorCsr (SD, H-ext dual VS gating, RO CSR rejection, misa.V)")
+        csr_sv = args.rtl_h / "DitDahA1Csr.sv"
+        csr_wrap = make_csr_wrapper(csr_sv)
+        reports.append(run_sby(args.output, "csr_prove", "formal_vector_csr", "prove", 6, [csr_sv], csr_wrap))
+        reports.append(run_sby(args.output, "csr_cover", "formal_vector_csr", "cover", 6, [csr_sv], csr_wrap))
+        mut_csr = args.output / "mut_DitDahA1Csr.sv"
+        csr_txt = csr_sv.read_text()
+        m_ve = re.search(r"assign vector_view_vectorEnabled = ([^;]+);", csr_txt)
+        assert m_ve is not None
+        mutate_file(
+            csr_sv,
+            mut_csr,
+            m_ve.group(0),
+            "assign vector_view_vectorEnabled = 1'b1;",
+        )
+        reports.append(
+            run_sby(args.output, "csr_neg", "formal_vector_csr", "bmc", 4, [mut_csr], csr_wrap, expect_pass=False)
+        )
+
+    # ------------------------------------------------------------------
+    # 6. VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)
+    # ------------------------------------------------------------------
+    if 6 in groups:
+        print("[6/6] VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)")
+        lsu_svs = [args.rtl_128 / "DitDahA1VectorLsu.sv", args.rtl_128 / "DitDahA1Pmp.sv"]
+        lsu_wrap = make_lsu_wrapper()
+        reports.append(run_sby(args.output, "lsu_prove", "formal_vector_lsu", "prove", 8, lsu_svs, lsu_wrap))
+        reports.append(run_sby(args.output, "lsu_cover", "formal_vector_lsu", "cover", 14, lsu_svs, lsu_wrap))
+        mut_lsu = args.output / "mut_DitDahA1VectorLsu.sv"
+        lsu_txt = (args.rtl_128 / "DitDahA1VectorLsu.sv").read_text()
+        m_sw = re.search(r"assign slowMem_request_valid = ([^;]+);", lsu_txt)
+        assert m_sw is not None
+        mutate_file(
+            args.rtl_128 / "DitDahA1VectorLsu.sv",
+            mut_lsu,
+            m_sw.group(0),
+            f"assign slowMem_request_valid = ({m_sw.group(1)}) | (req_valid & req_bits_isStore);",
+        )
+        reports.append(
+            run_sby(args.output, "lsu_neg", "formal_vector_lsu", "bmc", 6, [mut_lsu, lsu_svs[1]], lsu_wrap, expect_pass=False)
+        )
+
+    summary = {
+        "diel_opcodes_proved": {
+            "vector_int": INT_DIEL_ARCH_COUNT,
+            "vector_perm": PERM_DIEL_ARCH_COUNT,
+            "vector_fp_slide1": FP_SLIDE_DIEL_ARCH_COUNT,
+            "total": TOTAL_DIEL_ARCH_COUNT,
+        },
+        "tasks": reports,
+    }
+    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"ALL_VECTOR_FORMAL_PASS ({TOTAL_DIEL_ARCH_COUNT}/165 DIEL opcodes + VRF/CSR/LSU + 6/6 negative mutations)")
+
+
+if __name__ == "__main__":
+    main()

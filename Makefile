@@ -4,7 +4,7 @@
 .PHONY: config check rtl software verify-software verify-data-software verify-supervisor-software zephyr verify-zephyr verify-zephyr-long verify-signoff verify-simulation verify-production verify-cache verify-platform verify-user verify-data-cache verify-supervisor verify-formal verify-scalar-formal verify-user-formal verify-data-formal verify-supervisor-formal verify-translation verify-translation-formal verify-translation-software verify-translation-cache verify-translation-cache-formal verify-translation-cache-software clean
 .PHONY: verify-burst verify-burst-formal verify-burst-software verify-widths verify-width-software
 .PHONY: verify-data-line verify-data-line-software verify-read-capacity verify-read-software
-.PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa
+.PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa verify-vector-diff verify-vector-system verify-vector-formal verify-vector-smp verify-vector-matrix verify-vector-all
 
 HART_COUNTS ?= 2 3 15 16
 SCALAR_OUTPUT ?= result/scalar-isa/gate
@@ -617,3 +617,34 @@ verify-bitmanip-isa:
 		python3 scripts/build_software.py --config $(BITMANIP_OUTPUT)/software.json --isa rv64ima --bitmanip Zba Zbb Zbs --program software/tests/atomic.c --harts $$count --issue-width $$((count < 3 ? count : 3)) --icache-bytes 8192 --dcache-bytes 8192 --stack-bytes 512 --console-base 0x10000000 --output $$image && \
 		python3 test/verify.py --elf $$image/software.elf --config $$image/input.json --output $$image/verification --jobs $(SOFTWARE_JOBS) || exit $$?; \
 	done
+
+VECTOR_DIFF_OUTPUT ?= result/vector-diff
+verify-vector-diff: config check
+	python3 test/vector_diff.py --output $(VECTOR_DIFF_OUTPUT)
+
+VECTOR_SYSTEM_OUTPUT ?= result/vector-system
+verify-vector-system: config check
+	python3 test/vector_system.py --output $(VECTOR_SYSTEM_OUTPUT)
+
+VECTOR_FORMAL_OUTPUT ?= result/vector-formal
+verify-vector-formal: verify-vector-diff verify-vector-system
+	python3 test/vector_formal.py --rtl-128 $(VECTOR_DIFF_OUTPUT)/rtl/rtl_128_64 --rtl-h $(VECTOR_SYSTEM_OUTPUT)/rtl_h/rtl_512_512_h --output $(VECTOR_FORMAL_OUTPUT)
+
+VECTOR_SMP_OUTPUT ?= result/vector-smp
+verify-vector-smp: config check
+	python3 test/vector_smp.py --output $(VECTOR_SMP_OUTPUT)
+
+VECTOR_MATRIX_OUTPUT ?= result/vector-matrix
+verify-vector-matrix: config check
+	python3 test/vector_profile_matrix.py --output $(VECTOR_MATRIX_OUTPUT)
+
+VECTOR_ALL_OUTPUT ?= result/vector-all
+verify-vector-all: verify-vector-diff
+	python3 test/vector_cases_int.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/int --skip-2048
+	python3 test/vector_cases_fp.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/fp --skip-2048
+	python3 test/vector_cases_perm.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/perm --profiles 128_64 512_512
+	python3 test/vector_cases_lsu.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/lsu --skip-2048
+	python3 test/vector_system.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/system
+	python3 test/vector_formal.py --rtl-128 $(VECTOR_DIFF_OUTPUT)/rtl/rtl_128_64 --rtl-h $(VECTOR_ALL_OUTPUT)/system/rtl_h/rtl_512_512_h --output $(VECTOR_ALL_OUTPUT)/formal
+	python3 test/vector_smp.py --output $(VECTOR_ALL_OUTPUT)/smp
+	python3 test/vector_profile_matrix.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/matrix
