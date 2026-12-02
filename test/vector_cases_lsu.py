@@ -1,0 +1,1639 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+"""Automated RVV 1.0 VectorLsu verification suite covering all 58 base / 310 mnemonics."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import vector_diff as vd
+
+EEWS = (8, 16, 32, 64)
+SEG_NFS = (2, 3, 4, 5, 6, 7, 8)
+WHOLE_NRS = (1, 2, 4, 8)
+
+
+def expected_lsu_inventory() -> tuple[set[str], set[str]]:
+    """Return exact (58 base opcodes, 310 total mnemonics including nf=2..8 segments)."""
+    base: set[str] = set()
+    mnemonics: set[str] = set()
+
+    for eew in EEWS:
+        for prefix in ("vle", "vse", "vlse", "vsse"):
+            op = f"{prefix}{eew}.v"
+            base.add(op)
+            mnemonics.add(op)
+        for prefix in ("vluxei", "vsuxei", "vloxei", "vsoxei"):
+            op = f"{prefix}{eew}.v"
+            base.add(op)
+            mnemonics.add(op)
+        fof = f"vle{eew}ff.v"
+        base.add(fof)
+        mnemonics.add(fof)
+
+        for nf in SEG_NFS:
+            for sp in ("vlseg", "vsseg", "vlsseg", "vssseg"):
+                mnemonics.add(f"{sp}{nf}e{eew}.v")
+            for ip in ("vluxseg", "vsuxseg", "vloxseg", "vsoxseg"):
+                mnemonics.add(f"{ip}{nf}ei{eew}.v")
+            mnemonics.add(f"vlseg{nf}e{eew}ff.v")
+
+    for mop in ("vlm.v", "vsm.v"):
+        base.add(mop)
+        mnemonics.add(mop)
+
+    for nr in WHOLE_NRS:
+        for eew in EEWS:
+            op = f"vl{nr}re{eew}.v"
+            base.add(op)
+            mnemonics.add(op)
+        sop = f"vs{nr}r.v"
+        base.add(sop)
+        mnemonics.add(sop)
+
+    assert len(base) == 58, f"Expected 58 base opcodes, got {len(base)}"
+    assert len(mnemonics) == 310, f"Expected 310 mnemonics, got {len(mnemonics)}"
+    return base, mnemonics
+
+
+def extract_mnemonics(asm_texts: list[str]) -> set[str]:
+    """Extract all RVV load/store mnemonics emitted across the generated assembly suite."""
+    pat = re.compile(r"^\s*(v[ls][a-z0-9]+\.v)\b")
+    found: set[str] = set()
+    for text in asm_texts:
+        for line in text.splitlines():
+            m = pat.match(line)
+            if m:
+                found.add(m.group(1))
+    return found
+
+
+def _prologue(trap_handler_label: str = "trap_handler") -> str:
+    return f"""
+.section .text.init
+.globl _start
+_start:
+    la t0, {trap_handler_label}
+    csrw mtvec, t0
+    li t0, (1 << 9) | (1 << 13)
+    csrs mstatus, t0
+
+    # Fill deterministic 3 KiB pattern at 0x80010000..0x80010bff
+    li a0, 0x80010000
+    li t0, 0
+    li t1, 768
+1:
+    slli t2, t0, 2
+    add t3, a0, t2
+    li t4, 0x10203000
+    add t4, t4, t0
+    sw t4, 0(t3)
+    addi t0, t0, 1
+    blt t0, t1, 1b
+
+    # Prepare mask bytes at 0x80003000: alternating + edge pattern (0x5a, 0xa5, 0x3c, 0xc3)
+    li a4, 0x80003000
+    li t0, 0xc33ca55a
+    sw t0, 0(a4)
+    li t0, 0x0f55aa33
+    sw t0, 4(a4)
+    vsetivli t0, 8, e8, m1, ta, ma
+    vle8.v v0, (a4)
+"""
+
+
+def _epilogue() -> str:
+    return """
+pass:
+    la t0, tohost
+    li t1, 1
+    sd t1, 0(t0)
+1:  j 1b
+
+fail:
+    la t0, tohost
+    li t1, 3
+    sd t1, 0(t0)
+2:  j 2b
+
+.align 4
+trap_handler:
+    csrr t5, mcause
+    mv s0, t5
+    csrr t6, mtval
+    mv s1, t6
+    csrr t4, mepc
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+"""
+
+
+def build_unit_strided_mask_whole_asm() -> str:
+    """Cover unit-stride (8+56), strided (8+56), mask (2), and whole-register (20) = 150 mnemonics."""
+    lines: list[str] = [_prologue()]
+    lines.append("""
+    li s2, 0x80010000   # source buffer (8 KiB)
+    li s3, 0x80014000   # scratch store buffer (8 KiB)
+    li s4, 0x80010800   # midpoint for negative strides
+""")
+
+    # 1. Unit-stride base (8) across EEW, LMUL, masked/unmasked, tu/mu, vl=0, non-zero vstart
+    for eew in EEWS:
+        lines.append(f"""
+    # Unit-stride base e{eew}: m1, m2, masked, tu/mu, vl=0, vstart=2
+    vsetivli t0, 0, e{eew}, m1, ta, ma
+    vle{eew}.v v2, (s2)
+    vse{eew}.v v2, (s3)
+    vsetivli t0, 4, e{eew}, m2, ta, ma
+    vle{eew}.v v2, (s2)
+    vse{eew}.v v2, (s3)
+    vsetivli t0, 3, e{eew}, m1, tu, mu
+    vle{eew}.v v4, (s2), v0.t
+    vse{eew}.v v4, (s3), v0.t
+    li t1, 1
+    csrw vstart, t1
+    vle{eew}.v v4, (s2)
+    li t1, 1
+    csrw vstart, t1
+    vse{eew}.v v4, (s3)
+""")
+
+    # 2. All 56 unit-stride segment mnemonics (nf=2..8 x e8/16/32/64) + EMUL=2/4 segments
+    for eew in EEWS:
+        lines.append(f"    vsetivli t0, 2, e{eew}, m1, tu, mu")
+        for nf in SEG_NFS:
+            lines.append(f"    vlseg{nf}e{eew}.v v8, (s2)")
+            lines.append(f"    vsseg{nf}e{eew}.v v8, (s3)")
+        # Masked segment + EMUL=2 (nf=2,4) + EMUL=4 (nf=2)
+        lines.append(f"    vlseg2e{eew}.v v8, (s2), v0.t")
+        lines.append(f"    vsseg2e{eew}.v v8, (s3), v0.t")
+        lines.append(f"    vsetivli t0, 4, e{eew}, m2, ta, ma")
+        lines.append(f"    vlseg2e{eew}.v v8, (s2)")
+        lines.append(f"    vsseg2e{eew}.v v8, (s3)")
+        lines.append(f"    vlseg4e{eew}.v v8, (s2)")
+        lines.append(f"    vsseg4e{eew}.v v8, (s3)")
+        lines.append(f"    vsetivli t0, 4, e{eew}, m4, ta, ma")
+        lines.append(f"    vlseg2e{eew}.v v8, (s2)")
+        lines.append(f"    vsseg2e{eew}.v v8, (s3)")
+
+    # 3. Strided base (8): positive stride, stride=0, negative stride, masked, non-zero vstart
+    for eew in EEWS:
+        pos_stride = (eew // 8) * 3
+        neg_stride = -((eew // 8) * 2)
+        lines.append(f"""
+    # Strided base e{eew}: positive, zero, negative stride + vstart resume
+    vsetivli t0, 4, e{eew}, m2, tu, mu
+    li t2, {pos_stride}
+    vlse{eew}.v v2, (s2), t2
+    vsse{eew}.v v2, (s3), t2
+    li t2, 0
+    vlse{eew}.v v4, (s2), t2
+    vsse{eew}.v v4, (s3), t2
+    li t2, {neg_stride}
+    vlse{eew}.v v6, (s4), t2
+    vsse{eew}.v v6, (s4), t2
+    vlse{eew}.v v6, (s4), t2, v0.t
+    vsse{eew}.v v6, (s4), t2, v0.t
+    li t1, 2
+    csrw vstart, t1
+    vlse{eew}.v v6, (s4), t2
+    li t1, 2
+    csrw vstart, t1
+    vsse{eew}.v v6, (s4), t2
+""")
+
+    # 4. All 56 strided segment mnemonics (nf=2..8 x e8/16/32/64) + negative stride & EMUL=2
+    for eew in EEWS:
+        lines.append(f"    vsetivli t0, 2, e{eew}, m1, tu, mu")
+        lines.append(f"    li t2, 64")
+        for nf in SEG_NFS:
+            lines.append(f"    vlsseg{nf}e{eew}.v v8, (s2), t2")
+            lines.append(f"    vssseg{nf}e{eew}.v v8, (s3), t2")
+        lines.append("    li t2, -64")
+        lines.append(f"    vlsseg2e{eew}.v v8, (s4), t2, v0.t")
+        lines.append(f"    vssseg2e{eew}.v v8, (s4), t2, v0.t")
+        lines.append(f"    vsetivli t0, 4, e{eew}, m2, ta, ma")
+        lines.append("    li t2, 32")
+        lines.append(f"    vlsseg2e{eew}.v v8, (s2), t2")
+        lines.append(f"    vssseg2e{eew}.v v8, (s3), t2")
+
+    # 5. Mask load/store (2): vlm.v, vsm.v across vl in {0, 1, 7, 8, 9, 16}
+    for vl in (0, 1, 7, 8, 9, 16):
+        lines.append(f"""
+    vsetivli t0, {vl}, e8, m1, ta, ma
+    vlm.v v3, (s2)
+    vsm.v v3, (s3)
+""")
+
+    # 6. All 20 whole-register loads/stores (vl{1,2,4,8}re{8,16,32,64}.v + vs{1,2,4,8}r.v)
+    # Test with vill=1 and vl=0 (must succeed!), plus non-zero vstart!
+    lines.append("""
+    # Set vill=1, vl=0 via illegal vsetivli; whole-reg loads/stores MUST ignore vtype and vl!
+    vsetivli t0, 4, e64, mf2, ta, ma
+    li s5, 0x80018000   # dedicated 8 KiB whole-reg store area
+""")
+    for nr in WHOLE_NRS:
+        reg = 8
+        for eew in EEWS:
+            lines.append(f"    vl{nr}re{eew}.v v{reg}, (s2)")
+        lines.append(f"    vs{nr}r.v v{reg}, (s5)")
+
+    # Whole-register with non-zero vstart
+    lines.append("""
+    li t1, 2
+    csrw vstart, t1
+    vl2re32.v v8, (s2)
+    li t1, 5
+    csrw vstart, t1
+    vs2r.v v8, (s5)
+""")
+
+    lines.append("    j pass")
+    lines.append(_epilogue())
+    return "\n".join(lines)
+
+
+def build_indexed_asm() -> str:
+    """Cover indexed unordered (8+56) and indexed ordered (8+56) = 128 mnemonics."""
+    lines: list[str] = [_prologue()]
+    lines.append("""
+    li s2, 0x80010000   # data source buffer
+    li s3, 0x80014000   # data store buffer
+    li s4, 0x80003400   # index scratch area
+
+    # Populate 8-bit indices (including >= 0x80 to verify ZERO-extension, NOT sign-extension!)
+    li t0, 0x00; sb t0, 0(s4)
+    li t0, 0x80; sb t0, 1(s4)
+    li t0, 0x10; sb t0, 2(s4)
+    li t0, 0xf8; sb t0, 3(s4)
+    li t0, 0x08; sb t0, 4(s4)
+    li t0, 0x88; sb t0, 5(s4)
+    li t0, 0x20; sb t0, 6(s4)
+    li t0, 0xf0; sb t0, 7(s4)
+
+    # Populate 16-bit indices at s4+0x20 (including duplicate + >= 0x8000? Keep within 4 KiB buffer: 0x0000..0x0ff0)
+    addi a5, s4, 0x20
+    li t0, 0x0008; sh t0, 0(a5)
+    li t0, 0x0000; sh t0, 2(a5)
+    li t0, 0x0008; sh t0, 4(a5)
+    li t0, 0x0000; sh t0, 6(a5)
+    li t0, 0x0010; sh t0, 8(a5)
+    li t0, 0x0008; sh t0, 10(a5)
+    li t0, 0x0020; sh t0, 12(a5)
+    li t0, 0x0000; sh t0, 14(a5)
+
+    # Populate 32-bit indices at s4+0x40 (with duplicate addresses for vsoxei order verification!)
+    addi a6, s4, 0x40
+    li t0, 0x0008; sw t0, 0(a6)
+    li t0, 0x0000; sw t0, 4(a6)
+    li t0, 0x0008; sw t0, 8(a6)
+    li t0, 0x0000; sw t0, 12(a6)
+    li t0, 0x0008; sw t0, 16(a6)
+    li t0, 0x0018; sw t0, 20(a6)
+    li t0, 0x0000; sw t0, 24(a6)
+    li t0, 0x0008; sw t0, 28(a6)
+
+    # Populate 64-bit indices at s4+0x80 (with duplicate addresses!)
+    addi a7, s4, 0x80
+    li t0, 0x0010; sd t0, 0(a7)
+    li t0, 0x0000; sd t0, 8(a7)
+    li t0, 0x0010; sd t0, 16(a7)
+    li t0, 0x0000; sd t0, 24(a7)
+    li t0, 0x0020; sd t0, 32(a7)
+    li t0, 0x0010; sd t0, 40(a7)
+    li t0, 0x0000; sd t0, 48(a7)
+    li t0, 0x0010; sd t0, 56(a7)
+
+    # Load index vectors: v1=8-bit, v2=16-bit, v4=32-bit (m2), v6=64-bit (m2)
+    vsetivli t0, 8, e8, m1, ta, ma
+    vle8.v v1, (s4)
+    vsetivli t0, 8, e16, m1, ta, ma
+    vle16.v v2, (a5)
+    vsetivli t0, 8, e32, m2, ta, ma
+    vle32.v v4, (a6)
+    vsetivli t0, 4, e64, m2, ta, ma
+    vle64.v v6, (a7)
+""")
+
+    idx_reg = {8: "v1", 16: "v2", 32: "v4", 64: "v6"}
+    # 1. Base indexed unordered (8) & ordered (8) across all index EEWs + mixed data SEWs
+    for ieew in EEWS:
+        ireg = idx_reg[ieew]
+        lines.append(f"""
+    # Indexed base ieew={ieew} with matching data SEW={ieew} (including duplicate-index vsoxei!)
+    vsetivli t0, 4, e{ieew}, m1, tu, mu
+    vluxei{ieew}.v v8, (s2), {ireg}
+    vsuxei{ieew}.v v8, (s3), {ireg}
+    vloxei{ieew}.v v10, (s2), {ireg}
+    vsoxei{ieew}.v v10, (s3), {ireg}
+    vluxei{ieew}.v v8, (s2), {ireg}, v0.t
+    vsuxei{ieew}.v v8, (s3), {ireg}, v0.t
+    vloxei{ieew}.v v10, (s2), {ireg}, v0.t
+    vsoxei{ieew}.v v10, (s3), {ireg}, v0.t
+    # Non-zero vstart
+    li t1, 1
+    csrw vstart, t1
+    vloxei{ieew}.v v10, (s2), {ireg}
+    li t1, 1
+    csrw vstart, t1
+    vsoxei{ieew}.v v10, (s3), {ireg}
+""")
+
+    # Mixed SEW != indexEew + legal vd == vs2 overlap
+    lines.append("""
+    # Mixed SEW=32 with indexEew=8 (zero-extended 0x80/0xf8 offsets!)
+    vsetivli t0, 4, e32, m1, tu, mu
+    vluxei8.v v8, (s2), v1
+    vsoxei8.v v8, (s3), v1
+    # Mixed SEW=64 with indexEew=16
+    vsetivli t0, 4, e64, m2, ta, ma
+    vloxei16.v v8, (s2), v2
+    vsoxei16.v v8, (s3), v2
+    # Mixed SEW=8 with indexEew=32
+    vsetivli t0, 4, e8, mf2, ta, ma
+    vluxei32.v v8, (s2), v4
+    vsuxei32.v v8, (s3), v4
+    # Legal exact overlap vd == vs2 when EEW_data == EEW_index
+    vsetivli t0, 4, e32, m1, ta, ma
+    vle32.v v12, (a6)
+    vloxei32.v v12, (s2), v12
+""")
+
+    # 2. All 56 indexed-unordered segment + all 56 indexed-ordered segment (nf=2..8 x ieew=8,16,32,64)
+    for ieew in EEWS:
+        ireg = idx_reg[ieew]
+        lines.append(f"    vsetivli t0, 2, e{ieew}, m1, tu, mu")
+        for nf in SEG_NFS:
+            lines.append(f"    vluxseg{nf}ei{ieew}.v v8, (s2), {ireg}")
+            lines.append(f"    vsuxseg{nf}ei{ieew}.v v8, (s3), {ireg}")
+            lines.append(f"    vloxseg{nf}ei{ieew}.v v8, (s2), {ireg}")
+            lines.append(f"    vsoxseg{nf}ei{ieew}.v v8, (s3), {ireg}")
+        # Masked & EMUL=2 indexed segments (stride[1:0] carries emulLog2=1)
+        lines.append(f"    vloxseg2ei{ieew}.v v8, (s2), {ireg}, v0.t")
+        lines.append(f"    vsoxseg2ei{ieew}.v v8, (s3), {ireg}, v0.t")
+        if ieew in (8, 16, 32):
+            lines.append(f"    vsetivli t0, 4, e{ieew}, m2, ta, ma")
+            lines.append(f"    vluxseg2ei{ieew}.v v8, (s2), {ireg}")
+            lines.append(f"    vsoxseg2ei{ieew}.v v8, (s3), {ireg}")
+
+    lines.append("    j pass")
+    lines.append(_epilogue())
+    return "\n".join(lines)
+
+
+def build_fof_and_sv39_asm() -> str:
+    """Cover FOF (4+28=32 mnemonics), Sv39 cross-page faults, vstart resume, zero-dup stores, zero-masked reads, PMP & illegals."""
+    seg_fof_lines = []
+    for eew in EEWS:
+        seg_fof_lines.append(f"    vsetivli t0, 2, e{eew}, m1, tu, mu")
+        for nf in SEG_NFS:
+            seg_fof_lines.append(f"    vlseg{nf}e{eew}ff.v v8, (s5)")
+
+    return f"""
+.section .text.init
+.globl _start
+_start:
+    la t0, trap_handler
+    csrw mtvec, t0
+    li t0, (1 << 9) | (1 << 13)
+    csrs mstatus, t0
+
+    # Pre-populate Page 3 (0x80003000), Page 4 tail (0x80004fc0..0x80004ffc), Page 5 head (0x80005000..0x8000503c)
+    li t0, 0x80003000
+    li t1, 0
+    li t2, 128
+1:
+    slli t3, t1, 2
+    add t4, t0, t3
+    li t5, 0x33000000
+    add t5, t5, t1
+    sw t5, 0(t4)
+    addi t1, t1, 1
+    blt t1, t2, 1b
+
+    li t0, 0x80004fc0
+    li t1, 0
+    li t2, 32
+2:
+    slli t3, t1, 2
+    add t4, t0, t3
+    li t5, 0x45000100
+    add t5, t5, t1
+    sw t5, 0(t4)
+    addi t1, t1, 1
+    blt t1, t2, 2b
+
+    # Illegal encoding negative checks (must all trap cause=2 matching Spike & Sail!)
+    # A. vlm.v with vill=1
+    vsetivli t0, 4, e64, mf2, ta, ma
+    li s0, 0
+    li a0, 0x80003000
+    vlm.v v1, (a0)
+    li t0, 2
+    bne s0, t0, fail
+
+    # B. Masked vle32.v targeting v0 (vd==0 with vm==0)
+    vsetivli t0, 4, e32, m1, ta, ma
+    li s0, 0
+    vle32.v v0, (a0), v0.t
+    li t0, 2
+    bne s0, t0, fail
+
+    # C. Unaligned vd for EMUL=2 (vle32.v v1 at e32,m2)
+    vsetivli t0, 4, e32, m2, ta, ma
+    li s0, 0
+    vle32.v v1, (a0)
+    li t0, 2
+    bne s0, t0, fail
+
+    # D. Segment EMUL*NFIELDS > 8 (vlseg5e32.v v8 at e32,m2 -> 2*5=10 > 8)
+    li s0, 0
+    vlseg5e32.v v8, (a0)
+    li t0, 2
+    bne s0, t0, fail
+
+    # E. Whole-reg unaligned vd (vl2re32.v v1)
+    li s0, 0
+    vl2re32.v v1, (a0)
+    li t0, 2
+    bne s0, t0, fail
+
+    # Exercise all 28 segment FOF mnemonics on mapped RAM (0x80003000)
+    li s5, 0x80003000
+{chr(10).join(seg_fof_lines)}
+
+    # Build Sv39 page tables at 0x80010000 (L2), 0x80011000 (L1), 0x80012000 (L0)
+    li t0, 0x80010000
+    li t1, 0x80013000
+zero_pt:
+    sd zero, 0(t0)
+    addi t0, t0, 8
+    blt t0, t1, zero_pt
+
+    li t0, 0x80010000 + (2 * 8)
+    li t1, ((0x80011000 >> 12) << 10) | 0x01
+    sd t1, 0(t0)
+    li t0, 0x80011000
+    li t1, ((0x80012000 >> 12) << 10) | 0x01
+    sd t1, 0(t0)
+    # Map pages 0..4 (0x80000000..0x80004fff) RWXAD; leave page 5 (0x80005000) UNMAPPED
+    li t2, 0
+    li t3, 5
+    li t4, 0x80012000
+map_loop:
+    li t5, 0x80000
+    add t5, t5, t2
+    slli t5, t5, 10
+    ori t5, t5, 0xCF
+    sd t5, 0(t4)
+    addi t4, t4, 8
+    addi t2, t2, 1
+    blt t2, t3, map_loop
+    # Also map page 6 (0x80006000) for PMP deny test (t4 is now 0x80012000 + 40 -> +8 is entry 6)
+    li t5, (0x80006 << 10) | 0xCF
+    sd t5, 8(t4)
+
+    li t0, (8 << 60) | (0x80010000 >> 12)
+    csrw satp, t0
+    sfence.vma
+
+    # PMP: entry 0 denies 0x80006000..0x80006fff (NAPOT 4 KiB, R=0 W=0 X=0), entry 1 allows all else
+    li t0, (0x80006000 >> 2) | 0x1FF
+    csrw pmpaddr0, t0
+    li t0, -1
+    csrw pmpaddr1, t0
+    li t0, (0x1F << 8) | 0x18
+    csrw pmpcfg0, t0
+
+    # Enter S-mode
+    csrr t0, mstatus
+    li t1, ~(3 << 11)
+    and t0, t0, t1
+    li t1, (1 << 11)
+    or t0, t0, t1
+    csrw mstatus, t0
+    la t0, smode_entry
+    csrw mepc, t0
+    mret
+
+smode_entry:
+    # ------------------------------------------------------------------
+    # FOF 1: elem==0 fault MUST trap (cause=13, vl unchanged=4, vstart=0)
+    # ------------------------------------------------------------------
+    vsetivli t0, 4, e32, m1, tu, mu
+    li a0, 0x80005000
+    li s0, 0
+    li s1, 0
+    li a7, 0
+    vle32ff.v v2, (a0)
+    li t0, 13
+    bne s0, t0, fail
+    li t0, 0x80005000
+    bne s1, t0, fail
+    csrr t0, vl
+    li t1, 4
+    bne t0, t1, fail
+    csrr t0, vstart
+    bnez t0, fail
+
+    # ------------------------------------------------------------------
+    # FOF 2: elem=k>0 fault suppresses trap & shrinks vl=k across e8/16/32/64
+    # ------------------------------------------------------------------
+    # e8: 0x80004ffd -> 3 bytes mapped, elem 3 faults => vl=3
+    vsetivli t0, 8, e8, m1, tu, mu
+    li a0, 0x80004ffd
+    li s0, 0
+    vle8ff.v v2, (a0)
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 3
+    bne t0, t1, fail
+
+    # e16: 0x80004ffa -> 3 halfwords mapped, elem 3 faults => vl=3
+    vsetivli t0, 8, e16, m1, tu, mu
+    li a0, 0x80004ffa
+    li s0, 0
+    vle16ff.v v3, (a0)
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 3
+    bne t0, t1, fail
+
+    # e32: 0x80004ff8 -> 2 words mapped, elem 2 faults => vl=2
+    vsetivli t0, 4, e32, m1, tu, mu
+    li a0, 0x80004ff8
+    li s0, 0
+    vle32ff.v v4, (a0)
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 2
+    bne t0, t1, fail
+
+    # e64: 0x80004ff8 -> 1 dword mapped, elem 1 faults => vl=1
+    vsetivli t0, 2, e64, m1, tu, mu
+    li a0, 0x80004ff8
+    li s0, 0
+    vle64ff.v v5, (a0)
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 1
+    bne t0, t1, fail
+
+    # ------------------------------------------------------------------
+    # FOF 3: Masked-off guard page -> ZERO trap, ZERO Page-5 reads, vl unchanged
+    # ------------------------------------------------------------------
+    li a4, 0x80003300
+    li t0, 0x03
+    sb t0, 0(a4)
+    vsetivli t0, 1, e8, m1, ta, ma
+    vle8.v v0, (a4)
+    vsetivli t0, 4, e32, m1, tu, mu
+    li a0, 0x80004ff8
+    li s0, 0
+    vle32ff.v v6, (a0), v0.t
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 4
+    bne t0, t1, fail
+
+    # ------------------------------------------------------------------
+    # FOF 4: elem 0 masked off, elem 1 faults -> trap suppressed, vl=1
+    # ------------------------------------------------------------------
+    li t0, 0x02
+    sb t0, 0(a4)
+    vsetivli t0, 1, e8, m1, ta, ma
+    vle8.v v0, (a4)
+    vsetivli t0, 4, e32, m1, tu, mu
+    li a0, 0x80004ffc
+    li s0, 0
+    vle32ff.v v6, (a0), v0.t
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 1
+    bne t0, t1, fail
+
+    # ------------------------------------------------------------------
+    # FOF 5: vstart=2 faulting at elem 2 -> trap suppressed, vl=2, vstart=0
+    # ------------------------------------------------------------------
+    vsetivli t0, 4, e32, m1, tu, mu
+    li t0, 2
+    csrw vstart, t0
+    li a0, 0x80004ff8
+    li s0, 0
+    vle32ff.v v6, (a0)
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 2
+    bne t0, t1, fail
+    csrr t0, vstart
+    bnez t0, fail
+
+    # ------------------------------------------------------------------
+    # FOF 6: Segment FOF straddling Page 4 -> Page 5 (elem 1 field 1 faults -> vl=1)
+    # ------------------------------------------------------------------
+    vsetivli t0, 4, e32, m1, tu, mu
+    li a0, 0x80004ff4
+    li s0, 0
+    vlseg2e32ff.v v8, (a0)
+    bnez s0, fail
+    csrr t0, vl
+    li t1, 1
+    bne t0, t1, fail
+
+    # ------------------------------------------------------------------
+    # FOF 7: PMP deny at 0x80006000 (elem 0 traps cause=5; straddling elem>0 shrinks vl)
+    # ------------------------------------------------------------------
+    vsetivli t0, 4, e32, m1, tu, mu
+    li a0, 0x80006000
+    li s0, 0
+    vle32ff.v v7, (a0)
+    li t0, 5
+    bne s0, t0, fail
+    csrr t0, vl
+    li t1, 4
+    bne t0, t1, fail
+
+    # ------------------------------------------------------------------
+    # Cross-page precise fault + vstart resume (ZERO duplicate Page-1 stores!):
+    # A. Strided store (positive stride +8) straddling Page 4 -> Page 5
+    # ------------------------------------------------------------------
+    li a7, 1            # trap handler mode 1: map Page 5 & resume same mepc
+    vsetivli t0, 4, e32, m1, ta, ma
+    li a1, 0x80003000
+    vle32.v v12, (a1)
+    li a0, 0x80004ff0
+    li t2, 8            # elem0=4ff0, elem1=4ff8, elem2=5000 (FAULT, vstart=2), elem3=5008
+    li s0, 0
+    li s2, 0
+    vsse32.v v12, (a0), t2
+    li t0, 15
+    bne s0, t0, fail
+    li t0, 2
+    bne s2, t0, fail
+
+    # B. Unmap Page 5, strided load (negative stride -8) starting at 0x80005008 -> elem0=5008 faults?
+    # Better: start on mapped 0x80004ff8 with +4? No, test negative stride resume:
+    # Start at 0x80004ff8, wait: Page 4 is mapped, Page 5 unmapped, so start at 0x80004ff0 +16 -> elem1=5000!
+    # Also test negative stride from 0x80006008 (PMP denied -> Wait: map Page 5, unmap Page 4? No, keep Page 4 mapped!)
+    # Instead unmap Page 5 and run indexed-ordered store straddling Page 4 -> Page 5!
+    li a7, 10
+    ecall               # unmap Page 5
+    li a7, 1            # map Page 5 on fault & resume
+    li a4, 0x80003380
+    li t0, 0x0000; sw t0, 0(a4)
+    li t0, 0x0004; sw t0, 4(a4)
+    li t0, 0x0010; sw t0, 8(a4)   # 0x80004ff0 + 0x10 = 0x80005000 (FAULT at elem 2!)
+    li t0, 0x0014; sw t0, 12(a4)
+    vsetivli t0, 4, e32, m1, ta, ma
+    vle32.v v13, (a4)
+    li a0, 0x80004ff0
+    li s0, 0
+    li s2, 0
+    vsoxei32.v v12, (a0), v13
+    li t0, 15
+    bne s0, t0, fail
+    li t0, 2
+    bne s2, t0, fail
+
+    # C. Unmap Page 5 and run segment store vsseg2e32.v straddling Page 4 -> Page 5!
+    li a7, 10
+    ecall
+    li a7, 1
+    vsetivli t0, 4, e32, m1, ta, ma
+    li a0, 0x80004ff0   # elem0=(4ff0,4ff4), elem1=(4ff8,4ffc), elem2=(5000,5004) FAULT at vstart=2
+    li s0, 0
+    li s2, 0
+    vsseg2e32.v v12, (a0)
+    li t0, 15
+    bne s0, t0, fail
+    li t0, 2
+    bne s2, t0, fail
+
+    # D. Unmap Page 5 and run whole-register store vs1r.v straddling Page 4 -> Page 5!
+    li a7, 10
+    ecall
+    li a7, 1
+    li a0, 0x80004ff8   # bytes 0..7 on Page 4, byte 8 on Page 5 (FAULT at vstart=8!)
+    li s0, 0
+    li s2, 0
+    vs1r.v v12, (a0)
+    li t0, 15
+    bne s0, t0, fail
+    li t0, 8
+    bne s2, t0, fail
+
+    # E. Unmap Page 5 and run masked-off strided/indexed/segment loads & stores pointing to Page 5
+    # -> ZERO traps and ZERO Page-5 bus transactions!
+    li a7, 10
+    ecall
+    li a4, 0x80003300
+    li t0, 0x03         # only elem 0, 1 active (Page 4); elem 2, 3 masked off (Page 5)
+    sb t0, 0(a4)
+    vsetivli t0, 1, e8, m1, ta, ma
+    vle8.v v0, (a4)
+    vsetivli t0, 4, e32, m1, ta, ma
+    li a0, 0x80004ff0
+    li t2, 8
+    li s0, 0
+    vlse32.v v14, (a0), t2, v0.t
+    vsse32.v v14, (a0), t2, v0.t
+    vloxei32.v v14, (a0), v13, v0.t
+    vsoxei32.v v14, (a0), v13, v0.t
+    vlseg2e32.v v14, (a0), v0.t
+    vsseg2e32.v v14, (a0), v0.t
+    bnez s0, fail
+
+    # Exit cleanly via ecall -> M-mode tohost=1
+    li a7, 99
+    ecall
+
+pass:
+    la t0, tohost
+    li t1, 1
+    sd t1, 0(t0)
+1:  j 1b
+
+fail:
+    la t0, tohost
+    li t1, 3
+    sd t1, 0(t0)
+2:  j 2b
+
+.align 4
+trap_handler:
+    csrr t5, mcause
+    csrr t6, mtval
+    csrr t4, mepc
+    li t3, 9
+    beq t5, t3, handle_ecall
+
+    mv s0, t5
+    mv s1, t6
+    csrr s2, vstart
+
+    li t3, 1
+    beq a7, t3, map_page5_and_resume
+
+    # Default mode: advance mepc += 4
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+
+map_page5_and_resume:
+    li t0, 0x80012000 + (5 * 8)
+    li t1, ((0x80005000 >> 12) << 10) | 0xCF
+    sd t1, 0(t0)
+    sfence.vma
+    mret
+
+handle_ecall:
+    li t0, 99
+    beq a7, t0, pass
+    # a7 == 10: unmap Page 5
+    li t0, 0x80012000 + (5 * 8)
+    sd zero, 0(t0)
+    sfence.vma
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+"""
+
+
+def build_2048_smoke_asm() -> str:
+    """Compact high-VLEN (2048/512) smoke exercising unit, strided, indexed, segment, FOF, mask, whole-reg."""
+    return f"""
+{_prologue()}
+    li s2, 0x80010000
+    li s3, 0x80014000
+    li s4, 0x80010800
+
+    # Unit-stride e64 m1 (32 elems @ VLEN=2048 -> 4 beats across 8 lanes!)
+    vsetvli t0, zero, e64, m1, ta, ma
+    vle64.v v2, (s2)
+    vse64.v v2, (s3)
+    vle64.v v3, (s2), v0.t
+    vse64.v v3, (s3), v0.t
+
+    # Strided positive, zero, negative
+    li t2, 16
+    vlse32.v v4, (s2), t2
+    vsse32.v v4, (s3), t2
+    li t2, -16
+    vlse32.v v5, (s4), t2
+    vsse32.v v5, (s4), t2
+
+    # Indexed ordered with duplicates
+    li a6, 0x80003400
+    li t0, 0x0008; sw t0, 0(a6)
+    li t0, 0x0000; sw t0, 4(a6)
+    li t0, 0x0008; sw t0, 8(a6)
+    li t0, 0x0010; sw t0, 12(a6)
+    vsetivli t0, 4, e32, m1, ta, ma
+    vle32.v v6, (a6)
+    vloxei32.v v7, (s2), v6
+    vsoxei32.v v7, (s3), v6
+
+    # Segment load/store (nf=4, EMUL=2) + FOF + Mask + Whole-reg
+    vsetivli t0, 4, e32, m2, ta, ma
+    vlseg4e32.v v8, (s2)
+    vsseg4e32.v v8, (s3)
+    vlseg2e32ff.v v8, (s2)
+    vsetivli t0, 24, e8, m1, ta, ma
+    vlm.v v16, (s2)
+    vsm.v v16, (s3)
+    vl2re64.v v18, (s2)
+    vs2r.v v18, (s3)
+
+    j pass
+{_epilogue()}
+"""
+
+
+WIDE_EQUIV_TB_CPP = r"""
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include "VDitDahA1VectorLsuHarness.h"
+#include "verilated.h"
+
+static constexpr uint64_t RAM_BASE = 0x80000000ULL;
+static constexpr uint64_t RAM_SIZE = 0x00008000ULL;
+static constexpr uint64_t DEV_BASE = 0x10000000ULL;
+static constexpr int LANES = 8;
+static constexpr int VLENB = 64;
+
+struct RunResult {
+    std::vector<uint8_t> ram;
+    uint8_t vrf[32][VLENB];
+    uint64_t wide_txns = 0;
+    uint64_t slow_txns = 0;
+    bool fault = false;
+    uint64_t cause = 0;
+    uint64_t tval = 0;
+    uint32_t next_vstart = 0;
+    bool set_vs_dirty = false;
+    bool fault_free_seen = false;
+};
+
+struct LsuOp {
+    bool is_store;
+    uint8_t eew;
+    bool whole_reg;
+    uint8_t nf;
+    uint32_t vl;
+    uint32_t vstart;
+    uint8_t vd;
+    uint64_t base_addr;
+    bool pmp_deny_mid;
+    bool flush_mid;
+    int wide_delay;
+};
+
+static RunResult run_op(bool enable_wide, const LsuOp& op, const std::vector<uint8_t>& init_ram) {
+    VDitDahA1VectorLsuHarness dut;
+    RunResult res;
+    res.ram = init_ram;
+    std::memset(res.vrf, 0, sizeof(res.vrf));
+
+    // Seed VRF with deterministic bytes before running stores/loads
+    for (int r = 0; r < 32; r++) {
+        for (int b = 0; b < VLENB; b++) {
+            res.vrf[r][b] = static_cast<uint8_t>((r * 37 + b * 13 + 7) & 0xff);
+        }
+    }
+
+    auto set_vrf_in = [&]() {
+        // Initialize inputs
+    };
+    (void)set_vrf_in;
+
+    dut.clock = 0;
+    dut.reset = 1;
+    dut.flush = 0;
+    dut.storeAllowed = 1;
+    dut.req_valid = 0;
+    dut.resp_ready = 1;
+    dut.wideMem_request_ready = enable_wide ? 1 : 0;
+    dut.wideMem_response_valid = 0;
+    dut.wideMem_response_bits_fault = 0;
+    dut.wideMem_response_bits_tag = 0;
+    dut.slowMem_request_ready = 1;
+    dut.slowMem_response_valid = 0;
+    dut.slowMem_response_bits_data = 0;
+    dut.slowMem_response_bits_fault = 0;
+    dut.slowMem_response_bits_tag = 0;
+    dut.slowMem_response_bits_last = 1;
+    dut.init_vrf_we = 0;
+    dut.init_vrf_lane = 0;
+    dut.init_vrf_addr = 0;
+    dut.init_vrf_data = 0;
+
+    // Configure PMP: either allow all, or deny 0x80000110..0x80000117 inside a 32B-aligned block!
+    for (int i = 0; i < 4; i++) dut.pmp_config[i] = 0;
+    for (int i = 0; i < 16; i++) dut.pmp_address[i] = 0;
+    if (op.pmp_deny_mid) {
+        // Entry 0: NAPOT 8-byte deny at 0x80000110 (base=0x80000110, size=8 => addr=(base>>2)|0)
+        // NAPOT size 8 => bit 0 = 0? No: NAPOT mask=(a ^ (a+1))<<2 | 3. For a=...0 (even), size=8!
+        uint64_t a0 = (0x80000110ULL >> 2); // ends in 0b00 -> size 8 bytes (0x80000110..0x80000117)
+        uint64_t a1 = (1ULL << 30) - 1;     // all 32-bit physical space
+        dut.pmp_config[0] = 0x00001f18u;    // cfg0=0x18 (NAPOT, no R/W/X), cfg1=0x1f (NAPOT RWX)
+        // Pack 30-bit addresses into pmp_address[16] (16 * 30 = 480 bits)
+        dut.pmp_address[0] = static_cast<uint32_t>(a0 & 0x3fffffffULL);
+        uint64_t shifted1 = a1 << 30;
+        dut.pmp_address[0] |= static_cast<uint32_t>(shifted1 & 0xffffffffULL);
+        dut.pmp_address[1] = static_cast<uint32_t>((shifted1 >> 32) & 0xffffffffULL);
+    } else {
+        uint64_t a0 = (1ULL << 30) - 1;
+        dut.pmp_config[0] = 0x0000001fu;
+        dut.pmp_address[0] = static_cast<uint32_t>(a0 & 0x3fffffffULL);
+    }
+
+    auto tick = [&]() {
+        dut.clock = 0; dut.eval();
+        dut.clock = 1; dut.eval();
+    };
+    for (int i = 0; i < 4; i++) tick();
+    dut.reset = 0;
+    tick();
+
+    // Preload VRF through init port
+    for (int r = 0; r < 32; r++) {
+        for (int l = 0; l < LANES; l++) {
+            uint64_t word = 0;
+            for (int b = 0; b < 8; b++) word |= uint64_t(res.vrf[r][l * 8 + b]) << (8 * b);
+            dut.init_vrf_we = 1;
+            dut.init_vrf_lane = l;
+            dut.init_vrf_addr = r;
+            dut.init_vrf_data = word;
+            tick();
+        }
+    }
+    dut.init_vrf_we = 0;
+    tick();
+
+    // Drive VectorLsuReq
+    dut.req_valid = 1;
+    dut.req_bits_tag = 0;
+    dut.req_bits_isStore = op.is_store ? 1 : 0;
+    dut.req_bits_mode = 0;
+    dut.req_bits_fof = 0;
+    dut.req_bits_wholeReg = op.whole_reg ? 1 : 0;
+    dut.req_bits_maskMem = 0;
+    dut.req_bits_nf = op.nf;
+    dut.req_bits_dataEew = op.eew;
+    dut.req_bits_indexEew = 0;
+    dut.req_bits_masked = 0;
+    dut.req_bits_ta = 1;
+    dut.req_bits_ma = 1;
+    dut.req_bits_vl = op.vl;
+    dut.req_bits_vstart = op.vstart;
+    dut.req_bits_vd = op.vd;
+    dut.req_bits_vs2 = 0;
+    dut.req_bits_baseAddr = op.base_addr;
+    dut.req_bits_stride = 0;
+    dut.req_bits_privilege = 1; // S-mode so PMP applies
+
+    bool req_accepted = false;
+    bool slow_pending = false;
+    uint64_t slow_resp_data = 0;
+    uint8_t slow_resp_tag = 0;
+    bool wide_pending = false;
+    int wide_wait = 0;
+    uint32_t wide_resp_words[8] = {0};
+    uint8_t wide_resp_tag = 0;
+    bool flushed_once = false;
+
+    for (int cyc = 0; cyc < 5000; cyc++) {
+        dut.req_valid = !req_accepted ? 1 : 0;
+        dut.wideMem_request_ready = enable_wide ? (!wide_pending ? 1 : 0) : 0;
+        dut.wideMem_response_valid = (wide_pending && wide_wait == 0) ? 1 : 0;
+        for (int i = 0; i < 8; i++) dut.wideMem_response_bits_data[i] = wide_resp_words[i];
+        dut.wideMem_response_bits_fault = 0;
+        dut.wideMem_response_bits_tag = wide_resp_tag;
+
+        dut.slowMem_request_ready = !slow_pending ? 1 : 0;
+        dut.slowMem_response_valid = slow_pending ? 1 : 0;
+        dut.slowMem_response_bits_data = slow_resp_data;
+        dut.slowMem_response_bits_fault = 0;
+        dut.slowMem_response_bits_tag = slow_resp_tag;
+        dut.slowMem_response_bits_last = 1;
+
+        dut.flush = (op.flush_mid && wide_pending && !flushed_once) ? 1 : 0;
+
+        dut.clock = 0;
+        dut.eval();
+
+        if (dut.faultFree) res.fault_free_seen = true;
+        bool req_fire = dut.req_valid && dut.req_ready;
+        bool resp_fire = dut.resp_valid && dut.resp_ready;
+        bool w_req_fire = dut.wideMem_request_valid && dut.wideMem_request_ready;
+        bool w_resp_fire = dut.wideMem_response_valid && dut.wideMem_response_ready;
+        bool s_req_fire = dut.slowMem_request_valid && dut.slowMem_request_ready;
+        bool s_resp_fire = dut.slowMem_response_valid && dut.slowMem_response_ready;
+
+        if (dut.flush) flushed_once = true;
+
+        // Snoop VRF aux writes into shadow VRF
+        for (int l = 0; l < LANES; l++) {
+            if ((dut.obs_wvalid >> l) & 1u) {
+                uint8_t addr = 0, mask = 0;
+                uint64_t data = 0;
+                switch (l) {
+                    case 0: addr = dut.obs_waddr_0; mask = dut.obs_wmask_0; data = dut.obs_wdata_0; break;
+                    case 1: addr = dut.obs_waddr_1; mask = dut.obs_wmask_1; data = dut.obs_wdata_1; break;
+                    case 2: addr = dut.obs_waddr_2; mask = dut.obs_wmask_2; data = dut.obs_wdata_2; break;
+                    case 3: addr = dut.obs_waddr_3; mask = dut.obs_wmask_3; data = dut.obs_wdata_3; break;
+                    case 4: addr = dut.obs_waddr_4; mask = dut.obs_wmask_4; data = dut.obs_wdata_4; break;
+                    case 5: addr = dut.obs_waddr_5; mask = dut.obs_wmask_5; data = dut.obs_wdata_5; break;
+                    case 6: addr = dut.obs_waddr_6; mask = dut.obs_wmask_6; data = dut.obs_wdata_6; break;
+                    case 7: addr = dut.obs_waddr_7; mask = dut.obs_wmask_7; data = dut.obs_wdata_7; break;
+                }
+                int vr = addr & 31;
+                for (int b = 0; b < 8; b++) {
+                    if (mask & (1u << b)) res.vrf[vr][l * 8 + b] = uint8_t((data >> (8 * b)) & 0xffu);
+                }
+            }
+        }
+
+        uint64_t w_addr = dut.wideMem_request_bits_address;
+        bool w_wr = dut.wideMem_request_bits_write;
+        uint32_t w_mask = dut.wideMem_request_bits_mask;
+        uint32_t w_data_in[8];
+        for (int i = 0; i < 8; i++) w_data_in[i] = dut.wideMem_request_bits_data[i];
+        uint8_t w_tag = dut.wideMem_request_bits_tag;
+
+        uint64_t s_addr = dut.slowMem_request_bits_address;
+        bool s_wr = dut.slowMem_request_bits_write;
+        uint8_t s_mask = dut.slowMem_request_bits_mask;
+        uint64_t s_data_in = dut.slowMem_request_bits_data;
+        uint8_t s_tag = dut.slowMem_request_bits_tag;
+
+        dut.clock = 1;
+        dut.eval();
+
+        if (req_fire) req_accepted = true;
+        if (wide_pending && wide_wait > 0) wide_wait--;
+        if (w_resp_fire) wide_pending = false;
+        if (s_resp_fire) slow_pending = false;
+
+        if (w_req_fire) {
+            res.wide_txns++;
+            wide_pending = true;
+            wide_wait = op.wide_delay;
+            wide_resp_tag = w_tag;
+            std::memset(wide_resp_words, 0, sizeof(wide_resp_words));
+            if (w_addr >= RAM_BASE && w_addr + 32 <= RAM_BASE + RAM_SIZE) {
+                uint64_t off = w_addr - RAM_BASE;
+                if (w_wr) {
+                    for (int b = 0; b < 32; b++) {
+                        if ((w_mask >> b) & 1u) {
+                            uint8_t bv = (w_data_in[b / 4] >> ((b % 4) * 8)) & 0xffu;
+                            res.ram[off + b] = bv;
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        uint32_t wv = 0;
+                        std::memcpy(&wv, &res.ram[off + i * 4], 4);
+                        wide_resp_words[i] = wv;
+                    }
+                }
+            }
+        }
+        if (s_req_fire) {
+            res.slow_txns++;
+            slow_pending = true;
+            slow_resp_tag = s_tag;
+            slow_resp_data = 0;
+            if (s_addr >= RAM_BASE && s_addr + 8 <= RAM_BASE + RAM_SIZE) {
+                uint64_t off = s_addr - RAM_BASE;
+                if (s_wr) {
+                    for (int b = 0; b < 8; b++) {
+                        if ((s_mask >> b) & 1u) res.ram[off + b] = uint8_t((s_data_in >> (8 * b)) & 0xffu);
+                    }
+                } else {
+                    std::memcpy(&slow_resp_data, &res.ram[off], 8);
+                }
+            } else if (s_addr >= DEV_BASE && s_addr < DEV_BASE + 0x1000ULL) {
+                // Writable-only console device at 0x10000000
+                slow_resp_data = 0;
+            }
+        }
+
+        if (resp_fire) {
+            res.fault = dut.resp_bits_fault;
+            res.cause = dut.resp_bits_cause;
+            res.tval = dut.resp_bits_tval;
+            res.next_vstart = dut.resp_bits_nextVstart;
+            res.set_vs_dirty = dut.resp_bits_setVsDirty;
+            return res;
+        }
+        if (flushed_once && !wide_pending && !slow_pending && dut.req_ready) {
+            return res;
+        }
+    }
+    std::fprintf(stderr, "TIMEOUT in standalone wide equivalence harness!\n");
+    std::exit(1);
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    std::vector<uint8_t> init_ram(RAM_SIZE, 0);
+    for (size_t i = 0; i < RAM_SIZE; i++) init_ram[i] = uint8_t((i * 29 + 3) & 0xffu);
+
+    std::vector<LsuOp> ops = {
+        // 1. Aligned bulk load & store (e32, vl=16 => 64B = 2 wide 32B txns)
+        {false, 2, false, 0, 16, 0, 4, RAM_BASE + 0x100, false, false, 0},
+        {true,  2, false, 0, 16, 0, 6, RAM_BASE + 0x200, false, false, 0},
+        // 2. Aligned bulk + slow tail (e32, vl=11 => 32B wide + 3x4B slow!)
+        {false, 2, false, 0, 11, 0, 8, RAM_BASE + 0x100, false, false, 0},
+        {true,  2, false, 0, 11, 0, 8, RAM_BASE + 0x300, false, false, 0},
+        // 3. Whole-register vl2re64 + vs2r (128B = 4 wide 32B txns)
+        {false, 3, true,  1, 0,  0, 10, RAM_BASE + 0x400, false, false, 0},
+        {true,  0, true,  1, 0,  0, 10, RAM_BASE + 0x500, false, false, 0},
+        // 4. Unaligned base (0x104 -> must use slow path cleanly)
+        {false, 2, false, 0, 8,  0, 12, RAM_BASE + 0x104, false, false, 0},
+        // 5. PMP deny splitting 32B aligned chunk at +0x10 (elem 4 faults! Wide MUST fall back to slow!)
+        {false, 2, false, 0, 8,  0, 14, RAM_BASE + 0x100, true,  false, 0},
+        {true,  2, false, 0, 8,  0, 14, RAM_BASE + 0x100, true,  false, 0},
+        // 6. Device address store (0x10000000 -> MUST NOT coalesce on wideMem!)
+        {true,  2, false, 0, 8,  0, 4,  DEV_BASE,         false, false, 0},
+    };
+
+    uint64_t total_wide = 0;
+    for (size_t idx = 0; idx < ops.size(); idx++) {
+        auto fast = run_op(true, ops[idx], init_ram);
+        auto slow = run_op(false, ops[idx], init_ram);
+        if (fast.ram != slow.ram || std::memcmp(fast.vrf, slow.vrf, sizeof(fast.vrf)) != 0 ||
+            fast.fault != slow.fault || fast.cause != slow.cause || fast.tval != slow.tval ||
+            fast.next_vstart != slow.next_vstart || fast.set_vs_dirty != slow.set_vs_dirty) {
+            std::fprintf(stderr, "FAIL: Wide vs Slow mismatch on op %zu! "
+                         "fast(f=%d,c=%llu,tv=0x%llx,vs=%u) vs slow(f=%d,c=%llu,tv=0x%llx,vs=%u)\n",
+                         idx, fast.fault, (unsigned long long)fast.cause, (unsigned long long)fast.tval, fast.next_vstart,
+                         slow.fault, (unsigned long long)slow.cause, (unsigned long long)slow.tval, slow.next_vstart);
+            return 1;
+        }
+        if (idx == 0 && (fast.wide_txns != 2 || fast.slow_txns != 0 || !fast.fault_free_seen)) {
+            std::fprintf(stderr, "FAIL: op 0 expected wide_txns=2 slow_txns=0 faultFree=1, got %llu/%llu/%d\n",
+                         (unsigned long long)fast.wide_txns, (unsigned long long)fast.slow_txns, fast.fault_free_seen);
+            return 1;
+        }
+        if (idx == 2 && (fast.wide_txns != 1 || fast.slow_txns != 3)) {
+            std::fprintf(stderr, "FAIL: op 2 mixed wide+tail expected 1/3, got %llu/%llu\n",
+                         (unsigned long long)fast.wide_txns, (unsigned long long)fast.slow_txns);
+            return 1;
+        }
+        if ((idx == 7 || idx == 8) && (!fast.fault || fast.next_vstart != 4 || fast.wide_txns != 0)) {
+            std::fprintf(stderr, "FAIL: PMP split op %zu expected fallback fault at vstart=4 wide=0, got f=%d vs=%u w=%llu\n",
+                         idx, fast.fault, fast.next_vstart, (unsigned long long)fast.wide_txns);
+            return 1;
+        }
+        if (idx == 9 && (fast.wide_txns != 0 || fast.slow_txns != 8)) {
+            std::fprintf(stderr, "FAIL: Device op 9 must not coalesce on wideMem, got w=%llu s=%llu\n",
+                         (unsigned long long)fast.wide_txns, (unsigned long long)fast.slow_txns);
+            return 1;
+        }
+        total_wide += fast.wide_txns;
+    }
+
+    // 7. Mid-flight flush during sWideMemResp (both same-cycle and multi-cycle delayed response!)
+    for (int delay : {0, 3}) {
+        LsuOp flush_op = {false, 2, false, 0, 16, 0, 4, RAM_BASE + 0x100, false, true, delay};
+        auto flushed = run_op(true, flush_op, init_ram);
+        if (flushed.wide_txns != 1) {
+            std::fprintf(stderr, "FAIL: flush op (delay=%d) expected 1 drained wide txn, got %llu\n",
+                         delay, (unsigned long long)flushed.wide_txns);
+            return 1;
+        }
+        for (int b = 0; b < VLENB; b++) {
+            uint8_t seed = uint8_t((4 * 37 + b * 13 + 7) & 0xff);
+            if (flushed.vrf[4][b] != seed) {
+                std::fprintf(stderr, "FAIL: flushed wide load (delay=%d) corrupted v4 byte %d\n", delay, b);
+                return 1;
+            }
+        }
+    }
+
+    std::printf("WIDE_FASTPATH_EQUIV_PASS ops=%zu total_wide_txns=%llu flush_drain=OK\n",
+                ops.size(), (unsigned long long)total_wide);
+    return 0;
+}
+"""
+
+
+def run_standalone_wide_equiv(rtl_dir: Path, work_dir: Path) -> None:
+    """Verify the 256-bit wide fast path is 100% equivalent to the slow path on VLEN=512/DLEN=512."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    sv_wrap = work_dir / "DitDahA1VectorLsuHarness.sv"
+    tb_cpp = work_dir / "wide_equiv_tb.cpp"
+
+    ports_obs = []
+    assigns_obs = []
+    for l in range(8):
+        ports_obs += [
+            f"  output wire [4:0] obs_waddr_{l}",
+            f"  output wire [7:0] obs_wmask_{l}",
+            f"  output wire [63:0] obs_wdata_{l}",
+        ]
+        assigns_obs += [
+            f"  assign obs_wvalid[{l}] = lsu_vrfWrite_{l}_req_valid & lsu_vrfWrite_{l}_req_ready;",
+            f"  assign obs_waddr_{l} = lsu_vrfWrite_{l}_req_bits_addr;",
+            f"  assign obs_wmask_{l} = lsu_vrfWrite_{l}_req_bits_byteMask;",
+            f"  assign obs_wdata_{l} = lsu_vrfWrite_{l}_req_bits_data;",
+        ]
+
+    lane_wires = []
+    lsu_conns = []
+    vrf_conns = []
+    for l in range(8):
+        lane_wires += [
+            f"  wire lsu_vrfRead_{l}_req_valid, lsu_vrfRead_{l}_req_ready;",
+            f"  wire [4:0] lsu_vrfRead_{l}_req_bits_addr;",
+            f"  wire lsu_vrfRead_{l}_resp_valid, lsu_vrfRead_{l}_resp_ready;",
+            f"  wire [63:0] lsu_vrfRead_{l}_resp_bits_data;",
+            f"  wire lsu_vrfWrite_{l}_req_valid, lsu_vrfWrite_{l}_req_ready;",
+            f"  wire [4:0] lsu_vrfWrite_{l}_req_bits_addr;",
+            f"  wire [63:0] lsu_vrfWrite_{l}_req_bits_data;",
+            f"  wire [7:0] lsu_vrfWrite_{l}_req_bits_byteMask;",
+        ]
+        lsu_conns += [
+            f"    .vrfRead_{l}_req_valid(lsu_vrfRead_{l}_req_valid)",
+            f"    .vrfRead_{l}_req_ready(lsu_vrfRead_{l}_req_ready)",
+            f"    .vrfRead_{l}_req_bits_addr(lsu_vrfRead_{l}_req_bits_addr)",
+            f"    .vrfRead_{l}_resp_valid(lsu_vrfRead_{l}_resp_valid)",
+            f"    .vrfRead_{l}_resp_ready(lsu_vrfRead_{l}_resp_ready)",
+            f"    .vrfRead_{l}_resp_bits_data(lsu_vrfRead_{l}_resp_bits_data)",
+            f"    .vrfWrite_{l}_req_valid(lsu_vrfWrite_{l}_req_valid)",
+            f"    .vrfWrite_{l}_req_ready(lsu_vrfWrite_{l}_req_ready)",
+            f"    .vrfWrite_{l}_req_bits_addr(lsu_vrfWrite_{l}_req_bits_addr)",
+            f"    .vrfWrite_{l}_req_bits_data(lsu_vrfWrite_{l}_req_bits_data)",
+            f"    .vrfWrite_{l}_req_bits_byteMask(lsu_vrfWrite_{l}_req_bits_byteMask)",
+        ]
+        vrf_conns += [
+            f"    .lanes_{l}_read_0_req_valid(1'b0)",
+            f"    .lanes_{l}_read_0_req_ready()",
+            f"    .lanes_{l}_read_0_req_bits_addr(5'b0)",
+            f"    .lanes_{l}_read_0_resp_valid()",
+            f"    .lanes_{l}_read_0_resp_ready(1'b1)",
+            f"    .lanes_{l}_read_0_resp_bits_data()",
+            f"    .lanes_{l}_read_1_req_valid(1'b0)",
+            f"    .lanes_{l}_read_1_req_ready()",
+            f"    .lanes_{l}_read_1_req_bits_addr(5'b0)",
+            f"    .lanes_{l}_read_1_resp_valid()",
+            f"    .lanes_{l}_read_1_resp_ready(1'b1)",
+            f"    .lanes_{l}_read_1_resp_bits_data()",
+            f"    .lanes_{l}_read_2_req_valid(1'b0)",
+            f"    .lanes_{l}_read_2_req_ready()",
+            f"    .lanes_{l}_read_2_req_bits_addr(5'b0)",
+            f"    .lanes_{l}_read_2_resp_valid()",
+            f"    .lanes_{l}_read_2_resp_ready(1'b1)",
+            f"    .lanes_{l}_read_2_resp_bits_data()",
+            f"    .lanes_{l}_auxRead_req_valid(lsu_vrfRead_{l}_req_valid)",
+            f"    .lanes_{l}_auxRead_req_ready(lsu_vrfRead_{l}_req_ready)",
+            f"    .lanes_{l}_auxRead_req_bits_addr(lsu_vrfRead_{l}_req_bits_addr)",
+            f"    .lanes_{l}_auxRead_resp_valid(lsu_vrfRead_{l}_resp_valid)",
+            f"    .lanes_{l}_auxRead_resp_ready(lsu_vrfRead_{l}_resp_ready)",
+            f"    .lanes_{l}_auxRead_resp_bits_data(lsu_vrfRead_{l}_resp_bits_data)",
+            f"    .lanes_{l}_write_req_valid(init_vrf_we & (init_vrf_lane == 3'd{l}))",
+            f"    .lanes_{l}_write_req_ready()",
+            f"    .lanes_{l}_write_req_bits_addr(init_vrf_addr)",
+            f"    .lanes_{l}_write_req_bits_data(init_vrf_data)",
+            f"    .lanes_{l}_write_req_bits_byteMask(8'hff)",
+            f"    .lanes_{l}_auxWrite_req_valid(lsu_vrfWrite_{l}_req_valid)",
+            f"    .lanes_{l}_auxWrite_req_ready(lsu_vrfWrite_{l}_req_ready)",
+            f"    .lanes_{l}_auxWrite_req_bits_addr(lsu_vrfWrite_{l}_req_bits_addr)",
+            f"    .lanes_{l}_auxWrite_req_bits_data(lsu_vrfWrite_{l}_req_bits_data)",
+            f"    .lanes_{l}_auxWrite_req_bits_byteMask(lsu_vrfWrite_{l}_req_bits_byteMask)",
+            f"    .lanes_{l}_v0Mask()",
+        ]
+
+    sv = f"""module DitDahA1VectorLsuHarness (
+  input wire clock,
+  input wire reset,
+  input wire flush,
+  input wire storeAllowed,
+  output wire faultFree,
+  input wire req_valid,
+  output wire req_ready,
+  input wire [2:0] req_bits_tag,
+  input wire req_bits_isStore,
+  input wire [1:0] req_bits_mode,
+  input wire req_bits_fof,
+  input wire req_bits_wholeReg,
+  input wire req_bits_maskMem,
+  input wire [2:0] req_bits_nf,
+  input wire [1:0] req_bits_dataEew,
+  input wire [1:0] req_bits_indexEew,
+  input wire req_bits_masked,
+  input wire req_bits_ta,
+  input wire req_bits_ma,
+  input wire [9:0] req_bits_vl,
+  input wire [8:0] req_bits_vstart,
+  input wire [4:0] req_bits_vd,
+  input wire [4:0] req_bits_vs2,
+  input wire [63:0] req_bits_baseAddr,
+  input wire [63:0] req_bits_stride,
+  input wire [1:0] req_bits_privilege,
+  output wire resp_valid,
+  input wire resp_ready,
+  output wire [2:0] resp_bits_tag,
+  output wire resp_bits_fofTruncated,
+  output wire [9:0] resp_bits_newVl,
+  output wire [8:0] resp_bits_nextVstart,
+  output wire resp_bits_setVsDirty,
+  output wire resp_bits_fault,
+  output wire [63:0] resp_bits_cause,
+  output wire [63:0] resp_bits_tval,
+  input wire [127:0] pmp_config,
+  input wire [479:0] pmp_address,
+  output wire wideMem_request_valid,
+  input wire wideMem_request_ready,
+  output wire [63:0] wideMem_request_bits_address,
+  output wire [255:0] wideMem_request_bits_data,
+  output wire [31:0] wideMem_request_bits_mask,
+  output wire wideMem_request_bits_write,
+  output wire [7:0] wideMem_request_bits_tag,
+  output wire wideMem_request_bits_privileged,
+  input wire wideMem_response_valid,
+  output wire wideMem_response_ready,
+  input wire [255:0] wideMem_response_bits_data,
+  input wire wideMem_response_bits_fault,
+  input wire [7:0] wideMem_response_bits_tag,
+  output wire slowMem_request_valid,
+  input wire slowMem_request_ready,
+  output wire [63:0] slowMem_request_bits_address,
+  output wire [63:0] slowMem_request_bits_data,
+  output wire [2:0] slowMem_request_bits_size,
+  output wire [7:0] slowMem_request_bits_mask,
+  output wire [7:0] slowMem_request_bits_tag,
+  output wire slowMem_request_bits_write,
+  input wire slowMem_response_valid,
+  output wire slowMem_response_ready,
+  input wire [63:0] slowMem_response_bits_data,
+  input wire slowMem_response_bits_fault,
+  input wire [7:0] slowMem_response_bits_tag,
+  input wire slowMem_response_bits_last,
+  input wire init_vrf_we,
+  input wire [2:0] init_vrf_lane,
+  input wire [4:0] init_vrf_addr,
+  input wire [63:0] init_vrf_data,
+  output wire [7:0] obs_wvalid,
+{",\n".join(ports_obs)}
+);
+{chr(10).join(lane_wires)}
+  wire [511:0] v0Full;
+
+  DitDahA1VectorVrf vrf (
+    .clock(clock),
+    .reset(reset),
+{",\n".join(vrf_conns)},
+    .v0Full(v0Full)
+  );
+
+  DitDahA1VectorLsu lsu (
+    .clock(clock),
+    .reset(reset),
+    .flush(flush),
+    .storeAllowed(storeAllowed),
+    .faultFree(faultFree),
+    .req_valid(req_valid),
+    .req_ready(req_ready),
+    .req_bits_tag(req_bits_tag),
+    .req_bits_isStore(req_bits_isStore),
+    .req_bits_mode(req_bits_mode),
+    .req_bits_fof(req_bits_fof),
+    .req_bits_wholeReg(req_bits_wholeReg),
+    .req_bits_maskMem(req_bits_maskMem),
+    .req_bits_nf(req_bits_nf),
+    .req_bits_dataEew(req_bits_dataEew),
+    .req_bits_indexEew(req_bits_indexEew),
+    .req_bits_masked(req_bits_masked),
+    .req_bits_ta(req_bits_ta),
+    .req_bits_ma(req_bits_ma),
+    .req_bits_vl(req_bits_vl),
+    .req_bits_vstart(req_bits_vstart),
+    .req_bits_vd(req_bits_vd),
+    .req_bits_vs2(req_bits_vs2),
+    .req_bits_baseAddr(req_bits_baseAddr),
+    .req_bits_stride(req_bits_stride),
+    .req_bits_v0Mask(v0Full),
+    .req_bits_privilege(req_bits_privilege),
+    .resp_valid(resp_valid),
+    .resp_ready(resp_ready),
+    .resp_bits_tag(resp_bits_tag),
+    .resp_bits_fofTruncated(resp_bits_fofTruncated),
+    .resp_bits_newVl(resp_bits_newVl),
+    .resp_bits_nextVstart(resp_bits_nextVstart),
+    .resp_bits_setVsDirty(resp_bits_setVsDirty),
+    .resp_bits_fault(resp_bits_fault),
+    .resp_bits_cause(resp_bits_cause),
+    .resp_bits_tval(resp_bits_tval),
+{",\n".join(lsu_conns)},
+    .pmp_config(pmp_config),
+    .pmp_address(pmp_address),
+    .wideMem_request_valid(wideMem_request_valid),
+    .wideMem_request_ready(wideMem_request_ready),
+    .wideMem_request_bits_address(wideMem_request_bits_address),
+    .wideMem_request_bits_data(wideMem_request_bits_data),
+    .wideMem_request_bits_mask(wideMem_request_bits_mask),
+    .wideMem_request_bits_write(wideMem_request_bits_write),
+    .wideMem_request_bits_tag(wideMem_request_bits_tag),
+    .wideMem_request_bits_privileged(wideMem_request_bits_privileged),
+    .wideMem_response_valid(wideMem_response_valid),
+    .wideMem_response_ready(wideMem_response_ready),
+    .wideMem_response_bits_data(wideMem_response_bits_data),
+    .wideMem_response_bits_fault(wideMem_response_bits_fault),
+    .wideMem_response_bits_tag(wideMem_response_bits_tag),
+    .slowMem_request_valid(slowMem_request_valid),
+    .slowMem_request_ready(slowMem_request_ready),
+    .slowMem_request_bits_address(slowMem_request_bits_address),
+    .slowMem_request_bits_data(slowMem_request_bits_data),
+    .slowMem_request_bits_size(slowMem_request_bits_size),
+    .slowMem_request_bits_mask(slowMem_request_bits_mask),
+    .slowMem_request_bits_tag(slowMem_request_bits_tag),
+    .slowMem_request_bits_write(slowMem_request_bits_write),
+    .slowMem_request_bits_fetch(),
+    .slowMem_request_bits_privileged(),
+    .slowMem_request_bits_atomic(),
+    .slowMem_request_bits_atomicOperation(),
+    .slowMem_request_bits_scEligible(),
+    .slowMem_request_bits_refillSize(),
+    .slowMem_request_bits_cacheOperation(),
+    .slowMem_response_valid(slowMem_response_valid),
+    .slowMem_response_ready(slowMem_response_ready),
+    .slowMem_response_bits_data(slowMem_response_bits_data),
+    .slowMem_response_bits_fault(slowMem_response_bits_fault),
+    .slowMem_response_bits_tag(slowMem_response_bits_tag),
+    .slowMem_response_bits_last(slowMem_response_bits_last)
+  );
+{chr(10).join(assigns_obs)}
+endmodule
+"""
+    sv_wrap.write_text(sv)
+    tb_cpp.write_text(WIDE_EQUIV_TB_CPP)
+
+    sv_files = [
+        str((rtl_dir / name).resolve())
+        for name in (rtl_dir / "filelist.f").read_text().splitlines()
+        if name.strip() and not name.startswith("ref_") and name in (
+            "DitDahA1VectorLsu.sv", "DitDahA1VectorVrf.sv", "DitDahA1Pmp.sv", "StorageArray.sv"
+        ) or name.startswith("vrf_")
+    ]
+    obj_dir = work_dir / "obj"
+    vd.run_cmd(
+        [
+            "verilator", "--cc", "--exe", "--build", "-j", "4", "-Wno-fatal",
+            f"-I{rtl_dir.resolve()}",
+            "--top-module", "DitDahA1VectorLsuHarness",
+            "--Mdir", str(obj_dir),
+            *sv_files, str(sv_wrap), str(tb_cpp),
+        ],
+        timeout=240,
+    )
+    res = vd.run_cmd([str(obj_dir / "VDitDahA1VectorLsuHarness")], timeout=120)
+    print(res.stdout.strip())
+    assert "WIDE_FASTPATH_EQUIV_PASS" in res.stdout
+
+
+def lint_rtl_dir(rtl_dir: Path, top: str = "DitDahA1") -> None:
+    sv_files = [
+        str((rtl_dir / name).resolve())
+        for name in (rtl_dir / "filelist.f").read_text().splitlines()
+        if name.strip() and not name.startswith("ref_")
+    ]
+    vd.run_cmd(
+        ["verilator", "--lint-only", "-Wno-fatal", f"-I{rtl_dir.resolve()}", "--top-module", top, *sv_files],
+        timeout=180,
+    )
+    print(f"[LINT PASS] {rtl_dir.name} ({top}, {len(sv_files)} SV files)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, default=Path("result/vector-lsu"))
+    parser.add_argument("--rtl-root", type=Path, default=None)
+    parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
+    parser.add_argument("--skip-sail", action="store_true")
+    parser.add_argument("--skip-2048", action="store_true")
+    parser.add_argument("--skip-wide", action="store_true")
+    args = parser.parse_args()
+
+    # 1. Verify exact 58 base / 310 mnemonic coverage in generated assembly before running
+    asm_unit_strided = build_unit_strided_mask_whole_asm()
+    asm_indexed = build_indexed_asm()
+    asm_fof_sv39 = build_fof_and_sv39_asm()
+    asm_2048 = build_2048_smoke_asm()
+
+    exp_base, exp_all = expected_lsu_inventory()
+    covered = extract_mnemonics([asm_unit_strided, asm_indexed, asm_fof_sv39])
+    missing = sorted(exp_all - covered)
+    assert not missing, f"Missing RVV LSU mnemonics ({len(missing)}): {missing[:20]}"
+    covered_base = covered & exp_base
+    assert len(covered_base) == 58 and len(covered & exp_all) == 310
+    print(f"[INVENTORY PASS] Verified {len(covered_base)}/58 base opcodes and {len(covered & exp_all)}/310 mnemonics")
+
+    rtl_root = args.rtl_root or (args.output / "rtl")
+    profiles_main = [
+        ("128_64", 128, 64, 64),
+        ("512_512", 512, 512, 256),
+    ]
+    needed_build = [p for p in profiles_main if not (rtl_root / f"rtl_{p[0]}" / "filelist.f").is_file()]
+    if needed_build:
+        vd.build_trace_rtl(rtl_root, args.base_config, needed_build)
+
+    cases = [
+        ("lsu_unit_strided_mask_whole", asm_unit_strided),
+        ("lsu_indexed_ord_unord", asm_indexed),
+        ("lsu_fof_sv39_pmp_faults", asm_fof_sv39),
+    ]
+
+    for prof_name, vlen, dlen, _ in profiles_main:
+        rtl_dir = rtl_root / f"rtl_{prof_name}"
+        sim_work = args.output / f"sim_{prof_name}"
+        sim_bin, meta = vd.compile_dut_sim(rtl_dir, sim_work)
+        for cname, asm_src in cases:
+            cdir = args.output / f"{cname}_{prof_name}"
+            asm_exp = asm_src.replace("EXPECTED_VLENB", str(vlen // 8))
+            elf_path, bin_path = vd.assemble_elf(asm_exp, cdir / "elf", name=cname)
+            dut_events = vd.run_dut_trace(sim_bin, bin_path, cdir / f"{cname}_dut.jsonl", max_cycles=500000)
+            ref_events = vd.run_spike_trace(elf_path, vlen, cdir / f"{cname}_spike.log")
+            stats = vd.compare_traces(dut_events, ref_events, vlen)
+            if not args.skip_sail:
+                vd.run_sail_check(elf_path, vlen, cdir / "sail", expected_final_vrf=stats["final_vrf"])
+            print(
+                f"[LSU DIFF PASS] {cname} {vlen}/{dlen}: "
+                f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
+                f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if not args.skip_sail else 'no-Sail'})"
+            )
+
+    if not args.skip_2048:
+        extra = [
+            ("2048_512", 2048, 512, 256),
+            ("2048_2048", 2048, 2048, 512),
+        ]
+        needed_extra = [p for p in extra if not (rtl_root / f"rtl_{p[0]}" / "filelist.f").is_file()]
+        if needed_extra:
+            vd.build_trace_rtl(rtl_root, args.base_config, needed_extra)
+
+        # Run 2048/512 smoke against Spike + Sail
+        rtl_2048_512 = rtl_root / "rtl_2048_512"
+        sim_bin, _ = vd.compile_dut_sim(rtl_2048_512, args.output / "sim_2048_512")
+        cdir = args.output / "lsu_smoke_2048_512"
+        elf_path, bin_path = vd.assemble_elf(asm_2048.replace("EXPECTED_VLENB", "256"), cdir / "elf", name="smoke_2048")
+        dut_events = vd.run_dut_trace(sim_bin, bin_path, cdir / "smoke_2048_dut.jsonl", max_cycles=500000)
+        ref_events = vd.run_spike_trace(elf_path, 2048, cdir / "smoke_2048_spike.log")
+        stats = vd.compare_traces(dut_events, ref_events, 2048)
+        if not args.skip_sail:
+            vd.run_sail_check(elf_path, 2048, cdir / "sail", expected_final_vrf=stats["final_vrf"])
+        print(
+            f"[LSU DIFF PASS] smoke_2048 2048/512: "
+            f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
+            f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if not args.skip_sail else 'no-Sail'})"
+        )
+
+        # Verilator lint on 2048/2048 (32 lanes, 512-bit wide port)
+        lint_rtl_dir(rtl_root / "rtl_2048_2048", top="DitDahA1")
+
+    if not args.skip_wide:
+        # Build bare (no Sv39) 512/512 RTL with PMP=16 for standalone VectorLsu wide fast-path check
+        bare_dir = rtl_root / "rtl_wide_512"
+        if not (bare_dir / "filelist.f").is_file():
+            base = json.loads(args.base_config.read_text())
+            base = base.get("parameters", base)
+            cfg = copy.deepcopy(base)
+            cfg.update(
+                hartCount=1, axiDataBits=64, pmpEntries=16,
+                enableUserMode=True, enableSupervisorMode=False, enableInterrupts=True,
+                virtualAddressBits=0, floatingPointBits=64,
+                enableVector=True, vectorVlen=512, vectorDlen=512, vectorMemBits=256,
+                vectorQueueEntries=8, enableZvfhmin=True, enableZvbb=True,
+                iCacheBytes=0, dCacheBytes=0, l2CacheBytes=0,
+            )
+            cfg_path = rtl_root / "cfg_wide_512.json"
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+            vd.run_cmd(
+                ["build-ditdah-a1", "--no-trace", "--top", "DitDahA1VectorTop",
+                 "--config", str(cfg_path), "--output", str(bare_dir)],
+                timeout=300,
+            )
+        run_standalone_wide_equiv(bare_dir, args.output / "wide_equiv")
+
+    print("ALL_VECTOR_LSU_TESTS_PASS")
+
+
+if __name__ == "__main__":
+    main()
