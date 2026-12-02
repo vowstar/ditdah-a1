@@ -7,18 +7,18 @@ It uses an eight-stage, in-order pipeline with one to three issue lanes.
 
 | Component | Current implementation |
 | --- | --- |
-| ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D and standard scalar extensions |
-| Execution | Independent integer ALUs can follow one ordinary load/store; instructions using other resources issue alone |
+| ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D, standard scalar extensions, and RVV 1.0 (V, Zvfhmin, Zvbb, Zvkt) |
+| Execution | Independent integer ALUs can follow one ordinary load/store; other resources and optional vector ops issue alone |
 | Privilege | M, optional M/U or M/S/U and H with HS/VS/VU; Bare, Sv39/Svade and Sv39x4 |
 | Protection | Zero or sixteen PMP entries per hart, including internal memory and device paths |
 | Memory | Private instruction/data caches, CPU data coherence, optional 128 KiB shared cache |
 | Interfaces | AXI4 with 64/128/256/512-bit data; optional system-level JTAG Debug 1.0 subset |
 
-The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no caches, PMP, interrupts or JTAG.
+The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no caches, PMP, interrupts, vector unit or JTAG.
 Atomic accesses require a qualified memory region and end-to-end exclusive monitoring.
 Optional Svnapot, Svpbmt, Svinval and host/guest pointer masking extend the supervisor memory system.
-Sv48 and vector execution are not implemented. RVA23S64 remains a target.
-Linux and FPGA operation have not been validated.
+Optional RVV 1.0 execution supports parameterized VLEN 128–2048 and DLEN 64–2048 (`ELEN=64`, disabled by default).
+All mandatory RVA23S64 ISA extensions are implemented as configurable options; Sv48 is not implemented.
 
 Module hierarchy:
 
@@ -70,7 +70,7 @@ make verify-signoff     # full hardware verification campaign
 
 The campaign includes software, protocol checks, formal properties and negative controls; its runtime depends on configuration and workload.
 See [Verification](doc/verification.md) for prerequisites, individual gates, reports and acceptance limits.
-These checks do not establish full ISA compliance, RVA23 conformance or physical signoff.
+Official RVA23 certification and physical signoff are tracked separately from RTL verification.
 
 ## License
 
@@ -85,5 +85,5 @@ Project code uses [MIT](LICENSE); the arithmetic library retains BSD-3-Clause no
 - [RISC-V specifications](https://riscv.org/specifications/ratified/): instruction and privilege contracts.
 - [LLVM](https://github.com/llvm/llvm-project), [CIRCT](https://github.com/llvm/circt) and [YosysHQ](https://github.com/YosysHQ): compiler and verification tools.
 - [Berkeley HardFloat](https://www.jhauser.us/arithmetic/HardFloat.html): IEEE 754 arithmetic.
-- [RISC-V architectural tests](https://github.com/riscv-non-isa/riscv-arch-test), [Sail](https://github.com/riscv/sail-riscv), [RVFI instruction models](https://github.com/YosysHQ/riscv-formal) and [herdtools7](https://github.com/herd/herdtools7): architectural and memory-model checks.
+- [RISC-V architectural tests](https://github.com/riscv-non-isa/riscv-arch-test), [Sail](https://github.com/riscv/sail-riscv), [Spike](https://github.com/riscv-software-src/riscv-isa-sim), [RVFI instruction models](https://github.com/YosysHQ/riscv-formal) and [herdtools7](https://github.com/herd/herdtools7): architectural and memory-model checks.
 - [Zephyr](https://github.com/zephyrproject-rtos/zephyr): multicore software tests.

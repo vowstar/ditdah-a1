@@ -16,6 +16,7 @@ It does not provide every software or external-debug dependency below.
 | Debug probe compilation | `riscv64-unknown-elf-gcc` is also required explicitly; this probe does not use `RISCV_PREFIX` |
 | RTOS software | `ZEPHYR_BASE` checkout and its build dependencies, including CMake and Ninja |
 | External architectural tests | `ARCH_TEST_DIR` checkout and the Python/tool dependencies used by [the builder](../scripts/build_arch_tests.py) |
+| Vector differential tests | `spike` and `sail_riscv_sim` with RVV 1.0 (`VLEN=128..2048`) and RISC-V GCC supporting `V`, `Zvfhmin`, `Zvbb` and `Zvkt` |
 
 The RTOS builder requires revision `dccb09599635bdff17633fa7e9dab014b91dce90` and rejects tracked changes.
 See [the RTOS builder](../scripts/build_zephyr.py) for its toolchain and SDK requirements.
@@ -36,6 +37,11 @@ External software and model runs record their actual versions and inputs; unavai
 | `make verify-signoff` | Complete hardware campaign, including external debug and platform software | `result/` |
 | `make verify-width-software` | Same loaded software across 1–3 issue and 1/2/16 harts | `result/software/widths` |
 | `make verify-zephyr-long` | Long RTOS workloads on 1/2/16 harts | `result/software` |
+| `make verify-vector-diff` | Commit-trace RVV 1.0 differential checks against Spike and Sail plus negative controls | `result/vector-diff` |
+| `make verify-vector-formal` | Zvkt 165-opcode timing miter, VRF, CSR and vector LSU formal proofs plus mutations | `result/vector-formal` |
+| `make verify-vector-smp` | 1/2/16-hart writeback-cache Sv39 SMP vector C software and coherence negative control | `result/vector-smp` |
+| `make verify-vector-matrix` | 128/64..2048/512 VLEN/DLEN three-way differential checks and 2048/2048 lint | `result/vector-matrix` |
+| `make verify-vector-all` | Full vector ISA, system/H-ext, formal, SMP and VLEN/DLEN matrix campaign | `result/vector-all` |
 
 Full campaigns and software matrices are separate from the initial RTL build and can take hours.
 Use [Makefile](../Makefile) for component gates, output overrides and prerequisites.

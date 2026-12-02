@@ -36,6 +36,8 @@ Add `--trace` to retain separate DV bind files; `--no-trace` omits them.
 | `enableSvnapot`, `enableSvpbmt` | Optional 64 KiB mappings and page memory types; both require Sv39 |
 | `enableSvinval`, `enableSsnpm` | Optional supervisor invalidation and host/guest pointer masking; both require supervisor mode |
 | `enableHypervisorMode` | Optional H with HS/VS/VU; requires Sv39 |
+| `enableVector`, `vectorVlen`, `vectorDlen` | Optional RVV 1.0 (`ELEN=64`, default false); VLEN 128–2048, DLEN 64–2048 (`DLEN <= VLEN`) |
+| `vectorMemBits`, `enableZvfhmin`, `enableZvbb` | Vector wide-path width 64–512; optional Zvfhmin and Zvbb (Zvkt enabled with V) |
 
 The generated default has one M-mode hart, M/A enabled, Bare addressing and AXI128.
 Caches, PMP, interrupts, prediction and JTAG are disabled; RAM is 64 KiB at zero with `atomic=false`.
@@ -54,6 +56,8 @@ Shared iterative multiplication takes 64 iterations, or 32 for MULW; long operat
 Floating-point registers, FCSR and FS update at retirement.
 Branches recover in EX. Prediction provides static backward/direct-jump prediction and optional two-bit direction/indirect-target entries, without a return stack.
 Compressed instructions retain raw encodings. Word-aligned 32-bit instructions use one authorized word snapshot; other 32-bit instructions use separately checked halfword parcels.
+Optional RVV 1.0 (`enableVector`, default false) requires `floatingPointBits=64` and adds V, Zvkt and optional Zvfhmin/Zvbb with single-in-flight retirement, per-lane word-striped VRF storage, and shared scalar translation/PMP/PMA and coherent cache paths.
+Precise vector memory faults retain completed elements and `vstart` across Sv39 and Sv39x4 page boundaries without replaying completed stores or issuing masked-off bus accesses.
 
 ## Memory, protection and ordering
 
