@@ -18,7 +18,7 @@ The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no
 Atomic accesses require a qualified memory region and end-to-end exclusive monitoring.
 Optional Svnapot, Svpbmt, Svinval and host/guest pointer masking extend the supervisor memory system.
 Optional RVV 1.0 execution supports parameterized VLEN 128–2048 and DLEN 64–2048 (`ELEN=64`, disabled by default).
-All mandatory RVA23S64 ISA extensions are implemented as configurable options; Sv48 is not implemented.
+All mandatory RVA23S64 ISA extensions are engineering / pre-certification verified in a single unified configuration; Sv48 is not implemented.
 
 Module hierarchy:
 

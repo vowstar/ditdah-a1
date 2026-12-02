@@ -314,6 +314,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val lsuData = RegInit(0.U(64))
 
     val isFrag = RegInit(false.B)
+    val fragChecking = RegInit(false.B)
     val subByte = RegInit(0.U(3))
     val fragBaseRawVa = RegInit(0.U(64))
 
@@ -391,6 +392,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         impRd: Option[Referable[Bool]] = None
     )(using Block): Unit =
       initResp()
+      fragChecking := false.B
       when(reqBuf.fof & (elem =/= 0.U(vlBits))) {
         respBuf.fofTruncated := true.B
         respBuf.newVl := elem
@@ -410,6 +412,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 
     def advanceFieldOrElem()(using Block): Unit =
       isFrag := false.B
+      fragChecking := false.B
       subByte := 0.U(3)
       when(fieldIdx < effNf) {
         fieldIdx := (fieldIdx + 1.U(3)).asBits.bits(2, 0).asUInt
@@ -517,6 +520,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       fieldIdx := 0.U(3)
       completedAny := false.B
       isFrag := false.B
+      fragChecking := false.B
       subByte := 0.U(3)
       stridedBase := io.req.bits.baseAddr
       strideAcc := io.req.bits.stride
@@ -807,6 +811,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       when(misaligned) {
         if parameter.enableMisaligned then
           isFrag := true.B
+          fragChecking := true.B
           lsuData := 0.U(64)
           when(reqBuf.isStore) {
             state := sSlowVrfRdReq
@@ -821,6 +826,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           triggerFault(reqBuf.isStore.?(6.U(64), 4.U(64)), maskedVa)
       }.otherwise {
         isFrag := false.B
+        fragChecking := false.B
         if parameter.enableTranslation then
           state := sSlowXlatReq
         else
@@ -829,6 +835,12 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           state := sSlowPerm
       }
     }
+
+    val lastSubByte = Wire(UInt(3))
+    lastSubByte := 0.U(3)
+    when(effDataEew === 1.U(2)) { lastSubByte := 1.U(3) }
+    when(effDataEew === 2.U(2)) { lastSubByte := 3.U(3) }
+    when(effDataEew === 3.U(2)) { lastSubByte := 7.U(3) }
 
     if parameter.enableTranslation then
       when(state === sSlowXlatReq) {
@@ -863,8 +875,41 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       when(!(upperOk & pmpOk & pmaOk)) {
         triggerFault(reqBuf.isStore.?(7.U(64), 5.U(64)), lsuVa)
       }.otherwise {
-        when(reqBuf.isStore & !isFrag) { state := sSlowVrfRdReq }
-          .otherwise { state := sSlowMemReq }
+        when(isFrag & fragChecking) {
+          val nextSub = (subByte + 1.U(3)).asBits.bits(2, 0).asUInt
+          val nextRawVa = (fragBaseRawVa + (0.B(61) ## nextSub.asBits).asUInt).asBits.bits(63, 0).asUInt
+          val nextMaskedVa = DitDahA1Memory.maskedAddress(
+            parameter, nextRawVa,
+            reqBuf.pointerMask.getOrElse(false.B),
+            reqBuf.virtualPointers.getOrElse(false.B)
+          )
+          when(subByte < lastSubByte) {
+            subByte := nextSub
+            lsuVa := nextMaskedVa
+            if parameter.enableTranslation then state := sSlowXlatReq
+            else
+              lsuPa := nextMaskedVa
+              lsuPbmt.foreach(_ := 0.U(2))
+              state := sSlowPerm
+          }.otherwise {
+            val baseMaskedVa = DitDahA1Memory.maskedAddress(
+              parameter, fragBaseRawVa,
+              reqBuf.pointerMask.getOrElse(false.B),
+              reqBuf.virtualPointers.getOrElse(false.B)
+            )
+            fragChecking := false.B
+            subByte := 0.U(3)
+            lsuVa := baseMaskedVa
+            if parameter.enableTranslation then state := sSlowXlatReq
+            else
+              lsuPa := baseMaskedVa
+              lsuPbmt.foreach(_ := 0.U(2))
+              state := sSlowMemReq
+          }
+        }.otherwise {
+          when(reqBuf.isStore & !isFrag) { state := sSlowVrfRdReq }
+            .otherwise { state := sSlowMemReq }
+        }
       }
     }
 
@@ -905,12 +950,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         state := sSlowMemResp
       }
     }
-
-    val lastSubByte = Wire(UInt(3))
-    lastSubByte := 0.U(3)
-    when(effDataEew === 1.U(2)) { lastSubByte := 1.U(3) }
-    when(effDataEew === 2.U(2)) { lastSubByte := 3.U(3) }
-    when(effDataEew === 3.U(2)) { lastSubByte := 7.U(3) }
 
     when(state === sSlowMemResp) {
       when(io.slowMem.response.valid) {
@@ -1015,6 +1054,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         state := state
       }.otherwise {
         flushed := false.B
+        fragChecking := false.B
         state := sIdle
       }
     }

@@ -4,7 +4,7 @@
 .PHONY: config check rtl software verify-software verify-data-software verify-supervisor-software zephyr verify-zephyr verify-zephyr-long verify-signoff verify-simulation verify-production verify-cache verify-platform verify-user verify-data-cache verify-supervisor verify-formal verify-scalar-formal verify-user-formal verify-data-formal verify-supervisor-formal verify-translation verify-translation-formal verify-translation-software verify-translation-cache verify-translation-cache-formal verify-translation-cache-software clean
 .PHONY: verify-burst verify-burst-formal verify-burst-software verify-widths verify-width-software
 .PHONY: verify-data-line verify-data-line-software verify-read-capacity verify-read-software
-.PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa verify-vector-diff verify-vector-system verify-vector-formal verify-vector-smp verify-vector-matrix verify-vector-all
+.PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa verify-vector-diff verify-vector-system verify-vector-formal verify-vector-smp verify-vector-matrix verify-vector-rva23 verify-vector-all
 
 HART_COUNTS ?= 2 3 15 16
 SCALAR_OUTPUT ?= result/scalar-isa/gate
@@ -638,6 +638,10 @@ VECTOR_MATRIX_OUTPUT ?= result/vector-matrix
 verify-vector-matrix: config check
 	python3 test/vector_profile_matrix.py --output $(VECTOR_MATRIX_OUTPUT)
 
+VECTOR_RVA23_OUTPUT ?= result/vector-rva23
+verify-vector-rva23: config check
+	python3 test/vector_rva23_profile.py --output $(VECTOR_RVA23_OUTPUT)
+
 VECTOR_ALL_OUTPUT ?= result/vector-all
 verify-vector-all: verify-vector-diff
 	python3 test/vector_cases_int.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/int --skip-2048
@@ -648,3 +652,4 @@ verify-vector-all: verify-vector-diff
 	python3 test/vector_formal.py --rtl-128 $(VECTOR_DIFF_OUTPUT)/rtl/rtl_128_64 --rtl-h $(VECTOR_ALL_OUTPUT)/system/rtl_h/rtl_512_512_h --output $(VECTOR_ALL_OUTPUT)/formal
 	python3 test/vector_smp.py --output $(VECTOR_ALL_OUTPUT)/smp
 	python3 test/vector_profile_matrix.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/matrix
+	python3 test/vector_rva23_profile.py --output $(VECTOR_ALL_OUTPUT)/rva23
