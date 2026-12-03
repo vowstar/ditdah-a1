@@ -198,6 +198,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     }
   private def connectVector(parameter: DitDahA1Parameter,
       vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
+      vecDispValid: Option[Reg[Bool]], vecDispBits: Option[Reg[VectorDispatch]],
+      vecCommitValid: Option[Reg[Bool]], vecCommitBits: Option[Reg[VectorCommit]],
+      vecFlushReg: Option[Reg[Bool]], vecStoreAllowedReg: Option[Reg[Bool]],
       csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe],
       issuedValid: Referable[Bool], issuedPacket: Referable[IssuedPacket],
@@ -207,31 +210,59 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       execution0: Referable[ResultPacket])
       (using Arena, Context, Block, InstanceContext): Unit =
     vector.foreach { v =>
-      v.io.flush := redirect
-      v.io.storeAllowed := !memoryValid & !commitValid & !extraValid & !redirect
-      v.io.dispatch.valid := issuedValid & isVector & !executePending.get & !redirect & !lateRedirect
-      v.io.dispatch.bits.tag := 0.U(parameter.vectorQueueIdBits)
-      v.io.dispatch.bits.instruction := issuedPacket.decoded.instruction.instruction
-      v.io.dispatch.bits.pc := issuedPacket.decoded.instruction.pc
-      v.io.dispatch.bits.scalar1 := issuedPacket.operand1
-      v.io.dispatch.bits.scalar2 := issuedPacket.operand2
-      v.io.dispatch.bits.fpScalar.foreach(_ := issuedPacket.operand3.get)
-      v.io.dispatch.bits.csr :<= csr.io.vector.get.view
-      v.io.dispatch.bits.privilege := csr.io.dataPrivilege
-      v.io.dispatch.bits.virtualMode.foreach(_ := csr.io.dataVirtualMode.get)
-      v.io.dispatch.bits.pointerMask.foreach(_ := csr.io.pointerMask.get)
-      v.io.dispatch.bits.virtualPointers.foreach(_ := csr.io.dataVirtualMode.getOrElse(false.B).?(
-        csr.io.translationState.get.vsatp.getOrElse(0.U(64)), csr.io.translationState.get.satp).asBits.bits(63, 60) =/= 0.B(4))
-      v.io.dispatch.bits.debugMode.foreach(_ := debugging)
-      v.io.commit.ready := !issuedValid | (isVector & execute.io.output.ready)
-      when(v.io.dispatch.valid & v.io.dispatch.ready) { executePending.get := true.B }
-      when(v.io.commit.valid & v.io.commit.ready) { executePending.get := false.B }
+      val dv = vecDispValid.get
+      val db = vecDispBits.get
+      val cv = vecCommitValid.get
+      val cb = vecCommitBits.get
+      val fl = vecFlushReg.get
+      val sa = vecStoreAllowedReg.get
+
+      fl := redirect
+      sa := !memoryValid & !commitValid & !extraValid & !redirect
+      v.io.flush := fl
+      v.io.storeAllowed := sa
+
+      val enqueue = issuedValid & isVector & !executePending.get & !redirect & !lateRedirect
+      when(enqueue) {
+        dv := true.B
+        db.tag := 0.U(parameter.vectorQueueIdBits)
+        db.instruction := issuedPacket.decoded.instruction.instruction
+        db.pc := issuedPacket.decoded.instruction.pc
+        db.scalar1 := issuedPacket.operand1
+        db.scalar2 := issuedPacket.operand2
+        db.fpScalar.foreach(_ := issuedPacket.operand3.get)
+        db.csr :<= csr.io.vector.get.view
+        db.privilege := csr.io.dataPrivilege
+        db.virtualMode.foreach(_ := csr.io.dataVirtualMode.get)
+        db.pointerMask.foreach(_ := csr.io.pointerMask.get)
+        db.virtualPointers.foreach(_ := csr.io.dataVirtualMode.getOrElse(false.B).?(
+          csr.io.translationState.get.vsatp.getOrElse(0.U(64)), csr.io.translationState.get.satp).asBits.bits(63, 60) =/= 0.B(4))
+        db.debugMode.foreach(_ := debugging)
+        executePending.get := true.B
+      }
+      v.io.dispatch.valid := dv & !fl
+      v.io.dispatch.bits :<= db
+      when(dv & v.io.dispatch.ready & !fl) { dv := false.B }
+
+      v.io.commit.ready := !cv
+      when(v.io.commit.valid & !cv & !redirect & !fl) {
+        cv := true.B
+        cb :<= v.io.commit.bits
+      }
+      val commitConsume = cv & (!issuedValid | (isVector & execute.io.output.ready))
+      when(commitConsume | redirect) { cv := false.B }
+      when(commitConsume) { executePending.get := false.B }
+      when(redirect) {
+        dv := false.B
+        when(dv | cv | (issuedValid & isVector)) { executePending.get := false.B }
+      }
+
       v.io.wideMem.request.ready := false.B
       v.io.wideMem.response.valid := false.B
       v.io.wideMem.response.bits.data := 0.U(parameter.vectorMemBits)
       v.io.wideMem.response.bits.fault := false.B
       v.io.wideMem.response.bits.tag := 0.U(8)
-      val c = v.io.commit.bits
+      val c = cb
       when(isVector) {
         execution0.rd := c.rd
         execution0.rdWrite := c.rdWrite
@@ -988,7 +1019,13 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val mulDiv = Option.when(parameter.enableM)(DitDahA1MulDiv.instantiate(parameter))
     val fpu = Option.when(parameter.floatingPointBits != 0)(DitDahA1Fpu.instantiate(parameter))
     val vector = Option.when(parameter.enableVector)(DitDahA1VectorTop.instantiate(parameter))
-    val vectorIdle = vector.map(_.io.idle).getOrElse(true.B)
+    val vecDispValid = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecDispBits = Option.when(parameter.enableVector)(Reg(new VectorDispatch(parameter)))
+    val vecCommitValid = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecCommitBits = Option.when(parameter.enableVector)(Reg(new VectorCommit(parameter)))
+    val vecFlushReg = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecStoreAllowedReg = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vectorIdle = vector.map(v => v.io.idle & !vecDispValid.get & !vecCommitValid.get).getOrElse(true.B)
     val commit = DitDahA1Commit.instantiate(parameter)
     val gpr = DitDahA1Gpr.instantiate(parameter)
     val csr = DitDahA1Csr.instantiate(parameter)
@@ -1115,7 +1152,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val longOperation = isDiv | isFloating | isVector
     val longReady = (isDiv & !resultMulPending.getOrElse(false.B) & mulDiv.map(_.io.output.valid).getOrElse(false.B)) |
       (isFloating & fpu.map(_.io.output.valid).getOrElse(false.B)) |
-      (isVector & vector.map(_.io.commit.valid).getOrElse(false.B))
+      (isVector & vecCommitValid.getOrElse(false.B))
     execute.io.input.valid := issuedValid & (!longOperation | (executePending.getOrElse(false.B) & longReady)) & !redirect & !lateRedirect
     execute.io.output.ready := (!resultValid | resultAdvance) & !redirect
     val executed = execute.io.output.valid & execute.io.output.ready
@@ -1123,7 +1160,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     execution(0) :<= execute.io.output.bits
     mulDiv.foreach { resource => when(isDiv) { execution(0).value := resource.io.output.bits } }
     fpu.foreach { resource => when(isFloating) { execution(0).value := resource.io.output.bits.value; execution(0).fpFlags.get := resource.io.output.bits.flags } }
-    connectVector(parameter, vector, csr, execute, issuedValid, issuedPacket, isVector, executePending,
+    connectVector(parameter, vector, vecDispValid, vecDispBits, vecCommitValid, vecCommitBits,
+      vecFlushReg, vecStoreAllowedReg, csr, execute, issuedValid, issuedPacket, isVector, executePending,
       memoryValid, commitValid, extraValid, redirect, lateRedirect, debugging, execution(0))
     val lane1AddImm = Wire(UInt(64)); lane1AddImm := 0.U(64)
     val lane2AddImm = Wire(UInt(64)); lane2AddImm := 0.U(64)

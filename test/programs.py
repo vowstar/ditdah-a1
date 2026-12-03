@@ -2115,7 +2115,7 @@ def atomic_multicore_cases(base, harts, interrupts, writeback=False, collision=F
     variants = [(size, shared, False, 0) for size in (2, 3) for shared in (True, False)]
     if writeback and harts == 2:
         variants.append((2, True, True, 0))
-        if collision: variants.append((2, True, False, 2))
+        if collision: variants.append((2, True, False, 23))
     for size, shared, window, padding in variants:
         p = Program(base)
         p.emit(csr(2, 0xf14, 0, True))
@@ -2132,7 +2132,7 @@ def atomic_multicore_cases(base, harts, interrupts, writeback=False, collision=F
         p.address(11, 0x2000)
         p.emit(alu(3, 2, 5, 1, immediate=True), add(11, 11, 3))
         delay = [word for _ in range(5) for word in (beq(0, 0, 8), addi(7, 7, 0))] + [addi(7, 7, 0)] if window else ()
-        if padding: delay = [beq(2, 0, 4 * (padding + 1)), *([addi(7, 7, 0)] * padding)]
+        if padding: delay = [beq(2, 0, 4 * (padding + 1)) | (1 << 12), *([addi(7, 7, 0)] * padding)]
         for iteration in range(2):
             loop = p.offset
             p.emit(amo(2, 6, 10, aqrl=2, size=size), addi(7, 6, 1),

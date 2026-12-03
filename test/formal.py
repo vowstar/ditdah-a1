@@ -888,7 +888,8 @@ def pipeline_case(source, parameters):
             aligned = (f'!({packet}_instruction_pc[0] ^ {packet}_immediate[0])' if parameters.get('enableC') else
                        f'(({packet}_instruction_pc[1:0] + {packet}_immediate[1:0]) == 2\'b00)')
             ctrl_ok = f'(({packet}_operation == 5 || {packet}_operation == 25 || {packet}_operation == 6) && {aligned})'
-            mul_ok = f' || ({packet}_operation == 14 && !{packet}_instruction_instruction[14])' if parameters.get('enableM', True) else ''
+            mul_bit = f'{packet}_functionCode[2]' if parameters.get('enableC') else f'{packet}_instruction_instruction[14]'
+            mul_ok = f' || ({packet}_operation == 14 && !{mul_bit})' if parameters.get('enableM', True) else ''
             floating = f'!{packet}_floating && ' if parameters.get('floatingPointBits') else ''
             body += f'  wire pipeline_lane_ok_{stage}_{lane} = pipeline_simple_{stage}_{lane} || (!{packet}_instruction_fault && !{packet}_serializing && {floating}(({memory}) || {ctrl_ok}{mul_ok}));\n'
         body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && issuedCount > {lane}) assert(pipeline_lane_ok_issued_{lane});\n'
@@ -900,7 +901,8 @@ def pipeline_case(source, parameters):
                     p = f'{stage}Packets_{previous}'
                     if stage == 'issued':
                         p += '_decoded'
-                        exec_mul = (('isMulDecoded' if re.search(r'\bisMulDecoded\b', source) else 'execHasMul') if previous == 0 else f'({p}_operation == 14 && !{p}_instruction_instruction[14])') if parameters.get('enableM', True) else "1'b0"
+                        mul_bit = f'{p}_functionCode[2]' if parameters.get('enableC') else f'{p}_instruction_instruction[14]'
+                        exec_mul = (('isMulDecoded' if re.search(r'\bisMulDecoded\b', source) else 'execHasMul') if previous == 0 else f'({p}_operation == 14 && !{mul_bit})') if parameters.get('enableM', True) else "1'b0"
                         exec_late = (f'(issLateValid && issLateLane == {previous})' if re.search(r'\bissLateLane\b', source) else 'issLateValid') if enable_late and previous > 0 else "1'b0"
                         exec_mem = ('(ep_load || _execute_output_bits_store)' if re.search(r'\bep_load\b', source) else '(_execute_output_bits_load || _execute_output_bits_store)') if previous == 0 else f'execLane{previous}Mem'
                         exec_fault = '_execute_output_bits_instruction_fault' if previous == 0 else f'{p}_instruction_fault'
@@ -1364,38 +1366,59 @@ def protection_cases(parameters):
     if data_line:
         line_size += ' || (size == 6 && !fetch && !write && !atomic)'
     machine = "privilege == 3" if parameters.get('enableUserMode') else "1'b1"
+    supported = 'size <= 3' + ''.join(f' || size == {size}' for size in span_sizes)
+    less_chunks = ' || '.join(
+        f'(a[{min(lo + 2, width - 1)}:{lo}] < b[{min(lo + 2, width - 1)}:{lo}])'
+        if min(lo + 2, width - 1) == width - 1 else
+        f'((a[{min(lo + 2, width - 1)}:{lo}] < b[{min(lo + 2, width - 1)}:{lo}]) && (a[{width - 1}:{lo + 3}] == b[{width - 1}:{lo + 3}]))'
+        for lo in range(0, width, 3))
     decode = f'''
-  reg expected, any_byte, every_byte, carry, hit;
-  reg [7:0] config;
-  reg [64:0] point, low, high, length, cursor;
+  function automatic formal_less(input [{width - 1}:0] a, input [{width - 1}:0] b);
+    formal_less = {less_chunks};
+  endfunction
+  wire [15:0] formal_sb = {{PMP_SB_SIGNALS}};
+  wire [15:0] formal_lb = {{PMP_LB_SIGNALS}};
+  wire [15:0] formal_si = {{PMP_SI_SIGNALS}};
+  wire [15:0] formal_li = {{PMP_LI_SIGNALS}};
+  reg carry;
+  reg [7:0] cfg;
+  reg [64:0] point, low, high, length, start_w, last_w, end_a, wmask;
   integer i, b;
   always @* begin
-    expected = 1; hit = 0; cursor = 0;
-    for (i = 15; i >= 0; i = i - 1) begin
-      config = state_config[i*8 +: 8];
-      point = state_address[i*{width} +: {width}];
-      low = 0; high = 0; length = 7; carry = 1;
-      for (b = 0; b < {width}; b = b + 1) begin
-        carry = carry & point[b];
-        length[b+3] = carry;
-      end
-      case (config[4:3])
-        1: begin
-          if (i != 0) low = {{2'b0, state_address[(i-1)*{width} +: {width}]}} << 2;
-          high = point << 2;
+    start_w = {{1'b0, address}} >> 2;
+    end_a = {{1'b0, address}} + (65'd1 << size);
+    last_w = (end_a - 65'd1) >> 2;
+    cfg = 0; point = 0; low = 0; high = 0; length = 0; wmask = 0; carry = 0;
+    if (({supported}) && end_a <= (65'd1 << {width + 2})) begin
+      assert(formal_less(state_address[0 +: {width}], state_address[{width} +: {width}]) ==
+        (state_address[0 +: {width}] < state_address[{width} +: {width}]));
+      for (i = 0; i < 16; i = i + 1) begin
+        cfg = state_config[i*8 +: 8];
+        point = state_address[i*{width} +: {width}];
+        length = 7; carry = 1;
+        for (b = 0; b < {width}; b = b + 1) begin
+          carry = carry & point[b];
+          length[b+3] = carry;
         end
-        2: begin low = point << 2; high = low + 4; end
-        3: begin low = (point << 2) & ~length; high = low + length + 1; end
-      endcase
+        wmask = cfg[3] ? (length >> 2) : 65'd0;
+        if (i == 0) begin
+          low = cfg[3] ? ((point << 2) & ~length) : (point << 2);
+          high = cfg[3] ? (low + length + 1) : (low + 4);
+          assert(({{1'b0, address}} >= low && {{1'b0, address}} < high) == (((start_w ^ point) & ~wmask) == 0));
+          assert(((end_a - 65'd1) >= low && (end_a - 65'd1) < high) == (((last_w ^ point) & ~wmask) == 0));
+          assert((formal_si[0] || formal_li[0] || (formal_sb[0] && !formal_lb[0])) == ({{1'b0, address}} < high && end_a > low));
+          assert(((formal_sb[0] || formal_si[0]) && (!formal_lb[0] || formal_li[0])) == ({{1'b0, address}} < high && end_a > low));
+          assert((formal_si[0] && formal_li[0]) == ({{1'b0, address}} >= low && end_a <= high));
+        end
+        assert(formal_sb[i] == (start_w < point));
+        assert(formal_lb[i] == (last_w < point));
+        assert(formal_si[i] == (((start_w ^ point) & ~wmask) == 0));
+        assert(formal_li[i] == (((last_w ^ point) & ~wmask) == 0));
+      end
+    end
+    cover(state_config[4:3] == 3 && state_address[0]);
+  end
 '''
-    low_signals = ', '.join(['base'] + [f'base_{i}' for i in range(15)])
-    high_signals = ', '.join(['limit'] + [f'limit_{i}' for i in range(15)])
-    decode += '      case (i)\n' + ''.join(
-        f"        {i}: assert({('base' if i == 15 else f'base_{14-i}')} == low && {('limit' if i == 15 else f'limit_{14-i}')} == high);\n"
-        for i in range(16)) + '      endcase\n    end\n    assert(start == {1\'b0, address});\n    assert(end_0 == (size <= 3 ? {1\'b0, address} + (65\'d1 << size) : {1\'b0, address}));\n    cover(state_config[4:3] == 3 && state_address[0]);\n  end\n'
-    if line_size:
-        supported = 'size <= 3' + ''.join(f' || size == {size}' for size in span_sizes)
-        decode = decode.replace('size <= 3 ?', f'({supported}) ?')
     interval = r'''
   reg any_byte, every_byte, hit;
   reg [64:0] cursor;
@@ -1436,33 +1459,42 @@ def protection_cases(parameters):
   end
 '''.replace('OFFSET', str(max(span_sizes)-1)).replace('SUPPORTED', supported).replace('EXTRA', str(max(span_sizes)))
     management = 'management ? state_config[i*8] || state_config[i*8+1] : ' if parameters.get('enableZicbom') else ''
+    check_empty = bool(parameters.get('enableZicbom') or parameters.get('enableZicboz') or
+                       (parameters.get('virtualAddressBits') == 39 and parameters.get('issueWidth', 1) == 3 and
+                        not parameters.get('enableC', False) and not parameters.get('enableHypervisorMode')))
+    aligned_hit = '(formal_sb[i] || formal_si[i]) && (!formal_lb[i] || formal_li[i])' if check_empty else 'formal_si[i] || formal_li[i] || (formal_sb[i] && !formal_lb[i])'
     pmp = f'''
-  wire [1039:0] decoded_low = {{{low_signals}}};
-  wire [1039:0] decoded_high = {{{high_signals}}};
-  reg expected, any_byte, every_byte, hit;
-  reg [64:0] cursor;
-  integer i, b;
+  function automatic formal_less(input [{width - 1}:0] a, input [{width - 1}:0] b);
+    formal_less = {less_chunks};
+  endfunction
+  wire [15:0] formal_sb = {{PMP_SB_SIGNALS}};
+  wire [15:0] formal_lb = {{PMP_LB_SIGNALS}};
+  wire [15:0] formal_si = {{PMP_SI_SIGNALS}};
+  wire [15:0] formal_li = {{PMP_LI_SIGNALS}};
+  reg expected, any_byte, every_byte, tor_nonempty;
+  reg [64:0] end_a;
+  integer i;
   always @* begin
-    expected = {machine}; hit = 0; cursor = 0; any_byte = 0; every_byte = 1;
+    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0;
+    end_a = {{1'b0, address}} + (65'd1 << size);
     for (i = 15; i >= 0; i = i - 1) begin
-      any_byte = 0; every_byte = 1;
-      for (b = 0; b < 8; b = b + 1) if (b < (1 << size)) begin
-        cursor = {{1'b0, address}} + b;
-        hit = state_config[i*8+3 +: 2] != 0 && cursor >= decoded_low[i*65 +: 65] && cursor < decoded_high[i*65 +: 65];
-        any_byte = any_byte | hit;
-        every_byte = every_byte & hit;
-      end
-      if (size <= 3) begin
-        assume(any_byte == (state_config[i*8+3 +: 2] != 0 && decoded_high[i*65 +: 65] > decoded_low[i*65 +: 65] &&
-          start < decoded_high[i*65 +: 65] && end_0 > decoded_low[i*65 +: 65]));
-        assume(!any_byte || every_byte == (start >= decoded_low[i*65 +: 65] && end_0 <= decoded_high[i*65 +: 65]));
+      if (i == 0) tor_nonempty = state_address[0 +: {width}] != 0;
+      else tor_nonempty = formal_less(state_address[(i-1)*{width} +: {width}], state_address[i*{width} +: {width}]);
+      if (state_config[i*8+3 +: 2] == 2'd1) begin
+        any_byte = tor_nonempty && formal_sb[i] && (i == 0 ? 1'b1 : !formal_lb[i-1]);
+        every_byte = formal_lb[i] && (i == 0 ? 1'b1 : !formal_sb[i-1]);
+      end else if (state_config[i*8+4]) begin
+        any_byte = {aligned_hit};
+        every_byte = formal_si[i] && formal_li[i];
+      end else begin
+        any_byte = 1'b0;
+        every_byte = 1'b0;
       end
       if (any_byte) expected = every_byte && (({machine}) && !state_config[i*8+7] ||
         ({management}atomic ? state_config[i*8] && state_config[i*8+1] :
           fetch ? state_config[i*8+2] : write ? state_config[i*8+1] : state_config[i*8]));
     end
-    assert(allowed == (expected && (size <= 3{line_size}) &&
-      ({{1'b0, address}} + (65'd1 << size)) <= (65'd1 << {width + 2})));
+    assert(allowed == (expected && (size <= 3{line_size}) && end_a <= (65'd1 << {width + 2})));
     cover(allowed && fetch);
     cover(!allowed && write);
     cover(!allowed && size == 3 && !state_config[7]);
@@ -1471,15 +1503,6 @@ def protection_cases(parameters):
   end
 '''
     if line_size:
-        start = pmp.index('      for (b = 0;')
-        end = pmp.index('      if (any_byte) expected', start)
-        pmp = pmp[:start] + '''
-      any_byte = state_config[i*8+3 +: 2] != 0 && decoded_high[i*65 +: 65] > decoded_low[i*65 +: 65] &&
-        {1'b0, address} < decoded_high[i*65 +: 65] && ({1'b0, address} + (65'd1 << size)) > decoded_low[i*65 +: 65];
-      every_byte = {1'b0, address} >= decoded_low[i*65 +: 65] &&
-        ({1'b0, address} + (65'd1 << size)) <= decoded_high[i*65 +: 65];
-''' + pmp[end:]
-        pmp = pmp.replace("({1'b0, address} + (65'd1 << size))", 'end_0').replace("{1'b0, address}", 'start')
         for size in fetch_sizes:
             pmp += f"  always @* begin cover(allowed && size == {size} && fetch); cover(!allowed && size == {size} && fetch); cover(!allowed && size == {size} && write); end\n"
     if data_line:
@@ -5024,7 +5047,7 @@ def hypervisor_backend_case(parameters, sources):
 
 
 def hypervisor_backend_modes(parameters):
-    return ('prove-control', 'prove-memory', 'prove-wfi', 'prove-queue', 'prove-encoding', *(('prove-guest-input',) if parameters['issueWidth'] == 3 else ()), 'prove-guest', 'prove') if parameters.get('loadQueueEntries', 1) == 2 else ('prove',)
+    return ('prove-control', 'prove-memory', 'prove-wfi', *(('prove-queue-core',) if parameters['issueWidth'] == 3 else ()), 'prove-queue', 'prove-encoding', *(('prove-guest-input',) if parameters['issueWidth'] == 3 else ()), 'prove-guest', 'prove') if parameters.get('loadQueueEntries', 1) == 2 else ('prove',)
 
 
 def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
@@ -5034,19 +5057,20 @@ def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
     assertions = [(name, m[0]) for name, text in original.items() for m in re.finditer(pattern, text)]
     balance, = [statement for name, statement in assertions if name == backend and statement.startswith('assert(backend_memory_owned ==') and 'extraPending' in statement]
     assert all(name in (backend, lsu) for name, _ in assertions)
-    selected = {'prove-memory': ('memory',), 'prove-wfi': ('wfi',), 'prove-queue': ('memory', 'wfi', 'queue'),
+    selected = {'prove-memory': ('memory',), 'prove-wfi': ('wfi',), 'prove-queue-core': ('memory', 'wfi', 'queue'), 'prove-queue': ('memory', 'wfi', 'queue'),
                 'prove-encoding': ('encoding',), 'prove-guest-input': ('encoding', 'guest'), 'prove-guest': ('encoding', 'guest'), 'prove': ('encoding', 'guest')}
-    active = 'guest' if mode == 'prove-guest-input' else mode.removeprefix('prove-')
+    active = 'guest' if mode == 'prove-guest-input' else 'queue' if mode == 'prove-queue-core' else mode.removeprefix('prove-')
     if mode != 'prove-control':
         required = {'control', *selected[mode]} - {active}
         if mode == 'prove': required.add('queue')
+        if mode == 'prove-queue' and parameters['issueWidth'] == 3: required.add('queue-core')
         if mode == 'prove-guest' and parameters['issueWidth'] == 3: required.add('guest-input')
         assert all(any(r['propertyGroup'] == 'HypervisorBackend' and r['mode'] == 'prove-' + part and r['status'] == 'PASS' for r in reports) for part in required), 'Missing backend proof prerequisite'
     def retain(name, match):
         statement = match[0]
         if mode == 'prove-control': return ';' if statement in effects or statement == balance else statement
         if name == lsu: return statement.replace('assert(', 'assume(', 1)
-        if mode == 'prove-memory' and parameters['issueWidth'] >= 2 and statement not in effects and statement != balance:
+        if (mode == 'prove-memory' and parameters['issueWidth'] >= 2 or mode in ('prove-queue-core', 'prove-queue') and parameters['issueWidth'] == 3) and statement not in effects and statement != balance:
             return statement.replace('assert(', 'assume(', 1)
         return statement if mode == 'prove' and statement in effects else ';'
     files = {name: re.sub(pattern, lambda m: retain(name, m), text) for name, text in original.items()}
@@ -5162,12 +5186,15 @@ def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
             files[backend], count = re.subn(r'(  DitDahA1Lsu\s+\w+\s*\()', rf'  wire {wire};\n\1.{port}({wire}),', files[backend])
             assert count == 1
             body += f'  always @(posedge clock) if (!reset) assert({wire});\n'
+        if part == 'queue' and parameters['issueWidth'] == 3 and mode in ('prove-queue-core', 'prove-queue'):
+            assert sum(' == (memoryPending ? ' in m[0] for m in re.finditer(pattern, body)) == 3
+            body = re.sub(pattern, lambda m: m[0] if (' == (memoryPending ? ' in m[0]) == (mode == 'prove-queue') else m[0].replace('assert(', 'assume(', 1) if mode == 'prove-queue' else ';', body)
         if part == 'guest' and parameters['issueWidth'] == 3 and mode in ('prove-guest-input', 'prove-guest'):
             assert sum('_operation' in m[0] for m in re.finditer(pattern, body)) == 2
             body = re.sub(pattern, lambda m: m[0] if ('_operation' in m[0]) == (mode == 'prove-guest-input') else m[0].replace('assert(', 'assume(', 1) if mode == 'prove-guest' else ';', body)
         if part != active: body = body.replace('assert(', 'assume(')
         files[backend] = files[backend].replace('endmodule', backend_names(body, original[backend]) + '\nendmodule', 1)
-    if mode == 'prove-queue':
+    if mode == 'prove-queue' and parameters['issueWidth'] < 3:
         bound, = [statement for _, statement in assertions if 'backend_lsu_owned == backend_memory_owned' in statement]
         identity, = [statement for _, statement in assertions if statement.startswith('assert(backend_lsu_second ==')]
         body = '  always @(posedge clock) if (!reset) ' + bound.replace('assert(', 'assume(') + '\n'
@@ -8187,9 +8214,17 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
   end
 '''
         machine = 'privilege != 0' if manifest['parameters'].get('enableUserMode') else "1'b1"
-        if name in ('Pmp', 'PmpDecode') and (manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes', 8) == 64 or manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] == 3 and not manifest['parameters'].get('enableC', False)):
-            span = re.search(r'&\s+(\w+\[size\]) > base', sources['DitDahA1Pmp.sv']).group(1)
-            body = body.replace('end_0', span)
+        if name in ('Pmp', 'PmpDecode'):
+            pmp_sv = sources['DitDahA1Pmp.sv']
+            sb = re.findall(r'^\s*wire\s+(startBelow(?:_\d+)?)\s*=', pmp_sv, re.M)
+            lb = re.findall(r'^\s*wire\s+(torFull|lastBelow(?:_\d+)?)\s*=', pmp_sv, re.M)
+            si = re.findall(r'^\s*wire\s+(startInside(?:_\d+)?)\s*=', pmp_sv, re.M)
+            li = re.findall(r'^\s*wire\s+(lastInside(?:_\d+)?)\s*=', pmp_sv, re.M)
+            assert len(sb) == 16 and len(lb) == 16 and len(si) == 16 and len(li) == 16, (len(sb), len(lb), len(si), len(li))
+            body = (body.replace('PMP_SB_SIGNALS', ', '.join(reversed(sb)))
+                        .replace('PMP_LB_SIGNALS', ', '.join(reversed(lb)))
+                        .replace('PMP_SI_SIGNALS', ', '.join(reversed(si)))
+                        .replace('PMP_LI_SIGNALS', ', '.join(reversed(li))))
         if unit == 'Fetch' and name != 'WideFetch':
             body = body.replace('PRIVILEGED', machine)
             if manifest['parameters'].get('iCacheBytes'):
@@ -8952,8 +8987,8 @@ endmodule''', 1)
             after = before.replace(' & ~executePending', '')
             assert before != after
         if name == 'PmpDecode':
-            before = re.search(r"mask = (\w+) \^ \1 \+ 62'h1;", sources[module + '.sv']).group()
-            after = before.replace("62'h1", "62'h3")
+            before = re.search(r"wire\s+prefix\s*=\s*state_config\[3\]\s*&\s*\(&\(state_address\[\d+:0\]\)\);", sources[module + '.sv']).group()
+            after = "wire prefix = 1'h0;"
         if name in ('Fetch', 'WideFetch') and manifest['parameters'].get('iCacheBytes'):
             assignments = re.findall(r'(?:assign|wire)\s+output_valid(?:_\d+)?\s*=\s*[^;]+;', sources[module + '.sv'])
             matches = [assignment for assignment in assignments if '~flush' in assignment or '~cancel' in assignment or '~discard' in assignment]
@@ -9206,7 +9241,7 @@ endmodule''', 1)
                 cancellation = re.search(r'\.cancel\s*\([^()]+\)', original).group()
                 checks.append(('mutation-store-cancel', cancellation, cancellation[:-1] + ' | backend_bad_cancel)'))
             younger = re.search(r'resultCount <=\s*~redirect_0[^;]+;' if manifest['parameters']['issueWidth'] == 1
-                                else r'if \(redirect_0\) begin\s+resultCount', original).group()
+                                else r'if \(redirect_0\) begin\s+(?:issuedCount[^;]+;\s+)?resultCount', original).group()
             red_def = re.search(r'(?:wire|assign)\s+redirect_0\s*=[^;]+;', original).group()
             checks += [('mutation-recovery-missing', early, early.split('=')[0] + '= 0;'),
                        ('mutation-recovery-owner', younger, younger.replace('redirect_0', 'flushYounger')),
@@ -9483,9 +9518,9 @@ endmodule''', 1)
             terminal = re.search(r'& upstream_response_bits_last\w*', original).group()
             checks += [('mutation-terminal', terminal, '')]
         if name == 'PmpDecode' and (manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes', 8) == 64):
-            checks += [('mutation-line-range', "65'h40", "65'h8")]
+            checks += [('mutation-line-range', "size == 3'h6", "size == 3'h3")]
         if name == 'PmpDecode' and manifest['parameters'].get('iCacheBytes') and manifest['parameters']['issueWidth'] == 3 and not manifest['parameters'].get('enableC', False):
-            checks += [('mutation-fetch-range', "+ 65'h10}", "+ 65'h8}")]
+            checks += [('mutation-fetch-range', "size == 3'h4", "size == 3'h3")]
         if unit == 'Axi':
             original = sources[module + '.sv']
             retry_state = re.findall(r"state <= \w+ \? 3'h1 : 3'h4;", original)[0]
@@ -9743,7 +9778,7 @@ endmodule''', 1)
                 updates = re.findall(r'\b' + field + r'_0 <=[^;]+;', original)
                 update = next(update for update in reversed(updates) if original.count(update) == 1)
                 checks.append(('mutation-predictor-' + field, update, field + "_0 <= 0;"))
-            high_update = re.search(r'\bbhtHigh <= bhtHigh[^;]+;', original).group()
+            high_update = re.search(r'\bbhtHigh <=\s+bhtHigh[^;]+;', original).group()
             checks.append(('mutation-predictor-counters', high_update, 'bhtHigh <= 0;'))
             update = re.search(r'bhtValid <= prediction_clear \?[^;]+;', original).group()
             checks.append(('mutation-predictor-clear', update, update.replace('prediction_clear', "1'b0", 1)))
@@ -11025,7 +11060,7 @@ endmodule''', 1)
             task = 'bmc' if mutating else 'prove' if proving else 'cover' if mode.startswith('cover') else mode
             if mode == 'mutation' and name == 'Fetch':
                 task = 'prove'
-            engine = 'abc pdr' if task == 'prove' and unit not in ('Gpr', 'MulDiv', 'Fpu', 'Pmp', 'PmpDecode', 'PmpInterval', 'PmpSubset', 'Csr', 'Memory', 'Axi', 'InstructionCache', 'DataCache', 'Coherence', 'SharedCache', 'Decode', 'Execute', 'LocalInterrupts', 'Translation') and name not in ('SynchronizationBackend', 'WfiBackend') else 'smtbmc z3'
+            engine = 'abc pdr' if task == 'prove' and unit not in ('Gpr', 'MulDiv', 'Fpu', 'Pmp', 'PmpInterval', 'PmpSubset', 'Csr', 'Memory', 'Axi', 'InstructionCache', 'DataCache', 'Coherence', 'SharedCache', 'Decode', 'Execute', 'LocalInterrupts', 'Translation') and name not in ('SynchronizationBackend', 'WfiBackend') else 'smtbmc z3'
             if unit == 'ReadQueue':
                 engine = 'smtbmc z3'
                 if (mode == 'prove-control' or mode.startswith('prove-response-') or read_bit_step == 4 and mode.startswith('prove-storage-')) and manifest['parameters']['hartCount'] > 2:
@@ -11174,13 +11209,13 @@ endmodule''', 1)
                 depth = 32 if name == 'WfiBackend' else 40
             if name == 'PipelineBackend' and mutating and mode.startswith('mutation-atomic-') and manifest['parameters'].get('virtualAddressBits') == 39 and manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 depth = 40
-            if name == 'HypervisorBackend' and mode in ('prove-control', 'prove-queue') and manifest['parameters'].get('issueWidth', 1) >= 3:
+            if name == 'HypervisorBackend' and mode in ('prove-control', 'prove-queue-core', 'prove-queue') and manifest['parameters'].get('issueWidth', 1) >= 3:
                 timeout = 900
             if name == 'HypervisorBackend' and mode == 'prove-memory':
                 depth = 2
                 if manifest['parameters'].get('issueWidth', 1) > 1:
                     engine, timeout = 'smtbmc --unroll z3', 600
-            if name == 'HypervisorBackend' and mode == 'prove-queue': depth = 3
+            if name == 'HypervisorBackend' and mode in ('prove-queue-core', 'prove-queue'): depth = 3
             if name == 'HypervisorTranslation' and mutating and any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
                 engine, timeout = 'smtbmc --nopresat z3', 300
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''

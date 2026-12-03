@@ -271,13 +271,15 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
 '''
             if issue_width >= 2 and has_lane1:
                 i1 = f'{backend}.issuedPackets_1_decoded_instruction'
-                prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && {backend}.resolved1) begin
+                r1 = f'{backend}.resolved1' if re.search(r'\bresolved1\b', backend_src) else f'!{backend}.execute.output_bits_instruction_fault && {backend}.isCtrl1'
+                prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && {r1}) begin
       {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {i1}_pc, {i1}_tag,
         {i1}_instruction, {i1}_predictedTaken, {i1}_predictedPc, {backend}.execution_1_nextPc); end
 '''
             if issue_width >= 3 and re.search(r'\bisCtrl1_0\b', backend_src):
                 i2 = f'{backend}.issuedPackets_2_decoded_instruction'
-                prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && !{backend}.lane1Mispred && {backend}.isCtrl1_0 && !{backend}.execLane2Late) begin
+                not_late2 = f' && !{backend}.execLane2Late' if re.search(r'\bexecLane2Late\b', backend_src) else ''
+                prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && !{backend}.lane1Mispred && !{backend}.execute.output_bits_instruction_fault && {backend}.isCtrl1_0{not_late2}) begin
       {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {i2}_pc, {i2}_tag,
         {i2}_instruction, {i2}_predictedTaken, {i2}_predictedPc, {backend}.execution_2_nextPc); end
 '''
@@ -2439,8 +2441,6 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             continue
         if kind in ('ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER'):
             if kind == 'ARCH_REQUEST':
-                if fragmented and not wide_fetch:
-                    instruction_pages[hart].clear()
                 assert wide_fetch or active is None or active['hart'] != hart or active['event'][0] != 'fetch', 'New fetch replaced an undrained instruction owner'
                 fetch_privileges[hart] = retired_privileges[hart]
                 ctx = (int(fields[2], 16),
@@ -2465,11 +2465,13 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                         assert context and all(pmp_allowed(context[1], context[2], physical[b], parcel, 'fetch', config['physicalAddressBits'], fetch_privileges[hart]) for b in range(0, length, parcel)), 'Instruction escaped sampled PMP permission'
                         assert word == expected, 'Instruction differs from independently sampled bytes'
                     instruction_packets[hart][(tag + lane) & 255] = virtual, expected
+                if not wide_fetch:
+                    instruction_pages[hart].clear()
             assert kind != 'ARCH_REQUEST' or not waiting[hart], 'New architectural fetch while waiting'
             if kind == 'ARCH_CANCEL' and walks[hart][0]:
                 walks[hart][0]['cancelled'] = True
             if kind == 'ARCH_CANCEL':
-                if fragmented and wide_fetch:
+                if fragmented:
                     instruction_pages[hart].clear()
                 local = [owner for owner in owners.values() if owner['hart'] == hart]
                 concurrent['instructionCancelDuringDataService'] += int(any(owner['event'][0] == 'fetch' for owner in local) and
@@ -3371,7 +3373,7 @@ def compare_multicore(binary, directory, config, selected=(), platform=False):
         image = directory / (name + '.hex')
         image.write_text('\n'.join(f'{program.memory.get(base + i, 0):02x}' for i in range(65536)) + '\n')
         first = len(reports)
-        for seed in ((15,) if name == 'atomic_lrsc_collision' else (1, 17, 2026)):
+        for seed in ((18,) if name == 'atomic_lrsc_collision' else (1, 17, 2026)):
             log = directory / f'{name}-{seed}.log'
             command = [binary, f'+IMAGE={image.resolve()}', f'+BASE={base:x}', f'+STOP={program.stop:x}', f'+SEED={seed}']
             command += [f'+FAULT_{kind.upper()}={address:x}' for kind, address in program.faults.items()]
