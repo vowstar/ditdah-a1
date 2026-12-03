@@ -74,8 +74,52 @@
           "--java-opt" "--enable-preview"
           "--java-opt" "-Djava.library.path=${javaLibraryPath}"
         ];
+        scalaCompileArgs = pkgs.lib.escapeShellArgs [
+          "--server=false"
+          "--java-home" "${pkgs.jdk25}"
+          "--extra-jars" jar
+          "--scala-version" "3.8.4"
+          "-O=-experimental"
+        ];
         runScala = pkgs.writeShellScript "run-ditdah-scala" ''
           set -euo pipefail
+          if [ "$#" -ge 4 ] && [ "$1" = "--main-class" ] && [ -d "$3" ] && [ "$4" = "--" ]; then
+            mainClass="$2"
+            srcDir="$3"
+            shift 4
+            cacheBase="''${DITDAH_SCALA_CACHE:-''${XDG_CACHE_HOME:-''${HOME:-/tmp}/.cache}/ditdah-a1-scala}"
+            mkdir -p "$cacheBase"
+            srcHash=$(
+              {
+                printf '%s\n' "${jar}" "${pkgs.jdk25}"
+                (cd "$srcDir" && ${pkgs.findutils}/bin/find . -maxdepth 4 -type f -name '*.scala' -print0 \
+                  | ${pkgs.coreutils}/bin/sort -z \
+                  | ${pkgs.findutils}/bin/xargs -0 ${pkgs.coreutils}/bin/sha256sum)
+              } | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -c1-24
+            )
+            entryDir="$cacheBase/$srcHash"
+            lockFile="$cacheBase/$srcHash.lock"
+            if [ ! -f "$entryDir/ready" ]; then
+              (
+                ${pkgs.util-linux}/bin/flock 9
+                if [ ! -f "$entryDir/ready" ]; then
+                  rm -rf "$entryDir"
+                  mkdir -p "$entryDir/ws"
+                  trap 'if [ ! -f "$entryDir/ready" ]; then rm -rf "$entryDir"; fi' EXIT
+                  ${pkgs.scala-cli}/bin/scala-cli compile --print-classpath ${scalaCompileArgs} --workspace "$entryDir/ws" "$srcDir" | ${pkgs.coreutils}/bin/tail -n 1 > "$entryDir/cp.txt"
+                  test -s "$entryDir/cp.txt"
+                  touch "$entryDir/ready"
+                fi
+              ) 9>"$lockFile"
+            fi
+            cpStr=$(<"$entryDir/cp.txt")
+            exec ${pkgs.jdk25}/bin/java \
+              --enable-native-access=ALL-UNNAMED \
+              --enable-preview \
+              -Djava.library.path=${javaLibraryPath} \
+              -cp "$cpStr" \
+              "$mainClass" "$@"
+          fi
           scratch="''${DITDAH_SCRATCH_DIR:-}"
           if [ -z "$scratch" ] || [ ! -d "$scratch" ] || [ ! -w "$scratch" ]; then scratch="''${TMPDIR:-/tmp}"; fi
           workspace=$(mktemp -d "$scratch/ditdah-scala-XXXXXX")
