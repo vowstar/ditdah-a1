@@ -444,7 +444,7 @@ async def debug_system(dut):
     assert await jtag.register(13) == 7
     if harts > 1 and config['dCacheWriteback']:
         await coherent_debug(jtag, memory)
-    if config['virtualAddressBits'] == 39:
+    if config['virtualAddressBits'] in (39, 48):
         await protected_debug(jtag)
     await jtag.access(2, 4, 0x12345678)
     await jtag.access(2, 0x27, 0x55555555)
@@ -460,7 +460,7 @@ async def debug_system(dut):
         assert await jtag.program(csr(13, 0x7b1, 0, True)) == 0
         assert await jtag.register(13) == 0
     (root / 'pin-summary.json').write_text(json.dumps(dict(harts=harts, productionTop=True,
-        debugWindowStaysInternal=True, nonDebugReset=True, protectedTranslation=config['virtualAddressBits'] == 39,
+        debugWindowStaysInternal=True, nonDebugReset=True, protectedTranslation=config['virtualAddressBits'] in (39, 48),
         dirtyPeerCoherence=harts > 1 and config['dCacheWriteback']))+'\n')
     if os.environ.get('A1_DEBUG_GDB'):
         await tool_debug(dut, root, config)

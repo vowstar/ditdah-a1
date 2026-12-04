@@ -9,7 +9,7 @@ It uses an eight-stage, in-order pipeline with one to three issue lanes.
 | --- | --- |
 | ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D, standard scalar extensions, and RVV 1.0 (V, Zvfhmin, Zvbb, Zvkt) |
 | Execution | Independent integer ALUs can follow one ordinary load/store; other resources and optional vector ops issue alone |
-| Privilege | M, optional M/U or M/S/U and H with HS/VS/VU; Bare, Sv39/Svade and Sv39x4 |
+| Privilege | M, optional M/U or M/S/U and H with HS/VS/VU; Bare, Sv39, Sv48 (default maximum), Svade, Sv39x4 and Sv48x4 |
 | Protection | Zero or sixteen PMP entries per hart, including internal memory and device paths |
 | Memory | Private instruction/data caches, CPU data coherence, optional 128 KiB shared cache |
 | Interfaces | AXI4 with 64/128/256/512-bit data; optional system-level JTAG Debug 1.0 subset |

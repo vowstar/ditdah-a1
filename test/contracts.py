@@ -11,12 +11,12 @@ import subprocess
 
 from floating import FLOATING_ENCODINGS, FLOATING_FEATURES, floating_decode, floating_value
 from programs import addi, alu, amo, beq, jal, csr, sd, mul, muldiv, ld, lw, sw, load, store, fence
-from model import BITMANIP_ENCODINGS, SCALAR_ENCODINGS, ATOMIC_OPERATIONS, Fault, LocalInterrupts, Model, MASK, atomic_value, compressed_instruction, is_mop, muldiv_value, pmp_allowed, pointer_address, signed, sv39_walk
+from model import BITMANIP_ENCODINGS, SCALAR_ENCODINGS, ATOMIC_OPERATIONS, Fault, LocalInterrupts, Model, MASK, atomic_value, compressed_instruction, is_mop, muldiv_value, pmp_allowed, pointer_address, signed, page_walk
 from model import HYPERVISOR_MEMORY, cache_block_allowed, two_stage_walk
 
 
 def atomic_translation_entries(parameters):
-    return int(parameters.get('enableA', True) and parameters.get('virtualAddressBits') == 39 and not parameters.get('dTlbEntries'))
+    return int(parameters.get('enableA', True) and parameters.get('virtualAddressBits') in (39, 48) and not parameters.get('dTlbEntries'))
 
 
 def translation_banks(parameters):
@@ -85,7 +85,7 @@ def verify_storage(rtl, directory):
     translation = modules.get('DitDahA1Translation', '')
     atomic_entries = atomic_translation_entries(manifest['parameters']) if translation else 0
     assert manifest['implementation']['atomicTranslationEntries'] == atomic_entries, 'Atomic translation metadata'
-    for name, width in (('atomicValid', 1), ('atomicTlb_0_vpn', 52 if manifest['parameters'].get('enableHypervisorMode') else 27), ('atomicTlb_0_pte', 64), ('atomicTlb_0_level', 2)):
+    for name, width in (('atomicValid', 1), ('atomicTlb_0_vpn', 52 if manifest['parameters'].get('enableHypervisorMode') else manifest['parameters']['virtualAddressBits'] - 12), ('atomicTlb_0_pte', 64), ('atomicTlb_0_level', 2)):
         shape = r'\s+' if width == 1 else rf'\s+\[{width-1}:0\]\s+'
         assert len(re.findall(r'\breg' + shape + name + r'\s*;', translation)) == (atomic_entries if translation else 0), 'Atomic translation state geometry'
     assert not re.search(r'\batomicReplacement\b', translation), 'Single translation context has no replacement state'
@@ -314,7 +314,7 @@ LSU += '''
 
 
 def misaligned_lsu_contract(parameters):
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     body = r"""    reset = 1; tick(); reset = 0; tick();
     begin
       integer width, displacement, writing, extension, progress, bytes, fragments, tag, failure, failed, boundary, fault_cause;
@@ -400,7 +400,7 @@ TRANSLATE
 
 
 def cache_zero_lsu_contract(parameters):
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     ram = next(r for r in parameters['memoryRegions'] if r['readable'] and r['writable'] and not r['device'])
     body = '''    reset = 1; tick(); reset = 0; tick();
     storeAllowed = 1; input_bits_store = 1; input_bits_load = 0; input_bits_atomic = 0;
@@ -495,7 +495,7 @@ TRANSLATE
 
 
 def lsu_queue_contract(parameters):
-    translated = parameters.get('virtualAddressBits') == 39 and parameters.get('enableSupervisorMode')
+    translated = parameters.get('virtualAddressBits') in (39, 48) and parameters.get('enableSupervisorMode')
     user = parameters.get('enableUserMode', False)
     pmp_address = (1 << (parameters['physicalAddressBits'] - 2)) - 1
 
@@ -678,7 +678,7 @@ def lsu_queue_contract(parameters):
 
 def lsu_reservation_contract(parameters):
     body, serial = '', 0
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     if translated:
         body = '''    reset = 1; tick(); reset = 0; tick(); privilege = 3;
     memory_request_ready = 0; memory_response_valid = 0; output_ready = 0; reservation_invalidate = 0; input_bits_unsignedLoad = 0;
@@ -827,7 +827,7 @@ def arbiter_contract(parameters):
 def compressed_fetch_contract(parameters, frontend=False):
     base = int(parameters['resetVector'])
     prefix = 'output_bits_packets_0_' if frontend else 'output_bits_'
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     body = ''
     if not frontend and not parameters['iCacheBytes'] and not parameters['pmpEntries'] and not translated:
         snapshot_pc = base & ~3
@@ -1061,7 +1061,7 @@ def decode_contract(parameters, directory):
             body += '    check(output_bits_rs1==0 && output_bits_immediate==0, "MOP has a zero source and immediate");\n'
         if word in (0x00000073, 0x00100073):
             body += '    check(output_bits_operation == 12, "Environment exception operation class");\n'
-    if parameters.get('virtualAddressBits') == 39 or parameters.get('enableSvinval'):
+    if parameters.get('virtualAddressBits') in (39, 48) or parameters.get('enableSvinval'):
         precise = atomic_translation_entries(parameters) or any(parameters.get(key) for key in ('tlbEntries', 'iTlbEntries', 'dTlbEntries')) and any(parameters.get(key) for key in ('asidBits', 'iTlbEntries', 'dTlbEntries'))
         for encoding in (0x12000073, *((0x16000073,) if parameters.get('enableSvinval') else ())):
             for rs1, rs2 in ((0, 0), (1, 0), (0, 31), (31, 31)):
@@ -1413,7 +1413,7 @@ def execute_contract(parameters):
 
 
 def cache_management_lsu_contract(parameters):
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     body = '''    reset = 1; tick(); reset = 0; tick();
     storeAllowed = 1; input_bits_store = 1; input_bits_load = 0; input_bits_atomic = 0;
     input_bits_memorySize = 3; input_bits_rdWrite = 0; input_bits_instruction_pc = 'h120;
@@ -1871,7 +1871,7 @@ def frontend_contract(parameters):
 
 def prediction_contract(parameters):
     entries = parameters.get('branchPredictorEntries', 0)
-    if not entries or not parameters.get('iCacheBytes') or not parameters.get('enableBurstRefill') or parameters.get('virtualAddressBits') == 39:
+    if not entries or not parameters.get('iCacheBytes') or not parameters.get('enableBurstRefill') or parameters.get('virtualAddressBits') in (39, 48):
         return ''
     base = int(parameters['resetVector'])
     body = '    begin: prediction_contract\n      logic [7:0] service_tag;\n    privilege = 3;\n'
@@ -2213,7 +2213,7 @@ def frontend_group_contract(parameters):
       check(full_count >= 64 && ({width} == 1 || partial_count > 0), "Full and partial groups exercised");
     end
 """
-    if parameters.get('virtualAddressBits') == 39:
+    if parameters.get('virtualAddressBits') in (39, 48):
         body = body.replace('integer held_count;', 'integer held_count; logic translation_pending; logic [63:0] translated_address;')
         body = body.replace('bus_pending = 0; held_offer', 'translation_pending = 0; bus_pending = 0; held_offer')
         body = body.replace('          #1;', """          translation_request_ready = 1; translation_response_valid = translation_pending;
@@ -2240,7 +2240,7 @@ def frontend_group_contract(parameters):
 def wide_fetch_contract(parameters):
     banks = 1 if parameters.get('enableC') else (4 if parameters['issueWidth'] >= 2 else 1)
     line = int(parameters['resetVector']) + 0x200
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     user_mode = bool(parameters.get('enableUserMode'))
 
     def offer(pc, tag):
@@ -2441,7 +2441,7 @@ def lsu_refill_contract(parameters):
     if not parameters.get('dCacheBytes') or region is None:
         return ''
     base = (int(region['base']) + 71) & ~7
-    translated = parameters.get('virtualAddressBits') == 39
+    translated = parameters.get('virtualAddressBits') in (39, 48)
     line = parameters.get('dCacheRefillBytes') == 64
     body = ''
     modes = ('line', 'word', 'priority', 'partial', 'denied') if line else ('word', 'partial', 'denied')
@@ -4397,7 +4397,7 @@ def backend_csr_contract(parameters):
 '''
                 body+=send(csr(8,0x7b0,0,function=2),debug_base)+wait_commit(debug_base)
                 body+=f'    check(dut.gpr.we_0 && dut.gpr.wdata_0[5] && dut.gpr.wdata_0[1:0]=={mode},"Debug CSR access observes the saved guest context"); tick();\n'
-    if parameters.get('enableZawrs') and not parameters['pmpEntries'] and parameters.get('virtualAddressBits') != 39:
+    if parameters.get('enableZawrs') and not parameters['pmpEntries'] and parameters.get('virtualAddressBits') not in (39, 48):
         cases = [(3, loss) for loss in (None, 0, 31, 63, 'reset', *(('interrupt', 'preempt') if parameters['enableInterrupts'] else ()),
                   *(('halt', 'step') if parameters.get('enableJtag') else ()))]
         if parameters.get('enableUserMode'):
@@ -4476,7 +4476,7 @@ def backend_csr_contract(parameters):
     check(dut.csr.dpc == 'h10c && dut.csr.dcsr[8:6] == {3 if loss == 'halt' else 4} && dut.csr.dcsr[1:0] == {mode} && !status_sleep,
       "Debug observes the completed wait and the next instruction PC"); debug_haltReq = 0;
 '''
-    if parameters.get('enableA', True) and not parameters['pmpEntries'] and parameters.get('virtualAddressBits') != 39:
+    if parameters.get('enableA', True) and not parameters['pmpEntries'] and parameters.get('virtualAddressBits') not in (39, 48):
         for size in (2, 3):
             for forward in (beq(0, 0, 8), jal(0, 8)):
                 body += reset + send(addi(8, 0, 0x400), 0x100, True) + send(amo(2, 9, 8, size=size), 0x104)
@@ -4497,7 +4497,7 @@ def backend_csr_contract(parameters):
 ''' + wait_commit(0x110) + '''    check(dut.gpr.we_0 && dut.gpr.waddr_0 == 6 && dut.gpr.wdata_0 == 0,
       "Forward-control SC completes once"); tick(); repeat (3) tick();
 '''
-    if (parameters.get('enableZicboz') or parameters.get('enableZicbom')) and parameters.get('virtualAddressBits') != 39:
+    if (parameters.get('enableZicboz') or parameters.get('enableZicbom')) and parameters.get('virtualAddressBits') not in (39, 48):
         from programs import Program
         base = int(parameters['resetVector'])
         address = int(next(r for r in parameters['memoryRegions'] if r['readable'] and r['writable'] and not r['device'])['base']) + 0x1000
@@ -5278,7 +5278,7 @@ def supervisor_csr_contract(parameters):
 '''
         if model.interrupt_cause():
             body += f'    check(interruptCause == 64\'h{model.interrupt_cause():x}, "Target privilege precedes interrupt source priority");\n'
-        body += f'    check(sfenceLegal == {int((parameters.get("virtualAddressBits") == 39 or parameters.get("enableSvinval")) and (model.privilege == 3 or model.privilege == 1 and not status & (1 << 20)))}, "SFENCE minimum privilege and TVM");\n'
+        body += f'    check(sfenceLegal == {int((parameters.get("virtualAddressBits") in (39, 48) or parameters.get("enableSvinval")) and (model.privilege == 3 or model.privilege == 1 and not status & (1 << 20)))}, "SFENCE minimum privilege and TVM");\n'
         if parameters.get('enableSsnpm'):
             body += f'    check(pointerMask == {int(model.pointer_mask())}, "Effective U pointer mask and MXR");\n'
         for address in (0x100, 0x104, 0x105, 0x106, 0x10a, 0x140, 0x141, 0x142, 0x143, 0x144,
@@ -5307,7 +5307,7 @@ def supervisor_csr_contract(parameters):
         state()
 
     state()
-    if parameters.get('virtualAddressBits') == 39:
+    if parameters.get('virtualAddressBits') in (39, 48):
         for machine, supervisor in ((0, 1), (1, 0), (1, 1), (0, 0)):
             write(0x30a, machine)
             write(0x10a, supervisor)
@@ -5364,7 +5364,7 @@ def supervisor_csr_contract(parameters):
         trap(11)
     write(0x300, 0x20800)
     trap(5)
-    if parameters.get('virtualAddressBits') == 39:
+    if parameters.get('virtualAddressBits') in (39, 48):
         root = int(parameters['resetVector']) + 0x1000
         for value in ((8 << 60) | root >> 12, (9 << 60) | root >> 12,
                       (8 << 60) | (0xffff << 44) | root >> 12, 0):
@@ -5712,7 +5712,7 @@ def hypervisor_csr_contract(parameters):
     write(0x680, (8 << 60) | (0xffff << 44) | 7)
     read(0x680, (8 << 60) | 4)
     write(0x680, (9 << 60) | 8)
-    read(0x680, 0)
+    read(0x680, (9 << 60) | 8 if parameters["virtualAddressBits"] == 48 else 0)
     ppn = (1 << (parameters['physicalAddressBits'] - 12)) - 1
     write(0x680, (8 << 60) | ((1 << 44) - 1))
     read(0x680, (8 << 60) | (ppn & ~3))
@@ -5985,7 +5985,7 @@ def translation_contract(parameters):
             return entries.get(physical, 0)
         fault, cause, physical = False, 0, address
         try:
-            physical = sv39_walk(address, kind, privilege, (8 << 60) | root >> 12, status, read_pte,
+            physical = page_walk(address, kind, privilege, (8 << 60) | root >> 12, status, read_pte,
                                  svpbmt=parameters.get('enableSvpbmt', False), pbmte=bool(enabled),
                                  svnapot=parameters.get('enableSvnapot', False))
         except Fault as error:
@@ -6030,7 +6030,7 @@ def translation_contract(parameters):
             for hit_address, hit_kind, hit_privilege, hit_status in hits:
                 hit_fault, hit_cause, hit_physical = False, 0, hit_address
                 try:
-                    hit_physical = sv39_walk(hit_address, hit_kind, hit_privilege, (8 << 60) | root >> 12, hit_status, lambda physical: entries.get(physical, 0),
+                    hit_physical = page_walk(hit_address, hit_kind, hit_privilege, (8 << 60) | root >> 12, hit_status, lambda physical: entries.get(physical, 0),
                                             svpbmt=parameters.get('enableSvpbmt', False), pbmte=bool(enabled),
                                             svnapot=parameters.get('enableSvnapot', False))
                 except Fault as error:
@@ -6232,7 +6232,8 @@ def translation_storage(parameters, size):
 
 
 def hypervisor_translation_contract(parameters):
-    storage = translation_storage(parameters, 0xd000)
+    wide = parameters['virtualAddressBits'] == 48
+    storage = translation_storage(parameters, 0x10000 if wide else 0xd000)
     vectors = [dict(vs=vs, g=g, kind=kind, privilege=privilege, vs_level=vl, g_level=gl)
                for vs in (False, True) for g in (False, True) for kind in ('fetch', 'read', 'write', 'execute')
                for privilege in (0, 1) for vl in (range(3) if vs else (2,)) for gl in (range(3) if g else (2,))]
@@ -6264,41 +6265,68 @@ def hypervisor_translation_contract(parameters):
                     for parent, child in ((0, 0), (1, 0), (1, 1))]
     if parameters.get('enableSvnapot'):
         vectors += [dict(base, vs_napot=vs, g_napot=g) for vs, g in ((True, False), (False, True), (True, True))]
+    if wide:
+        for vs_mode in (0, 8, 9):
+            for g_mode in (0, 8, 9):
+                gbase = (1 << 48 if g_mode == 9 else 0) | 0xc0000000
+                va = (1 << 44 if vs_mode == 9 else 0) | 0x40000100
+                vectors.append(dict(base, vs=bool(vs_mode), g=bool(g_mode), vs_mode=vs_mode, g_mode=g_mode,
+                                    g_base=gbase, address=va if vs_mode else gbase + 256, expect=0))
+        for level in range(4):
+            vectors += [dict(base, vs_mode=9, g=False, vs_level=level, address=0xffff888012345100, expect=0),
+                        dict(base, vs=False, g_mode=9, g_level=level, g_base=1 << 48, expect=0)]
+        for quadrant in range(4):
+            vectors.append(dict(base, vs=False, g_mode=9, g_base=(quadrant << 48) | (37 << 39), expect=0))
+        vectors += [dict(base, vs_mode=9, g=False, vs_level=3, misalign_vs=True, expect=13),
+                    dict(base, vs=False, g_mode=9, g_level=3, misalign_g=True, expect=21),
+                    dict(base, vs_mode=9, address=1 << 47, expect=13),
+                    dict(base, vs_mode=9, address=0xffff000000000000, expect=13),
+                    dict(base, vs=False, g_mode=9, address=1 << 50, expect=21),
+                    dict(base, vs_mode=9, g_mode=9, vs_root_gpa=1 << 50, expect=21),
+                    dict(base, vs_mode=9, g_mode=9, vs_flags=0x8f, expect=13),
+                    dict(base, vs_mode=9, g_mode=9, kind='write', g_flags=0x5f, expect=23)]
+        if parameters.get('enableSvnapot'):
+            vectors.append(dict(base, vs_mode=9, g_mode=9, vs_root_gpa=0xc0018000,
+                                vs_napot=True, g_napot=True, expect=0))
+        if parameters.get('enableSvpbmt'):
+            vectors.append(dict(base, vs_mode=9, g_mode=9, vs_type=2, g_type=1, expect=0))
     body = ''
     for index, case in enumerate(vectors):
         gbase = case.get('g_base', 0xc0000000)
         groot = case.get('g_root', storage + 0x4000)
         vsroot = case.get('vs_root_gpa', (gbase if case['g'] else storage) + 0x8000)
         target = case.get('address', 0x40000100 if case['vs'] else gbase + 0x100 if case['g'] else 0x100)
-        vsatp = (8 << 60) | (7 << 44 if parameters.get('asidBits') else 0) | vsroot >> 12 if case['vs'] else 0
-        hgatp = (8 << 60) | groot >> 12 if case['g'] else 0
+        vs_top = 3 if case.get('vs_mode') == 9 else 2
+        g_top = 3 if case.get('g_mode') == 9 else 2
+        vsatp = (case.get('vs_mode', 8) << 60) | (7 << 44 if parameters.get('asidBits') else 0) | vsroot >> 12 if case['vs'] else 0
+        hgatp = (case.get('g_mode', 8) << 60) | groot >> 12 if case['g'] else 0
         kind, privilege = case['kind'], case['privilege']
         entries = {}
 
         def map_guest(gpa, physical, flags):
             table = groot
-            for level in (2, 1, 0):
-                pte_address = table + ((gpa >> (12 + 9 * level)) & (2047 if level == 2 else 511)) * 8
+            for level in range(g_top, -1, -1):
+                pte_address = table + ((gpa >> (12 + 9 * level)) & (2047 if level == g_top else 511)) * 8
                 if level == case['g_level']:
                     size = 1 << (12 + 9 * level)
                     if case.get('g_napot'):
                         for n in range(16):
                             entries[(pte_address & -128) + n*8] = ((physical & -65536) >> 2) | 0x2000 | flags | (1 << 63)
                     else:
-                        entries[pte_address] = ((physical & -size) >> 12) << 10 | flags
+                        entries[pte_address] = ((physical & -size) >> 2) | (0x400 if case.get('misalign_g') else 0) | flags
                     break
-                next_table = storage + (0xb000, 0xc000)[2 - level]
+                next_table = storage + (0xc000 if wide else 0xb000) + (g_top - level) * 4096
                 entries[pte_address] = (next_table >> 12) << 10 | case.get('g_nonleaf', 1)
                 table = next_table
 
         if case['vs']:
-            for level in (2, 1, 0):
-                table = vsroot + (2 - level) * 4096
+            for level in range(vs_top, -1, -1):
+                table = vsroot + (vs_top - level) * 4096
                 pte_address = table + ((target >> (12 + 9 * level)) & 511) * 8
                 physical = pte_address - vsroot + storage + 0x8000
                 if level == case['vs_level']:
                     flags = case.get('vs_flags', 0xcf | (16 if privilege == 0 else 0)) | case.get('vs_type', 0) << 61
-                    entries[physical] = ((gbase if case['g'] else 0) >> 12) << 10 | flags
+                    entries[physical] = ((gbase if case['g'] else 0) >> 12) << 10 | flags | (0x400 if case.get('misalign_vs') else 0)
                     if case.get('vs_napot'):
                         for n in range(16):
                             entries[(physical & -128) + n*8] = entries[physical] | 0x2000 | (1 << 63)
@@ -6306,7 +6334,7 @@ def hypervisor_translation_contract(parameters):
                     entries[physical] = ((table + 4096) >> 12) << 10 | case.get('vs_nonleaf', 1)
                 if case['g']:
                     table_flags = case.get('table_flags', 0xdf) | case.get('table_type', 0) << 61
-                    map_guest(table, storage + 0x8000 + (2 - level) * 4096, table_flags)
+                    map_guest(table, storage + 0x8000 + (vs_top - level) * 4096, table_flags)
                 if level == case['vs_level']:
                     break
         if case['g']:
@@ -6336,6 +6364,8 @@ def hypervisor_translation_contract(parameters):
                 vs_pbmte=bool(case.get('vs_pbmte', 1)), svnapot=parameters.get('enableSvnapot', False))
         except Fault as error:
             cause, value, implicit = error.cause, error.guest_value, error.implicit_read
+        if 'expect' in case:
+            assert cause == case['expect'], (case, cause, reads)
         port = index % 2
         cached = bool(parameters.get('tlbEntries') or parameters.get('dTlbEntries' if port else 'iTlbEntries'))
         atomic = not cached and port == 1 and kind in ('read', 'write') and bool(atomic_translation_entries(parameters))
@@ -6579,7 +6609,7 @@ def hypervisor_translation_context_contract(parameters):
             return pte
         try:
             physical = (two_stage_walk(va, 'read', 1, vsatp, hgatp, 0, 0, read)[0] if guest else
-                        sv39_walk(va, 'read', 1, satp, 0, read))
+                        page_walk(va, 'read', 1, satp, 0, read))
         except Fault as error:
             cause, value = error.cause, error.guest_value
         body.append(f'''    state_satp=64'h{satp:x}; state_vsatp=64'h{vsatp:x}; state_hgatp=64'h{hgatp:x};
@@ -7266,7 +7296,7 @@ def verify(rtl, directory, modules=None):
         suites = tuple((name, body + (privilege_memory_contract(parameters, name != 'DitDahA1Lsu', name == 'DitDahA1Frontend')
                        if name in ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1Lsu') and
                        (name != 'DitDahA1Lsu' or parameters.get('loadQueueEntries', 1) == 1) else '')) for name, body in suites)
-    if parameters.get('virtualAddressBits') == 39:
+    if parameters.get('virtualAddressBits') in (39, 48):
         suites = tuple((name, body) for name, body in suites if name not in
                        ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1Lsu', 'DitDahA1Backend'))
         suites += (('DitDahA1Translation', translation_contract(parameters) + translation_context_contract(parameters) +
@@ -7279,7 +7309,7 @@ def verify(rtl, directory, modules=None):
         suites += (('DitDahA1Frontend', frontend_group_contract(parameters)),)
     if cached and parameters['issueWidth'] > 1:
         suites = tuple((name, body + (wide_fetch_contract(parameters) if name == 'DitDahA1Fetch' else '')) for name, body in suites)
-    suites = tuple((name, (body if parameters['issueWidth'] == 1 and parameters.get('virtualAddressBits') != 39 else '') + frontend_group_contract(parameters) + prediction_contract(parameters)
+    suites = tuple((name, (body if parameters['issueWidth'] == 1 and parameters.get('virtualAddressBits') not in (39, 48) else '') + frontend_group_contract(parameters) + prediction_contract(parameters)
                     if name == 'DitDahA1Frontend' else body) for name, body in suites)
     if parameters.get('enableC'):
         suites = tuple((name, compressed_fetch_contract(parameters, name == 'DitDahA1Frontend')

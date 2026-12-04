@@ -68,7 +68,7 @@ verify-data-software:
 verify-supervisor-software:
 	for count in 1 2 16; do for cache in 0 8192; do \
 		image=$(SOFTWARE_OUTPUT)/supervisor/harts$$count-cache$$cache; \
-		python3 scripts/build_software.py --config $(SOFTWARE_CONFIG) --supervisor-mode --expected-interrupt 1 --harts $$count --icache-bytes $$cache --dcache-bytes $$cache --console-base 0x10000000 --program software/tests/supervisor.S --stack-bytes 512 --output $$image && \
+		python3 scripts/build_software.py --config $(SOFTWARE_CONFIG) --supervisor-mode --bare --expected-interrupt 1 --harts $$count --icache-bytes $$cache --dcache-bytes $$cache --console-base 0x10000000 --program software/tests/supervisor.S --stack-bytes 512 --output $$image && \
 		python3 test/verify.py --elf $$image/software.elf --config $$image/input.json --output $$image/verification --jobs $(SOFTWARE_JOBS) || exit $$?; \
 	done; done
 
@@ -388,8 +388,8 @@ verify-simulation: config check
 	python3 test/verify.py --multicore-only --output result/multicore $(foreach count,$(filter-out 15,$(HART_COUNTS)),--harts $(count))
 
 verify-production: verify-simulation
-	build-ditdah-a1 --output result/production
-	build-ditdah-a1 --top DitDahA1Core --output result/core
+	build-ditdah-a1 --config result/verify/axi64/input.json --output result/production
+	build-ditdah-a1 --top DitDahA1Core --config result/verify/axi64/input.json --output result/core
 	build-ditdah-a1 --top DitDahA1Frontend --config result/frontend-input.json --output result/frontend
 	build-ditdah-a1 --top DitDahA1MemoryFabric --config result/fabric-input.json --output result/fabric
 	build-ditdah-a1 --top DitDahA1Backend --config result/backend-input.json --output result/backend
@@ -658,3 +658,14 @@ verify-vector-all: verify-vector-diff
 	python3 test/vector_smp.py --output $(VECTOR_ALL_OUTPUT)/smp
 	python3 test/vector_profile_matrix.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/matrix
 	python3 test/vector_rva23_profile.py --output $(VECTOR_ALL_OUTPUT)/rva23
+
+SV48_OUTPUT ?= result/sv48
+.PHONY: verify-sv48 verify-sv48-directed verify-sv48-formal
+verify-sv48: verify-sv48-directed verify-sv48-formal verify-vector-rva23
+
+verify-sv48-directed:
+	python3 test/verify.py --sv48 --width 64 --pmp-entries 16 --asid-bits 4 --tlb-entries 4 --i-tlb-entries 2 --d-tlb-entries 2 --case sv48_context --output $(SV48_OUTPUT)/context
+	python3 test/sv48.py --output $(SV48_OUTPUT)/directed
+
+verify-sv48-formal:
+	python3 test/sv48.py --formal --output $(SV48_OUTPUT) --jobs $(FORMAL_JOBS)

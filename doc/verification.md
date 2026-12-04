@@ -41,7 +41,8 @@ External software and model runs record their actual versions and inputs; unavai
 | `make verify-vector-formal` | Zvkt 165-opcode timing miter, VRF, CSR and vector LSU formal proofs plus mutations | `result/vector-formal` |
 | `make verify-vector-smp` | 1/2/16-hart writeback-cache Sv39 SMP vector C software and coherence negative control | `result/vector-smp` |
 | `make verify-vector-matrix` | 128/64..2048/512 VLEN/DLEN three-way differential checks and 2048/2048 lint | `result/vector-matrix` |
-| `make verify-vector-rva23` | Single unified RVA23S64 configuration across V, Zicclsm, H, Sv39x4, CBO, Sstc and 2-hart SMP | `result/vector-rva23` |
+| `make verify-sv48` | Sv48 and Sv48x4 mode combinations, high addresses, leaf permissions, ASID transitions, CSR and walker proofs at both widths, and the RVA23 system gate | `result/sv48`, `result/vector-rva23` |
+| `make verify-vector-rva23` | Single unified RVA23S64 configuration across V, Zicclsm, H, Sv48x4, CBO, Sstc and 2-hart SMP | `result/vector-rva23` |
 | `make verify-vector-all` | Full vector ISA, system/H-ext, formal, SMP and VLEN/DLEN matrix campaign | `result/vector-all` |
 
 Full campaigns and software matrices are separate from the initial RTL build and can take hours.

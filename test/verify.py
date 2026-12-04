@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from contracts import verify as verify_contracts, verify_storage, backend_control_signals, axi_cache_attributes, atomic_translation_entries
 from floating import FLOATING_FEATURES, FLOATING_ENCODINGS, floating_decode
-from model import SCALAR_ENCODINGS, is_mop, BITMANIP_ENCODINGS, ATOMIC_OPERATIONS, HYPERVISOR_MEMORY, ExclusiveMonitor, Fault, LocalInterrupts, Model, MASK, atomic_value, cache_block_allowed, compressed_instruction, integer_value, pmp_allowed, pointer_address, sv39_walk, two_stage_walk, fragment_ranges, signed
+from model import SCALAR_ENCODINGS, is_mop, BITMANIP_ENCODINGS, ATOMIC_OPERATIONS, HYPERVISOR_MEMORY, ExclusiveMonitor, Fault, LocalInterrupts, Model, MASK, atomic_value, cache_block_allowed, compressed_instruction, integer_value, pmp_allowed, pointer_address, page_walk, two_stage_walk, fragment_ranges, signed
 from programs import cases, multicore_cases, platform_program, load_fault_program, store_buffering_program
 
 
@@ -318,7 +318,7 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
 {feedback}
 {io_wait}
   end''')
-        translated = parameters.get('virtualAddressBits') == 39
+        translated = parameters.get('virtualAddressBits') in (39, 48)
         dual = parameters.get('loadQueueEntries', 1) == 2
         if parameters.get('enableZawrs'):
             observers.append(f'''  always @(posedge clock) if (!reset && {backend}.commitCount != 0 &&
@@ -988,7 +988,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             assert pending is None, 'Overlapping instruction transactions'
             sizes = (2, 4, 64) if compressed and config.get('enableBurstRefill') else (2, 4) if compressed else (4, 64) if config.get('enableBurstRefill') else (4,)
             assert size in sizes and data == 0 and allowed(address, size), f'Forbidden fetch: {line}'
-            parcels = (physical_demand, physical_demand + 2) if compressed and config.get('virtualAddressBits') != 39 else (physical_demand, *(physical_demands if config['iCacheBytes'] and not compressed else ()), *(requests.values() if config['iCacheBytes'] and not compressed and config.get('virtualAddressBits') != 39 else ()))
+            parcels = (physical_demand, physical_demand + 2) if compressed and config.get('virtualAddressBits') not in (39, 48) else (physical_demand, *(physical_demands if config['iCacheBytes'] and not compressed else ()), *(requests.values() if config['iCacheBytes'] and not compressed and config.get('virtualAddressBits') not in (39, 48) else ()))
             expected = demand is not None and any(address & ~63 == parcel & ~63 if config['iCacheBytes'] else address == parcel for parcel in parcels)
             assert (expected if architectural else address in reachable), f'Fetch outside current instruction demand: {line}'
             if architectural and compressed and not config['iCacheBytes']:
@@ -996,7 +996,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                 if demand % 4 == 0:
                     assert not any(physical_fetched.values()) and not any(physical_failed.values()), 'Repeated instruction word snapshot'
             reachable.add(address + 4)
-            virtual = parcel_va if config.get('virtualAddressBits') == 39 else address
+            virtual = parcel_va if config.get('virtualAddressBits') in (39, 48) else address
             pending = [address, architectural and not requests, virtual if compressed else demand, max(1, size // 4), size]
             accepted += 1
         elif fields[:1] == ['FETCH']:
@@ -1009,7 +1009,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             if not architectural:
                 (failed if response else fetched)[(address, None) if response else (address, instruction, None)] += 1
             elif not pending[1]:
-                virtual = pending[2] if config.get('virtualAddressBits') == 39 else address
+                virtual = pending[2] if config.get('virtualAddressBits') in (39, 48) else address
                 if compressed and response:
                     physical_failed[demand] += 1
                 else:
@@ -1297,7 +1297,8 @@ def maintain_translation_history(trace, config, model, history):
     if instruction & 0xfe007fff in (0x12000073, 0x16000073) and precise:
         rs1, rs2 = instruction >> 15 & 31, instruction >> 20 & 31
         address, asid = model.registers[rs1], model.registers[rs2] & ((1 << config.get('asidBits', 0)) - 1)
-        canonical = address >> 39 == ((1 << 25) - 1 if address >> 38 & 1 else 0)
+        width = 48 if model.csrs[0x180] >> 60 == 9 else 39
+        canonical = address == (signed(address, width) & MASK)
         def discard(entry):
             satp, vpn, bits, reads, port = entry
             global_page = any(data & 32 for _, data, _ in reads)
@@ -1333,7 +1334,7 @@ def guest_fault_context(fields, config):
 
 def check_guest_translation_result(walk, result, config, model, history):
     guest, vsatp, hgatp, vs_sum, vs_mxr, vs_pbmte, execute_read = walk['hcontext']
-    paged = walk['privilege'] != 3 and (vsatp if guest else walk['satp']) >> 60 == 8 or guest and hgatp >> 60 == 8
+    paged = walk['privilege'] != 3 and (vsatp if guest else walk['satp']) >> 60 in (8, 9) or guest and hgatp >> 60 in (8, 9)
     key = (walk['satp'], guest, vsatp, hgatp)
     cached = [entry for entry in walk.get('acceptedHistory', history) if entry['key'] == key and
               walk['address'] >> entry['bits'] == entry['vpn'] and (config.get('tlbEntries') or entry['port'] == walk['port'])]
@@ -1360,8 +1361,9 @@ def check_guest_translation_result(walk, result, config, model, history):
         kind = 'execute' if execute_read else walk['kind']
         def cached_leaf(phase, address, privilege, status, is_guest, pbmte):
             pte, level = candidate['leaves'][phase]
-            nodes = iter([1] * (2 - level) + [pte])
-            return sv39_walk(address, kind, privilege, 8 << 60, status, lambda _: next(nodes),
+            mode = (hgatp if is_guest else vsatp if guest else walk['satp']) >> 60
+            nodes = iter([1] * (mode - 6 - level) + [pte])
+            return page_walk(address, kind, privilege, mode << 60, status, lambda _: next(nodes),
                              guest=is_guest, pbmte=pbmte, **options)
         try:
             if candidate is not None:
@@ -1378,7 +1380,7 @@ def check_guest_translation_result(walk, result, config, model, history):
                 expected, memory_type = two_stage_walk(walk['address'], kind, walk['privilege'], vsatp, hgatp, walk['status'],
                     (vs_sum << 18) | (vs_mxr << 19), read_pte, pbmte=bool(walk.get('pbmte')), vs_pbmte=bool(vs_pbmte), leaf=leaf, **options)
             else:
-                expected = sv39_walk(walk['address'], kind, walk['privilege'], walk['satp'], walk['status'], read_pte,
+                expected = page_walk(walk['address'], kind, walk['privilege'], walk['satp'], walk['status'], read_pte,
                     pbmte=bool(walk.get('pbmte')), leaf=lambda pte, level: leaf('vs', pte, level), **options)
                 memory_type = leaves.get('vs', (0,))[0] >> 61 & 3
         except StopIteration:
@@ -1415,10 +1417,10 @@ def check_translation_result(walk, result, config, model, history):
         if entry[2]:
             raise Fault(5, address)
         return entry[1]
-    paged = walk['privilege'] != 3 and walk['satp'] >> 60 == 8
+    paged = walk['privilege'] != 3 and walk['satp'] >> 60 in (8, 9)
     asid_mask = (1 << config.get('asidBits', 0)) - 1
     cached = [(satp, reads) for satp, vpn, bits, reads, port in walk.get('acceptedHistory', history)
-              if walk['address'] >> bits == vpn and (config.get('tlbEntries') or port == walk['port']) and
+              if satp >> 60 == walk['satp'] >> 60 and walk['address'] >> bits == vpn and (config.get('tlbEntries') or port == walk['port']) and
               ((satp >> 44 & asid_mask == walk['satp'] >> 44 & asid_mask or any(data & 32 for _, data, _ in reads))
                if asid_mask else satp == walk['satp'])]
     candidates = [(walk['satp'], walk['reads'])] if walk['reads'] or not paged else cached or [(walk['satp'], [])]
@@ -1427,7 +1429,7 @@ def check_translation_result(walk, result, config, model, history):
         reads = iter(candidate)
         expected, fault, cause = walk['address'], False, 0
         try:
-            expected = sv39_walk(walk['address'], walk['kind'], walk['privilege'], origin_satp, walk['status'], lambda address: read_pte(address, reads),
+            expected = page_walk(walk['address'], walk['kind'], walk['privilege'], origin_satp, walk['status'], lambda address: read_pte(address, reads),
                                  svpbmt=config.get('enableSvpbmt', False), pbmte=bool(walk.get('pbmte')),
                                  svnapot=config.get('enableSvnapot', False))
         except StopIteration:
@@ -1439,7 +1441,7 @@ def check_translation_result(walk, result, config, model, history):
         matches |= result == expected_result and next(reads, None) is None
         admitted = config.get('tlbEntries') or config.get('iTlbEntries' if walk['port'] == 0 else 'dTlbEntries') or walk['port'] == 1 and atomic_translation_entries(config) and walk.get('atomic', False)
         if admitted and paged and walk['reads'] and not fault and not (walk.get('stale') or walk.get('cancelled')):
-            bits = 16 if walk['reads'][-1][1] >> 63 else 12 + 9 * (3 - len(walk['reads']))
+            bits = 16 if walk['reads'][-1][1] >> 63 else 12 + 9 * ((walk['satp'] >> 60) - 5 - len(walk['reads']))
             entry = walk['satp'], walk['address'] >> bits, bits, tuple(walk['reads']), walk['port']
             if entry not in history:
                 history.append(entry)
@@ -1570,7 +1572,7 @@ def compare(binary, directory, config, transport='axi', selected=()):
     count = 0
     reports, burst_guards = [], []
     pipeline_max, dependency_stalls = 0, 0
-    for name, program in cases(base, config['pmpEntries'] != 0, config['enableInterrupts'], config.get('enableUserMode', False), local_interrupt_base(config), config.get('enableSupervisorMode', False), config.get('virtualAddressBits') == 39, config.get('dCacheWriteback', False), config.get('enableC', False), config.get('floatingPointBits', 0) if config.get('floatingPointBits') or any(name.startswith('floating_') for name in selected) else None, scalar=config):
+    for name, program in cases(base, config['pmpEntries'] != 0, config['enableInterrupts'], config.get('enableUserMode', False), local_interrupt_base(config), config.get('enableSupervisorMode', False), config.get('virtualAddressBits') in (39, 48), config.get('dCacheWriteback', False), config.get('enableC', False), config.get('floatingPointBits', 0) if config.get('floatingPointBits') or any(name.startswith('floating_') for name in selected) else None, scalar=config):
         if selected and name not in selected:
             continue
         image = directory / (name + '.hex')
@@ -1622,7 +1624,7 @@ def compare(binary, directory, config, transport='axi', selected=()):
                 model = Model(config, program.memory, program.faults)
                 expected, expected_atomics, causes, deferred, expected_modes = [], [], [], None, [3]
                 group, accepted_memory, time_value, previous_tick = None, [], 0, False
-                request_event = 'ARCH_DATA_REQUEST' if fragmented_accesses(config) or config.get('virtualAddressBits') == 39 or transport == 'axi' and config.get('dCacheBytes') else 'REQUEST'
+                request_event = 'ARCH_DATA_REQUEST' if fragmented_accesses(config) or config.get('virtualAddressBits') in (39, 48) or transport == 'axi' and config.get('dCacheBytes') else 'REQUEST'
                 for line in lines:
                     fields = line.split()
                     if fields[:1] == ['CYCLE'] and config.get('enableCounters'):
@@ -1693,9 +1695,9 @@ def compare(binary, directory, config, transport='axi', selected=()):
             shared_report = None
             fragment_guards = []
             reservation_guards = []
-            if config.get('virtualAddressBits') == 39 and transport == 'memory':
+            if config.get('virtualAddressBits') in (39, 48) and transport == 'memory':
                 check_core_translations(lines, config, program, model.requests)
-            elif transport == 'axi' and (fragmented_accesses(config) or config.get('virtualAddressBits') == 39 or config.get('dCacheBytes') or any(event[0] == 'atomic' for event in model.requests) or config.get('enableBurstRefill') or name in ('fence_ordering', 'synchronization')):
+            elif transport == 'axi' and (fragmented_accesses(config) or config.get('virtualAddressBits') in (39, 48) or config.get('dCacheBytes') or any(event[0] == 'atomic' for event in model.requests) or config.get('enableBurstRefill') or name in ('fence_ordering', 'synchronization')):
                 checked = check_multicore(raw_lines, config, program, name, atomic_metadata=True)
                 if seed == 1 and any('ATOMIC_ACCEPT ' in line for line in raw_lines):
                     reservation_guards = check_event_guards(raw_lines, config, program, name, [('atomicParentFault', next(i for i, line in enumerate(raw_lines) if event_fields(line)[:1] == ['ATOMIC_ACCEPT']), 5, 1, 'Invalid accepted atomic instruction')])
@@ -1769,9 +1771,9 @@ def compare(binary, directory, config, transport='axi', selected=()):
                 assert [tuple(int(value, 16) for value in line.split()[1:]) for line in lines if line.startswith('ATOMIC ')] == expected_atomics, 'Memory atomic metadata differs from independent instructions'
                 requests = [(v[1], int(v[2], 16), int(v[3]), int(v[4], 16)) for line in lines
                             if line.startswith('REQUEST ') for v in [line.split()] if v[1] != 'fetch']
-                if config.get('virtualAddressBits') != 39:
+                if config.get('virtualAddressBits') not in (39, 48):
                     assert requests == [r for r in model.requests if r[0] != 'fetch'], f'{name}: unexpected Core requests'
-            if not config.get('dCacheBytes') and config.get('virtualAddressBits') != 39 and (config.get('enableUserMode') or any(line.startswith('ACCESS_PRIVILEGE ') for line in lines)):
+            if not config.get('dCacheBytes') and config.get('virtualAddressBits') not in (39, 48) and (config.get('enableUserMode') or any(line.startswith('ACCESS_PRIVILEGE ') for line in lines)):
                 check_access_privileges(lines, expected_modes, model.requests, model.request_privileges, config.get('enableUserMode', False))
             fetches = check_fetches(lines, dict(config, fetchBeatBytes=8) if transport == 'memory' else config, program.faults, model.local_fetch_faults)
             if name == 'pipeline_redirect':
@@ -1792,7 +1794,7 @@ def compare(binary, directory, config, transport='axi', selected=()):
             count += len(actual)
             elapsed = next(int(line.split()[1]) for line in lines if line.startswith('CYCLES '))
             issue_streak, retire_streak = next(tuple(map(int, line.split()[1:])) for line in lines if line.startswith('THROUGHPUT '))
-            full_width = name in ('pipeline_integer_stream', 'pipeline_dependency_stream', *(['pipeline_dependency_chain'] if config.get('issueWidth', 1) == 1 else [])) and config.get('virtualAddressBits') != 39
+            full_width = name in ('pipeline_integer_stream', 'pipeline_dependency_stream', *(['pipeline_dependency_chain'] if config.get('issueWidth', 1) == 1 else [])) and config.get('virtualAddressBits') not in (39, 48)
             full_width |= name == 'sv39_integer_stream' and bool(config.get('tlbEntries'))
             if full_width and config['iCacheBytes']:
                 assert min(issue_streak, retire_streak) >= 64, f'{name}: native cached pipeline did not sustain the configured issue and retirement width'
@@ -1943,7 +1945,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
     work_records = [[] for _ in range(harts)]
     hit_addresses = [Counter() for _ in range(harts)]
     data_cache = bool(config.get('dCacheBytes'))
-    translated = config.get('virtualAddressBits') == 39
+    translated = config.get('virtualAddressBits') in (39, 48)
     observed_data = data_cache or translated or tracked_lsu
     implicit, walkers = [None] * harts, [None] * harts
     walks = [[None, None] for _ in range(harts)]
@@ -3847,7 +3849,7 @@ def check_translation_guards(lines, config, program):
         hcontext = hypervisor_context(fields, config)
         guest = bool(hcontext and hcontext[0])
         root = hcontext[1] if guest else int(fields[6], 16)
-        return int(fields[3], 16) != 3 and root >> 60 == 8 or guest and hcontext[2] >> 60 == 8
+        return int(fields[3], 16) != 3 and root >> 60 in (8, 9) or guest and hcontext[2] >> 60 in (8, 9)
     paged = any(paged_request(fields) for fields in map(event_fields, lines))
     for index, line in enumerate(lines):
         fields = line.split()
@@ -4003,7 +4005,7 @@ def verify_software(args):
     with ProcessPoolExecutor(max_workers=min(args.jobs, len(tasks))) as executor:
         reports = list(executor.map(software_schedule, tasks))
     guards = (check_translation_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program)
-              if config.get('virtualAddressBits') == 39 and config['hartCount'] == 1 and not config['dCacheBytes'] else [])
+              if config.get('virtualAddressBits') in (39, 48) and config['hartCount'] == 1 and not config['dCacheBytes'] else [])
     writeback_guards = check_writeback_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program, 'software') if config.get('dCacheWriteback') else []
     counter_guards = check_counter_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program) if 0xc02 in profile.get('requiredCsrs', []) else []
     block_guards = (check_cache_block_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program)
@@ -4249,7 +4251,9 @@ def main():
     parser.add_argument('--jobs', type=int, choices=range(1, 17), default=1)
     parser.add_argument('--user-mode', action='store_true')
     parser.add_argument('--supervisor-mode', action='store_true')
-    parser.add_argument('--sv39', action='store_true')
+    paging = parser.add_mutually_exclusive_group()
+    paging.add_argument('--sv39', action='store_true')
+    paging.add_argument('--sv48', action='store_true')
     parser.add_argument('--svinval', action='store_true')
     parser.add_argument('--svpbmt', action='store_true')
     parser.add_argument('--svnapot', action='store_true')
@@ -4310,11 +4314,11 @@ def main():
         parser.error('Read capacity software requires --harts 16')
     if matrix and any((args.svpbmt, args.svnapot, args.svinval, args.ssnpm)):
         parser.error('Configure supervisor memory extensions through --config for software matrices')
-    if args.svpbmt or args.svnapot:
+    if (args.svpbmt or args.svnapot) and not args.sv48:
         args.sv39 = True
-    if any((args.tlb_entries, args.i_tlb_entries, args.d_tlb_entries, args.asid_bits)) and not args.sv39:
-        parser.error('Translation cache and ASID options require --sv39')
-    if args.sv39 or args.svinval or args.ssnpm:
+    if any((args.tlb_entries, args.i_tlb_entries, args.d_tlb_entries, args.asid_bits)) and not (args.sv39 or args.sv48):
+        parser.error('Translation cache and ASID options require --sv39 or --sv48')
+    if args.sv39 or args.sv48 or args.svinval or args.ssnpm:
         args.supervisor_mode = True
     if args.supervisor_mode:
         args.user_mode = args.interrupts = True
@@ -4381,8 +4385,8 @@ def main():
             config['enableUserMode'] = True
         if args.supervisor_mode:
             config['enableSupervisorMode'] = True
-        if args.sv39:
-            config['virtualAddressBits'] = 39
+        if args.sv39 or args.sv48:
+            config['virtualAddressBits'] = 48 if args.sv48 else 39
         config_path = directory / 'input.json'
         config_path.write_text(json.dumps(config, indent=2) + '\n')
         rtl = directory / 'rtl'
@@ -4451,8 +4455,8 @@ def main():
                 config['enableUserMode'] = True
             if args.supervisor_mode:
                 config.update(enableSupervisorMode=True, enableInterrupts=True)
-            if args.sv39:
-                config['virtualAddressBits'] = 39
+            if args.sv39 or args.sv48:
+                config['virtualAddressBits'] = 48 if args.sv48 else 39
             if args.platform_only:
                 local_base = int(config['resetVector']) + 0x10000
                 config.update(localInterruptBase=str(local_base))
@@ -4471,7 +4475,7 @@ def main():
             report = compare_multicore(binary, directory, manifest['parameters'], args.selected, args.platform_only)
             report['interfaceContracts'] = verify_contracts(
                 rtl, directory / 'contracts', modules=('DitDahA1MemoryArbiter', 'DitDahA1MemoryFabric', *(('DitDahA1ReadQueue',) if config.get('fabricReadSlots') or harts > 1 else ()),
-                                                      *(('DitDahA1Backend', 'DitDahA1Lsu') if args.load_queue_entries == 2 and not args.sv39 else ()),
+                                                      *(('DitDahA1Backend', 'DitDahA1Lsu') if args.load_queue_entries == 2 and not (args.sv39 or args.sv48) else ()),
                                                       *(('DitDahA1DataCache', 'DitDahA1Coherence') if args.dcache_bytes else ()),
                                                       *(('DitDahA1LocalInterrupts',) if args.platform_only else ())))
             report['instructionStorage'] = verify_storage(rtl, directory / 'storage')

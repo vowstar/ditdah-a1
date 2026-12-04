@@ -6,6 +6,8 @@ import me.jiuyang.zaozi.*
 import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
+import java.lang.foreign.Arena
+import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DebugCsrPort extends Bundle:
   val enter = Flipped(Bool())
@@ -283,6 +285,9 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val htimedelta = Option.when(parameter.enableHypervisorMode && parameter.enableCounters)(RegInit(0.U(64)))
     val guestTime = (io.timeValue.getOrElse(0.U(64)) + htimedelta.getOrElse(0.U(64))).asBits.bits(63, 0).asUInt
     val guestTimerEnabled = hstce.getOrElse(false.B) & stce.getOrElse(false.B)
+    val sv48 = parameter.virtualAddressBits == 48
+    def storedMode(mode: Referable[Bits])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
+      if sv48 then 4.B(3) ## mode.bit(0).asBits else 8.B(4)
     if parameter.enableHypervisorMode then
       when(readAddress === 0x60a.U(12)) {
         io.readData := (guestTimerEnabled.asBits ## (hpbmte.getOrElse(false.B) & pbmte.getOrElse(false.B)).asBits ##
@@ -294,8 +299,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(io.write & (writeAddress === 0x680.U(12))) {
         val mode = io.writeData.asBits.bits(63, 60)
         hgatp.get := 0.U(64)
-        when(mode === 8.B(4)) {
-          hgatp.get := (8.B(4) ## 0.B(16) ## 0.B(56 - parameter.physicalAddressBits) ##
+        when(if sv48 then mode.bits(3, 1) === 4.B(3) else mode === 8.B(4)) {
+          hgatp.get := (storedMode(mode) ## 0.B(16) ## 0.B(56 - parameter.physicalAddressBits) ##
             io.writeData.asBits.bits(parameter.physicalAddressBits - 13, 2) ## 0.B(2)).asUInt
         }
       }
@@ -593,10 +598,10 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             val rootFits = if address == 0x280 || parameter.physicalAddressBits == 56 then true.B else
               io.writeData.asBits.bits(43, parameter.physicalAddressBits - 12) === 0.B(56 - parameter.physicalAddressBits)
             when(mode === 0.B(4)) { register := 0.U(64) }
-            when((mode === 8.B(4)) & rootFits) {
+            when((if sv48 then mode.bits(3, 1) === 4.B(3) else mode === 8.B(4)) & rootFits) {
               val asid = if parameter.asidBits == 0 then 0.B(16) else
                 0.B(16 - parameter.asidBits) ## io.writeData.asBits.bits(43 + parameter.asidBits, 44)
-              register := (8.B(4) ## asid ## io.writeData.asBits.bits(43, 0)).asUInt
+              register := (storedMode(mode) ## asid ## io.writeData.asBits.bits(43, 0)).asUInt
             }
           }
       when(io.sret) {

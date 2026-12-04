@@ -38,7 +38,7 @@ for name, overrides in (('unchanged', {}), ('derived', dict(harts=2)), ('supervi
     vars(selection).update(overrides)
     selected, _ = load_configuration(selection)
     assert selected['hartCount'] == overrides.get('harts', baseline['hartCount'])
-    assert bool(selected.get('enableSupervisorMode')) == bool(overrides.get('supervisor_mode') or overrides.get('sv39'))
+    assert bool(selected.get('enableSupervisorMode')) == bool(baseline.get('enableSupervisorMode') or overrides.get('supervisor_mode') or overrides.get('sv39'))
     assert selected['virtualAddressBits'] == (39 if overrides.get('sv39') else baseline['virtualAddressBits'])
     assert bool(selected.get('enableBurstRefill')) == bool(overrides.get('burst_refill'))
     assert selected.get('tlbEntries', 0) == overrides.get('tlb_entries', 0)
@@ -181,8 +181,8 @@ for index, (top, overrides, diagnostic) in enumerate((
         ('DitDahA1Frontend', {'resetVector': '2'}, 'Frontend resetVector must satisfy IALIGN'),
         ('DitDahA1MemoryFabric', {'axiDataBits': 96}, 'axiDataBits must be'),
         ('DitDahA1MemoryFabric', {'memoryRegions': [{'base': '0', 'size': '16'}, {'base': '8', 'size': '8'}]}, 'Memory regions must not overlap'),
-        ('DitDahA1Core', {'virtualAddressBits': 48}, 'RTL supports Bare or Sv39 addressing'),
-        ('DitDahA1Core', {'tlbEntries': 2}, 'Translation cache requires Sv39'))):
+        ('DitDahA1Core', {'virtualAddressBits': 47}, 'virtualAddressBits must select Bare, Sv39 or Sv48'),
+        ('DitDahA1Core', {'tlbEntries': 2}, 'Translation cache requires paged translation'))):
     config = directory / f'{top}-{index}.json'
     config.write_text(json.dumps(dict(parameters, **overrides)) + '\n')
     result = subprocess.run(['build-ditdah-a1', '--top', top, '--config', str(config),

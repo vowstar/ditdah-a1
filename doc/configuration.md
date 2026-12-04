@@ -25,7 +25,7 @@ Add `--trace` to retain separate DV bind files; `--no-trace` omits them.
 | --- | --- |
 | `hartCount`, `issueWidth` | 1–16 harts, 1–3 issue lanes |
 | `physicalAddressBits`, `axiDataBits` | 32–56 address bits; 64/128/256/512 data bits |
-| `pmpEntries`, `virtualAddressBits` | 0/16 PMP entries; 0 for Bare or 39 for Sv39 |
+| `pmpEntries`, `virtualAddressBits` | 0/16 PMP entries. Address width 48 (default) enables Sv39 and Sv48, 39 selects Sv39 only, and 0 selects Bare |
 | `iCacheBytes`, `dCacheBytes` | 0 or 8192/16384/32768/65536 bytes per hart |
 | `dCacheWays`, `dCacheRefillBytes` | 1/2 ways; 8/64-byte refills |
 | `l2CacheBytes` | 0 or 131072 bytes |
@@ -33,16 +33,16 @@ Add `--trace` to retain separate DV bind files; `--no-trace` omits them.
 | `tlbEntries`, `iTlbEntries`, `dTlbEntries`, `asidBits` | 0/2/4 entries per bank; 0/4 ASID bits |
 | `branchPredictorEntries` | 0/8/16; nonzero requires `enableBranchPrediction` |
 | `floatingPointBits`, `hpmCounters` | 0/32/64 FP bits; 0–29 implemented HPM counters |
-| `enableSvnapot`, `enableSvpbmt` | Optional 64 KiB mappings and page memory types; both require Sv39 |
+| `enableSvnapot`, `enableSvpbmt` | Optional 64 KiB mappings and page memory types; both require paged translation |
 | `enableSvinval`, `enableSsnpm` | Optional supervisor invalidation and host/guest pointer masking; both require supervisor mode |
-| `enableHypervisorMode` | Optional H with HS/VS/VU; requires Sv39 |
+| `enableHypervisorMode` | Optional H with HS/VS/VU; requires paged translation |
 | `enableVector`, `vectorVlen`, `vectorDlen` | Optional RVV 1.0 (`ELEN=64`, default false); VLEN 128–2048, DLEN 64–2048 (`DLEN <= VLEN`) |
 | `vectorMemBits`, `enableZvfhmin`, `enableZvbb` | Vector wide-path width 64–512; optional Zvfhmin and Zvbb (Zvkt enabled with V) |
 
 The generated default has one M-mode hart, M/A enabled, Bare addressing and AXI128.
 Caches, PMP, interrupts, prediction and JTAG are disabled; RAM is 64 KiB at zero with `atomic=false`.
-`enableSupervisorMode` requires user mode and interrupts. Sv39 requires supervisor mode.
-Translation banks require Sv39; multiple harts require at least one fabric read slot.
+`enableSupervisorMode` requires user mode and interrupts. Paged translation requires supervisor mode.
+Translation banks require paged translation. Multiple harts require at least one fabric read slot.
 Fabric slots cannot exceed `hartCount * (1 + loadQueueEntries)`; automatic selection uses zero for one hart and two otherwise.
 
 ## ISA and execution
@@ -100,8 +100,8 @@ External writers require platform coordination; DMA coherence and persistence ac
 The shared cache is direct-mapped, non-inclusive and write-through without write allocation, with one active read.
 Private caches retain dirty ownership. Writes invalidate shared copies; exclusive and device traffic bypass shared storage.
 
-Sv39/Svade supports 4 KiB/2 MiB/1 GiB pages and one walker per hart, with S-mode PMP/PMA checks on PTE reads.
-Local I/D translation entries clear on satp writes; ASID-tagged shared entries can survive context changes.
+Sv39 supports 4 KiB, 2 MiB and 1 GiB leaves. Sv48 adds a fourth level with 512 GiB leaves. Each hart has one walker with S-mode PMP/PMA checks on PTE reads and Svade faults on clear A/D bits.
+Local I/D entries clear on satp writes. Shared entries can survive same-mode ASID changes. Changing between Sv39 and Sv48 invalidates every bank.
 Where configured, selective SFENCE.VMA handles VA/ASID/global mappings; other configurations invalidate more entries.
 Maintenance excludes stale refills while accepted requests drain.
 Sv39/A retains one atomic translation when the private data TLB is absent; it also participates in maintenance.
@@ -111,12 +111,12 @@ PMP and static access permissions remain independent of page memory types.
 Cacheable/noncacheable aliases require `fence iorw,iorw; cbo.flush; fence iorw,iorw` when switching attributes.
 SINVAL.VMA uses the existing maintenance service; both invalidation-ordering instructions serialize execution.
 Host `senvcfg.PMM` supports encodings 00/10 for PMLEN 0/7; unsupported encodings select zero.
-Masking covers effective U-mode explicit data accesses, including MPRV, and is disabled by MXR in Bare and Sv39.
+Masking covers effective U-mode explicit data accesses, including MPRV, and is disabled by MXR. The walker checks the effective address against the current mode after pointer masking.
 Instruction fetch, page-table reads and translation-maintenance operands retain their original addresses.
 Successful PMP writes restart younger execution and clear translation layers while accepted fetches drain.
 
 H adds HLV/HLVX/HSV and guest CSR/trap state. The same walker performs VS translation, G translation of VS page-table reads, and final G translation.
-`vsatp` supports Bare/Sv39 and `hgatp` supports Bare/Sv39x4; VMIDLEN and GEILEN are zero.
+`vsatp` accepts the same modes as `satp`. The corresponding G modes use a 16 KiB root and accept 41-bit (Sv39x4) or 50-bit (Sv48x4) guest physical addresses. VMIDLEN and GEILEN are zero.
 HFENCE and enabled HINVAL instructions conservatively invalidate translation banks and exclude stale refills.
 Guest explicit data accesses use the applicable host/guest pointer controls. HLVX bypasses masking.
 HLVX target translations check PTE X, with separate physical read and execute checks.

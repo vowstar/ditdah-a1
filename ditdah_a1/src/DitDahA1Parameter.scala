@@ -10,7 +10,7 @@ case class DitDahA1Parameter(
   hartCount: Int = 1,
   fabricReadSlots: Option[Int] = None,
   physicalAddressBits: Int = 56,
-  virtualAddressBits: Int = 39,
+  virtualAddressBits: Int = 48,
   tlbEntries: Int = 0,
   iTlbEntries: Int = 0,
   dTlbEntries: Int = 0,
@@ -123,7 +123,7 @@ case class DitDahA1Parameter(
     require((resetVector & (if enableC then 1 else 3)) == 0, "Frontend resetVector must satisfy IALIGN")
 
   def validateBackend(): Unit =
-    require(asidBits == 0 || enableTranslation, "ASID requires Sv39")
+    require(asidBits == 0 || enableTranslation, "ASID requires paged translation")
     validateProtection()
     validatePrediction()
     validateCounters()
@@ -146,18 +146,17 @@ case class DitDahA1Parameter(
     require(branchPredictorEntries == 0 || enableBranchPrediction, "Dynamic prediction requires branch prediction")
 
   def validateCore(): Unit =
-    require(Set(0, 39).contains(virtualAddressBits), "RTL supports Bare or Sv39 addressing")
-    require(!hasTranslationCache || enableTranslation, "Translation cache requires Sv39")
+    require(!hasTranslationCache || enableTranslation, "Translation cache requires paged translation")
     validateFrontend()
     validateBackend()
 
   def validateProtection(): Unit =
-    require(!enableHypervisorMode || enableTranslation, "Hypervisor mode requires Sv39")
+    require(!enableHypervisorMode || enableTranslation, "Hypervisor mode requires paged translation")
     require(!enableSvinval || enableSupervisorMode, "Svinval requires supervisor mode")
-    require(!enableSvpbmt || enableTranslation, "Svpbmt requires Sv39")
-    require(!enableSvnapot || enableTranslation, "Svnapot requires Sv39")
+    require(!enableSvpbmt || enableTranslation, "Svpbmt requires paged translation")
+    require(!enableSvnapot || enableTranslation, "Svnapot requires paged translation")
     require(!enableSsnpm || enableSupervisorMode, "Ssnpm requires supervisor mode")
-    require(virtualAddressBits != 39 || enableSupervisorMode, "Sv39 requires supervisor mode")
+    require(virtualAddressBits == 0 || enableSupervisorMode, "Paged translation requires supervisor mode")
     require(pmpEntries == 0 || pmpEntries == 16, "RTL supports zero or sixteen PMP entries")
     require(!enableSupervisorMode || (enableUserMode && enableInterrupts), "Supervisor mode requires user mode and interrupts")
 
@@ -193,7 +192,7 @@ case class DitDahA1Parameter(
         r.base <= base && base + 65536 <= r.base + r.size), "Local interrupts require a readable writable device region")
     }
 
-  def enableTranslation: Boolean = virtualAddressBits == 39 && enableSupervisorMode
+  def enableTranslation: Boolean = virtualAddressBits != 0 && enableSupervisorMode
   def blockMemoryRegions: Seq[MemoryRegion] =
     memoryRegions.sortBy(_.base).foldLeft(Vector.empty[MemoryRegion]) { (regions, region) =>
       regions.lastOption match

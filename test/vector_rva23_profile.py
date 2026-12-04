@@ -41,7 +41,7 @@ EXPECTED_MANIFEST_EXTENSIONS = {
     "Zba", "Zbb", "Zbs", "Zicond", "Zimop", "Zcb", "Zcmop",
     "Zfa", "Zfhmin", "Zawrs", "Zicbop", "Zicboz", "Zicbom", "Zic64b",
     "Zicntr", "Zihpm", "Sscounterenw", "Sscofpmf", "Sstc",
-    "H", "Svinval", "Svpbmt", "Svnapot", "Ssnpm", "Supm",
+    "H", "Shvsatpa", "Shgatpa", "Svinval", "Svpbmt", "Svnapot", "Ssnpm", "Supm",
     "V", "Zvkt", "Zvfhmin", "Zvbb",
 }
 
@@ -87,7 +87,7 @@ def make_rva23_config(base_config: Path, harts: int, trace: bool) -> dict[str, A
         "enableUserMode": True,
         "enableSupervisorMode": True,
         "enableHypervisorMode": True,
-        "virtualAddressBits": 39,
+        "virtualAddressBits": 48,
         "tlbEntries": 4,
         "iTlbEntries": 4,
         "dTlbEntries": 4,
@@ -109,13 +109,14 @@ def make_rva23_config(base_config: Path, harts: int, trace: bool) -> dict[str, A
 
 
 def build_rva23_rtl(base_config: Path, rtl_dir: Path, harts: int, trace: bool, *, refresh: bool = False) -> Path:
+    cfg_path = rtl_dir / "input.json"
     manifest_path = rtl_dir / "ditdah_a1_config.json"
     filelist = rtl_dir / "filelist.f"
     cached = filelist.is_file() and manifest_path.is_file()
     if cached and not refresh:
         return rtl_dir
     cfg = make_rva23_config(base_config, harts, trace)
-    if cached:
+    if cached and cfg_path.is_file() and json.loads(cfg_path.read_text()) == cfg:
         manifest = json.loads(manifest_path.read_text())
         sources = manifest.get("sourceHashes", {})
         if (all(manifest["parameters"].get(key) == value for key, value in cfg.items()) and sources
@@ -124,7 +125,6 @@ def build_rva23_rtl(base_config: Path, rtl_dir: Path, harts: int, trace: bool, *
                 and all((rtl_dir / name).is_file() for name in filelist.read_text().splitlines() if name)):
             return rtl_dir
     rtl_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = rtl_dir / "input.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     flag = "--trace" if trace else "--no-trace"
     vd.run_cmd(
@@ -141,7 +141,7 @@ def check_rva23_manifest(rtl_dir: Path, expected_harts: int) -> dict[str, Any]:
     exts = set(impl["extensions"])
     missing = EXPECTED_MANIFEST_EXTENSIONS - exts
     assert not missing, f"Missing mandatory extensions in manifest: {sorted(missing)}"
-    assert impl["translation"] == "Sv39/Sv39x4/Svade", impl["translation"]
+    assert impl["translation"] == "Sv39/Sv48/Sv39x4/Sv48x4/Svade", impl["translation"]
     assert impl["enableMisaligned"] is True
     assert impl["privilege"] == "MSU"
     assert impl["issueWidth"] == 3
@@ -770,8 +770,6 @@ def compile_1h_diff_sim(rtl_dir: Path, build_dir: Path) -> tuple[Path, dict[str,
 def compile_2h_smp_sim(rtl_dir: Path, build_dir: Path, harts: int = 2) -> Path:
     build_dir.mkdir(parents=True, exist_ok=True)
     sim_bin = build_dir / "obj" / "VDitDahA1"
-    if sim_bin.is_file():
-        return sim_bin
     irq_ties = "\n".join(
         f"    dut->interrupts_{h}_software = 0; dut->interrupts_{h}_timer = 0; dut->interrupts_{h}_external = 0;"
         for h in range(harts)
@@ -1324,14 +1322,17 @@ e64_off_loop:
     vsseg2e64.v v28, (s1)
     vlseg2e64.v v30, (s1)
 
-    # 2. Setup Sv39 identity map for pages 0..4, leave page 5 (0x80005000) UNMAPPED
+    # 2. Setup Sv48 identity map for pages 0..4, leave page 5 (0x80005000) UNMAPPED
     li t0, 0x80010000
-    li t1, 0x80013000
+    li t1, 0x80014000
 zero_pt:
     sd zero, 0(t0)
     addi t0, t0, 8
     blt t0, t1, zero_pt
 
+    li t0, 0x80013000
+    li t1, ((0x80010000 >> 12) << 10) | 1
+    sd t1, 0(t0)
     li t0, 0x80010000 + 16
     li t1, ((0x80011000 >> 12) << 10) | 1
     sd t1, 0(t0)
@@ -1362,7 +1363,7 @@ seed_cross:
     li t4, 48
     blt t1, t4, seed_cross
 
-    li t0, (8 << 60) | (0x80010000 >> 12)
+    li t0, (9 << 60) | (0x80013000 >> 12)
     csrw satp, t0
     sfence.vma
 
@@ -1546,15 +1547,20 @@ _start:
     csrs mstatus, t0
     csrw fcsr, zero
 
-    # Build identity Sv39x4 G-stage page table at 0x80030000 (16 KiB aligned root: L2=0x80030000, L1=0x80034000, L0=0x80035000)
-    # and VS-stage Sv39 page table at 0x80036000 (L2=0x80036000, L1=0x80037000, L0=0x80038000)
+    # Build four-level identity mappings. The 16 KiB G root starts at 0x8003c000.
     li t0, 0x80030000
-    li t1, 0x80039000
+    li t1, 0x80040000
 zero_hpt:
     sd zero, 0(t0)
     addi t0, t0, 8
     blt t0, t1, zero_hpt
 
+    li t0, 0x8003c000
+    li t1, ((0x80030000 >> 12) << 10) | 1
+    sd t1, 0(t0)
+    li t0, 0x80039000
+    li t1, ((0x80036000 >> 12) << 10) | 1
+    sd t1, 0(t0)
     # G-stage L2[2] -> L1 (0x80034000), L1[0] -> L0 (0x80035000)
     li t0, 0x80030000 + 16
     li t1, ((0x80034000 >> 12) << 10) | 1
@@ -1679,12 +1685,17 @@ vs_map_next:
 hs_entry:
     la t0, hs_trap_handler
     csrw stvec, t0
-    # Configure G-stage hgatp = Sv39x4 | (0x80030000 >> 12)
-    li t0, (8 << 60) | (0x80030000 >> 12)
+    # Configure G-stage hgatp = Sv48x4 | (0x8003c000 >> 12)
+    li t0, (9 << 60) | (0x8003c000 >> 12)
     csrw hgatp, t0
-    # Configure VS-stage vsatp = Sv39 | (0x80036000 >> 12)
-    li t0, (8 << 60) | (0x80036000 >> 12)
+    # Configure VS-stage vsatp = Sv48 | (0x80039000 >> 12)
+    li t0, (9 << 60) | (0x80039000 >> 12)
     csrw vsatp, t0
+    .option push
+    .option arch, +h
+    hfence.vvma zero, zero
+    hfence.gvma zero, zero
+    .option pop
     # Exercise Svinval in HS-mode: sfence.w.inval, hinval.vvma, hinval.gvma, sfence.inval.ir
     sfence.w.inval
     hinval.vvma zero, zero
@@ -2482,6 +2493,10 @@ extern void console_putc(int character);
 
 static volatile uint32_t pt_ready __attribute__((aligned(64))) = 0;
 static volatile uint32_t done_count __attribute__((aligned(64))) = 0;
+static uint64_t pt_l2[512] __attribute__((aligned(4096)));
+static uint64_t old_page[512] __attribute__((aligned(4096))) = {17};
+static uint64_t new_page[512] __attribute__((aligned(4096))) = {29};
+static volatile uint32_t alias_ready, mapping_changed;
 static uint64_t pt_root[512] __attribute__((aligned(4096)));
 static uint64_t pt_ram_l1[512] __attribute__((aligned(4096)));
 static uint64_t pt_ram_l0[512] __attribute__((aligned(4096)));
@@ -2506,10 +2521,12 @@ static uint32_t expected_lane(uint32_t hart, uint32_t i) {
     return rot + (hart * 29u + i);
 }
 
-static void setup_sv39_tables(void) {
+static void setup_sv48_tables(void) {
     /* 1 GiB gigapage for 0x00000000..0x3fffffff (console + local interrupts) */
-    pt_root[0] = ((0x00000000UL >> 12) << 10) | 0xCFUL;
-    pt_root[2] = (((uint64_t)(uintptr_t)pt_ram_l1 >> 12) << 10) | 0x01UL;
+    pt_root[0] = pt_root[1] = ((uintptr_t)pt_l2 >> 2) | 1;
+    pt_ram_l0[256] = ((uintptr_t)old_page >> 2) | 0xcf;
+    pt_l2[0] = ((0x00000000UL >> 12) << 10) | 0xCFUL;
+    pt_l2[2] = (((uint64_t)(uintptr_t)pt_ram_l1 >> 12) << 10) | 0x01UL;
     pt_ram_l1[0] = (((uint64_t)(uintptr_t)pt_ram_l0 >> 12) << 10) | 0x01UL;
     for (uint64_t p = 0; p < 128; ++p) {
         uint64_t pa = 0x80000000UL + (p << 12);
@@ -2530,13 +2547,13 @@ int main(void) {
     __asm__ volatile ("csrw mcounteren, %0" :: "r"(0x1FUL));
 
     if (hart == 0) {
-        setup_sv39_tables();
+        setup_sv48_tables();
     } else {
         while (!__atomic_load_n(&pt_ready, __ATOMIC_ACQUIRE)) {}
     }
 
-    /* Enable Sv39 for data accesses (MPRV=1, MPP=S) + Svinval */
-    uint64_t satp_val = (8UL << 60) | (((uint64_t)(uintptr_t)pt_root) >> 12);
+    /* Enable Sv48 for data accesses (MPRV=1, MPP=S) + Svinval */
+    uint64_t satp_val = (9UL << 60) | (((uint64_t)(uintptr_t)pt_root) >> 12);
     __asm__ volatile (
         "csrw satp, %0\n"
         "sfence.w.inval\n"
@@ -2548,6 +2565,20 @@ int main(void) {
         "csrs mstatus, t0\n"
         :: "r"(satp_val) : "t0", "memory"
     );
+
+    /* Both harts cache the old high VA before the writer publishes a replacement PTE. */
+    volatile uint64_t *alias = (volatile uint64_t *)((1UL << 39) + 0x80100000UL);
+    if (*alias != 17) return 10;
+    __atomic_fetch_add(&alias_ready, 1, __ATOMIC_ACQ_REL);
+    if (hart == 0) {
+        while (__atomic_load_n(&alias_ready, __ATOMIC_ACQUIRE) != 2) {}
+        pt_ram_l0[256] = ((uintptr_t)new_page >> 2) | 0xcf;
+        __atomic_store_n(&mapping_changed, 1, __ATOMIC_RELEASE);
+    } else {
+        while (!__atomic_load_n(&mapping_changed, __ATOMIC_ACQUIRE)) {}
+    }
+    __asm__ volatile ("sfence.vma %0, zero" :: "r"(alias) : "memory");
+    if (*alias != 29) return 11;
 
     /* 1. Zba/Zbb/Zbs + Zicond + Zimop/Zcmop + Zfa/Zfhmin + Zicboz/Zicbom + Zawrs */
     uint64_t mop_res = 1;
@@ -2787,14 +2818,14 @@ def main() -> None:
 
     rtl_1h = args.rtl_1h or (out / "rtl_1h_trace")
     rtl_2h = args.rtl_2h or (out / "rtl_2h_notrace")
-    build_rva23_rtl(args.base_config, rtl_1h, harts=1, trace=True, refresh=args.only_timer_irq and args.rtl_1h is None)
+    build_rva23_rtl(args.base_config, rtl_1h, harts=1, trace=True, refresh=args.rtl_1h is None)
     m1 = check_rva23_manifest(rtl_1h, expected_harts=1)
     if args.only_timer_irq:
         sim_1h, _ = compile_1h_diff_sim(rtl_1h, out / "sim_1h")
         verify_vector_timer(sim_1h, out)
         return
 
-    build_rva23_rtl(args.base_config, rtl_2h, harts=2, trace=False)
+    build_rva23_rtl(args.base_config, rtl_2h, harts=2, trace=False, refresh=args.rtl_2h is None)
     check_rva23_manifest(rtl_2h, expected_harts=2)
     print(f"[MANIFEST PASS] 1h & 2h full RVA23S64 configs verified ({len(m1['implementation']['extensions'])} declared extensions)")
 
@@ -2818,14 +2849,14 @@ def main() -> None:
         f"zero_dup_store_bytes={len(mis_stats['store_bytes_by_pc'][xpage_vse32_pc])}"
     )
 
-    # Suite B: V + H(Sv39x4) + Ssstateen + Ssnpm/Supm + Svpbmt + Svnapot + Svinval + full RVA23 scalar/FP/CBO/Counters
+    # Suite B: V + H(Sv48x4) + Ssstateen + Ssnpm/Supm + Svpbmt + Svnapot + Svinval + full RVA23 scalar/FP/CBO/Counters
     hyp_dir = out / "suite_b_hypervisor"
     hyp_elf, hyp_bin = assemble_rva23_elf(HYPERVISOR_FULL_RVA23_ASM, hyp_dir, "hypervisor_rva23")
     hyp_dut = run_dut_rva23(sim_1h, hyp_bin, hyp_dir / "dut.jsonl")
     hyp_ref = run_spike_rva23(hyp_elf, vlen, hyp_dir / "spike.log")
     hyp_stats = compare_rva23_traces(hyp_dut, hyp_ref, vlen)
     print(
-        f"[SUITE B PASS] V+H(Sv39x4)+Ssstateen+Ssnpm/Supm+Svpbmt+Svnapot+Svinval+RVA23: "
+        f"[SUITE B PASS] V+H(Sv48x4)+Ssstateen+Ssnpm/Supm+Svpbmt+Svnapot+Svinval+RVA23: "
         f"commits={hyp_stats['commits']} vreg_updates={hyp_stats['vreg_updates']} "
         f"vec_mem_txns={hyp_stats['vec_mem_txns']}"
     )

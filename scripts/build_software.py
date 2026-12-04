@@ -12,8 +12,8 @@ import subprocess
 
 def load_configuration(args):
     issue_width = getattr(args, 'issue_width', None)
-    sv39 = getattr(args, 'sv39', False)
-    supervisor_mode = getattr(args, 'supervisor_mode', False) or sv39
+    width = 39 if getattr(args, 'sv39', False) else 48 if getattr(args, 'sv48', False) else 0 if getattr(args, 'bare', False) else None
+    supervisor_mode = getattr(args, 'supervisor_mode', False) or width in (39, 48)
     tlb_entries = getattr(args, 'tlb_entries', None)
     translation = {key: getattr(args, option, None) for key, option in
                    (('iTlbEntries', 'i_tlb_entries'), ('dTlbEntries', 'd_tlb_entries'), ('asidBits', 'asid_bits'))}
@@ -26,7 +26,7 @@ def load_configuration(args):
     content = original.read_bytes()
     document = json.loads(content)
     config = document.get('parameters', document)
-    if args.harts is None and args.icache_bytes is None and args.dcache_bytes is None and not supervisor_mode and tlb_entries is None and burst_refill is None and data_refill is None and not translation and issue_width is None and not features:
+    if args.harts is None and args.icache_bytes is None and args.dcache_bytes is None and not supervisor_mode and width is None and tlb_entries is None and burst_refill is None and data_refill is None and not translation and issue_width is None and not features:
         return config, {}
     if issue_width is not None:
         config['issueWidth'] = issue_width
@@ -40,8 +40,8 @@ def load_configuration(args):
         config['dCacheRefillBytes'] = data_refill
     if supervisor_mode:
         config.update(enableSupervisorMode=True, enableUserMode=True, enableInterrupts=True)
-    if sv39:
-        config['virtualAddressBits'] = 39
+    if width is not None:
+        config['virtualAddressBits'] = width
     config.update(translation)
     config.update(features)
     if tlb_entries is not None:
@@ -79,7 +79,10 @@ def main():
     parser.add_argument('--counters', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--hpm-counters', type=int, choices=range(30))
     parser.add_argument('--sstc', action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument('--sv39', action='store_true')
+    paging = parser.add_mutually_exclusive_group()
+    paging.add_argument('--bare', action='store_true')
+    paging.add_argument('--sv39', action='store_true')
+    paging.add_argument('--sv48', action='store_true')
     parser.add_argument('--tlb-entries', type=int, choices=(0, 2, 4))
     for name in ('i-tlb-entries', 'd-tlb-entries', 'asid-bits'):
         parser.add_argument('--' + name, type=int, choices=(0, 4) if name == 'asid-bits' else (0, 2, 4))
@@ -125,7 +128,7 @@ def main():
     assert not set(args.expected_interrupt) & {2, 6, 10} or config.get('enableHypervisorMode'), 'Virtual interrupts require hypervisor mode'
     supervisor_memory = args.program.resolve() == Path('software/tests/virtual_memory.S').resolve() and all(config.get('enable' + name) for name in ('Svinval', 'Svpbmt', 'Svnapot', 'Ssnpm'))
     if supervisor_memory:
-        assert config.get('virtualAddressBits') == 39 and 'Zicbom' in args.scalar, 'Supervisor memory software requires Sv39 and cache-block management'
+        assert config.get('enableSupervisorMode') and config.get('virtualAddressBits', 48) in (39, 48) and 'Zicbom' in args.scalar, 'Supervisor memory software requires paged supervisor translation and cache-block management'
         required_extensions += ['Svinval', 'Svpbmt', 'Svnapot', 'Ssnpm', 'Supm']
     assert not counter_program or config.get('pmpEntries', 0) > 0 and {'Sscofpmf', 'Sstc'} <= set(required_extensions), 'Counter software requires protection, overflow and supervisor timers'
     command = [args.tool_prefix + 'gcc', '-march=' + args.isa + '_zicsr_zifencei' + ''.join('_' + name.lower() for name in sorted(set(args.bitmanip) | set(args.scalar)) + counter_extensions),

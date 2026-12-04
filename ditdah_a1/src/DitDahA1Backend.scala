@@ -808,9 +808,17 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val translationUpdate = if parameter.enableTranslation then
       retire.bits.sfenceVma | guestRootUpdate | (retire.bits.csrWrite & (retire.bits.csrAddress === 0x180.U(12))) else false.B
     val satpUpdate = retire.bits.csrWrite & (retire.bits.csrAddress === 0x180.U(12))
+    val invalidateSatp = if parameter.asidBits == 0 then satpUpdate
+      else if parameter.virtualAddressBits == 48 && !parameter.enableHypervisorMode then
+        val word = retire.bits.csrData.asBits
+        val rootFits = if parameter.physicalAddressBits == 56 then true.B else
+          word.bits(43, parameter.physicalAddressBits - 12) === 0.B(56 - parameter.physicalAddressBits)
+        val accepted = (word.bits(63, 60) === 0.B(4)) | ((word.bits(63, 61) === 4.B(3)) & rootFits)
+        satpUpdate & accepted & (io.translationState.get.satp.asBits.bit(60) ^ word.bit(60))
+      else false.B
     io.invalidateTranslation.foreach(_ := retired & (pmpUpdate | guestRootUpdate |
-      (parameter.enableHypervisorMode.B & retire.bits.sfenceVma) | (if parameter.preciseTranslationMaintenance then
-      (if parameter.asidBits == 0 then satpUpdate else false.B) else translationUpdate)))
+      (parameter.enableHypervisorMode.B & retire.bits.sfenceVma) |
+      (if parameter.preciseTranslationMaintenance then invalidateSatp else translationUpdate)))
     io.translationMaintenance.foreach { maintenance =>
       maintenance.valid := retired & !retire.bits.instruction.fault & (retire.bits.sfenceVma | (parameter.asidBits != 0).B & satpUpdate)
       maintenance.fence := retire.bits.sfenceVma

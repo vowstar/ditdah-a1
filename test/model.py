@@ -345,7 +345,7 @@ def pointer_address(address, enabled, virtual):
     return signed(address, 57) & MASK if virtual else address
 
 
-def sv39_walk(address, kind, privilege, satp, status, read_pte, *, svpbmt=False, pbmte=False, svnapot=False, guest=False, leaf=None):
+def page_walk(address, kind, privilege, satp, status, read_pte, *, svpbmt=False, pbmte=False, svnapot=False, guest=False, leaf=None):
     if guest:
         privilege = 0
     if privilege == 3 or satp >> 60 == 0:
@@ -353,13 +353,16 @@ def sv39_walk(address, kind, privilege, satp, status, read_pte, *, svpbmt=False,
     page_cause, access_cause = {'fetch': (12, 1), 'read': (13, 5), 'execute': (13, 5), 'write': (15, 7), 'atomic': (15, 7), 'management': (15, 7)}[kind]
     if guest:
         page_cause = {'fetch': 20, 'read': 21, 'execute': 21, 'write': 23, 'atomic': 23, 'management': 23}[kind]
-    canonical = address < 1 << 41 and not satp & 3 if guest else (signed(address, 39) & MASK) == address
-    if satp >> 60 != 8 or not canonical:
+    mode = satp >> 60
+    width = 48 if mode == 9 else 39
+    root_level = (width - 12) // 9 - 1
+    canonical = address < 1 << (width + 2) and not satp & 3 if guest else (signed(address, width) & MASK) == address
+    if mode not in (8, 9) or not canonical:
         raise Fault(page_cause, address)
     table = (satp & ((1 << 44) - 1)) << 12
-    for level in (2, 1, 0):
+    for level in range(root_level, -1, -1):
         try:
-            pte = read_pte(table + ((address >> (12 + 9 * level)) & (2047 if guest and level == 2 else 511)) * 8)
+            pte = read_pte(table + ((address >> (12 + 9 * level)) & (2047 if guest and level == root_level else 511)) * 8)
         except Fault as error:
             if error.cause in (20, 21, 23):
                 raise
@@ -404,7 +407,7 @@ def two_stage_walk(address, kind, privilege, vsatp, hgatp, status, vsstatus, rea
 
     def translate_guest(gpa, access, implicit=False):
         types['g'] = 0
-        return sv39_walk(gpa, access, 0, hgatp, status & (1 << 19), read_guest_pte,
+        return page_walk(gpa, access, 0, hgatp, status & (1 << 19), read_guest_pte,
                          pbmte=pbmte, guest=True,
                          leaf=(lambda pte, level: leaf('implicit' if implicit else 'g', pte, level)) if leaf else None, **options)
 
@@ -422,7 +425,7 @@ def two_stage_walk(address, kind, privilege, vsatp, hgatp, status, vsstatus, rea
         return pte
 
     vs_permissions = (vsstatus & (1 << 18)) | ((status | vsstatus) & (1 << 19))
-    gpa = sv39_walk(address, kind, privilege, vsatp, vs_permissions, read_vs_pte,
+    gpa = page_walk(address, kind, privilege, vsatp, vs_permissions, read_vs_pte,
                     pbmte=pbmte and vs_pbmte,
                     leaf=(lambda pte, level: leaf('vs', pte, level)) if leaf else None, **options)
     try:
@@ -568,7 +571,7 @@ class Model:
 
     def translate(self, address, kind, privilege=None):
         self.translation_pbmt = 0
-        if self.config.get('virtualAddressBits') != 39:
+        if self.config.get('virtualAddressBits') not in (39, 48):
             return address
         privilege = (self.privilege if kind == 'fetch' else self.data_privilege()) if privilege is None else privilege
         if kind != 'fetch' and self.external_translation is not None:
@@ -594,7 +597,7 @@ class Model:
                 pbmte=bool(self.csrs.get(0x30a, 0) >> 62 & 1), vs_pbmte=bool(self.csrs.get(0x60a, 0) >> 62 & 1),
                 svnapot=self.config.get('enableSvnapot', False))
             return physical
-        return sv39_walk(address, kind, privilege, self.csrs[0x180], self.csrs[0x300], read_pte,
+        return page_walk(address, kind, privilege, self.csrs[0x180], self.csrs[0x300], read_pte,
                          svpbmt=self.config.get('enableSvpbmt', False), pbmte=bool(self.csrs.get(0x30a, 0) & (1 << 62)),
                          svnapot=self.config.get('enableSvnapot', False))
 
@@ -847,7 +850,7 @@ class Model:
         if address == 0x300:
             return self.csrs[address] | fp_status
         if address == 0x100:
-            mask = (3 << 32) | 0x122 | (0xc0000 if self.config.get('virtualAddressBits') == 39 else 0)
+            mask = (3 << 32) | 0x122 | (0xc0000 if self.config.get('virtualAddressBits') in (39, 48) else 0)
             if self.config.get('enableSsnpm'):
                 mask |= 1 << 19
             return (self.csrs[0x300] & mask) | fp_status
@@ -919,7 +922,7 @@ class Model:
             return
         if address in (0x10a, 0x30a, 0x60a):
             mask = (0x80 if self.config.get('enableZicboz') else 0) | (0x70 if self.config.get('enableZicbom') else 0)
-            if self.config.get('virtualAddressBits') == 39:
+            if self.config.get('virtualAddressBits') in (39, 48):
                 mask |= 1
             if address in (0x10a, 0x60a) and self.config.get('enableSsnpm'):
                 mask |= 2 << 32
@@ -944,25 +947,27 @@ class Model:
         if address == 0x300:
             previous = (value >> 11) & 3
             if self.config.get('enableSupervisorMode'):
-                mask = (0x7e01aa if self.config.get('virtualAddressBits') == 39 else 0x7201aa) | (0x80000 if self.config.get('enableSsnpm') else 0)
+                mask = (0x7e01aa if self.config.get('virtualAddressBits') in (39, 48) else 0x7201aa) | (0x80000 if self.config.get('enableSsnpm') else 0)
                 self.csrs[address] = (10 << 32) | (value & (mask | ((3 << 38) if self.config.get('enableHypervisorMode') else 0))) | ((previous if previous in (0, 1, 3) else 0) << 11)
             else:
                 self.csrs[address] = ((2 << 32) | (value & 0x220088) | (0x1800 if previous == 3 else 0)
                                       if self.config.get('enableUserMode') else 0x1800 | (value & 0x88))
         elif address == 0x100:
-            mask = (0xc0122 if self.config.get('virtualAddressBits') == 39 else 0x122) | (0x80000 if self.config.get('enableSsnpm') else 0)
+            mask = (0xc0122 if self.config.get('virtualAddressBits') in (39, 48) else 0x122) | (0x80000 if self.config.get('enableSsnpm') else 0)
             self.csrs[0x300] = (self.csrs[0x300] & ~mask) | (value & mask)
         elif address in (0x302, 0x303):
-            self.csrs[address] = value & (((0xb3ff if self.config.get('virtualAddressBits') == 39 else 0x3ff) | (0xf00400 if self.config.get('enableHypervisorMode') else 0)) if address == 0x302 else 0x222 | (0x2000 if self.config.get('hpmCounters') else 0))
+            self.csrs[address] = value & (((0xb3ff if self.config.get('virtualAddressBits') in (39, 48) else 0x3ff) | (0xf00400 if self.config.get('enableHypervisorMode') else 0)) if address == 0x302 else 0x222 | (0x2000 if self.config.get('hpmCounters') else 0))
             if address == 0x303 and self.config.get('enableHypervisorMode'):
                 self.csrs[address] |= 0x444
         elif address == 0x680:
-            self.csrs[address] = ((8 << 60) | (value & ((1 << (self.config['physicalAddressBits'] - 12)) - 1) & ~3)) if value >> 60 == 8 else 0
-        elif address in (0x180, 0x280) and self.config.get('virtualAddressBits') == 39:
+            mode = value >> 60
+            root = value & ((1 << (self.config['physicalAddressBits'] - 12)) - 1) & ~3
+            self.csrs[address] = (mode << 60) | root if mode == 8 or mode == 9 and self.config['virtualAddressBits'] == 48 else 0
+        elif address in (0x180, 0x280) and self.config.get('virtualAddressBits') in (39, 48):
             if value >> 60 == 0:
                 self.csrs[address] = 0
-            elif value >> 60 == 8 and (address == 0x280 or value & ((1 << 44) - 1) < 1 << (self.config['physicalAddressBits'] - 12)):
-                self.csrs[address] = (8 << 60) | (value & ((1 << (44 + self.config.get('asidBits', 0))) - 1))
+            elif (value >> 60 == 8 or value >> 60 == 9 and self.config["virtualAddressBits"] == 48) and (address == 0x280 or value & ((1 << 44) - 1) < 1 << (self.config['physicalAddressBits'] - 12)):
+                self.csrs[address] = (value >> 60 << 60) | (value & ((1 << (44 + self.config.get('asidBits', 0))) - 1))
         elif address == 0x304 and self.config.get('enableInterrupts', False):
             self.csrs[address] = value & ((0xaaa if self.config.get('enableSupervisorMode') else 0x888) | (0x444 if self.config.get('enableHypervisorMode') else 0) | (0x2000 if self.config.get('hpmCounters') else 0))
         elif address == 0x104:
@@ -1120,7 +1125,7 @@ class Model:
                     raise
             elif opcode == 0x0f and funct3 in (0, 1):
                 pass
-            elif (insn & 0xfe007fff == 0x12000073 and (self.config.get('virtualAddressBits') == 39 or self.config.get('enableSvinval')) or
+            elif (insn & 0xfe007fff == 0x12000073 and (self.config.get('virtualAddressBits') in (39, 48) or self.config.get('enableSvinval')) or
                   insn & 0xfe007fff == 0x16000073 and self.config.get('enableSvinval')):
                 if self.privilege == 0 or self.privilege == 1 and self.csrs[0x600 if self.virtual_mode else 0x300] & (1 << 20):
                     raise Fault(22 if self.virtual_mode else 2, insn)

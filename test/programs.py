@@ -490,6 +490,8 @@ def cases(base, protection=False, interrupts=False, user=False, local_interrupt_
                 p.offset = 0x200
                 p.emit(0x12000073, 0x18000073, 0x16000073, 0x18100073, addi(12, 0, 1))
                 yield f'svinval_p{privilege}_tvm{tvm}', p.finish()
+    if (scalar or {}).get('virtualAddressBits') == 48:
+        yield 'sv48_context', sv48_context(base, protection)
     if sv39:
         yield from sv39_cases(base, protection, writeback, bool(scalar and scalar.get('enableMisaligned')))
         if (scalar or {}).get('enableSvpbmt'):
@@ -513,6 +515,33 @@ def cases(base, protection=False, interrupts=False, user=False, local_interrupt_
                     for name, program in sv39_cases(base, protection, writeback, True, floating, masked=True):
                         if name.endswith(('misaligned_success', 'misaligned_missing', 'misaligned_pmp')):
                             yield 'pointer_' + name, program
+
+
+def sv48_context(base, protection):
+    p = Program(base)
+    narrow, wide, lower = (base + n * 4096 for n in (1, 2, 3))
+    low = 0x3100
+    high = (1 << 39) | low
+    negative = 0xffff800000000000 | low
+    for offset, value in ((0, (8 << 60) | narrow >> 12), (8, (9 << 60) | wide >> 12),
+                          (16, low), (24, high), (32, negative), (40, 0x20800)):
+        p.memory.update((base + 0x600 + offset + n, value >> (8*n) & 255) for n in range(8))
+    # Adjacent Sv48 roots share the low 39 address bits. The narrow root is a global gigapage.
+    for address, value in ((narrow, (base >> 2) | 0xef), (wide, (lower >> 2) | 1),
+                           (wide + 8, (narrow >> 2) | 1), (wide + 256*8, (narrow >> 2) | 1),
+                           (lower, (lower >> 2) | 1), (lower + 3*8, (wide >> 2) | 0xef),
+                           (lower + 0x100, 0x39), (wide + 0x100, 0x48)):
+        p.memory.update((address + n, value >> (8*n) & 255) for n in range(8))
+    if protection:
+        p.emit(addi(2, 0, -1), csr(0, 0x3b0, 2), addi(2, 0, 0x1f), csr(0, 0x3a0, 2))
+    p.address(10, 0x600)
+    for i in range(6):
+        p.emit(ld(11 + i, 10, 8*i))
+    p.emit(csr(0, 0x180, 11), csr(0, 0x300, 16), ld(20, 13),
+           csr(0, 0x180, 12), ld(21, 13), ld(22, 14), ld(23, 15),
+           csr(0, 0x180, 11), ld(24, 13), csr(0, 0x300, 0))
+    p.translation = {20: 0x39, 21: 0x48, 22: 0x39, 23: 0x39, 24: 0x39}
+    return p.finish()
 
 
 def sv39_cases(base, protection, writeback=False, misaligned=False, floating=None, invalidation=False, memory_type=0, masked=False, fetch_virtual=0x40000000, fetch_load=None):

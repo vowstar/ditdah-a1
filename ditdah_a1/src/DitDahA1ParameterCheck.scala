@@ -104,7 +104,7 @@ object DitDahA1ParameterCheck:
     assert(!DitDahA1Config.document(baseline.copy(pmpEntries = 64))("implementation").obj.contains("pmpEntries"))
     assert(DitDahA1Config.document(baseline)("target")("isa").str == "RV64GCB")
     assert(baseline.copy(l2CacheBytes = 0).l2CacheBytes == 0)
-    assert(baseline.copy(virtualAddressBits = 48).virtualAddressBits == 48)
+    assert(baseline.virtualAddressBits == 48)
     rejects { baseline.copy(resetVector = -1); () }
     rejects { baseline.copy(resetVector = 1); () }
     rejects { baseline.copy(resetVector = BigInt(1) << 56); () }
@@ -247,8 +247,13 @@ object DitDahA1ParameterCheck:
     rejects { paged.copy(enableSupervisorMode = false).validateCore() }
     rejects { paged.copy(enableSupervisorMode = false).validateFrontend() }
     rejects { paged.copy(enableSupervisorMode = false).validateBackend() }
-    rejects { paged.copy(virtualAddressBits = 48).validateRtl() }
-    rejects { paged.copy(virtualAddressBits = 48).validateCore() }
+    for hypervisor <- Seq(false, true) do
+      val wide = paged.copy(virtualAddressBits = baseline.virtualAddressBits, enableHypervisorMode = hypervisor)
+      wide.validateRtl()
+      val manifest = DitDahA1Config.document(wide)
+      assert(DitDahA1Config.parameter(manifest) == wide)
+      assert(manifest("implementation")("translation").str ==
+        (if hypervisor then "Sv39/Sv48/Sv39x4/Sv48x4/Svade" else "Sv39/Sv48/Svade"))
     val device = MemoryRegion(base = 0x2000000, size = 65536, executable = false, device = true)
     val platform = rtl.copy(enableInterrupts = true, localInterruptBase = Some(device.base), memoryRegions = rtl.memoryRegions :+ device)
     platform.validateRtl()

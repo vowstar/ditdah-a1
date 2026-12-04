@@ -23,6 +23,9 @@ object DitDahA1Config:
     upickle.default.read[DitDahA1Parameter](payload)
 
   def document(parameter: DitDahA1Parameter): ujson.Value =
+    val modes = if parameter.virtualAddressBits == 48 then Seq("Sv39", "Sv48") else Seq("Sv39")
+    val translation = if !parameter.enableTranslation then "Bare" else
+      (modes ++ (if parameter.enableHypervisorMode then modes.map(_ + "x4") else Seq.empty) :+ "Svade").mkString("/")
     ujson.Obj(
       "product" -> parameter.productName,
       "schemaVersion" -> 2,
@@ -34,6 +37,7 @@ object DitDahA1Config:
           "Zawrs" -> parameter.enableZawrs, "Zicntr" -> parameter.enableCounters, "Zihpm" -> parameter.enableCounters, "Sscounterenw" -> (parameter.enableCounters && parameter.enableSupervisorMode),
           "Sscofpmf" -> (parameter.enableCounters && parameter.hpmCounters > 0 && parameter.enableInterrupts),
           "Sstc" -> (parameter.enableSstc && parameter.enableCounters && parameter.enableSupervisorMode && parameter.enableInterrupts),
+          "Shvsatpa" -> parameter.enableHypervisorMode, "Shgatpa" -> parameter.enableHypervisorMode,
           "H" -> parameter.enableHypervisorMode, "Svinval" -> parameter.enableSvinval, "Svpbmt" -> parameter.enableSvpbmt,
           "Svnapot" -> parameter.enableSvnapot, "Ssnpm" -> parameter.enableSsnpm,
           "Supm" -> parameter.enableSsnpm,
@@ -43,7 +47,7 @@ object DitDahA1Config:
         "privilege" -> (if parameter.enableSupervisorMode then "MSU" else if parameter.enableUserMode then "MU" else "M"), "issueWidth" -> parameter.issueWidth, "maxInflight" -> parameter.maxInflight,
         "pipelineStages" -> parameter.pipelineStages, "backendCapacity" -> parameter.backendCapacity, "frontendCapacity" -> parameter.frontendCapacity,
         "fetchWords" -> parameter.fetchWords,
-        "translation" -> (if parameter.enableHypervisorMode then "Sv39/Sv39x4/Svade" else if parameter.enableTranslation then "Sv39/Svade" else "Bare"),
+        "translation" -> translation,
         "tlbEntries" -> (if parameter.enableTranslation then parameter.tlbEntries else 0),
         "asidBits" -> (if parameter.enableTranslation then parameter.asidBits else 0),
         "iTlbEntries" -> (if parameter.enableTranslation then parameter.iTlbEntries else 0),
@@ -79,7 +83,8 @@ object DitDahA1Config:
     if args.sameElements(Array("--check")) then
       DitDahA1ParameterCheck.run()
       return
-    var parameter = DitDahA1Parameter.uncached
+    var parameter = DitDahA1Parameter.uncached.copy(virtualAddressBits = DitDahA1Parameter().virtualAddressBits,
+      enableUserMode = true, enableSupervisorMode = true, enableInterrupts = true)
     var rtl = false
     var output = Path.of("result", "ditdah_a1_config.json")
     var index = 0
