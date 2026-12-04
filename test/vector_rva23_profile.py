@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import subprocess
 import sys
+from time import perf_counter
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -106,12 +108,24 @@ def make_rva23_config(base_config: Path, harts: int, trace: bool) -> dict[str, A
     return cfg
 
 
-def build_rva23_rtl(base_config: Path, rtl_dir: Path, harts: int, trace: bool) -> Path:
-    if (rtl_dir / "filelist.f").is_file() and (rtl_dir / "ditdah_a1_config.json").is_file():
+def build_rva23_rtl(base_config: Path, rtl_dir: Path, harts: int, trace: bool, *, refresh: bool = False) -> Path:
+    manifest_path = rtl_dir / "ditdah_a1_config.json"
+    filelist = rtl_dir / "filelist.f"
+    cached = filelist.is_file() and manifest_path.is_file()
+    if cached and not refresh:
         return rtl_dir
+    cfg = make_rva23_config(base_config, harts, trace)
+    if cached:
+        manifest = json.loads(manifest_path.read_text())
+        sources = manifest.get("sourceHashes", {})
+        if (all(manifest["parameters"].get(key) == value for key, value in cfg.items()) and sources
+                and all(Path(name).is_file() and hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest
+                        for name, digest in sources.items())
+                and all((rtl_dir / name).is_file() for name in filelist.read_text().splitlines() if name)):
+            return rtl_dir
     rtl_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = rtl_dir / "input.json"
-    cfg_path.write_text(json.dumps(make_rva23_config(base_config, harts, trace), indent=2) + "\n")
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     flag = "--trace" if trace else "--no-trace"
     vd.run_cmd(
         ["build-ditdah-a1", flag, "--config", str(cfg_path), "--output", str(rtl_dir)],
@@ -623,14 +637,14 @@ int main(int argc, char** argv) {{
                 bool last_slot = (idx + 1 == retired.size());
                 std::fprintf(
                     tf,
-                    "{{\\"order\\":%llu,\\"pc\\":%llu,\\"insn\\":%u,\\"next_pc\\":%llu,"
+                    "{{\\"cycle\\":%llu,\\"order\\":%llu,\\"pc\\":%llu,\\"insn\\":%u,\\"next_pc\\":%llu,"
                     "\\"priv\\":%u,\\"rd\\":%u,\\"rd_write\\":%s,\\"rd_val\\":%llu,"
                     "\\"fp_write\\":%s,\\"fp_val\\":%llu,\\"fp_flags\\":%u,"
                     "\\"trap\\":%s,\\"cause\\":%llu,\\"tval\\":%llu,"
                     "\\"vl\\":%llu,\\"vtype\\":%llu,\\"vstart\\":%llu,"
                     "\\"vxrm\\":%u,\\"vxsat\\":%u,\\"fflags\\":%u,\\"vs\\":%u,\\"fs\\":%u,"
                     "\\"vregs\\":{{",
-                    (unsigned long long)r.order, (unsigned long long)r.pc, (unsigned)r.insn,
+                    (unsigned long long)cyc, (unsigned long long)r.order, (unsigned long long)r.pc, (unsigned)r.insn,
                     (unsigned long long)r.next_pc, (unsigned)r.priv, (unsigned)r.rd,
                     r.rd_write ? "true" : "false", (unsigned long long)r.val,
                     r.fp_write ? "true" : "false", (unsigned long long)r.fp_val, (unsigned)r.fp_flags,
@@ -725,13 +739,19 @@ def compile_1h_diff_sim(rtl_dir: Path, build_dir: Path) -> tuple[Path, dict[str,
     meta = generate_rva23_diff_sv_wrapper(rtl_dir, wrapper_sv)
     generate_rva23_diff_cpp_harness(meta, harness_cpp)
     sim_bin = build_dir / "obj" / "VDitDahA1Rva23DiffTop"
-    if sim_bin.is_file():
-        return sim_bin, meta
     sv_files = [
         str((rtl_dir / name).resolve())
         for name in (rtl_dir / "filelist.f").read_text().splitlines()
         if name.strip() and not name.startswith("ref_")
     ]
+    stamp = build_dir / "inputs.sha256"
+    digest = hashlib.sha256()
+    for source in [*map(Path, sv_files), rtl_dir / "ditdah_a1_config.json", wrapper_sv, harness_cpp]:
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+    fingerprint = digest.hexdigest() + "\n"
+    if sim_bin.is_file() and stamp.is_file() and stamp.read_text() == fingerprint:
+        return sim_bin, meta
+    stamp.unlink(missing_ok=True)
     vd.run_cmd(
         [
             "verilator", "--cc", "--exe", "--build", "-j", "8", "-Wno-fatal",
@@ -743,6 +763,7 @@ def compile_1h_diff_sim(rtl_dir: Path, build_dir: Path) -> tuple[Path, dict[str,
         ],
         timeout=600,
     )
+    stamp.write_text(fingerprint)
     return sim_bin, meta
 
 
@@ -2305,6 +2326,145 @@ fail_trap:
 """
 
 
+VECTOR_TIMER_ASM = r"""
+.option norvc
+.section .text.init
+.globl _start, irq_vsetvli, irq_vfmul, irq_vadd, irq_vfmacc, irq_store, signature
+_start:
+    la t0, unexpected_trap
+    csrw mtvec, t0
+    li t0, -1
+    csrw pmpaddr0, t0
+    li t0, 0x0f
+    csrw pmpcfg0, t0
+    li t0, 1 << 5
+    csrw mideleg, t0
+    csrw mie, t0
+    li t0, 1 << 63
+    csrw menvcfg, t0
+    csrwi mcounteren, 2           # Permit S-mode to disarm stimecmp
+    li t0, 2
+    csrw stimecmp, t0
+    la t0, timer_handler
+    csrw stvec, t0
+    li t0, 3 << 11
+    csrc mstatus, t0
+    li t0, (1 << 11) | (1 << 13) | (1 << 9) | (1 << 1)
+    csrs mstatus, t0
+    la t0, supervisor
+    csrw mepc, t0
+    mret
+
+supervisor:
+    vsetivli zero, 4, e64, m1, ta, ma
+    li t0, 0x4008000000000000    # 3.0
+    vmv.v.x v1, t0
+    vmv.v.x v3, t0
+    vmv.v.i v2, 3
+    li t0, 0x4000000000000000    # 2.0
+    vmv.v.x v4, t0
+    fmv.d.x ft0, t0
+    la s0, signature
+    addi s1, s0, 16
+    addi s2, s0, 32
+    csrwi vstart, 1
+    li t0, 1 << 9
+    csrc sstatus, t0             # VS Dirty -> Clean
+    li a0, 2
+irq_vsetvli:
+    vsetvli a0, a0, e64, m1, tu, mu
+irq_vfmul:
+    vfmul.vf v1, v1, ft0
+irq_vadd:
+    vadd.vv v2, v2, v2
+irq_vfmacc:
+    vfmacc.vv v3, v4, v4
+irq_store:
+    vse64.v v1, (s0)
+    vse64.v v2, (s1)
+    vse64.v v3, (s2)
+    li t0, 1
+exit_test:
+    la t1, tohost
+    sd t0, 0(t1)
+1:  j 1b
+
+.balign 4
+timer_handler:
+    li t6, -1
+    csrw stimecmp, t6
+    sret
+unexpected_trap:
+    li t0, 3
+    j exit_test
+
+.section .data
+.balign 64
+signature:
+    .zero 48
+"""
+
+
+def run_vector_timer_sweep(sim: Path, work_dir: Path) -> int:
+    elf, binary = assemble_rva23_elf(VECTOR_TIMER_ASM, work_dir, "vector_timer")
+    ops = ("vsetvli", "vfmul", "vadd", "vfmacc", "store")
+    pcs = {op: elf_symbol(elf, "irq_" + op) for op in ops}
+    signature = elf_symbol(elf, "signature")
+    # Two elements per store. Comparing all accepted writes catches even an
+    # idempotent store replay that a final RAM signature would hide.
+    expected = [0x4018000000000000] * 2 + [6] * 2 + [0x401c000000000000] * 2
+
+    def check_result(events):
+        stores = [(t["a"] - signature, t["m"], t["d"]) for e in events for t in e["mem"]
+                  if t["w"] and t["a"] != TOHOST_ADDR]
+        assert stores == [(8 * i, 0xff, value) for i, value in enumerate(expected)], (
+            f"signature writes (offset, mask, value): {[(a, hex(m), hex(d)) for a, m, d in stores]}"
+        )
+        vset, = [e for e in events if e["pc"] == pcs["vsetvli"] and not e["trap"]]
+        assert (vset["rd_val"], vset["vl"], vset["vtype"], vset["vstart"], vset["vs"]) == (2, 2, 0x18, 0, 3)
+
+    control = run_dut_rva23(sim, binary, work_dir / "control.jsonl", max_cycles=5000)
+    assert not any(e["trap"] for e in control)
+    check_result(control)
+    failures = []
+    phases = 0
+    for op, pc in pcs.items():
+        retired, = [e["cycle"] for e in control if e["pc"] == pc]
+        # The first tick is at reset release. The second raises STIP on
+        # the following cycle. Sweep both sides of the three drain cycles.
+        for offset in range(-4, 2):
+            tick = retired + offset
+            events = run_dut_rva23(sim, binary, work_dir / f"{op}_{offset}.jsonl",
+                                   max_cycles=5000, tick_period=tick)
+            irq, = [e for e in events if e["trap"]]
+            assert (irq["priv"], irq["cause"]) == (1, (1 << 63) | 5), irq
+            sret, = [e for e in events if e["insn"] == 0x10200073]
+            assert sret["next_pc"] == irq["pc"], (irq, sret)
+            phases += 1
+            try:
+                check_result(events)
+                # Each tick lands after the target has started. Even vsetvli,
+                # whose final result is idempotent, must retire before the trap.
+                assert irq["pc"] > pc, "interrupted before vector retirement"
+                assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (2, 0x18, 0, 3)
+            except AssertionError as exc:
+                failures.append(f"{op} tick={tick} offset={offset} sepc={irq['pc']:#x}: {exc}")
+    assert not failures, f"{len(failures)}/{phases} timer phases failed\n" + "\n".join(failures)
+    return phases
+
+
+def verify_vector_timer(sim: Path, out: Path) -> dict[str, int | float]:
+    work_dir = out / "suite_b3_vector_timer"
+    start = perf_counter()
+    phases = run_vector_timer_sweep(sim, work_dir)
+    seconds = perf_counter() - start
+    assert phases == 30, f"Expected 30 timer phases, ran {phases}"
+    print(f"[SUITE B3 PASS] Vector timer retirement: {phases}/30 phases ({seconds:.3f} s)")
+    summary = {"timer_phases": phases, "seconds": seconds}
+    (work_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Suite C: 2-Hart Coherent Full-On RVA23S64 SMP C+asm Software
 # ---------------------------------------------------------------------------
@@ -2619,6 +2779,7 @@ def main() -> None:
     parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
     parser.add_argument("--rtl-1h", type=Path, default=None)
     parser.add_argument("--rtl-2h", type=Path, default=None)
+    parser.add_argument("--only-timer-irq", action="store_true", help="run only the one-hart vector timer sweep")
     args = parser.parse_args()
 
     out = args.output
@@ -2626,11 +2787,15 @@ def main() -> None:
 
     rtl_1h = args.rtl_1h or (out / "rtl_1h_trace")
     rtl_2h = args.rtl_2h or (out / "rtl_2h_notrace")
-    build_rva23_rtl(args.base_config, rtl_1h, harts=1, trace=True)
-    build_rva23_rtl(args.base_config, rtl_2h, harts=2, trace=False)
-
+    build_rva23_rtl(args.base_config, rtl_1h, harts=1, trace=True, refresh=args.only_timer_irq and args.rtl_1h is None)
     m1 = check_rva23_manifest(rtl_1h, expected_harts=1)
-    m2 = check_rva23_manifest(rtl_2h, expected_harts=2)
+    if args.only_timer_irq:
+        sim_1h, _ = compile_1h_diff_sim(rtl_1h, out / "sim_1h")
+        verify_vector_timer(sim_1h, out)
+        return
+
+    build_rva23_rtl(args.base_config, rtl_2h, harts=2, trace=False)
+    check_rva23_manifest(rtl_2h, expected_harts=2)
     print(f"[MANIFEST PASS] 1h & 2h full RVA23S64 configs verified ({len(m1['implementation']['extensions'])} declared extensions)")
 
     sim_1h, meta_1h = compile_1h_diff_sim(rtl_1h, out / "sim_1h")
@@ -2671,6 +2836,8 @@ def main() -> None:
     sstc_events = run_dut_rva23(sim_1h, sstc_bin, sstc_dir / "dut.jsonl", max_cycles=100000, tick_period=8)
     print(f"[SUITE B2 PASS] Live Sstc STIP+VSTIP timer interrupts: commits={len(sstc_events)}")
 
+    timer_summary = verify_vector_timer(sim_1h, out)
+
     # Suite C: 2-hart coherent SMP software on full-on RVA23S64 2-hart RTL
     sim_2h = compile_2h_smp_sim(rtl_2h, out / "sim_2h", harts=2)
     smp_dir = out / "suite_c_smp_2h"
@@ -2689,6 +2856,7 @@ def main() -> None:
         "suite_a": {"commits": mis_stats["commits"], "vreg_updates": mis_stats["vreg_updates"], "vec_mem_txns": mis_stats["vec_mem_txns"]},
         "suite_b": {"commits": hyp_stats["commits"], "vreg_updates": hyp_stats["vreg_updates"], "vec_mem_txns": hyp_stats["vec_mem_txns"]},
         "suite_b2": {"commits": len(sstc_events)},
+        "suite_b3": timer_summary,
         "suite_c": {"harts": 2, "stdout": smp_res.stdout.strip()},
         "suite_d_negatives": neg_passed,
     }

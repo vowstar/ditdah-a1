@@ -4,7 +4,7 @@
 .PHONY: config check rtl software verify-software verify-data-software verify-supervisor-software zephyr verify-zephyr verify-zephyr-long verify-signoff verify-simulation verify-production verify-cache verify-platform verify-user verify-data-cache verify-supervisor verify-formal verify-scalar-formal verify-user-formal verify-data-formal verify-supervisor-formal verify-translation verify-translation-formal verify-translation-software verify-translation-cache verify-translation-cache-formal verify-translation-cache-software clean
 .PHONY: verify-burst verify-burst-formal verify-burst-software verify-widths verify-width-software
 .PHONY: verify-data-line verify-data-line-software verify-read-capacity verify-read-software
-.PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa verify-vector-diff verify-vector-system verify-vector-formal verify-vector-smp verify-vector-matrix verify-vector-rva23 verify-vector-all
+.PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa verify-vector-diff verify-vector-system verify-vector-formal verify-vector-irq verify-vector-smp verify-vector-matrix verify-vector-rva23 verify-vector-all
 
 HART_COUNTS ?= 2 3 15 16
 SCALAR_OUTPUT ?= result/scalar-isa/gate
@@ -641,6 +641,11 @@ verify-vector-matrix: config check
 VECTOR_RVA23_OUTPUT ?= result/vector-rva23
 verify-vector-rva23: config check
 	python3 test/vector_rva23_profile.py --output $(VECTOR_RVA23_OUTPUT)
+
+VECTOR_IRQ_OUTPUT ?= result/vector-irq
+verify-vector-irq:
+	python3 test/vector_rva23_profile.py --only-timer-irq --output $(VECTOR_RVA23_OUTPUT)
+	python3 test/vector_formal.py --only vector-irq --output $(VECTOR_IRQ_OUTPUT)/formal
 
 VECTOR_ALL_OUTPUT ?= result/vector-all
 verify-vector-all: verify-vector-diff

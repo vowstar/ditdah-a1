@@ -165,6 +165,7 @@ class IssuedPacket(parameter: DitDahA1Parameter) extends Bundle:
 class ResultPacket(parameter: DitDahA1Parameter) extends Bundle:
   val fpWrite = Option.when(parameter.floatingPointBits != 0)(Aligned(Bool()))
   val fpFlags = Option.when(parameter.floatingPointBits != 0)(Aligned(UInt(5)))
+  val vector = Option.when(parameter.enableVector)(Aligned(Bool()))
   val vectorCsrUpdate = Option.when(parameter.enableVector)(Aligned(new VectorCsrUpdate(parameter)))
   val instruction = Aligned(new FetchPacket(predictionTarget = false, hypervisor = parameter.enableHypervisorMode))
   val rd = Aligned(UInt(5))

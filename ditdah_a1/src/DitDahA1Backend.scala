@@ -263,6 +263,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       v.io.wideMem.response.bits.fault := false.B
       v.io.wideMem.response.bits.tag := 0.U(8)
       val c = cb
+      execution0.vector.get := isVector
       when(isVector) {
         execution0.rd := c.rd
         execution0.rdWrite := c.rdWrite
@@ -1057,7 +1058,13 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val commitLane1Mem = if width >= 2 then (commitCount > 1.U) & (commitPackets(1).load | commitPackets(1).store) & !commitPackets(1).instruction.fault else false.B
     val commitLane2Mem = if width >= 3 then (commitCount > 2.U) & (commitPackets(2).load | commitPackets(2).store) & !commitPackets(2).instruction.fault else false.B
     val memorySplitFault = Option.when(!concurrent && width >= 2)(RegInit(false.B))
-    val takeInterrupt = interruptEligible & !memoryPending & vectorIdle &
+    // Vectors issue alone in lane 0 and can write the VRF or memory before retirement.
+    val vecInPipe = if parameter.enableVector then
+      (resultValid & resultPacket.vector.get) | (memoryValid & memoryPacket.vector.get) |
+        (if concurrent then extraValid & extraPackets.get(0).vector.get else false.B) |
+        (commitValid & commitPacket.vector.get)
+    else false.B
+    val takeInterrupt = interruptEligible & !memoryPending & vectorIdle & !vecInPipe &
       (if concurrent then !extraValid & !(memoryValid & (memoryPacket.load | memoryPacket.store | memoryLane1Mem | memoryLane2Mem))
        else !memorySplitFault.getOrElse(false.B)) &
       !(commitValid & (commitPacket.load | commitPacket.store | commitLane1Mem | commitLane2Mem | commitPacket.instruction.fault))

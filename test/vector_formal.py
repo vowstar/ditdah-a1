@@ -1,16 +1,17 @@
 # SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 # SPDX-License-Identifier: MIT
-"""Targeted unbounded formal verification for RVV 1.0 Zvkt (165 DIEL opcodes), VRF, CSR, and LSU."""
+"""Targeted formal verification for RVV Zvkt, VRF, CSR, LSU, and interrupt retirement."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
+from time import perf_counter
 from typing import Any
 
 
@@ -56,6 +57,7 @@ def run_sby(
     wrapper_sv: str,
     expect_pass: bool = True,
     timeout: int = 180,
+    failed_assertion: str | None = None,
 ) -> dict[str, Any]:
     task_dir = work_dir / task_name
     if task_dir.exists():
@@ -106,22 +108,28 @@ def run_sby(
     sby_path = task_dir / f"{task_name}.sby"
     sby_path.write_text(sby_text)
 
+    start = perf_counter()
     res = subprocess.run(
-        ["sby", "-f", sby_path.name],
+        ["sby", "-f", "--link", sby_path.name],
         cwd=task_dir,
         capture_output=True,
         text=True,
         timeout=timeout,
     )
+    seconds = perf_counter() - start
     passed = res.returncode == 0
-    if expect_pass and not passed:
+    status_path = task_dir / task_name / "status"
+    solver_status = status_path.read_text().split()[0] if status_path.is_file() else "ERROR"
+    if solver_status != ("PASS" if expect_pass else "FAIL") or passed != expect_pass:
         tail = "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-40:])
-        raise AssertionError(f"Formal task {task_name} ({mode}) FAILED unexpectedly:\n{tail}")
-    if not expect_pass and passed:
-        raise AssertionError(f"Negative mutation {task_name} ({mode}) unexpectedly PASSED (not rejected)!")
+        raise AssertionError(f"Formal task {task_name} ({mode}) returned {solver_status} unexpectedly:\n{tail}")
+    if failed_assertion is not None:
+        assert f"failed assertion {failed_assertion} " in res.stdout, (
+            f"{task_name} did not produce a counterexample for {failed_assertion}"
+        )
     status = "PASS" if expect_pass else "REJECTED (NEG PASS)"
     scope = "unbounded" if mode == "prove" else ("cover" if mode == "cover" else f"bounded(depth={depth})")
-    print(f"  [FORMAL {status}] {task_name} (mode={mode}, scope={scope})")
+    print(f"  [FORMAL {status}] {task_name} (mode={mode}, scope={scope}, {seconds:.3f} s)")
     return {
         "task": task_name,
         "mode": mode,
@@ -129,6 +137,8 @@ def run_sby(
         "scope": scope,
         "expect_pass": expect_pass,
         "passed": passed,
+        "solver_status": solver_status,
+        "seconds": seconds,
     }
 
 
@@ -643,28 +653,30 @@ endmodule
 """
 
 
-def make_csr_wrapper(csr_sv: Path) -> str:
-    # Auto-inspect DitDahA1Csr ports so any extra H-ext/interrupt inputs tie off cleanly
-    txt = csr_sv.read_text()
-    m = re.search(r"module\s+DitDahA1Csr\s*\((.*?)\);", txt, re.S)
-    assert m is not None
+def module_header(source: str, module: str) -> re.Match[str]:
+    m = re.search(rf"\bmodule\s+{module}\s*(?:#\s*\([^()]*\)\s*)?\((.*?)\);", source, re.S)
+    assert m is not None, f"Missing {module} port list"
+    return m
+
+
+def module_ports(source: str, module: str) -> list[tuple[str, str, str]]:
     ports: list[tuple[str, str, str]] = []
     cur_dir = ""
     cur_w = ""
-    for line in m.group(1).splitlines():
-        line = line.strip().rstrip(",")
-        if not line:
-            continue
-        pm = re.match(r"^(input|output)\s+(\[[^\]]+\]\s+)?(\w+)$", line)
-        if pm:
-            cur_dir = pm.group(1)
-            cur_w = (pm.group(2) or "").strip()
-            ports.append((cur_dir, cur_w, pm.group(3)))
-        else:
-            pm2 = re.match(r"^(\w+)$", line)
-            if pm2:
-                ports.append((cur_dir, cur_w, pm2.group(1)))
+    for port in module_header(source, module)[1].split(","):
+        pm = re.fullmatch(r"\s*(?:(input|output)\s+)?(\[[^\]]+\]\s+)?(\w+)\s*", port)
+        assert pm is not None, f"Unexpected {module} port declaration: {port!r}"
+        direction, width, name = pm.groups()
+        if direction:
+            cur_dir = direction
+            cur_w = (width or "").strip()
+        ports.append((cur_dir, cur_w, name))
+    return ports
 
+
+def make_csr_wrapper(csr_sv: Path) -> str:
+    # Auto-inspect DitDahA1Csr ports so any extra H-ext/interrupt inputs tie off cleanly
+    ports = module_ports(csr_sv.read_text(), "DitDahA1Csr")
     driven = {
         "clock": "clock",
         "reset": "reset",
@@ -907,24 +919,212 @@ def mutate_file(src: Path, dst: Path, old: str, new: str) -> Path:
     return dst
 
 
+def make_vector_irq_wrapper(rtl_dir: Path, backend: str) -> str:
+    vector = (rtl_dir / "DitDahA1VectorTop.sv").read_text()
+    vector_header = module_header(vector, "DitDahA1VectorTop")[0]
+    zero = "'0"
+    vector_outputs = {
+        "idle": "!in_flight",
+        "dispatch_ready": "!in_flight && !flush && ready",
+        "commit_valid": "in_flight && (respond || stalled)",
+        "commit_bits_fault": "stalled ? stalled_fault : fault",
+        "commit_bits_cause": "64'd2",
+        "commit_bits_setVsDirty": "!commit_bits_fault",
+    }
+    vector_assigns = "\n".join(
+        f"  assign {name} = {vector_outputs.get(name, zero)};"
+        for direction, _, name in module_ports(vector, "DitDahA1VectorTop") if direction == "output"
+    )
+    driven = {
+        "clock": "clock", "reset": "reset", "interrupts_timer": "timer_irq",
+        "instruction_valid": "send_instruction", "instruction_bits_count": "1",
+        "instruction_bits_packets_0_pc": "64'h80000000",
+        "instruction_bits_packets_0_length": "4",
+        "instruction_bits_packets_0_instruction": "32'h02000057",  # vadd.vv v0, v0, v0
+    }
+    backend_pins = ",\n    ".join(
+        f".{name}({driven.get(name, zero) if direction == 'input' else ''})"
+        for direction, _, name in module_ports(backend, "DitDahA1Backend")
+    )
+    return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+{vector_header}
+  (* anyseq *) reg ready, respond, fault;
+  reg in_flight, stalled, stalled_fault;
+{vector_assigns}
+
+  // One accepted dispatch owns the unit until completion is accepted or flushed.
+  always @(posedge clock) begin
+    if (reset || flush) begin
+      in_flight <= 1'b0;
+      stalled <= 1'b0;
+      stalled_fault <= 1'b0;
+    end else begin
+      if (dispatch_valid && dispatch_ready) in_flight <= 1'b1;
+      if (commit_valid && commit_ready) in_flight <= 1'b0;
+      stalled <= commit_valid && !commit_ready;
+      stalled_fault <= commit_bits_fault;
+    end
+  end
+endmodule
+
+module formal_vector_interrupt_retire(input clock, reset);
+  (* anyseq *) reg timer_irq, send_instruction;
+  reg init = 1'b1;
+  always @(posedge clock) init <= 1'b0;
+  always @* begin
+    if (init) assume(reset);
+    else assume(!reset);
+  end
+
+  DitDahA1Backend dut(
+    {backend_pins}
+  );
+endmodule
+"""
+
+
+def make_vector_irq_stub(source: str, module: str, driven: dict[str, str], check: str = "") -> str:
+    zero = "'0"
+    outputs = "\n".join(
+        f"  assign {name} = {driven.get(name, zero)};"
+        for direction, _, name in module_ports(source, module) if direction == "output"
+    )
+    return f"""
+{module_header(source, module)[0]}
+{outputs}
+{check}
+endmodule
+"""
+
+
+def build_vector_irq_rtl(output: Path) -> Path:
+    rtl_dir = output / "rtl"
+    config = json.loads(Path("software/platform.json").read_text())
+    config.update(enableVector=True, vectorVlen=128, vectorDlen=64, vectorMemBits=64,
+                  floatingPointBits=64, enableUserMode=True, enableSupervisorMode=True,
+                  enableInterrupts=True, enableM=False, enableTrace=False,
+                  issueWidth=1, loadQueueEntries=1, pmpEntries=0)
+    manifest_path = rtl_dir / "ditdah_a1_config.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text())
+        if (all(manifest["parameters"].get(key) == value for key, value in config.items())
+                and all(Path(name).is_file() and hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest
+                        for name, digest in manifest["sourceHashes"].items())
+                and (rtl_dir / "DitDahA1Backend.sv").is_file()):
+            return rtl_dir
+    rtl_dir.mkdir(parents=True, exist_ok=True)
+    config_path = rtl_dir / "input.json"
+    config_path.write_text(json.dumps(config, indent=2) + "\n")
+    subprocess.run(["build-ditdah-a1", "--top", "DitDahA1Backend", "--no-trace", "--config", str(config_path),
+                    "--output", str(rtl_dir)], check=True, timeout=600)
+    return rtl_dir
+
+
+def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, Any]]:
+    cfg = json.loads((rtl_dir / "ditdah_a1_config.json").read_text())["parameters"]
+    assert all(cfg[key] for key in ("enableVector", "enableInterrupts", "enableSupervisorMode"))
+    assert not cfg["enableJtag"], "VectorInterruptRetire requires a backend without debug"
+
+    backend_sv = rtl_dir / "DitDahA1Backend.sv"
+    backend = backend_sv.read_text()
+    take_irq = re.search(r"\b(takeInterrupt(?:_layerCapture)?)\s*=\s*([^;]+);", backend)
+    assert take_irq is not None, "Missing takeInterrupt assignment in DitDahA1Backend.sv"
+    interrupt_eligible = "interruptEligible" if re.search(r"\binterruptEligible\b", backend) else "_csr_interruptPending"
+    monitor = f"""
+  wire vector_retired = _commit_output_valid && commitPackets_0_vector && !commitPackets_0_instruction_fault;
+  reg instruction_in_flight;
+  reg vec_mutated_unretired;
+  reg irq_waiting, irq_after_retire;
+  always @(posedge clock) begin
+    if (reset) begin
+      instruction_in_flight <= 1'b0;
+      vec_mutated_unretired <= 1'b0;
+      irq_waiting <= 1'b0;
+      irq_after_retire <= 1'b0;
+    end else begin
+      // Feed one vector instruction at a time, with arbitrary gaps and IRQ timing.
+      if (instruction_in_flight) assume(!instruction_valid);
+      if (redirect_0 || _commit_output_valid) instruction_in_flight <= 1'b0;
+      else if (instruction_valid && instruction_ready) instruction_in_flight <= 1'b1;
+      if (vector_retired) vec_mutated_unretired <= 1'b0;
+      if (commitConsume && !vecCommitBits_fault) vec_mutated_unretired <= 1'b1;
+      if (vec_mutated_unretired) begin
+        no_vector_flush: assert(!{take_irq[1]} && !redirect_0);
+      end
+
+      irq_waiting <= vec_mutated_unretired && {interrupt_eligible} && !vector_retired;
+      irq_after_retire <= irq_waiting && vector_retired && {interrupt_eligible} && !redirect_0;
+      irq_after_clean_retire: cover(irq_after_retire && !vec_mutated_unretired && {take_irq[1]});
+    end
+  end
+"""
+    instrumented = output / backend_sv.name
+    instrumented.write_text(backend.replace("\nendmodule", monitor + "endmodule", 1))
+    wrapper = make_vector_irq_wrapper(rtl_dir, backend)
+    # Start in M-mode with VS enabled and abstract the CSR interrupt-eligibility output.
+    wrapper += make_vector_irq_stub((rtl_dir / "DitDahA1Csr.sv").read_text(), "DitDahA1Csr", {
+        "privilege": "2'd3", "dataPrivilege": "2'd3", "vector_view_vectorEnabled": "1'b1",
+        "vector_view_vsState": "2'd2", "vector_view_vl": "1",
+        "interruptPending": "interrupts_timer", "interruptCause": "64'h8000000000000007",
+    })
+    # The vector-only instruction stream never uses the scalar long-latency units.
+    for module in ("DitDahA1Lsu", "DitDahA1MulDiv", "DitDahA1Fpu"):
+        source = rtl_dir / f"{module}.sv"
+        if source.is_file():
+            wrapper += make_vector_irq_stub(source.read_text(), module, {"input_ready": "1'b1"},
+                                            "  always @(posedge clock) if (!reset) assert(!input_valid);")
+    svs = [
+        rtl_dir / f"DitDahA1{module}.sv"
+        for module in ("Decode", "Issue", "Execute", "Commit", "Gpr")
+    ]
+    top = "formal_vector_interrupt_retire"
+    depth = 20
+    reports = [
+        run_sby(output, "vector_irq_prove", top, "prove", depth, [instrumented, *svs], wrapper),
+        run_sby(output, "vector_irq_cover", top, "cover", depth, [instrumented, *svs], wrapper),
+    ]
+    # Firtool can inline vecInPipe and use stage counts directly for single issue.
+    guard = re.search(
+        r"\s*&\s*~(?:vecInPipe\b|\(result(?:Valid|Count)\s*&\s*resultPackets_0_vector"
+        r"\s*\|\s*memory(?:Valid|Count)\s*&\s*memoryPackets_0_vector"
+        r"(?:\s*\|\s*\w+\s*&\s*extraPackets_0_vector)?"
+        r"\s*\|\s*commit(?:Valid|Count)\s*&\s*commitPackets_0_vector\s*\))",
+        take_irq[2],
+    )
+    assert guard is not None, "Missing vecInPipe interrupt guard in DitDahA1Backend.sv"
+    mutated = output / "mut_DitDahA1Backend.sv"
+    mutate_file(instrumented, mutated, take_irq[0], take_irq[0].replace(guard[0], "", 1))
+    reports.append(run_sby(output, "vector_irq_neg", top, "bmc", depth, [mutated, *svs], wrapper,
+                           expect_pass=False, failed_assertion=f"{top}.dut.no_vector_flush"))
+    return reports
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rtl-128", type=Path, required=True, help="RTL dir for 128/64 config")
-    parser.add_argument("--rtl-h", type=Path, required=True, help="RTL dir for H-ext + Vector 512/512 config")
+    parser.add_argument("--rtl-128", type=Path, help="RTL dir for 128/64 config")
+    parser.add_argument("--rtl-h", type=Path, help="RTL dir for H-ext + Vector 512/512 config")
     parser.add_argument("--output", type=Path, default=Path("result/vector-formal"))
-    parser.add_argument("--groups", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6])
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--groups", nargs="+", type=int, choices=range(1, 8))
+    selection.add_argument("--only", choices=["vector-irq"])
     args = parser.parse_args()
+    groups = {7} if args.only == "vector-irq" else set(args.groups or range(1, 8))
+    irq_rtl = args.rtl_128 or args.rtl_h
+    if groups & {1, 2, 3, 4, 6} and args.rtl_128 is None:
+        parser.error("the selected groups require --rtl-128")
+    if 5 in groups and args.rtl_h is None:
+        parser.error("VectorCsr requires --rtl-h")
 
     assert TOTAL_DIEL_ARCH_COUNT == 165
     args.output.mkdir(parents=True, exist_ok=True)
     reports: list[dict[str, Any]] = []
-    groups = set(args.groups)
 
     # ------------------------------------------------------------------
     # 1. VectorZvktInt (139/139 DIEL opcodes): unbounded prove + cover + 1-cycle stall mutation
     # ------------------------------------------------------------------
     if 1 in groups:
-        print(f"[1/6] VectorZvktInt ({INT_DIEL_ARCH_COUNT}/139 DIEL opcodes, {len(INT_DIEL_OP_IDS)} internal op IDs)")
+        print(f"[1/7] VectorZvktInt ({INT_DIEL_ARCH_COUNT}/139 DIEL opcodes, {len(INT_DIEL_OP_IDS)} internal op IDs)")
         int_sv = args.rtl_128 / "DitDahA1VectorInt.sv"
         int_wrap = make_int_zvkt_wrapper()
         reports.append(run_sby(args.output, "zvkt_int_prove", "formal_vector_zvkt_int", "prove", 6, [int_sv], int_wrap))
@@ -947,7 +1147,7 @@ def main() -> None:
     # 2. VectorZvktPerm (24/24 DIEL opcodes: 14 fixed unbounded + 6 slide vl<=8 unbounded + full-vl slide/gather BMC + cover + neg)
     # ------------------------------------------------------------------
     if 2 in groups:
-        print(f"[2/6] VectorZvktPerm ({PERM_DIEL_ARCH_COUNT}/24 DIEL opcodes)")
+        print(f"[2/7] VectorZvktPerm ({PERM_DIEL_ARCH_COUNT}/24 DIEL opcodes)")
         perm_sv = args.rtl_128 / "DitDahA1VectorPerm.sv"
         perm_fixed_ops = list(range(0, 8)) + list(range(15, 21))
         perm_slide_ops = list(range(21, 27))
@@ -980,7 +1180,7 @@ def main() -> None:
     # 3. VectorZvktFpSlide (2/2 DIEL vfslide1{up,down}.vf opcodes): prove + cover + mutation
     # ------------------------------------------------------------------
     if 3 in groups:
-        print(f"[3/6] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)")
+        print(f"[3/7] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)")
         # Stub DitDahA1VectorFpu (unused by vfslide1{up,down}.vf which are pure bit-moves) for fast SMT
         fpu_stub = args.output / "DitDahA1VectorFpu_stub.sv"
         fpu_stub.write_text("""module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
@@ -1033,7 +1233,7 @@ endmodule
     # 4. VectorVrf (byte-mask isolation, v0Full shadow consistency, conflict safety)
     # ------------------------------------------------------------------
     if 4 in groups:
-        print("[4/6] VectorVrf (byte-mask isolation, v0 shadow, RW conflict)")
+        print("[4/7] VectorVrf (byte-mask isolation, v0 shadow, RW conflict)")
         vrf_svs = [args.rtl_128 / "DitDahA1VectorVrf.sv", *sorted(args.rtl_128.glob("vrf_l*.sv"))]
         vrf_wrap = make_vrf_wrapper()
         reports.append(run_sby(args.output, "vrf_prove", "formal_vector_vrf", "prove", 6, vrf_svs, vrf_wrap))
@@ -1056,7 +1256,7 @@ endmodule
     # 5. VectorCsr (mstatus/vsstatus SD, dual VS gating, RO CSR rejection, misa.V)
     # ------------------------------------------------------------------
     if 5 in groups:
-        print("[5/6] VectorCsr (SD, H-ext dual VS gating, RO CSR rejection, misa.V)")
+        print("[5/7] VectorCsr (SD, H-ext dual VS gating, RO CSR rejection, misa.V)")
         csr_sv = args.rtl_h / "DitDahA1Csr.sv"
         csr_wrap = make_csr_wrapper(csr_sv)
         reports.append(run_sby(args.output, "csr_prove", "formal_vector_csr", "prove", 6, [csr_sv], csr_wrap))
@@ -1079,7 +1279,7 @@ endmodule
     # 6. VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)
     # ------------------------------------------------------------------
     if 6 in groups:
-        print("[6/6] VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)")
+        print("[6/7] VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)")
         lsu_svs = [args.rtl_128 / "DitDahA1VectorLsu.sv", args.rtl_128 / "DitDahA1Pmp.sv"]
         lsu_wrap = make_lsu_wrapper()
         reports.append(run_sby(args.output, "lsu_prove", "formal_vector_lsu", "prove", 8, lsu_svs, lsu_wrap))
@@ -1098,17 +1298,24 @@ endmodule
             run_sby(args.output, "lsu_neg", "formal_vector_lsu", "bmc", 6, [mut_lsu, lsu_svs[1]], lsu_wrap, expect_pass=False)
         )
 
+    if 7 in groups:
+        print("[7/7] VectorInterruptRetire (vector retirement before interrupt acceptance)")
+        reports.extend(run_vector_interrupt_retire(irq_rtl or build_vector_irq_rtl(args.output), args.output))
+
+    diel = {
+        "vector_int": INT_DIEL_ARCH_COUNT if 1 in groups else 0,
+        "vector_perm": PERM_DIEL_ARCH_COUNT if 2 in groups else 0,
+        "vector_fp_slide1": FP_SLIDE_DIEL_ARCH_COUNT if 3 in groups else 0,
+    }
+    diel_count = sum(diel.values())
     summary = {
-        "diel_opcodes_proved": {
-            "vector_int": INT_DIEL_ARCH_COUNT,
-            "vector_perm": PERM_DIEL_ARCH_COUNT,
-            "vector_fp_slide1": FP_SLIDE_DIEL_ARCH_COUNT,
-            "total": TOTAL_DIEL_ARCH_COUNT,
-        },
+        "diel_opcodes_proved": {**diel, "total": diel_count},
         "tasks": reports,
     }
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"ALL_VECTOR_FORMAL_PASS ({TOTAL_DIEL_ARCH_COUNT}/165 DIEL opcodes + VRF/CSR/LSU + 6/6 negative mutations)")
+    mutations = sum(not report["expect_pass"] for report in reports)
+    diel_status = f", {diel_count}/165 DIEL opcodes" if diel_count else ""
+    print(f"ALL_VECTOR_FORMAL_PASS ({len(reports)} tasks, {mutations} negative controls{diel_status})")
 
 
 if __name__ == "__main__":

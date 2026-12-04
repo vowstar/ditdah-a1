@@ -69,6 +69,7 @@ object DitDahA1Alu:
     out.value := value
     out.fpWrite.foreach(_ := in.decoded.fpWrite.get)
     out.fpFlags.foreach(_ := 0.U)
+    out.vector.foreach(_ := false.B)
     out.vectorCsrUpdate.foreach { u =>
       u.valid := false.B
       u.writeVtypeVl := false.B
