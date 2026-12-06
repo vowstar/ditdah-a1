@@ -108,6 +108,9 @@ object VectorIntOp:
   val Ror = 61
   val Wsll = 62
 
+  def streams(op: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    (op === Add.U(7)) | (op === Mul.U(7)) | (op === Macc.U(7))
+
   def isMulOp(op: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     (op === Smul.U(7)) | ((op >= Mul.U(7)) & (op <= Wmaccus.U(7)))
 
@@ -972,6 +975,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val sDivLoop = 7.U(4)
     val sDivFin = 8.U(4)
     val sResp = 9.U(4)
+    val sClip = 10.U(4)
 
     val state = RegInit(sIdle)
     val reqReg = Reg(new VectorIntReq)
@@ -1044,8 +1048,20 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val divNegRF = Reg(UInt(8))
     val divCnt = RegInit(0.U(7))
 
-    io.req.ready := (state === sIdle) & !io.flush
-    io.resp.valid := (state === sResp) & !io.flush
+    val streaming = streams(io.req.bits.op) & !io.req.bits.widening & !io.req.bits.narrowing
+    val valid = RegInit(0.B(4))
+    val advance = !valid.bit(3) | io.resp.ready
+    val tileSew = Reg(UInt(2))
+    val postSew = Reg(UInt(2))
+    val tileAcc = Reg(UInt(64))
+    val postAcc = Reg(UInt(64))
+    val tileAdd = Reg(UInt(64))
+    val tileIsAdd = Reg(Bool())
+    val postValue = Reg(UInt(64))
+    io.req.ready := (state === sIdle) & !io.flush & advance & (streaming | (valid === 0.B(4)))
+    io.resp.valid := ((state === sResp) | valid.bit(3)) & !io.flush
+    when(advance) { valid := valid.bits(2, 0) ## (io.req.valid & io.req.ready & streaming).asBits }
+    when(io.flush) { valid := 0.B(4) }
     io.resp.bits :<= respBuf
 
     // Shallow pre-decode expressions on io.req.bits (all <= 6 gates in->reg)
@@ -1169,10 +1185,10 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val mulPostB = decIsWmac.?(reqReg.vd, decIsSubMac.?((~pLo64.asBits).asUInt, pLo64))
     val mulPostCin = decIsWmac.?(0.U(8), decIsSubMac.?(0xff.U(8), 0.U(8)))
     val mulPostSew = decIsWmac.?(sewPlus1, sew)
-    val postAddA = isDivFinState.?(0.U(64), mulPostA)
-    val postAddB = isDivFinState.?((~divFinRaw.asBits).asUInt, mulPostB)
-    val postAddCinE = isDivFinState.?(0xff.U(8), mulPostCin)
-    val postAddSew = isDivFinState.?(sew, mulPostSew)
+    val postAddA = valid.bit(2).?(postAcc, isDivFinState.?(0.U(64), mulPostA))
+    val postAddB = valid.bit(2).?(postValue, isDivFinState.?((~divFinRaw.asBits).asUInt, mulPostB))
+    val postAddCinE = valid.bit(2).?(0.U(8), isDivFinState.?(0xff.U(8), mulPostCin))
+    val postAddSew = valid.bit(2).?(postSew, isDivFinState.?(sew, mulPostSew))
     val (postAddSum, _, _) = segKsAdd64(
       postAddA, postAddB, elemToByteCin((0 until 8).map(i => postAddCinE.asBits.bit(i)), postAddSew), postAddSew
     )
@@ -1416,7 +1432,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val t0X = mulA.asBits.bits(31, 0).asUInt
     val t0Y = isCross.?(mulB.asBits.bits(63, 32).asUInt, mulB.asBits.bits(31, 0).asUInt)
     val t1X = mulA.asBits.bits(63, 32).asUInt
-    val t1Y = isCross.?(mulB.asBits.bits(31, 0).asUInt, mulB.asBits.bits(63, 32).asUInt)
+    val t1Y = (isCross | (valid.bit(0) & isSew64)).?(mulB.asBits.bits(31, 0).asUInt, mulB.asBits.bits(63, 32).asUInt)
     val t0SgnA = !isSew64 & decSgnA
     val t0SgnB = isCross.?(decSgnB, !isSew64 & decSgnB)
     val t1SgnA = decSgnA
@@ -1428,8 +1444,9 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       mulTile32(t1X, t1Y, isSew8, isSew16, t1SgnA, t1SgnB, isWide32)
 
     // Shared 2x 64-bit tile combiners (used in sMul64Cross, sMul64Fin, and sMulComb for SEW < 64)
-    val comb0 = combineTile32(mulSLo0, mulCLo0, mulSHi0, mulCHi0, mulQ01S0, mulQ01C0, mulQ10S0, mulQ10C0, isSew8, isWide32)
-    val comb1 = combineTile32(mulSLo1, mulCLo1, mulSHi1, mulCHi1, mulQ01S1, mulQ01C1, mulQ10S1, mulQ10C1, isSew8, isWide32)
+    val combineSew = valid.bit(1).?(tileSew, sew)
+    val comb0 = combineTile32(mulSLo0, mulCLo0, mulSHi0, mulCHi0, mulQ01S0, mulQ01C0, mulQ10S0, mulQ10C0, combineSew === 0.U(2), combineSew.asBits.bit(1))
+    val comb1 = combineTile32(mulSLo1, mulCLo1, mulSHi1, mulCHi1, mulQ01S1, mulQ01C1, mulQ10S1, mulQ10C1, combineSew === 0.U(2), combineSew.asBits.bit(1))
 
     // SEW=64 96-bit 3:2 CSA + Kogge-Stone CPA final sum: mulProd({HH,LL}) + (ext96(LH) << 32) + (ext96(HL) << 32)
     val lh64 = (mulSHi0.asBits ## mulSLo0.asBits).asUInt
@@ -1441,7 +1458,8 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val prod64Full = (mul64Hi96 ## mulProd.asBits.bits(31, 0)).asUInt
 
     // sShiftRnd Nclip overflow & saturation (from dedicated srIncLoRes / srIncHiRes)
-    val nclipWide = (srIncHiRes.asBits ## srIncLoRes.asBits).asUInt
+    val nclipWide = Reg(UInt(128))
+    when(state === sShiftRnd) { nclipWide := (srIncHiRes.asBits ## srIncLoRes.asBits).asUInt }
     def nclipFor(w: Int): (Referable[UInt], Referable[Bool]) =
       val w2 = w * 2
       val count = 64 / w
@@ -1574,30 +1592,32 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val cLo8 = packBits((0 until 8).map(i => comb128.asBits.bits(i * 16 + 7, i * 16)))
     val cLo16 = packBits((0 until 4).map(i => comb128.asBits.bits(i * 32 + 15, i * 32)))
     val cLo32 = packBits((0 until 2).map(i => comb128.asBits.bits(i * 64 + 31, i * 64)))
-    val combMulLo = selSew3(sew, cLo8, cLo16, cLo32, 64)
+    val combMulLo = selSew3(combineSew, cLo8, cLo16, cLo32, 64)
 
     // Balanced response writeback mux across states
     val wrExecFast = (state === sExec) & !decIsDiv & !decIsMul & !decIsShiftRnd
-    val wrShiftRnd = state === sShiftRnd
+    val wrClip = state === sClip
+    val wrShiftRnd = (state === sShiftRnd) & !decIsNclip
     val wrMulCombFast = (state === sMulComb) & decIsMulOnly & !isSew64
     val wrMulPost = state === sMulPost
     val wrDivFin = state === sDivFin
-    val wrResp = wrExecFast | wrShiftRnd | wrMulCombFast | wrMulPost | wrDivFin
+    val wrResp = wrExecFast | wrShiftRnd | wrClip | wrMulCombFast | wrMulPost | wrDivFin
     val nextRespLo = oneHotMux(Seq(
       (wrExecFast, fastLo),
-      (wrShiftRnd, decIsNclip.?(nclipRes, srIncLoRes)),
+      (wrShiftRnd, srIncLoRes), (wrClip, nclipRes),
       (wrMulCombFast, combMulLo),
       (wrMulPost, mulPostLo),
       (wrDivFin, divFinRes)
     ), 64)
     val nextRespHi = wrExecFast.?(fastHi, wrMulPost.?(mulPostHi, 0.U(64)))
-    val nextRespSat = (wrExecFast & fastSat) | (wrShiftRnd & decIsNclip & nclipSat) | (wrMulPost & smulSatFlag)
+    val nextRespSat = (wrExecFast & fastSat) | (wrClip & nclipSat) | (wrMulPost & smulSatFlag)
 
     val nextState = Wire(UInt(4))
     nextState := state
+    when((state === sShiftRnd) & decIsNclip) { nextState := sClip }
 
     // Input registration on idle accept (flush overrides state at register input -> <= 6 gates in->reg)
-    when(io.req.valid & (state === sIdle)) {
+    when(io.req.valid & io.req.ready) {
       reqReg :<= io.req.bits
       decIsExt := (inOp >= ExtVf2.U(7)) & (inOp <= ExtVf8.U(7))
       decIsWadd := (inOp >= Wadd.U(7)) & (inOp <= WsubW.U(7))
@@ -1633,7 +1653,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       decSgnCond := ((inOp === Mulh.U(7)) | (inOp === Wmul.U(7)) | (inOp === Wmacc.U(7))) & inSgn
       decSgnAFixed := (inOp === Mulhsu.U(7)) | (inOp === Wmulsu.U(7)) | (inOp === Wmaccus.U(7)) | (inOp === Smul.U(7))
       decSgnBFixed := (inOp === Wmaccsu.U(7)) | (inOp === Smul.U(7))
-      nextState := sExec
+      nextState := streaming.?(sIdle, sExec)
     }
 
     when(wrResp) {
@@ -1641,6 +1661,62 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       respBuf.resultHi := nextRespHi
       respBuf.vxsat := nextRespSat
       nextState := sResp
+    }
+
+    when(((state === sExec) & decIsMul) | (valid.bit(0) & advance)) {
+      mulSLo0 := ntSLo0; mulCLo0 := ntCLo0; mulSHi0 := ntSHi0; mulCHi0 := ntCHi0
+      mulQ01S0 := ntQ01S0; mulQ01C0 := ntQ01C0; mulQ10S0 := ntQ10S0; mulQ10C0 := ntQ10C0
+      mulSLo1 := ntSLo1; mulCLo1 := ntCLo1; mulSHi1 := ntSHi1; mulCHi1 := ntCHi1
+      mulQ01S1 := ntQ01S1; mulQ01C1 := ntQ01C1; mulQ10S1 := ntQ10S1; mulQ10C1 := ntQ10C1
+    }
+    val crossProducts = for x <- 0 until 4; y <- 0 until (4 - x) yield
+      val shift = (x + y) * 8
+      val width = math.min(16, 32 - shift)
+      val a = io.req.bits.vs2.asBits.bits(8*x + 7, 8*x).asUInt
+      val b = io.req.bits.vs1.asBits.bits(32 + 8*y + 7, 32 + 8*y).asUInt
+      val product = Reg(Bits(width))
+      when(io.req.valid & io.req.ready & streaming) { product := (a * b).asBits.bits(width - 1, 0) }
+      (shift, width, product)
+    val crossColumns = (0 until 32).map { k =>
+      crossProducts.collect { case (shift, width, product) if k >= shift && k < shift + width =>
+        product.asBits.bit(k - shift)
+      }
+    }
+    val (crossSum, crossCarry) = daddaReduce(crossColumns, 32)
+    val tileCrossSum = Reg(Bits(32))
+    val tileCrossCarry = Reg(Bits(32))
+    val (accSum, accCarry) = csa32(tileCrossSum.asBits ## 0.B(32), tileCrossCarry.asBits ## 0.B(32), tileAcc.asBits, 64)
+    val (lowSum, lowCarry) = csa42(accSum, accCarry, comb1.asBits.bits(31, 0) ## 0.B(32), comb0.asBits, 64)
+    val tileMask = Reg(UInt(8))
+    val postMask = Reg(UInt(8))
+    val tileTag = Reg(UInt(4))
+    val postTag = Reg(UInt(4))
+    when(advance & valid.bit(0)) {
+      tileCrossSum := crossSum
+      tileCrossCarry := crossCarry
+      tileAdd := aluAddSum
+      tileIsAdd := op === Add.U(7)
+      tileAcc := (op === Macc.U(7)).?(reqReg.vd, 0.U(64))
+      tileSew := sew
+      tileMask := regByteMask
+      tileTag := reqReg.tag
+    }
+    when(advance & valid.bit(1)) {
+      val mul64 = !tileIsAdd & (tileSew === 3.U(2))
+      postValue := tileIsAdd.?(tileAdd, mul64.?(lowSum.asUInt, combMulLo))
+      postAcc := mul64.?(lowCarry.asUInt, tileAcc)
+      postSew := tileSew
+      postMask := tileMask
+      postTag := tileTag
+    }
+    when(advance & valid.bit(2)) {
+      respBuf.result := postAddSum
+      respBuf.tag := postTag
+      respBuf.byteMask := postMask
+      respBuf.byteMaskHi := 0.U(8)
+      respBuf.resultHi := 0.U(64)
+      respBuf.maskResult := 0.U(8)
+      respBuf.vxsat := false.B
     }
 
     when(state === sExec) {
@@ -1661,10 +1737,6 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         nextState := sDivLoop
       }.otherwise {
         when(decIsMul) {
-          mulSLo0 := ntSLo0; mulCLo0 := ntCLo0; mulSHi0 := ntSHi0; mulCHi0 := ntCHi0
-          mulQ01S0 := ntQ01S0; mulQ01C0 := ntQ01C0; mulQ10S0 := ntQ10S0; mulQ10C0 := ntQ10C0
-          mulSLo1 := ntSLo1; mulCLo1 := ntCLo1; mulSHi1 := ntSHi1; mulCHi1 := ntCHi1
-          mulQ01S1 := ntQ01S1; mulQ01C1 := ntQ01C1; mulQ10S1 := ntQ10S1; mulQ10C1 := ntQ10C1
           nextState := isSew64.?(sMul64Cross, sMulComb)
         }.otherwise {
           when(decIsShiftRnd) {

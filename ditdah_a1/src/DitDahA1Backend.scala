@@ -12,12 +12,65 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 @generator
 object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA1BackendIO, DitDahA1Probe]:
   override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1Backend"
+  private def retrySplitStore(csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
+      retiring: Referable[ResultPacket], retired: Referable[Bool], issuedPacket: Referable[IssuedPacket],
+      takeInterrupt: Referable[Bool], enterDebug: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[Bool] =
+    val pending = RegInit(false.B)
+    val returned = RegInit(false.B)
+    val faultPc = Reg(UInt(64))
+    val faultInsn = Reg(UInt(32))
+    val faultPrivilege = Reg(UInt(2))
+    val faultVirtual = Reg(Bool())
+    val epcBank = Reg(UInt(2))
+    val nested = Reg(UInt(64))
+    val outer = nested === 0.U(64)
+    val virtualMode = csr.io.virtualMode.getOrElse(false.B)
+    val instruction = retiring.instruction
+    when(retired) { returned := false.B }
+    when(csr.io.trap) {
+      val storeFault = Seq(7, 15, 23).map(cause => instruction.cause === cause.U(64)).reduce(_ | _)
+      val store = retired & instruction.fault & retiring.vector.get & storeFault &
+        (instruction.instruction.asBits.bits(6, 0) === 0x27.B(7))
+      when(pending & (csr.io.trapEpcBank.get === epcBank)) { nested := (nested + 1.U(64)).asBits.bits(63, 0).asUInt }
+      when(store | (takeInterrupt & returned & (csr.io.trapPc === faultPc))) {
+        pending := true.B
+        epcBank := csr.io.trapEpcBank.get
+        nested := 0.U(64)
+      }
+      returned := false.B
+      when(store) {
+        faultPc := instruction.pc
+        faultInsn := instruction.instruction
+        faultPrivilege := csr.io.dataPrivilege
+        faultVirtual := csr.io.dataVirtualMode.getOrElse(false.B)
+      }
+    }
+    val returnBank = csr.io.mret.?(3.U(2), virtualMode.?(2.U(2), 1.U(2)))
+    when((csr.io.mret | csr.io.sret) & pending & (returnBank === epcBank)) {
+      when(outer) {
+        returned := csr.io.returnPc === faultPc
+        pending := false.B
+      }.otherwise { nested := (nested - 1.U(64)).asBits.bits(63, 0).asUInt }
+    }
+    val writesEpc = Seq(0x141, 0x241, 0x341).map(a => csr.io.writeAddress === a.U(12)).reduce(_ | _)
+    val writeBank = (virtualMode & (csr.io.writeAddress === 0x141.U(12))).?(2.U(2),
+      csr.io.writeAddress.asBits.bits(9, 8).asUInt)
+    val writesRoot = Seq(0x180, 0x280, 0x680).map(a => csr.io.writeAddress === a.U(12)).reduce(_ | _)
+    when(enterDebug | (csr.io.write & (writesRoot | (writesEpc & outer & (writeBank === epcBank) & (csr.io.writeData =/= faultPc))))) {
+      pending := false.B
+      returned := false.B
+    }
+    val next = issuedPacket.decoded.instruction
+    returned & (next.pc === faultPc) & (next.instruction === faultInsn) &
+      (csr.io.dataPrivilege === faultPrivilege) & (csr.io.dataVirtualMode.getOrElse(false.B) === faultVirtual)
+
   private def connectIssueStage(parameter: DitDahA1Parameter, enableLate: Boolean,
       decodedCount: Referable[UInt], decodedPackets: Referable[Vec[DecodedPacket]],
       issues: Seq[Instance[DitDahA1IssueIO, DitDahA1UnitProbe]], gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe],
       destinations: Seq[(Referable[Bool], Referable[UInt], Referable[Bool], Referable[UInt])],
       floatingOperands: Option[Seq[Referable[UInt]]],
-      older: Referable[Bool], independentFma: Referable[Bool], available: Referable[Bool],
+      older: Referable[Bool], allowSerialOverlap: Referable[Bool], available: Referable[Bool],
       flushYounger: Referable[Bool], sleeping: Referable[Bool], stepping: Referable[Bool], debugging: Referable[Bool])
       (using Arena, Context, Block, InstanceContext) =
     val width = parameter.issueWidth
@@ -89,7 +142,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           }
           if parameter.enableVector then
             when(packet.vector.get) { unit.io.rdata3.get := floatingOperands.get(0) }
-      val blocked = blocked1 | blocked2 | (packet.serializing & older & !(if lane == 0 then independentFma else false.B))
+      val blocked = blocked1 | blocked2 | (packet.serializing & older & !(if lane == 0 then allowSerialOverlap else false.B))
       def conflictWith(prev: Int): Referable[Bool] =
         val writer = decodedPackets(prev)
         writer.writesRd & (writer.rd =/= 0.U(5)) &
@@ -201,14 +254,23 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       vecDispValid: Option[Reg[Bool]], vecDispBits: Option[Reg[VectorDispatch]],
       vecCommitValid: Option[Reg[Bool]], vecCommitBits: Option[Reg[VectorCommit]],
       vecFlushReg: Option[Reg[Bool]], vecStoreAllowedReg: Option[Reg[Bool]],
+      vecQHead: Option[Reg[UInt]], vecQTail: Option[Reg[UInt]], vecQCount: Option[Reg[UInt]],
+      vecQSerial: Option[Reg[Bool]], vecQEntries: Option[Reg[Vec[ResultPacket]]],
       csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe],
       issuedValid: Referable[Bool], issuedPacket: Referable[IssuedPacket],
-      isVector: Referable[Bool], executePending: Option[Reg[Bool]],
-      memoryValid: Referable[Bool], commitValid: Referable[Bool], extraValid: Referable[Bool],
-      redirect: Referable[Bool], lateRedirect: Referable[Bool], debugging: Referable[Bool],
-      execution0: Referable[ResultPacket])
-      (using Arena, Context, Block, InstanceContext): Unit =
+      isVector: Referable[Bool], retryStore: Referable[Bool],
+      resultValid: Referable[Bool], memoryValid: Referable[Bool],
+      commitValid: Referable[Bool], commitPacket: Referable[ResultPacket], commitSafeScalar: Referable[Bool], retired: Referable[Bool],
+      extraValid: Referable[Bool],
+      redirect: Referable[Bool], lateRedirect: Referable[Bool],
+      interruptEligible: Referable[Bool], stepping: Referable[Bool], debugging: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[Bool], Referable[Bool], Referable[ResultPacket]) =
+    val vecEnqueueOut = Wire(Bool()); vecEnqueueOut := false.B
+    val vecCanPipeOut = Wire(Bool()); vecCanPipeOut := false.B
+    val vecCommitConsumeOut = Wire(Bool()); vecCommitConsumeOut := false.B
+    val vecCommitResultOut = Wire(new ResultPacket(parameter))
+    vecCommitResultOut :<= execute.io.output.bits
     vector.foreach { v =>
       val dv = vecDispValid.get
       val db = vecDispBits.get
@@ -216,18 +278,59 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       val cb = vecCommitBits.get
       val fl = vecFlushReg.get
       val sa = vecStoreAllowedReg.get
+      val qHead = vecQHead.get
+      val qTail = vecQTail.get
+      val qCount = vecQCount.get
+      val qSerial = vecQSerial.get
+      val qEntries = vecQEntries.get
+      val qDepth = parameter.vectorQueueEntries
+      val qIdxBits = parameter.vectorQueueIdBits
+      val qCntBits = 32 - Integer.numberOfLeadingZeros(qDepth)
+      val qEmpty = qCount === 0.U(qCntBits)
+      val qFull = qCount === qDepth.U(qCntBits)
 
-      fl := redirect
-      sa := !memoryValid & !commitValid & !extraValid & !redirect
+      val insnBits = issuedPacket.decoded.instruction.instruction.asBits
+      val op7 = insnBits.bits(6, 0)
+      val f3 = insnBits.bits(14, 12)
+      val f6 = insnBits.bits(31, 26)
+      val vs2 = insnBits.bits(24, 20)
+      val mop = insnBits.bits(27, 26)
+      val isVsetOp = (op7 === 0x57.B(7)) & (f3 === 7.B(3))
+      val isFofLoad = (op7 === 0x07.B(7)) & (mop === 0.B(2)) & (vs2 === 16.B(5))
+      val isScalarRdOp = (op7 === 0x57.B(7)) & (((f3 === 2.B(3)) & (f6 === 0x10.B(6))) | ((f3 === 1.B(3)) & (f6 === 0x10.B(6))))
+      val vecCanPipeAfter = !isVsetOp & !isFofLoad & !isScalarRdOp & (csr.io.vector.get.view.vstart === 0.U)
+      vecCanPipeOut := vecCanPipeAfter
+
+      fl := redirect | (retired & commitPacket.csrWrite)
+      sa := !resultValid & !memoryValid & !extraValid &
+        !(commitValid & !commitSafeScalar & (!commitPacket.vector.get | commitPacket.instruction.fault)) &
+        !redirect & (!interruptEligible | !qEmpty) & (!stepping | !qEmpty)
       v.io.flush := fl
       v.io.storeAllowed := sa
 
-      val enqueue = issuedValid & isVector & !executePending.get & !redirect & !lateRedirect
+      val dispAdvance = !dv | (v.io.dispatch.ready & !fl)
+      val commitSlotReady = !resultValid & !memoryValid & !extraValid &
+        (!commitValid | (retired & !commitPacket.instruction.fault))
+      val commitConsume = cv & !qEmpty & !redirect & !lateRedirect & commitSlotReady
+      vecCommitConsumeOut := commitConsume
+
+      val enqueue = issuedValid & isVector & !redirect & !lateRedirect &
+        !qFull & dispAdvance & !qSerial &
+        !resultValid & !memoryValid & !extraValid &
+        !(commitValid & !commitSafeScalar & (!commitPacket.vector.get | commitPacket.instruction.fault)) &
+        (!interruptEligible | qEmpty) &
+        (!stepping | qEmpty) & (!debugging | qEmpty)
+      vecEnqueueOut := enqueue
+
+      v.io.dispatch.valid := dv & !fl
+      v.io.dispatch.bits :<= db
+      when(dv & v.io.dispatch.ready & !fl) { dv := false.B }
       when(enqueue) {
         dv := true.B
-        db.tag := 0.U(parameter.vectorQueueIdBits)
+        db.tag := qTail
         db.instruction := issuedPacket.decoded.instruction.instruction
         db.pc := issuedPacket.decoded.instruction.pc
+        db.retryStore.foreach(_ := retryStore)
         db.scalar1 := issuedPacket.operand1
         db.scalar2 := issuedPacket.operand2
         db.fpScalar.foreach(_ := issuedPacket.operand3.get)
@@ -238,55 +341,58 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         db.virtualPointers.foreach(_ := csr.io.dataVirtualMode.getOrElse(false.B).?(
           csr.io.translationState.get.vsatp.getOrElse(0.U(64)), csr.io.translationState.get.satp).asBits.bits(63, 60) =/= 0.B(4))
         db.debugMode.foreach(_ := debugging)
-        executePending.get := true.B
+        qEntries.ref(qTail) :<= execute.io.output.bits
+        qEntries.ref(qTail).vector.get := true.B
+        if qDepth > 1 then qTail := (qTail + 1.U(qIdxBits)).asBits.bits(qIdxBits - 1, 0).asUInt
+        when(!vecCanPipeAfter) { qSerial := true.B }
       }
-      v.io.dispatch.valid := dv & !fl
-      v.io.dispatch.bits :<= db
-      when(dv & v.io.dispatch.ready & !fl) { dv := false.B }
 
-      v.io.commit.ready := !cv
-      when(v.io.commit.valid & !cv & !redirect & !fl) {
+      v.io.commit.ready := !cv | commitConsume
+      when(commitConsume) {
+        cv := false.B
+        if qDepth > 1 then qHead := (qHead + 1.U(qIdxBits)).asBits.bits(qIdxBits - 1, 0).asUInt
+      }
+      when(v.io.commit.valid & v.io.commit.ready & !redirect & !fl) {
         cv := true.B
         cb :<= v.io.commit.bits
       }
-      val commitConsume = cv & (!issuedValid | (isVector & execute.io.output.ready))
-      when(commitConsume | redirect) { cv := false.B }
-      when(commitConsume) { executePending.get := false.B }
+      val nextCount = ((qCount + enqueue.?(1.U(qCntBits), 0.U(qCntBits))) - commitConsume.?(1.U(qCntBits), 0.U(qCntBits))).asBits.bits(qCntBits - 1, 0).asUInt
+      qCount := nextCount
+      when(nextCount === 0.U(qCntBits)) { qSerial := false.B }
       when(redirect) {
         dv := false.B
-        when(dv | cv | (issuedValid & isVector)) { executePending.get := false.B }
+        cv := false.B
+        qHead := 0.U(qIdxBits)
+        qTail := 0.U(qIdxBits)
+        qCount := 0.U(qCntBits)
+        qSerial := false.B
       }
 
-      v.io.wideMem.request.ready := false.B
-      v.io.wideMem.response.valid := false.B
-      v.io.wideMem.response.bits.data := 0.U(parameter.vectorMemBits)
-      v.io.wideMem.response.bits.fault := false.B
-      v.io.wideMem.response.bits.tag := 0.U(8)
       val c = cb
-      execution0.vector.get := isVector
-      when(isVector) {
-        execution0.rd := c.rd
-        execution0.rdWrite := c.rdWrite
-        execution0.value := c.scalarResult
-        execution0.fpWrite.foreach(_ := c.fpWrite.get)
-        execution0.fpFlags.foreach(_ := c.fpFlags.get)
-        execution0.instruction.fault := c.fault
-        execution0.instruction.cause := c.cause
-        execution0.instruction.tval := c.tval
-        execution0.instruction.guestValue.foreach(_ := c.guestValue.get)
-        execution0.instruction.implicitRead.foreach(_ := c.implicitRead.get)
-        execution0.instruction.gva.foreach(_ := c.gva.get)
-        val u = execution0.vectorCsrUpdate.get
-        u.valid := c.writeVtypeVl | c.writeVstart | c.setVxsat | c.setVsDirty
-        u.writeVtypeVl := c.writeVtypeVl
-        u.nextVl := c.nextVl
-        u.nextVtype := c.nextVtype
-        u.writeVstart := c.writeVstart
-        u.nextVstart := c.nextVstart
-        u.setVxsat := c.setVxsat
-        u.setVsDirty := c.setVsDirty
-      }
+      vecCommitResultOut :<= qEntries.ref(qHead)
+      vecCommitResultOut.vector.get := true.B
+      vecCommitResultOut.rd := c.rd
+      vecCommitResultOut.rdWrite := c.rdWrite
+      vecCommitResultOut.value := c.scalarResult
+      vecCommitResultOut.fpWrite.foreach(_ := c.fpWrite.get)
+      vecCommitResultOut.fpFlags.foreach(_ := c.fpFlags.get)
+      vecCommitResultOut.instruction.fault := c.fault
+      vecCommitResultOut.instruction.cause := c.cause
+      vecCommitResultOut.instruction.tval := c.tval
+      vecCommitResultOut.instruction.guestValue.foreach(_ := c.guestValue.get)
+      vecCommitResultOut.instruction.implicitRead.foreach(_ := c.implicitRead.get)
+      vecCommitResultOut.instruction.gva.foreach(_ := c.gva.get)
+      val u = vecCommitResultOut.vectorCsrUpdate.get
+      u.valid := c.writeVtypeVl | c.writeVstart | c.setVxsat | c.setVsDirty
+      u.writeVtypeVl := c.writeVtypeVl
+      u.nextVl := c.nextVl
+      u.nextVtype := c.nextVtype
+      u.writeVstart := c.writeVstart
+      u.nextVstart := c.nextVstart
+      u.setVxsat := c.setVxsat
+      u.setVsDirty := c.setVsDirty
     }
+    (vecEnqueueOut, vecCanPipeOut, vecCommitConsumeOut, vecCommitResultOut)
   private def computeEarlyLoad(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe], gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe],
       concurrent: Boolean, enableLate: Boolean,
@@ -795,6 +901,16 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     io.status.trap := csr.io.trap
     io.status.busy := true.B
     io.status.sleep := sleeping
+    vector.foreach { v =>
+      io.wideMem match
+        case Some(port) => port :<>= v.io.wideMem
+        case None =>
+          v.io.wideMem.request.ready := false.B
+          v.io.wideMem.response.valid := false.B
+          v.io.wideMem.response.bits.data := 0.U(parameter.vectorMemBits)
+          v.io.wideMem.response.bits.fault := false.B
+          v.io.wideMem.response.bits.tag := 0.U(8)
+    }
     if !parameter.enableVector then io.data :<>= lsu.io.memory
     else DitDahA1MemoryArbiter.arbitrate(parameter, Seq(lsu.io.memory, vector.get.io.slowMem), io.data)
   private def connectTranslationMaintenance(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
@@ -832,6 +948,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       probe: ProbeInterface[DitDahA1Probe], csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
       debugging: Referable[Bool], debugBreak: Referable[Bool], takeInterrupt: Referable[Bool],
+      retired: Referable[Bool], redirect: Referable[Bool],
       retireCount: Referable[UInt], issueCount: Referable[UInt],
       counts: Seq[Referable[UInt]], decodedValid: Referable[Bool], stalled: Referable[Bool],
       retirement: Referable[Vec[ResultPacket]], resumePc: Option[Reg[UInt]], interruptCause: Referable[UInt])
@@ -937,15 +1054,436 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         probe.dataMemMask.get <== io.data.request.bits.mask
         probe.dataMemData.get <== io.data.request.bits.data
         vector.get.io.vrfWriteTrace.foreach { tr =>
-          probe.vecVrfWriteValid.get <== tr.writeValid
-          probe.vecVrfWriteAddr.get <== tr.writeAddr
-          probe.vecVrfWriteMask.get <== tr.writeMask
-          probe.vecVrfWriteData.get <== tr.writeData
-          probe.vecVrfAuxWriteValid.get <== tr.auxWriteValid
-          probe.vecVrfAuxWriteAddr.get <== tr.auxWriteAddr
-          probe.vecVrfAuxWriteMask.get <== tr.auxWriteMask
-          probe.vecVrfAuxWriteData.get <== tr.auxWriteData
+          val qDepth = parameter.vectorQueueEntries
+          val qIdxBits = parameter.vectorQueueIdBits
+          val lanes = parameter.vectorLanes.max(1)
+          val addrW = lanes * parameter.vectorLaneAddrBits
+          val maskW = lanes * 8
+          val dataW = lanes * 64
+          val traceHeadTag = RegInit(0.U(qIdxBits))
+          val vecRetireClean = retired & retirement(0).vector.get & !retirement(0).instruction.fault & !takeInterrupt
+          when(redirect) {
+            traceHeadTag := 0.U(qIdxBits)
+          }.otherwise {
+            when(vecRetireClean) {
+              if qDepth > 1 then traceHeadTag := (traceHeadTag + 1.U(qIdxBits)).asBits.bits(qIdxBits - 1, 0).asUInt
+            }
+          }
+          val priFire = tr.writeValid =/= 0.U(lanes)
+          val auxFire = tr.auxWriteValid =/= 0.U(lanes)
+          val inFire = priFire | auxFire
+          val inTag = priFire.?(tr.writeTag, tr.auxWriteTag)
+          val inValid = priFire.?(tr.writeValid, tr.auxWriteValid)
+          val inAddr = priFire.?(tr.writeAddr, tr.auxWriteAddr)
+          val inMask = priFire.?(tr.writeMask, tr.auxWriteMask)
+          val inData = priFire.?(tr.writeData, tr.auxWriteData)
+          val qTag = Reg(Vec(16, UInt(qIdxBits)))
+          val qValid = Reg(Vec(16, UInt(lanes)))
+          val qAddr = Reg(Vec(16, UInt(addrW)))
+          val qMask = Reg(Vec(16, UInt(maskW)))
+          val qData = Reg(Vec(16, UInt(dataW)))
+          val qH = RegInit(0.U(4))
+          val qT = RegInit(0.U(4))
+          val qC = RegInit(0.U(5))
+          val qH1 = (qH + 1.U(4)).asBits.bits(3, 0).asUInt
+          val qEmpty = qC === 0.U(5)
+          val headMatch = !qEmpty & (qTag.ref(qH) === traceHeadTag)
+          val secondMatch = (qC >= 2.U(5)) & headMatch & (qTag.ref(qH1) === traceHeadTag)
+          val bypass0 = qEmpty & inFire & (inTag === traceHeadTag)
+          val bypass1 = (qC === 1.U(5)) & headMatch & inFire & (inTag === traceHeadTag)
+          val pop0 = headMatch
+          val pop1 = secondMatch
+          val push = inFire & !bypass0 & !bypass1
+          val popCnt = pop1.?(2.U(5), pop0.?(1.U(5), 0.U(5)))
+          when(redirect) {
+            qH := 0.U(4)
+            qT := 0.U(4)
+            qC := 0.U(5)
+          }.otherwise {
+            when(push) {
+              qTag.ref(qT) := inTag
+              qValid.ref(qT) := inValid
+              qAddr.ref(qT) := inAddr
+              qMask.ref(qT) := inMask
+              qData.ref(qT) := inData
+              qT := (qT + 1.U(4)).asBits.bits(3, 0).asUInt
+            }
+            qH := (qH + popCnt.asBits.bits(3, 0).asUInt).asBits.bits(3, 0).asUInt
+            qC := ((qC + push.?(1.U(5), 0.U(5))) - popCnt).asBits.bits(4, 0).asUInt
+          }
+          probe.vecVrfWriteValid.get <== pop0.?(qValid.ref(qH), bypass0.?(inValid, 0.U(lanes)))
+          probe.vecVrfWriteAddr.get <== pop0.?(qAddr.ref(qH), inAddr)
+          probe.vecVrfWriteMask.get <== pop0.?(qMask.ref(qH), inMask)
+          probe.vecVrfWriteData.get <== pop0.?(qData.ref(qH), inData)
+          probe.vecVrfAuxWriteValid.get <== pop1.?(qValid.ref(qH1), bypass1.?(inValid, 0.U(lanes)))
+          probe.vecVrfAuxWriteAddr.get <== pop1.?(qAddr.ref(qH1), inAddr)
+          probe.vecVrfAuxWriteMask.get <== pop1.?(qMask.ref(qH1), inMask)
+          probe.vecVrfAuxWriteData.get <== pop1.?(qData.ref(qH1), inData)
         }
+  private def buildDestinations(parameter: DitDahA1Parameter, concurrent: Boolean, enableLate: Boolean,
+      commitCount: Referable[UInt], commitPackets: Referable[Vec[ResultPacket]],
+      memoryCount: Referable[UInt], memoryPackets: Referable[Vec[ResultPacket]],
+      memoryLane1Mem: Referable[Bool], memoryLane2Mem: Referable[Bool],
+      memoryPending: Referable[Bool], memoryCompletion: Referable[Bool], completion: Referable[ResultPacket],
+      lsu: Instance[DitDahA1LsuIO, DitDahA1UnitProbe],
+      extraCount: Option[Reg[UInt]], extraPackets: Option[Reg[Vec[ResultPacket]]],
+      extraLane1Mem: Referable[Bool], extraLane2Mem: Referable[Bool], extraPending: Option[Reg[Bool]],
+      resultCount: Referable[UInt], resultOutPackets: Referable[Vec[ResultPacket]],
+      memoryOperation: Referable[Bool], resultLane1Mem: Referable[Bool], resultLane2Mem: Referable[Bool],
+      issuedCount: Referable[UInt], issuedPackets: Referable[Vec[IssuedPacket]],
+      execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe], execution: Referable[Vec[ResultPacket]],
+      execLane0Mul: Referable[Bool], execLane1Mul: Referable[Bool], execLane2Mul: Referable[Bool],
+      execLane1Late: Referable[Bool], execLane2Late: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext): Seq[(Referable[Bool], Referable[UInt], Referable[Bool], Referable[UInt])] =
+    val width = parameter.issueWidth
+    (0 until width).map { lane =>
+      val packet = commitPackets(lane)
+      ((lane.U < commitCount) & packet.rdWrite, packet.rd, !packet.instruction.fault, packet.value)
+    } ++ (0 until width).map { lane =>
+      val packet = memoryPackets(lane)
+      val isMemLane = if lane == 0 then !memoryLane1Mem & !memoryLane2Mem else if lane == 1 then memoryLane1Mem else if lane == 2 then memoryLane2Mem else false.B
+      val laneReady = (!isMemLane | (if concurrent then !memoryPending | lsu.io.output.valid else !memoryCompletion | (memoryPending & lsu.io.output.valid))) &
+        !(isMemLane.?(completion.instruction.fault, packet.instruction.fault))
+      val laneVal = isMemLane.?(completion.value, packet.value)
+      ((lane.U < memoryCount) & packet.rdWrite, packet.rd, laneReady, laneVal)
+    } ++ (if !concurrent then Seq.empty else (0 until width).map { lane =>
+      val packet = extraPackets.get(lane)
+      val isMemLane = if lane == 0 then !extraLane1Mem & !extraLane2Mem else if lane == 1 then extraLane1Mem else if lane == 2 then extraLane2Mem else false.B
+      ((lane.U < extraCount.get) & packet.rdWrite, packet.rd, (!isMemLane | !extraPending.get) & !packet.instruction.fault, packet.value)
+    }) ++ (0 until width).map { lane =>
+      val packet = resultOutPackets(lane)
+      val isMemLane = if lane == 0 then memoryOperation & !resultLane1Mem & !resultLane2Mem else if lane == 1 then resultLane1Mem else if lane == 2 then resultLane2Mem else false.B
+      ((lane.U < resultCount) & packet.rdWrite, packet.rd, !isMemLane & !packet.instruction.fault, packet.value)
+    } ++ (0 until width).map { lane =>
+      val packet = issuedPackets(lane).decoded
+      val isExecMulLane = if lane == 0 then execLane0Mul else if lane == 1 then execLane1Mul else if lane == 2 then execLane2Mul else false.B
+      val isExecLateLane = if lane == 1 then execLane1Late else if lane == 2 then execLane2Late else false.B
+      ((lane.U < issuedCount) & packet.writesRd, packet.rd,
+        execute.io.output.valid & !execution(lane).instruction.fault & !execution(lane).load & !execution(lane).store & !isExecMulLane & !isExecLateLane, execution(lane).value)
+    }
+  private def updatePipelineState(parameter: DitDahA1Parameter, concurrent: Boolean, enableLate: Boolean,
+      width: Int, countBits: Int,
+      instructionCount: Reg[UInt], decodedCount: Reg[UInt],
+      issuedCount: Reg[UInt], issuedPackets: Reg[Vec[IssuedPacket]],
+      resultCount: Reg[UInt], resultPackets: Reg[Vec[ResultPacket]], resultOutPackets: Referable[Vec[ResultPacket]],
+      resultMulPending: Option[Reg[Bool]], resultMulLane: Option[Reg[UInt]],
+      issLateValid: Option[Reg[Bool]], issLateLane: Option[Reg[UInt]], issLateProd1: Option[Reg[Bool]],
+      issLateKind: Option[Reg[UInt]], issLateSrc1: Option[Reg[Bool]], issLateSrc2: Option[Reg[Bool]],
+      resLateValid: Option[Reg[Bool]], resLateLane: Option[Reg[UInt]], resLateProd1: Option[Reg[Bool]],
+      resLateKind: Option[Reg[UInt]], resLateSrc1: Option[Reg[Bool]], resLateSrc2: Option[Reg[Bool]],
+      resLateOp: Option[Reg[UInt]], resLateImm: Option[Reg[UInt]], resLateOp1: Option[Reg[UInt]],
+      resLateOp2: Option[Reg[UInt]], resLatePredPc: Option[Reg[UInt]], resLatePredHist: Option[Reg[UInt]],
+      issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
+      memoryCount: Reg[UInt], memoryPackets: Reg[Vec[ResultPacket]], memoryPending: Reg[Bool],
+      memorySplitFault: Option[Reg[Bool]],
+      extraCount: Option[Reg[UInt]], extraPackets: Option[Reg[Vec[ResultPacket]]], extraPending: Option[Reg[Bool]],
+      commitCount: Reg[UInt], commitPackets: Reg[Vec[ResultPacket]],
+      issues: Seq[Instance[DitDahA1IssueIO, DitDahA1UnitProbe]],
+      lsu: Instance[DitDahA1LsuIO, DitDahA1UnitProbe],
+      execution: Referable[Vec[ResultPacket]], completion: Referable[ResultPacket],
+      headCompletion: Referable[ResultPacket], tailCompletion: Option[Referable[ResultPacket]],
+      retired: Referable[Bool], memoryAdvance: Referable[Bool], laneMemFault: Referable[Bool],
+      memoryLane1Mem: Referable[Bool], memoryLane2Mem: Referable[Bool], memoryFault: Referable[Bool],
+      extraValid: Referable[Bool], extraLane1Mem: Referable[Bool], extraLane2Mem: Referable[Bool],
+      vecCommitConsume: Referable[Bool], vecCommitResult: Referable[ResultPacket], interruptEligible: Referable[Bool],
+      resultAdvance: Referable[Bool], appendToExtra: Referable[Bool], memoryOperation: Referable[Bool],
+      executed: Referable[Bool], executedCount: Referable[UInt], execDirectFire: Referable[Bool],
+      execDirectSimple: Referable[Bool], execDirectCommit: Referable[Bool], execAppendToExtra: Referable[Bool], execSimpleAppend: Referable[Bool],
+      execHasMul: Referable[Bool], execLane1Mul: Referable[Bool], execLane2Mul: Referable[Bool],
+      lane0Mispred: Referable[Bool], lane1Mispred: Referable[Bool],
+      vecEnqueue: Referable[Bool], issued: Referable[Bool], issueCount: Referable[UInt],
+      earlyLoadFired: Referable[Bool], earlyLoadLane: Referable[UInt], earlyLoadAddr: Referable[UInt],
+      issueL1Late: Referable[Bool], issueL1LateKind: Referable[UInt], issueL1LateSrc1: Referable[Bool], issueL1LateSrc2: Referable[Bool],
+      issueL2Late: Referable[Bool], issueL2LateProd1: Referable[Bool], issueL2LateKind: Referable[UInt], issueL2LateSrc1: Referable[Bool], issueL2LateSrc2: Referable[Bool],
+      resultValid: Referable[Bool], earlyRedirect: Referable[Bool], lateRedirect: Referable[Bool], redirect: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext): Unit =
+    when(retired) { commitCount := 0.U }
+    when(memoryAdvance) {
+      when(laneMemFault) {
+        commitCount := (if width >= 3 then memoryLane2Mem.?(2.U(countBits), 1.U(countBits)) else 1.U(countBits))
+        commitPackets(0) :<= memoryPackets(0)
+        if width >= 3 then commitPackets(1) :<= memoryPackets(1)
+        memoryCount := 1.U
+        memoryPackets(0) :<= completion
+        memoryPending := false.B
+        memorySplitFault.foreach(_ := true.B)
+        if concurrent then { extraCount.get := 0.U; extraPending.get := false.B }
+      }.otherwise {
+        commitCount := memoryCount
+        commitPackets :<= memoryPackets
+        commitPackets(0) :<= (memoryLane1Mem | memoryLane2Mem).?(memoryPackets(0), completion)
+        if width >= 2 then when(memoryLane1Mem) { commitPackets(1) :<= completion }
+        if width >= 3 then when(memoryLane2Mem) { commitPackets(2) :<= completion }
+        memoryCount := 0.U
+        memorySplitFault.foreach(_ := false.B)
+        if concurrent then
+          memoryPending := false.B
+          when(extraValid & !memoryFault) {
+            memoryCount := extraCount.get; memoryPackets :<= extraPackets.get
+            memoryPending := extraPending.get
+          }
+          extraCount.get := 0.U; extraPending.get := false.B
+      }
+    }
+    if parameter.enableVector then
+      when(vecCommitConsume) {
+        when(interruptEligible) {
+          memoryCount := 1.U(countBits)
+          memoryPackets(0) :<= vecCommitResult
+        }.otherwise {
+          commitCount := 1.U(countBits)
+          commitPackets(0) :<= vecCommitResult
+        }
+      }
+    when(resultAdvance) {
+      resultCount := 0.U
+      resultMulPending.foreach(_ := false.B)
+      resLateValid.foreach(_ := false.B)
+      if concurrent then
+        when(appendToExtra) { extraCount.get := resultCount; extraPackets.get :<= resultOutPackets; extraPending.get := memoryOperation }
+          .otherwise { memoryCount := resultCount; memoryPackets :<= resultOutPackets }
+      else { memoryCount := resultCount; memoryPackets :<= resultOutPackets }
+    }
+    when(executed) {
+      when(execDirectCommit) {
+        resultCount := 0.U
+        commitCount := executedCount
+        commitPackets :<= execution
+      }.otherwise {
+        when(execDirectFire | execDirectSimple) {
+          resultCount := 0.U
+          if concurrent then
+            when(execDirectFire.?(execAppendToExtra, execSimpleAppend & (!memoryAdvance | laneMemFault))) {
+              extraCount.get := executedCount; extraPackets.get :<= execution; extraPending.get := execDirectFire
+            }.otherwise { memoryCount := executedCount; memoryPackets :<= execution }
+          else { memoryCount := executedCount; memoryPackets :<= execution }
+        }.otherwise {
+          resultPackets :<= execution; resultCount := executedCount
+          resultMulPending.foreach(_ := execHasMul)
+          resultMulLane.foreach(_ := execLane2Mul.?(2.U(2), execLane1Mul.?(1.U(2), 0.U(2))))
+          if enableLate then
+            val keepLate = issLateValid.get & !lane0Mispred & !execution(0).instruction.fault & !(lane1Mispred & (issLateLane.get === 2.U(2)))
+            val lp = Wire(new IssuedPacket(parameter))
+            lp :<= issuedPackets(1)
+            if width >= 3 then when(issLateLane.get === 2.U(2)) { lp :<= issuedPackets(2) }
+            resLateValid.get := keepLate
+            resLateLane.get := issLateLane.get
+            resLateProd1.get := issLateProd1.get
+            resLateKind.get := issLateKind.get
+            resLateSrc1.get := issLateSrc1.get
+            resLateSrc2.get := issLateSrc2.get
+            resLateOp.get := lp.decoded.operation
+            resLateImm.get := lp.decoded.immediate
+            resLateOp1.get := lp.operand1
+            resLateOp2.get := lp.operand2
+            resLatePredPc.get := lp.decoded.instruction.predictedPc.getOrElse(0.U(64))
+            resLatePredHist.get := lp.decoded.instruction.predictedHistory.getOrElse(0.U(20))
+        }
+      }
+      issuedCount := 0.U
+      issLateValid.foreach(_ := false.B)
+      issEarlyValid.foreach(_ := false.B)
+    }
+    if parameter.enableVector then
+      when(vecEnqueue) {
+        issuedCount := 0.U
+        issLateValid.foreach(_ := false.B)
+        issEarlyValid.foreach(_ := false.B)
+      }
+    when(issued) {
+      issuedCount := issueCount
+      for lane <- 0 until width do issuedPackets(lane) :<= issues(lane).io.output.bits
+      issEarlyValid.foreach(_ := earlyLoadFired & (earlyLoadLane < issueCount))
+      issEarlyLane.foreach(_ := earlyLoadLane)
+      issEarlyAddr.foreach(_ := earlyLoadAddr)
+      if enableLate then
+        val takeL1 = (issueCount > 1.U) & issueL1Late
+        val takeL2 = if width >= 3 then (issueCount > 2.U) & issueL2Late else false.B
+        issLateValid.get := takeL1 | takeL2
+        issLateLane.get := takeL2.?(2.U(2), 1.U(2))
+        issLateProd1.get := takeL2 & issueL2LateProd1
+        issLateKind.get := takeL2.?(issueL2LateKind, issueL1LateKind)
+        issLateSrc1.get := takeL2.?(issueL2LateSrc1, issueL1LateSrc1)
+        issLateSrc2.get := takeL2.?(issueL2LateSrc2, issueL1LateSrc2)
+    }
+    when(lsu.io.input.valid & lsu.io.input.ready & !(resultValid.?(appendToExtra, execAppendToExtra))) { memoryPending := true.B }
+    when(lsu.io.output.valid & lsu.io.output.ready) {
+      if concurrent then
+        when(memoryPending) {
+          when(!memoryAdvance) {
+            when(!memoryLane1Mem & !memoryLane2Mem) { memoryPackets(0) :<= headCompletion }
+            if width >= 2 then when(memoryLane1Mem) { memoryPackets(1) :<= headCompletion }
+            if width >= 3 then when(memoryLane2Mem) { memoryPackets(2) :<= headCompletion }
+            memoryPending := false.B
+          }
+        }.otherwise {
+          when(extraPending.get) {
+            when(!extraLane1Mem & !extraLane2Mem) { extraPackets.get(0) :<= tailCompletion.get }
+            if width >= 2 then when(extraLane1Mem) { extraPackets.get(1) :<= tailCompletion.get }
+            if width >= 3 then when(extraLane2Mem) { extraPackets.get(2) :<= tailCompletion.get }
+            extraPending.get := false.B
+          }
+        }
+      else memoryPending := false.B
+    }
+    when(earlyRedirect) { instructionCount := 0.U; decodedCount := 0.U }
+    if enableLate then
+      when(lateRedirect) {
+        instructionCount := 0.U
+        decodedCount := 0.U
+        issuedCount := 0.U
+        issLateValid.get := false.B
+        issEarlyValid.foreach(_ := false.B)
+      }
+    when(redirect) {
+      instructionCount := 0.U
+      decodedCount := 0.U
+      issuedCount := 0.U
+      resultCount := 0.U
+      resultMulPending.foreach(_ := false.B)
+      issLateValid.foreach(_ := false.B)
+      issEarlyValid.foreach(_ := false.B)
+      resLateValid.foreach(_ := false.B)
+      memoryCount := 0.U
+      memorySplitFault.foreach(_ := false.B)
+      commitCount := 0.U
+      if concurrent then { extraCount.get := 0.U; extraPending.get := false.B; memoryPending := false.B }
+    }
+  private final case class VectorPipeRegs(
+      vecDispValid: Option[Reg[Bool]],
+      vecDispBits: Option[Reg[VectorDispatch]],
+      vecCommitValid: Option[Reg[Bool]],
+      vecCommitBits: Option[Reg[VectorCommit]],
+      vecFlushReg: Option[Reg[Bool]],
+      vecStoreAllowedReg: Option[Reg[Bool]],
+      vecQHead: Option[Reg[UInt]],
+      vecQTail: Option[Reg[UInt]],
+      vecQCount: Option[Reg[UInt]],
+      vecQSerial: Option[Reg[Bool]],
+      vecQEntries: Option[Reg[Vec[ResultPacket]]],
+      vecQEmpty: Referable[Bool])
+
+  private def computeCommitSafeScalar(parameter: DitDahA1Parameter,
+      commitValid: Referable[Bool], commitCount: Referable[UInt], retired: Referable[Bool],
+      commitPackets: Referable[Vec[ResultPacket]], commitCsr: Referable[Bool], decoded0: Referable[DecodedPacket])
+      (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    if !parameter.enableVector then false.B
+    else
+      val commitPacket = commitPackets(0)
+      val upperSafe = (1 until parameter.issueWidth).map { lane =>
+        val p = commitPackets(lane)
+        (lane.U >= commitCount) | (!p.instruction.fault & !p.load & !p.store & !p.atomic & !p.fpWrite.getOrElse(false.B))
+      }.foldLeft[Referable[Bool]](true.B)(_ & _)
+      val csrSafe = !commitCsr | !commitPacket.rdWrite | (commitPacket.rd === 0.U(5)) |
+        ((!decoded0.usesRs1 | (commitPacket.rd =/= decoded0.rs1)) & (!decoded0.usesRs2 | (commitPacket.rd =/= decoded0.rs2)))
+      commitValid & retired & upperSafe & !commitPacket.vector.get &
+        !commitPacket.instruction.fault & !commitPacket.load & !commitPacket.store & !commitPacket.atomic &
+        !commitPacket.csrWrite & csrSafe & !commitPacket.mret & !commitPacket.sret &
+        !commitPacket.wfi & !commitPacket.fenceI & !commitPacket.sfenceVma &
+        !commitPacket.fpWrite.getOrElse(false.B)
+
+  private def computeExecDirect(parameter: DitDahA1Parameter, concurrent: Boolean,
+      issuedCount: Referable[UInt], execution: Referable[Vec[ResultPacket]],
+      resolved: Referable[Bool], mismatch: Referable[Bool], resolved1: Referable[Bool], mismatch1: Referable[Bool],
+      isVector: Referable[Bool], execHasMul: Referable[Bool], issLateValid: Option[Reg[Bool]],
+      executeOutValid: Referable[Bool], resultValid: Referable[Bool],
+      memoryValid: Referable[Bool], memoryAdvance: Referable[Bool], memoryPending: Referable[Bool],
+      memoryClear: Referable[Bool], memoryFault: Referable[Bool],
+      memoryLane1Mem: Referable[Bool], memoryLane2Mem: Referable[Bool],
+      memoryActiveMem: Referable[ResultPacket], completion: Referable[ResultPacket],
+      extraValid: Referable[Bool], commitValid: Referable[Bool], retired: Referable[Bool],
+      commitPacket: Referable[ResultPacket], vecCommitConsume: Referable[Bool], vecQEmpty: Referable[Bool],
+      redirect: Referable[Bool], lateRedirect: Referable[Bool], interruptEligible: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext) =
+    val width = parameter.issueWidth
+    val commitClear = !commitValid | (retired & !commitPacket.csrWrite)
+    val execLane1Mem = if width >= 2 then (issuedCount > 1.U) & !(resolved & mismatch) & !execution(0).instruction.fault & (execution(1).load | execution(1).store) & !execution(1).instruction.fault else false.B
+    val execLane2Mem = if width >= 3 then (issuedCount > 2.U) & !(resolved & mismatch) & !(resolved1 & mismatch1) & !execution(0).instruction.fault & !execution(1).instruction.fault & (execution(2).load | execution(2).store) & !execution(2).instruction.fault else false.B
+    val execActiveMem = Wire(new ResultPacket(parameter))
+    execActiveMem :<= execution(0)
+    if width >= 2 then when(execLane1Mem) { execActiveMem :<= execution(1) }
+    if width >= 3 then when(execLane2Mem) { execActiveMem :<= execution(2) }
+    val execMemOp = ((execution(0).load | execution(0).store) & !execution(0).instruction.fault) | execLane1Mem | execLane2Mem
+    val execMemAppend = (memoryActiveMem.load | memoryActiveMem.store) & !memoryActiveMem.atomic &
+      (execActiveMem.load | execActiveMem.store) & !execActiveMem.atomic & !execActiveMem.instruction.fault
+    val execAppend = if !concurrent then false.B else memoryValid & !extraValid & !memoryFault & !memoryClear & execMemAppend
+    val execDirectMem = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & executeOutValid & execMemOp & commitClear & !redirect & !lateRedirect &
+      !interruptEligible &
+      (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFault
+       else !memoryPending & memoryClear)
+    val laneMemFault = (memoryLane1Mem | memoryLane2Mem) & completion.instruction.fault
+    val execSimpleOk = !execMemOp & !isVector & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
+      !execution(0).sfenceVma & !execution(0).mret & !execution(0).sret & !execution(0).wfi
+    val execSimpleAppend = if !concurrent then false.B else memoryValid & memoryPending & !extraValid & !memoryFault & !memoryClear & execSimpleOk
+    val execDirectSimple = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & executeOutValid & execSimpleOk & !redirect & !lateRedirect &
+      !interruptEligible & ((!memoryValid | (memoryAdvance & !extraValid & !laneMemFault & !memoryFault)) | execSimpleAppend)
+    val execDirectCommit = if parameter.enableVector then
+      execDirectSimple & !memoryValid & !extraValid & !vecCommitConsume & vecQEmpty &
+        (!commitValid | (retired & !commitPacket.instruction.fault & !commitPacket.csrWrite))
+    else false.B
+    (commitClear, execActiveMem, execAppend, execDirectMem, laneMemFault, execSimpleAppend, execDirectSimple, execDirectCommit)
+
+  private def computeVectorOverlap(parameter: DitDahA1Parameter,
+      decoded0: Referable[DecodedPacket], csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
+      vp: VectorPipeRegs, issuedValid: Referable[Bool], issuedCount: Referable[UInt],
+      issuedPacket: Referable[IssuedPacket], isVector: Referable[Bool],
+      execution0: Referable[ResultPacket], execDirectCommit: Referable[Bool], earlyRedirect: Referable[Bool],
+      vecEnqueue: Referable[Bool], vecCanPipeAfter: Referable[Bool],
+      vecCommitConsume: Referable[Bool], vecCommitResult: Referable[ResultPacket],
+      resultValid: Referable[Bool], memoryValid: Referable[Bool], extraValid: Referable[Bool],
+      commitValid: Referable[Bool], commitPacket: Referable[ResultPacket], commitSafeScalar: Referable[Bool], retired: Referable[Bool],
+      interruptEligible: Referable[Bool], stepping: Referable[Bool], debugging: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[Bool]) =
+    if !parameter.enableVector then (false.B, false.B)
+    else
+      val countBits = parameter.issueCountBits
+      val qCntBits = 32 - Integer.numberOfLeadingZeros(parameter.vectorQueueEntries)
+      val commitVecUnsafe = commitValid & !commitSafeScalar & (!commitPacket.vector.get | commitPacket.instruction.fault |
+        commitPacket.vectorCsrUpdate.get.writeVtypeVl |
+        (commitPacket.vectorCsrUpdate.get.writeVstart & (commitPacket.vectorCsrUpdate.get.nextVstart =/= 0.U)) |
+        commitPacket.rdWrite | commitPacket.fpWrite.getOrElse(false.B))
+      val issEnc = issuedPacket.decoded.instruction.instruction.asBits
+      val issCsr = (issEnc.bits(6, 0) === 0x73.B(7)) & (issEnc.bits(13, 12) =/= 0.B(2))
+      val issuedSafeScalar = issuedValid & execDirectCommit &
+        !execution0.fpWrite.getOrElse(false.B) & !issCsr & !earlyRedirect
+      val vectorOverlap = decoded0.vector.get & !decoded0.instruction.fault &
+        !resultValid & !memoryValid & !extraValid & !commitVecUnsafe &
+        !vp.vecQSerial.get & !interruptEligible & !stepping & !debugging &
+        (csr.io.vector.get.view.vstart === 0.U) &
+        (!issuedValid | (isVector & vecEnqueue & vecCanPipeAfter) | issuedSafeScalar)
+      val decEnc = decoded0.instruction.instruction.asBits
+      val decReadOnlyCsr = (decEnc.bits(6, 0) === 0x73.B(7)) &
+        ((decEnc.bits(13, 12) === 2.B(2)) | (decEnc.bits(13, 12) === 3.B(2))) & (decEnc.bits(19, 15) === 0.B(5))
+      val csrOverlap = decReadOnlyCsr & !decoded0.instruction.fault &
+        !issuedValid & !resultValid & !memoryValid & !extraValid & vp.vecQEmpty &
+        commitValid & retired & commitPacket.vector.get & !commitPacket.instruction.fault &
+        !commitPacket.rdWrite & !commitPacket.fpWrite.getOrElse(false.B) &
+        !interruptEligible & !stepping & !debugging
+      val vecLastCleanConsume = (vp.vecQCount.get === 1.U(qCntBits)) & vecCommitConsume & !interruptEligible &
+        !vecCommitResult.instruction.fault & !vecCommitResult.rdWrite & !vecCommitResult.fpWrite.getOrElse(false.B) &
+        !vecCommitResult.vectorCsrUpdate.get.writeVtypeVl & !(issuedValid & isVector)
+      val vecBlockScalar = ((!vp.vecQEmpty & !vecLastCleanConsume) | (issuedValid & isVector)) & !decoded0.vector.get
+      (vectorOverlap | csrOverlap, vecBlockScalar)
+
+  private def allocVectorPipeRegs(parameter: DitDahA1Parameter)
+      (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): VectorPipeRegs =
+    val vecDispValid = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecDispBits = Option.when(parameter.enableVector)(Reg(new VectorDispatch(parameter)))
+    val vecCommitValid = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecCommitBits = Option.when(parameter.enableVector)(Reg(new VectorCommit(parameter)))
+    val vecFlushReg = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecStoreAllowedReg = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecQIdxBits = parameter.vectorQueueIdBits
+    val vecQCntBits = 32 - Integer.numberOfLeadingZeros(parameter.vectorQueueEntries)
+    val vecQHead = Option.when(parameter.enableVector)(RegInit(0.U(vecQIdxBits)))
+    val vecQTail = Option.when(parameter.enableVector)(RegInit(0.U(vecQIdxBits)))
+    val vecQCount = Option.when(parameter.enableVector)(RegInit(0.U(vecQCntBits)))
+    val vecQSerial = Option.when(parameter.enableVector)(RegInit(false.B))
+    val vecQEntries = Option.when(parameter.enableVector)(Reg(Vec(parameter.vectorQueueEntries, new ResultPacket(parameter))))
+    val vecQEmpty = vecQCount.map(_ === 0.U(vecQCntBits)).getOrElse(true.B)
+    VectorPipeRegs(vecDispValid, vecDispBits, vecCommitValid, vecCommitBits, vecFlushReg,
+      vecStoreAllowedReg, vecQHead, vecQTail, vecQCount, vecQSerial, vecQEntries, vecQEmpty)
+
   def architecture(parameter: DitDahA1Parameter) =
     parameter.validateBackend()
     val io = summon[Interface[DitDahA1BackendIO]]
@@ -1028,13 +1566,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val mulDiv = Option.when(parameter.enableM)(DitDahA1MulDiv.instantiate(parameter))
     val fpu = Option.when(parameter.floatingPointBits != 0)(DitDahA1Fpu.instantiate(parameter))
     val vector = Option.when(parameter.enableVector)(DitDahA1VectorTop.instantiate(parameter))
-    val vecDispValid = Option.when(parameter.enableVector)(RegInit(false.B))
-    val vecDispBits = Option.when(parameter.enableVector)(Reg(new VectorDispatch(parameter)))
-    val vecCommitValid = Option.when(parameter.enableVector)(RegInit(false.B))
-    val vecCommitBits = Option.when(parameter.enableVector)(Reg(new VectorCommit(parameter)))
-    val vecFlushReg = Option.when(parameter.enableVector)(RegInit(false.B))
-    val vecStoreAllowedReg = Option.when(parameter.enableVector)(RegInit(false.B))
-    val vectorIdle = vector.map(v => v.io.idle & !vecDispValid.get & !vecCommitValid.get).getOrElse(true.B)
+    val vp = allocVectorPipeRegs(parameter)
+    val vecQEmpty = vp.vecQEmpty
+    val vectorIdle = vector.map(v => v.io.idle & vecQEmpty & !vp.vecDispValid.get & !vp.vecCommitValid.get).getOrElse(true.B)
     val commit = DitDahA1Commit.instantiate(parameter)
     val gpr = DitDahA1Gpr.instantiate(parameter)
     val csr = DitDahA1Csr.instantiate(parameter)
@@ -1082,6 +1616,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         decodedPackets(0), takeInterrupt, debugging, stepping, stopDispatch, enterDebug, haltReq,
         resumePc, debugBreakPending, stepIssued)
     val enterWfi = retired & retire.bits.wfi & !retire.bits.instruction.fault & !debugging & !stepping
+    val retryStore = if parameter.enableVector && parameter.enableMisaligned then
+      retrySplitStore(csr, retire.bits, retired, issuedPacket, takeInterrupt, enterDebug)
+    else false.B
     val (pmpUpdate, translationUpdate) = connectTranslationMaintenance(parameter, io, retire, retired)
     val redirect = takeInterrupt | (retired & (retire.bits.instruction.fault | retire.bits.mret | retire.bits.sret |
       pmpUpdate | translationUpdate | retire.bits.fenceI)) | enterWfi | enterDebug
@@ -1164,20 +1701,23 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val isDiv = parameter.enableM.B & arithmetic & !floating & !vecFlag & !issuedPacket.decoded.instruction.fault & issuedFn2
     val isFloating = floating & arithmetic & !execute.io.output.bits.instruction.fault
     val isVector = vecFlag & !execute.io.output.bits.instruction.fault
-    val longOperation = isDiv | isFloating | isVector
+    val longOperation = isDiv | isFloating
     val longReady = (isDiv & !resultMulPending.getOrElse(false.B) & mulDiv.map(_.io.output.valid).getOrElse(false.B)) |
-      (isFloating & fpu.map(_.io.output.valid).getOrElse(false.B)) |
-      (isVector & vecCommitValid.getOrElse(false.B))
-    execute.io.input.valid := issuedValid & (!longOperation | (executePending.getOrElse(false.B) & longReady)) & !redirect & !lateRedirect
+      (isFloating & fpu.map(_.io.output.valid).getOrElse(false.B))
+    execute.io.input.valid := issuedValid & !isVector & (!longOperation | (executePending.getOrElse(false.B) & longReady)) & !redirect & !lateRedirect
     execute.io.output.ready := (!resultValid | resultAdvance) & !redirect
     val executed = execute.io.output.valid & execute.io.output.ready
     val execution = Wire(Vec(width, new ResultPacket(parameter)))
     execution(0) :<= execute.io.output.bits
     mulDiv.foreach { resource => when(isDiv) { execution(0).value := resource.io.output.bits } }
     fpu.foreach { resource => when(isFloating) { execution(0).value := resource.io.output.bits.value; execution(0).fpFlags.get := resource.io.output.bits.flags } }
-    connectVector(parameter, vector, vecDispValid, vecDispBits, vecCommitValid, vecCommitBits,
-      vecFlushReg, vecStoreAllowedReg, csr, execute, issuedValid, issuedPacket, isVector, executePending,
-      memoryValid, commitValid, extraValid, redirect, lateRedirect, debugging, execution(0))
+    val commitSafeScalar = computeCommitSafeScalar(parameter, commitValid, commitCount, retired, commitPackets, commitCsr, decodedPackets(0))
+    val (vecEnqueue, vecCanPipeAfter, vecCommitConsume, vecCommitResult) =
+      connectVector(parameter, vector, vp.vecDispValid, vp.vecDispBits, vp.vecCommitValid, vp.vecCommitBits,
+        vp.vecFlushReg, vp.vecStoreAllowedReg, vp.vecQHead, vp.vecQTail, vp.vecQCount, vp.vecQSerial, vp.vecQEntries,
+        csr, execute, issuedValid, issuedPacket, isVector, retryStore,
+        resultValid, memoryValid, commitValid, commitPacket, commitSafeScalar, retired, extraValid,
+        redirect, lateRedirect, interruptEligible, stepping, debugging)
     val lane1AddImm = Wire(UInt(64)); lane1AddImm := 0.U(64)
     val lane2AddImm = Wire(UInt(64)); lane2AddImm := 0.U(64)
     for lane <- 1 until width do
@@ -1236,41 +1776,38 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       resolved1, conditional1, mismatch1, taken1, nextPc1, branchPc1,
       resolved2, conditional2, mismatch2, taken2, nextPc2, branchPc2)
     val flushYounger = redirect | lateRedirect | earlyRedirect
-    val destinations = (0 until width).map { lane =>
-      val packet = commitPackets(lane)
-      ((lane.U < commitCount) & packet.rdWrite, packet.rd, !packet.instruction.fault, packet.value)
-    } ++ (0 until width).map { lane =>
-      val packet = memoryPackets(lane)
-      val isMemLane = if lane == 0 then !memoryLane1Mem & !memoryLane2Mem else if lane == 1 then memoryLane1Mem else if lane == 2 then memoryLane2Mem else false.B
-      val laneReady = (!isMemLane | (if concurrent then !memoryPending | lsu.io.output.valid else !memoryCompletion | (memoryPending & lsu.io.output.valid))) &
-        !(isMemLane.?(completion.instruction.fault, packet.instruction.fault))
-      val laneVal = isMemLane.?(completion.value, packet.value)
-      ((lane.U < memoryCount) & packet.rdWrite, packet.rd, laneReady, laneVal)
-    } ++ (if !concurrent then Seq.empty else (0 until width).map { lane =>
-      val packet = extraPackets.get(lane)
-      val isMemLane = if lane == 0 then !extraLane1Mem & !extraLane2Mem else if lane == 1 then extraLane1Mem else if lane == 2 then extraLane2Mem else false.B
-      ((lane.U < extraCount.get) & packet.rdWrite, packet.rd, (!isMemLane | !extraPending.get) & !packet.instruction.fault, packet.value)
-    }) ++ (0 until width).map { lane =>
-      val packet = resultOutPackets(lane)
-      val isMemLane = if lane == 0 then memoryOperation & !resultLane1Mem & !resultLane2Mem else if lane == 1 then resultLane1Mem else if lane == 2 then resultLane2Mem else false.B
-      ((lane.U < resultCount) & packet.rdWrite, packet.rd, !isMemLane & !packet.instruction.fault, packet.value)
-    } ++ (0 until width).map { lane =>
-      val packet = issuedPackets(lane).decoded
-      val isExecMulLane = if lane == 0 then execLane0Mul else if lane == 1 then execLane1Mul else if lane == 2 then execLane2Mul else false.B
-      val isExecLateLane = if lane == 1 then execLane1Late else if lane == 2 then execLane2Late else false.B
-      ((lane.U < issuedCount) & packet.writesRd, packet.rd,
-        execute.io.output.valid & !execution(lane).instruction.fault & !execution(lane).load & !execution(lane).store & !isExecMulLane & !isExecLateLane, execution(lane).value)
-    }
-    val older = issuedValid | resultValid | memoryValid | commitValid
+    val destinations = buildDestinations(parameter, concurrent, enableLate,
+      commitCount, commitPackets, memoryCount, memoryPackets, memoryLane1Mem, memoryLane2Mem,
+      memoryPending, memoryCompletion, completion, lsu,
+      extraCount, extraPackets, extraLane1Mem, extraLane2Mem, extraPending,
+      resultCount, resultOutPackets, memoryOperation, resultLane1Mem, resultLane2Mem,
+      issuedCount, issuedPackets, execute, execution,
+      execLane0Mul, execLane1Mul, execLane2Mul, execLane1Late, execLane2Late)
+    val (commitClear, execActiveMem, execAppend, execDirectMem, laneMemFault, execSimpleAppend, execDirectSimple, execDirectCommit) =
+      computeExecDirect(parameter, concurrent, issuedCount, execution, resolved, mismatch, resolved1, mismatch1,
+        isVector, execHasMul, issLateValid, execute.io.output.valid, resultValid,
+        memoryValid, memoryAdvance, memoryPending, memoryClear, memoryFault,
+        memoryLane1Mem, memoryLane2Mem, memoryActiveMem, completion,
+        extraValid, commitValid, retired, commitPacket, vecCommitConsume, vecQEmpty,
+        redirect, lateRedirect, interruptEligible)
+    val older = issuedValid | resultValid | memoryValid | commitValid | !vecQEmpty
     val independentFma = computeIndependentFma(parameter, decodedPackets(0), extraValid, memoryPending,
       issuedCount, issuedPacket, resultCount, resultPacket, memoryCount, memoryPacket, commitCount, commitPacket)
-    val executionAvailable = !executePending.getOrElse(false.B) | (executed & independentFma)
-    val available = (!issuedValid | executed) & !csrInFlight & executionAvailable & !flushYounger & !sleeping & !stopDispatch &
+    // Back-to-back vector ops with stable VL and vstart stream into the vector queue.
+    val (vectorOverlap, vecBlockScalar) = computeVectorOverlap(parameter, decodedPackets(0), csr, vp,
+      issuedValid, issuedCount, issuedPacket, isVector, execution(0), execDirectCommit, earlyRedirect,
+      vecEnqueue, vecCanPipeAfter, vecCommitConsume, vecCommitResult,
+      resultValid, memoryValid, extraValid, commitValid, commitPacket, commitSafeScalar, retired,
+      interruptEligible, stepping, debugging)
+    val allowSerialOverlap = independentFma | vectorOverlap
+    val csrBlocked = csrInFlight & !(vectorOverlap & commitSafeScalar & !issuedValid & !resultValid & !memoryValid)
+    val executionAvailable = !executePending.getOrElse(false.B) | (executed & allowSerialOverlap)
+    val available = (!issuedValid | executed | vecEnqueue) & !vecBlockScalar & !csrBlocked & executionAvailable & !flushYounger & !sleeping & !stopDispatch &
       (if parameter.enableJtag then !debugging | !older else true.B)
     val (prefix, stalled, issueCount, issueL1Late, issueL1LateKind, issueL1LateSrc1, issueL1LateSrc2,
       issueL2Late, issueL2LateProd1, issueL2LateKind, issueL2LateSrc1, issueL2LateSrc2) =
       connectIssueStage(parameter, enableLate, decodedCount, decodedPackets, issues, gpr,
-        destinations, floatingOperands, older, independentFma, available, flushYounger, sleeping, stepping, debugging)
+        destinations, floatingOperands, older, allowSerialOverlap, available, flushYounger, sleeping, stepping, debugging)
     val issued = issueCount =/= 0.U
     val (earlyLoadFired, earlyLoadLane, earlyLoadAddr) = computeEarlyLoad(parameter, io, csr, gpr,
       concurrent, enableLate, decodedCount, decodedPackets, issuedValid, issuedCount, issuedPackets,
@@ -1288,27 +1825,6 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       when(debugging & retired & retire.bits.instruction.fault) { io.redirectPc := breakpoint.?(debug.entryPc, debug.exceptionPc) }
       when(enterDebug) { io.redirectPc := debug.entryPc }
     }
-    val commitClear = !commitValid | (retired & !commitPacket.csrWrite)
-    val execLane1Mem = if width >= 2 then (issuedCount > 1.U) & !(resolved & mismatch) & !execution(0).instruction.fault & (execution(1).load | execution(1).store) & !execution(1).instruction.fault else false.B
-    val execLane2Mem = if width >= 3 then (issuedCount > 2.U) & !(resolved & mismatch) & !(resolved1 & mismatch1) & !execution(0).instruction.fault & !execution(1).instruction.fault & (execution(2).load | execution(2).store) & !execution(2).instruction.fault else false.B
-    val execActiveMem = Wire(new ResultPacket(parameter))
-    execActiveMem :<= execution(0)
-    if width >= 2 then when(execLane1Mem) { execActiveMem :<= execution(1) }
-    if width >= 3 then when(execLane2Mem) { execActiveMem :<= execution(2) }
-    val execMemOp = ((execution(0).load | execution(0).store) & !execution(0).instruction.fault) | execLane1Mem | execLane2Mem
-    val execMemAppend = (memoryActiveMem.load | memoryActiveMem.store) & !memoryActiveMem.atomic &
-      (execActiveMem.load | execActiveMem.store) & !execActiveMem.atomic & !execActiveMem.instruction.fault
-    val execAppend = if !concurrent then false.B else memoryValid & !extraValid & !memoryFault & !memoryClear & execMemAppend
-    val execDirectMem = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & execute.io.output.valid & execMemOp & commitClear & !redirect & !lateRedirect &
-      !interruptEligible &
-      (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFault
-       else !memoryPending & memoryClear)
-    val laneMemFault = (memoryLane1Mem | memoryLane2Mem) & completion.instruction.fault
-    val execSimpleOk = !execMemOp & !isVector & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
-      !execution(0).sfenceVma & !execution(0).mret & !execution(0).sret & !execution(0).wfi
-    val execSimpleAppend = if !concurrent then false.B else memoryValid & memoryPending & !extraValid & !memoryFault & !memoryClear & execSimpleOk
-    val execDirectSimple = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & execute.io.output.valid & execSimpleOk & !redirect & !lateRedirect &
-      !interruptEligible & ((!memoryValid | (memoryAdvance & !extraValid & !laneMemFault & !memoryFault)) | execSimpleAppend)
     resultLsuValid := resultValid & memoryOperation & commitClear & !redirect &
       !interruptEligible &
       (if concurrent then ((memoryClear & !extraValid) | append) & !memoryFault
@@ -1325,141 +1841,30 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     connectRetireAndCsr(parameter, io, gpr, csr, lsu, vector, retire, retired, retireCount, retirement,
       debugging, debugBreak, debugReturn, enterWfi, enterDebug, takeInterrupt, interruptCause,
       issued, stepping, sleeping, resumePc, stepIssued, sleep)
-    when(retired) { commitCount := 0.U }
     val appendToExtra = append & (!memoryAdvance | laneMemFault)
     val execAppendToExtra = execAppend & (!memoryAdvance | laneMemFault)
-    when(memoryAdvance) {
-      when(laneMemFault) {
-        commitCount := (if width >= 3 then memoryLane2Mem.?(2.U(countBits), 1.U(countBits)) else 1.U(countBits))
-        commitPackets(0) :<= memoryPackets(0)
-        if width >= 3 then commitPackets(1) :<= memoryPackets(1)
-        memoryCount := 1.U
-        memoryPackets(0) :<= completion
-        memoryPending := false.B
-        memorySplitFault.foreach(_ := true.B)
-        if concurrent then { extraCount.get := 0.U; extraPending.get := false.B }
-      }.otherwise {
-        commitCount := memoryCount
-        commitPackets :<= memoryPackets
-        commitPackets(0) :<= (memoryLane1Mem | memoryLane2Mem).?(memoryPackets(0), completion)
-        if width >= 2 then when(memoryLane1Mem) { commitPackets(1) :<= completion }
-        if width >= 3 then when(memoryLane2Mem) { commitPackets(2) :<= completion }
-        memoryCount := 0.U
-        memorySplitFault.foreach(_ := false.B)
-        if concurrent then
-          memoryPending := false.B
-          when(extraValid & !memoryFault) {
-            memoryCount := extraCount.get; memoryPackets :<= extraPackets.get
-            memoryPending := extraPending.get
-          }
-          extraCount.get := 0.U; extraPending.get := false.B
-      }
-    }
-    when(resultAdvance) {
-      resultCount := 0.U
-      resultMulPending.foreach(_ := false.B)
-      resLateValid.foreach(_ := false.B)
-      if concurrent then
-        when(appendToExtra) { extraCount.get := resultCount; extraPackets.get :<= resultOutPackets; extraPending.get := memoryOperation }
-          .otherwise { memoryCount := resultCount; memoryPackets :<= resultOutPackets }
-      else { memoryCount := resultCount; memoryPackets :<= resultOutPackets }
-    }
     val executedCount = lane0Mispred.?(1.U(countBits), if width >= 2 then lane1Mispred.?(2.U(countBits), issuedCount) else issuedCount)
-    when(executed) {
-      when(execDirectFire | execDirectSimple) {
-        resultCount := 0.U
-        if concurrent then
-          when(execDirectFire.?(execAppendToExtra, execSimpleAppend & (!memoryAdvance | laneMemFault))) {
-            extraCount.get := executedCount; extraPackets.get :<= execution; extraPending.get := execDirectFire
-          }.otherwise { memoryCount := executedCount; memoryPackets :<= execution }
-        else { memoryCount := executedCount; memoryPackets :<= execution }
-      }.otherwise {
-        resultPackets :<= execution; resultCount := executedCount
-        resultMulPending.foreach(_ := execHasMul)
-        resultMulLane.foreach(_ := execLane2Mul.?(2.U(2), execLane1Mul.?(1.U(2), 0.U(2))))
-        if enableLate then
-          val keepLate = issLateValid.get & !lane0Mispred & !execution(0).instruction.fault & !(lane1Mispred & (issLateLane.get === 2.U(2)))
-          val lp = Wire(new IssuedPacket(parameter))
-          lp :<= issuedPackets(1)
-          if width >= 3 then when(issLateLane.get === 2.U(2)) { lp :<= issuedPackets(2) }
-          resLateValid.get := keepLate
-          resLateLane.get := issLateLane.get
-          resLateProd1.get := issLateProd1.get
-          resLateKind.get := issLateKind.get
-          resLateSrc1.get := issLateSrc1.get
-          resLateSrc2.get := issLateSrc2.get
-          resLateOp.get := lp.decoded.operation
-          resLateImm.get := lp.decoded.immediate
-          resLateOp1.get := lp.operand1
-          resLateOp2.get := lp.operand2
-          resLatePredPc.get := lp.decoded.instruction.predictedPc.getOrElse(0.U(64))
-          resLatePredHist.get := lp.decoded.instruction.predictedHistory.getOrElse(0.U(20))
-      }
-      issuedCount := 0.U
-      issLateValid.foreach(_ := false.B)
-      issEarlyValid.foreach(_ := false.B)
-    }
-    // Accepted arithmetic drains before the issued group is reused.
-    when(issued) {
-      issuedCount := issueCount
-      for lane <- 0 until width do issuedPackets(lane) :<= issues(lane).io.output.bits
-      issEarlyValid.foreach(_ := earlyLoadFired & (earlyLoadLane < issueCount))
-      issEarlyLane.foreach(_ := earlyLoadLane)
-      issEarlyAddr.foreach(_ := earlyLoadAddr)
-      if enableLate then
-        val takeL1 = (issueCount > 1.U) & issueL1Late
-        val takeL2 = if width >= 3 then (issueCount > 2.U) & issueL2Late else false.B
-        issLateValid.get := takeL1 | takeL2
-        issLateLane.get := takeL2.?(2.U(2), 1.U(2))
-        issLateProd1.get := takeL2 & issueL2LateProd1
-        issLateKind.get := takeL2.?(issueL2LateKind, issueL1LateKind)
-        issLateSrc1.get := takeL2.?(issueL2LateSrc1, issueL1LateSrc1)
-        issLateSrc2.get := takeL2.?(issueL2LateSrc2, issueL1LateSrc2)
-    }
-    when(lsu.io.input.valid & lsu.io.input.ready & !(resultValid.?(appendToExtra, execAppendToExtra))) { memoryPending := true.B }
-    when(lsu.io.output.valid & lsu.io.output.ready) {
-      if concurrent then
-        when(memoryPending) {
-          when(!memoryAdvance) {
-            when(!memoryLane1Mem & !memoryLane2Mem) { memoryPackets(0) :<= headCompletion }
-            if width >= 2 then when(memoryLane1Mem) { memoryPackets(1) :<= headCompletion }
-            if width >= 3 then when(memoryLane2Mem) { memoryPackets(2) :<= headCompletion }
-            memoryPending := false.B
-          }
-        }.otherwise {
-          when(extraPending.get) {
-            when(!extraLane1Mem & !extraLane2Mem) { extraPackets.get(0) :<= tailCompletion.get }
-            if width >= 2 then when(extraLane1Mem) { extraPackets.get(1) :<= tailCompletion.get }
-            if width >= 3 then when(extraLane2Mem) { extraPackets.get(2) :<= tailCompletion.get }
-            extraPending.get := false.B
-          }
-        }
-      else memoryPending := false.B
-    }
-    when(earlyRedirect) { instructionCount := 0.U; decodedCount := 0.U }
-    if enableLate then
-      when(lateRedirect) {
-        instructionCount := 0.U
-        decodedCount := 0.U
-        issuedCount := 0.U
-        issLateValid.get := false.B
-        issEarlyValid.foreach(_ := false.B)
-      }
-    when(redirect) {
-      instructionCount := 0.U
-      decodedCount := 0.U
-      issuedCount := 0.U
-      resultCount := 0.U
-      resultMulPending.foreach(_ := false.B)
-      issLateValid.foreach(_ := false.B)
-      issEarlyValid.foreach(_ := false.B)
-      resLateValid.foreach(_ := false.B)
-      memoryCount := 0.U
-      memorySplitFault.foreach(_ := false.B)
-      commitCount := 0.U
-      if concurrent then { extraCount.get := 0.U; extraPending.get := false.B; memoryPending := false.B }
-    }
-    connectDvProbe(parameter, io, probe, csr, vector, debugging, debugBreak, takeInterrupt, retireCount, issueCount,
+    updatePipelineState(parameter, concurrent, enableLate, width, countBits,
+      instructionCount, decodedCount, issuedCount, issuedPackets,
+      resultCount, resultPackets, resultOutPackets, resultMulPending, resultMulLane,
+      issLateValid, issLateLane, issLateProd1, issLateKind, issLateSrc1, issLateSrc2,
+      resLateValid, resLateLane, resLateProd1, resLateKind, resLateSrc1, resLateSrc2,
+      resLateOp, resLateImm, resLateOp1, resLateOp2, resLatePredPc, resLatePredHist,
+      issEarlyValid, issEarlyLane, issEarlyAddr,
+      memoryCount, memoryPackets, memoryPending, memorySplitFault,
+      extraCount, extraPackets, extraPending, commitCount, commitPackets,
+      issues, lsu, execution, completion, headCompletion, tailCompletion,
+      retired, memoryAdvance, laneMemFault, memoryLane1Mem, memoryLane2Mem, memoryFault,
+      extraValid, extraLane1Mem, extraLane2Mem,
+      vecCommitConsume, vecCommitResult, interruptEligible,
+      resultAdvance, appendToExtra, memoryOperation,
+      executed, executedCount, execDirectFire, execDirectSimple, execDirectCommit, execAppendToExtra, execSimpleAppend,
+      execHasMul, execLane1Mul, execLane2Mul, lane0Mispred, lane1Mispred,
+      vecEnqueue, issued, issueCount, earlyLoadFired, earlyLoadLane, earlyLoadAddr,
+      issueL1Late, issueL1LateKind, issueL1LateSrc1, issueL1LateSrc2,
+      issueL2Late, issueL2LateProd1, issueL2LateKind, issueL2LateSrc1, issueL2LateSrc2,
+      resultValid, earlyRedirect, lateRedirect, redirect)
+    connectDvProbe(parameter, io, probe, csr, vector, debugging, debugBreak, takeInterrupt, retired, redirect, retireCount, issueCount,
       Seq(instructionCount, decodedCount, issuedCount, resultCount, memoryCount, commitCount) ++ extraCount.toSeq,
       decodedValid, stalled, retirement, resumePc, interruptCause)
 

@@ -19,7 +19,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     }
     val fabric = DitDahA1MemoryFabric.instantiate(parameter)
     val writes = Option.when(parameter.enableA)(Seq.fill(1 + (if parameter.dCacheWriteback then parameter.hartCount else 0))(
-      Wire(new MemoryWriteEvent)))
+      Wire(new MemoryWriteEvent(parameter))))
     val processorReset = if !parameter.enableJtag then io.reset else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val bridge = DitDahA1DmiBridge.instantiate(parameter)
@@ -62,7 +62,9 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         if parameter.localInterruptBase.nonEmpty then
           core.io.interrupts.get.software := io.interrupts.get(hart).software | fabric.io.localInterrupts.get(hart).software
           core.io.interrupts.get.timer := io.interrupts.get(hart).timer | fabric.io.localInterrupts.get(hart).timer
+      fabric.io.wideMem.foreach(_(hart) :<>= core.io.wideMem.get)
       fabric.io.instruction(hart) :<>= core.io.instruction
+      core.io.fetchLine.foreach(_ := fabric.io.fetchLine.get)
       if parameter.dCacheBytes == 0 then fabric.io.data(hart) :<>= core.io.data
       else
         given sourcecode.Name.Machine = sourcecode.Name.Machine(s"data_cache_$hart")
@@ -90,8 +92,14 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       for (core, hart) <- cores.zipWithIndex do
         val reservation = core.io.reservation.get
         reservation.begin := io.axi.ar.valid & io.axi.ar.ready & io.axi.ar.bits.lock & (io.axi.ar.bits.id === hart.U(parameter.axiIdBits))
-        reservation.invalidate := events.map(event => event.valid & (event.address === reservation.address) &
-          ((event.mask.asBits & reservation.mask.asBits) =/= 0.B(8))).reduce(_ | _)
+        reservation.invalidate := events.map { event =>
+          val overlap = (0 until parameter.memoryPortBits / 64).map { word =>
+            val address = if word == 0 then event.address else (event.address + (word * 8).U(64)).asBits.bits(63, 0).asUInt
+            (address === reservation.address) &
+              ((event.mask.asBits.bits(word * 8 + 7, word * 8) & reservation.mask.asBits) =/= 0.B(8))
+          }.reduce(_ | _)
+          event.valid & overlap
+        }.reduce(_ | _)
     }
     io.status.trap := cores.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
     io.status.busy := cores.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)

@@ -45,6 +45,7 @@ class VectorCsrPort(parameter: DitDahA1Parameter) extends Bundle:
 
 class VectorDispatch(parameter: DitDahA1Parameter) extends Bundle:
   val tag = Aligned(UInt(parameter.vectorQueueIdBits))
+  val retryStore = Option.when(parameter.enableMisaligned)(Aligned(Bool()))
   val instruction = Aligned(UInt(32))
   val pc = Aligned(UInt(64))
   val scalar1 = Aligned(UInt(64))
@@ -231,6 +232,8 @@ class DitDahA1VectorPermIO(parameter: DitDahA1Parameter) extends HWBundle(parame
 // ============================================================================
 
 class VectorWideMemRequest(parameter: DitDahA1Parameter) extends Bundle:
+  val readLen = Option.when(parameter.vectorReadBursts)(Aligned(UInt(3)))
+  val writeLen = Option.when(parameter.vectorReadBursts)(Aligned(UInt(3)))
   val address = Aligned(UInt(64))
   val data = Aligned(UInt(parameter.vectorMemBits))
   val mask = Aligned(UInt(parameter.vectorMemBytes.max(1)))
@@ -241,16 +244,19 @@ class VectorWideMemRequest(parameter: DitDahA1Parameter) extends Bundle:
   val debug = Option.when(parameter.enableDebugMemory)(Aligned(Bool()))
 
 class VectorWideMemResponse(parameter: DitDahA1Parameter) extends Bundle:
+  val last = Option.when(parameter.vectorReadBursts)(Aligned(Bool()))
   val data = Aligned(UInt(parameter.vectorMemBits))
   val fault = Aligned(Bool())
   val tag = Aligned(UInt(8))
 
 class VectorWideMemPort(parameter: DitDahA1Parameter) extends Bundle:
   val request = Aligned(new Decoupled(new VectorWideMemRequest(parameter)))
+  val writeBeat = Option.when(parameter.vectorReadBursts)(Aligned(new Decoupled(UInt(parameter.vectorMemBits))))
   val response = Flipped(new Decoupled(new VectorWideMemResponse(parameter)))
 
 class VectorLsuReq(parameter: DitDahA1Parameter) extends Bundle:
   val tag = Aligned(UInt(parameter.vectorQueueIdBits))
+  val retryStore = Option.when(parameter.enableMisaligned)(Aligned(Bool()))
   val isStore = Aligned(Bool())
   val mode = Aligned(UInt(2))
   val fof = Aligned(Bool())
@@ -302,6 +308,11 @@ class DitDahA1VectorLsuIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val translation = Option.when(parameter.enableTranslation)(Aligned(new TranslationPort(parameter)))
   val wideMem = Aligned(new VectorWideMemPort(parameter))
   val slowMem = Aligned(new MemoryPort(parameter))
+  val preReadValid = Option.when(parameter.vectorReadBursts)(Flipped(Bool()))
+  val preReadData = Option.when(parameter.vectorReadBursts)(Flipped(UInt(parameter.vectorMemBits)))
+  val storeBeatReq = Option.when(parameter.vectorReadBursts)(Aligned(new Decoupled(UInt(parameter.vectorLaneAddrBits))))
+  val storeBeatResp = Option.when(parameter.vectorReadBursts)(Flipped(new Decoupled(UInt(parameter.vectorMemBits))))
+  val enterWriteStream = Option.when(parameter.vectorReadBursts)(Aligned(Bool()))
 
 // ============================================================================
 // Subsystem Structural IOs: VectorVrf, VectorLane, VectorTop
@@ -357,10 +368,12 @@ class DitDahA1VectorLaneIO(parameter: DitDahA1Parameter) extends HWBundle(parame
   val vrf = Aligned(new VectorVrfPort(parameter))
 
 class VectorVrfWriteTrace(parameter: DitDahA1Parameter) extends Bundle:
+  val writeTag = Aligned(UInt(parameter.vectorQueueIdBits))
   val writeValid = Aligned(UInt(parameter.vectorLanes.max(1)))
   val writeAddr = Aligned(UInt(parameter.vectorLanes.max(1) * parameter.vectorLaneAddrBits))
   val writeMask = Aligned(UInt(parameter.vectorLanes.max(1) * 8))
   val writeData = Aligned(UInt(parameter.vectorLanes.max(1) * 64))
+  val auxWriteTag = Aligned(UInt(parameter.vectorQueueIdBits))
   val auxWriteValid = Aligned(UInt(parameter.vectorLanes.max(1)))
   val auxWriteAddr = Aligned(UInt(parameter.vectorLanes.max(1) * parameter.vectorLaneAddrBits))
   val auxWriteMask = Aligned(UInt(parameter.vectorLanes.max(1) * 8))

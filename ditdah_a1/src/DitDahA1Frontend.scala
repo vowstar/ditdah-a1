@@ -38,6 +38,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     fetch.io.cancel := io.redirect
     if parameter.iCacheBytes != 0 then fetch.io.invalidate.get := io.invalidate.get
     io.memory :<>= fetch.io.memory
+    fetch.io.fetchLine.foreach(_ := io.fetchLine.get)
     val width = parameter.issueWidth
     val words = parameter.fetchWords
     val twoOwners = words > 1
@@ -199,6 +200,8 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val returned = fetch.io.output.valid & fetchReady
     val localReturned = if twoOwners then fetch.io.localOutputValid.get & queueCanReceive else returned
     val fetched = fetch.io.output.bits
+    if parameter.enableC && parameter.iCacheBytes != 0 then
+      when(returned) { requestPc := (fetched.pc + fetched.length).asBits.bits(63, 0).asUInt }
     val incoming = Wire(Vec(words, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     for i <- 0 until words do
       incoming(i).pc := (fetched.pc + (4 * i).U(64)).asBits.bits(63, 0).asUInt

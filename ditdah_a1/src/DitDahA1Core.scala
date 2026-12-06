@@ -43,7 +43,9 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     frontend.io.privilege := backend.io.privilege
     frontend.io.virtualMode.foreach(_ := backend.io.virtualMode.get)
     frontend.io.debugMode.foreach(_ := backend.io.debug.get.mode)
+    io.wideMem.foreach(_ :<>= backend.io.wideMem.get)
     io.instruction :<>= frontend.io.memory
+    frontend.io.fetchLine.foreach(_ := io.fetchLine.get)
     if !parameter.enableTranslation then io.data :<>= backend.io.data
     else
       given ClockScope = ClockScope.posedge(io.clock)

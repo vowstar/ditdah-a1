@@ -214,6 +214,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       pmp.io.pageSize.foreach(_ := 0.U(3))
       pmp.io.write := !refilling & (!storeLineCandidate | exact) & demandStore
       pmp.io.fetch := false.B
+      pmp.io.alignedAccess.foreach(_ := false.B)
       pmp.io.executeRead.foreach(_ := executeRead)
       pmp.io.atomic := !refilling & !exact & demandLoad & demandStore
       pmp.io.management.foreach(_ := management)
@@ -384,6 +385,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     request.bits.atomicOperation := (if fastBareMode then bareFastIssue.?(io.input.bits.atomic.?(inputOperation, 0.U(5)), currentAtomic.?(operation, 0.U(5))) else currentAtomic.?(operation, 0.U(5)))
     request.bits.cacheOperation := (if fastBareMode then bareFastIssue.?(inputManagement.?(3.U(2), 0.U(2)), management.?(3.U(2), 0.U(2))) else management.?(3.U(2), 0.U(2)))
     request.bits.scEligible := (if fastBareMode then bareFastIssue.?(inputScElig, scEligible.getOrElse(false.B)) else scEligible.getOrElse(false.B))
+    request.bits.wide.foreach(_ := false.B)
     request.bits.refillSize := (if fastBareMode then bareFastIssue.?(fastGrant, bareCheck.?(initialGrant, refillSize.getOrElse(0.U(3)))) else refillSize.getOrElse(0.U(3)))
     request.bits.pbmt.foreach(_ := (if fastBareMode then bareFastIssue.?(0.U(2), pbmt.get) else pbmt.get))
     request.bits.debug.foreach(_ := (if fastBareMode then bareFastIssue.?(io.debugMode.get, debugOrigin.get) else debugOrigin.get))

@@ -23,6 +23,7 @@ class MemoryRequest(parameter: DitDahA1Parameter) extends Bundle:
   val debug = Option.when(parameter.enableDebugMemory)(Aligned(Bool()))
   val cacheOperation = Aligned(UInt(2))
   val address = Aligned(UInt(64))
+  val wide = Option.when(parameter.hasNativeVectorMemory)(Aligned(Bool()))
   val data = Aligned(UInt(64))
   val size = Aligned(UInt(3))
   val mask = Aligned(UInt(8))
@@ -43,10 +44,10 @@ class MemoryResponse(dataBits: Int = 64, countBits: Int = 0) extends Bundle:
 class MemoryPort(parameter: DitDahA1Parameter) extends Bundle:
   val request = Aligned(new Decoupled(new MemoryRequest(parameter)))
   val response = Flipped(new Decoupled(new MemoryResponse))
-class MemoryWriteEvent extends Bundle:
+class MemoryWriteEvent(parameter: DitDahA1Parameter) extends Bundle:
   val valid = Aligned(Bool())
   val address = Aligned(UInt(64))
-  val mask = Aligned(UInt(8))
+  val mask = Aligned(UInt(parameter.memoryPortBits / 8))
 class ReservationPort extends Bundle:
   val address = Aligned(UInt(64))
   val mask = Aligned(UInt(8))
@@ -60,7 +61,11 @@ class CacheProbeResponse extends Bundle:
   val mask = Aligned(UInt(8))
   val word = Aligned(UInt(3))
   val last = Aligned(Bool())
-class CacheProbePort extends Bundle:
+class CacheProbePort(parameter: DitDahA1Parameter) extends Bundle:
+  private val direct = parameter.hartCount == 1 && parameter.vectorReadBursts && parameter.dCacheWriteback
+  val clean = Option.when(direct)(Flipped(Bool()))
+  val dropSet = Option.when(direct)(Aligned(Bool()))
+  val dropLen = Option.when(direct)(Aligned(UInt(3)))
   val request = Aligned(new Decoupled(new CacheProbeRequest))
   val response = Flipped(new Decoupled(new CacheProbeResponse))
 class InstructionCachePort(parameter: DitDahA1Parameter) extends Bundle:
@@ -276,7 +281,9 @@ class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val instruction = Aligned(new MemoryPort(parameter))
+  val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
   val data = Aligned(new MemoryPort(parameter))
+  val wideMem = Option.when(parameter.hasNativeVectorMemory)(Aligned(new VectorWideMemPort(parameter)))
   val status = Aligned(new StatusBundle)
 
 class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
@@ -297,20 +304,23 @@ class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(paramete
   val redirectPc = Flipped(UInt(64))
   val output = Aligned(new Decoupled(new InstructionGroup(parameter.issueWidth, parameter.enableHypervisorMode)))
   val memory = Aligned(new MemoryPort(parameter))
+  val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
 
 class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val maintenance = Option.when(parameter.enableZicbom && parameter.l2CacheBytes != 0)(Aligned(new Decoupled(UInt(64))))
-  val writeEvent = Option.when(parameter.enableA)(Aligned(new MemoryWriteEvent))
+  val writeEvent = Option.when(parameter.enableA)(Aligned(new MemoryWriteEvent(parameter)))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(UInt(64)))
   val debugMemory = Option.when(parameter.enableDebugMemory)(Aligned(new MemoryPort(parameter)))
   val debugHart = Option.when(parameter.enableDebugMemory)(Aligned(UInt(4)))
-  val probe = Option.when(parameter.dCacheBytes != 0)(Aligned(Vec(parameter.hartCount, new CacheProbePort)))
+  val probe = Option.when(parameter.dCacheBytes != 0)(Aligned(Vec(parameter.hartCount, new CacheProbePort(parameter))))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
   val localInterrupts = Option.when(parameter.localInterruptBase.nonEmpty)(Aligned(Vec(parameter.hartCount, new InterruptBundle)))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val instruction = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
+  val fetchLine = Option.when(parameter.wideUncachedFetch)(Aligned(UInt(512)))
   val data = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
+  val wideMem = Option.when(parameter.hasNativeVectorMemory)(Flipped(Vec(parameter.hartCount, new VectorWideMemPort(parameter))))
   val axi = Aligned(new AxiBundle(parameter.axiParameter))
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
@@ -336,4 +346,5 @@ class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val redirect = Aligned(Bool())
   val redirectPc = Aligned(UInt(64))
   val data = Aligned(new MemoryPort(parameter))
+  val wideMem = Option.when(parameter.hasNativeVectorMemory)(Aligned(new VectorWideMemPort(parameter)))
   val status = Aligned(new StatusBundle)

@@ -119,6 +119,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     down.request.bits.atomicOperation := 0.U(5)
     down.request.bits.cacheOperation := 0.U(2)
     down.request.bits.scEligible := false.B
+    down.request.bits.wide.foreach(_ := false.B)
     down.request.bits.refillSize := 0.U(3)
     down.request.bits.pbmt.foreach(_ := pbmt.get)
     down.request.bits.debug.foreach(_ := debugOrigin.get)

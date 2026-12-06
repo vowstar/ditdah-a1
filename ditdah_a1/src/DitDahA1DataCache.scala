@@ -11,12 +11,12 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DitDahA1DataCacheIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Flipped(new EarlyLoadPort))
-  val writeEvent = Option.when(parameter.enableA && parameter.dCacheWriteback)(Aligned(new MemoryWriteEvent))
+  val writeEvent = Option.when(parameter.enableA && parameter.dCacheWriteback)(Aligned(new MemoryWriteEvent(parameter)))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val upstream = Flipped(new MemoryPort(parameter))
   val downstream = Aligned(new MemoryPort(parameter))
-  val probe = Flipped(new CacheProbePort)
+  val probe = Flipped(new CacheProbePort(parameter))
 
 class DataCacheContext(parameter: DitDahA1Parameter) extends Bundle:
   val way = Option.when(parameter.dCacheWays == 2)(Aligned(UInt(1)))
@@ -101,6 +101,10 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val offered = Option.when(concurrent)(RegInit(false.B))
     val offerTag = Option.when(concurrent)(Reg(UInt(8)))
     val poisoned = Option.when(concurrent)(RegInit(false.B))
+    io.probe.clean.foreach { clean =>
+      clean := (dirtyLines.get === 0.B(words / 8)) & (state === 0.U(3)) & !probeActive &
+        !up.request.valid & !parkedValid.getOrElse(false.B) & !replayValid.getOrElse(false.B)
+    }
     val waiting = (state === 3.U(3)) | (if parameter.enableDataBurstRefill then state === 5.U(3) else false.B)
     val currentMatch = down.response.bits.tag === request.tag
     val capture = if concurrent then (state === 2.U(3)) & !offered.get & !poisoned.get else
@@ -114,17 +118,30 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val lineMask = (255.U(words) << lineShift).asBits.bits(words - 1, 0)
     val probeAccepted = io.probe.request.valid & io.probe.request.ready
     val probeCompleted = io.probe.response.valid & io.probe.response.ready
-    val invalidating = Wire(Bool())
-    invalidating := probeAccepted & io.probe.request.bits.invalidate
-    if parameter.dCacheWriteback then invalidating := probeCompleted & io.probe.response.bits.last & probeMatch.get & probeRequest.get.invalidate
+    val probeInvalidating = if parameter.dCacheWriteback then
+      probeCompleted & io.probe.response.bits.last & probeMatch.get & probeRequest.get.invalidate
+    else probeAccepted & io.probe.request.bits.invalidate
+    val invalidating = probeInvalidating | io.probe.dropSet.getOrElse(false.B)
     val probeAddress = probeRequest.map(_.address).getOrElse(io.probe.request.bits.address)
     val invalidateIndex = probeAddress.asBits.bits(indexBits + 5, 6).asUInt
     val probeLineIndex = if ways == 1 then invalidateIndex else (probeSelection.asBits ## invalidateIndex.asBits).asUInt
     val invalidateShift = (probeLineIndex.asBits ## 0.B(3)).asUInt
     val probeLineMask = (255.U(words) << invalidateShift).asBits.bits(words - 1, 0)
-    val invalidateMask = if ways == 2 && !parameter.dCacheWriteback then
+    val matchedMask = if ways == 2 && !parameter.dCacheWriteback then
       probeLineMask | (probeLineMask.asUInt << wayWords).asBits.bits(words - 1, 0) else probeLineMask
-    val collision = invalidating & (invalidateIndex === index)
+    // A coherent store can evict both clean ways before a tag lookup when the cache is idle.
+    val invalidateMask = io.probe.dropSet.map { drop =>
+      val dLen = io.probe.dropLen.get
+      val dropIndex = io.probe.request.bits.address.asBits.bits(indexBits + 5, 6).asUInt
+      val setMask = (0 until 8).map { k =>
+        val idx = (dropIndex + k.U(indexBits)).asBits.bits(indexBits - 1, 0)
+        val m = (255.U(wayWords) << (idx ## 0.B(3)).asUInt).asBits.bits(wayWords - 1, 0)
+        (k.U(3) <= dLen).?(m, 0.B(wayWords))
+      }.reduce(_ | _)
+      val allWays = if ways == 1 then setMask else setMask ## setMask
+      drop.?(allWays, matchedMask)
+    }.getOrElse(matchedMask)
+    val collision = probeInvalidating & (invalidateIndex === index)
     val refill = Wire(new MemoryRequest(parameter))
     refill :<= request
     refill.address := (request.address.asBits.bits(63, 3) ## 0.B(3)).asUInt

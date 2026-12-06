@@ -24,7 +24,98 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
     axi.io.clock := io.clock
     axi.io.reset := io.reset
     axi.io.hartId := arbiter.io.hartId
+    io.fetchLine.foreach(_ := axi.io.fetchLine.get)
     io.writeEvent.foreach(_ :<= axi.io.writeEvent.get)
+    val wideAllowed = Wire(Bool())
+    wideAllowed := true.B
+    val probeLen = Wire(UInt(3))
+    probeLen := 0.U(3)
+    val probeWriteLen = Wire(UInt(3))
+    probeWriteLen := 0.U(3)
+    val wideArFast = Wire(Bool())
+    wideArFast := false.B
+    val widePorts = io.wideMem.toSeq.flatMap { ports =>
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      val writeData = Reg(UInt(parameter.vectorMemBits))
+      val writeMask = Reg(UInt(parameter.vectorMemBytes))
+      val wideBusy = RegInit(false.B)
+      val wideHart = RegInit(0.U(4))
+      val readLen = axi.io.vectorReadLen.map(_ => RegInit(0.U(3)))
+      val writeLen = axi.io.vectorWriteLen.map(_ => RegInit(0.U(3)))
+      val liveReq = Wire(new VectorWideMemRequest(parameter))
+      liveReq :<= ports(0).request.bits
+      for h <- 1 until parameter.hartCount do
+        when(arbiter.io.hartId === h.U(4)) { liveReq :<= ports(h).request.bits }
+      val anyWideReq = (0 until parameter.hartCount).map[Referable[Bool]](h => ports(h).request.valid & wideAllowed).reduce(_ | _)
+      val useLive = anyWideReq & !wideBusy
+      axi.io.vectorWriteData.get := useLive.?(liveReq.data, writeData)
+      axi.io.vectorWriteMask.get := useLive.?(liveReq.mask, writeMask)
+      readLen.foreach { reg =>
+        val v = useLive.?(liveReq.readLen.get, reg)
+        axi.io.vectorReadLen.get := v
+        probeLen := v
+      }
+      writeLen.foreach { reg =>
+        val v = useLive.?(liveReq.writeLen.get, reg)
+        axi.io.vectorWriteLen.get := v
+        probeWriteLen := v
+      }
+      axi.io.vectorWriteBeat.foreach { beatPort =>
+        beatPort.valid := ports(0).writeBeat.get.valid
+        beatPort.bits := ports(0).writeBeat.get.bits
+        ports(0).writeBeat.get.ready := (if parameter.hartCount == 1 then beatPort.ready else (wideHart === 0.U(4)) & beatPort.ready)
+        for h <- 1 until parameter.hartCount do
+          when(wideHart === h.U(4)) {
+            beatPort.valid := ports(h).writeBeat.get.valid
+            beatPort.bits := ports(h).writeBeat.get.bits
+          }
+          ports(h).writeBeat.get.ready := (wideHart === h.U(4)) & beatPort.ready
+      }
+      wideArFast := useLive & !liveReq.write
+      (0 until parameter.hartCount).map { hart =>
+        val up = ports(hart)
+        val port = arbiter.io.ports(2 * parameter.hartCount + hart)
+        val request = up.request.bits
+        port.request.valid := up.request.valid & wideAllowed
+        up.request.ready := !up.request.valid | (wideAllowed & port.request.ready)
+        val bits = port.request.bits
+        bits.address := request.address
+        bits.data := request.data.asBits.bits(63, 0).asUInt
+        bits.mask := (request.mask =/= 0.U(parameter.vectorMemBytes)).?(255.U(8), 0.U(8))
+        when(port.request.valid & port.request.ready) {
+          wideBusy := true.B
+          wideHart := hart.U(4)
+          writeData := request.data
+          writeMask := request.mask
+          readLen.foreach(_ := request.readLen.get)
+          writeLen.foreach(_ := request.writeLen.get)
+        }
+        when(port.response.valid & port.response.ready & port.response.bits.last) {
+          wideBusy := false.B
+        }
+        bits.write := request.write
+        bits.wide.get := true.B
+        bits.size := Integer.numberOfTrailingZeros(parameter.vectorMemBytes).U(3)
+        bits.tag := request.tag
+        bits.privileged := request.privileged
+        bits.fetch := false.B
+        bits.atomic := false.B
+        bits.scEligible := false.B
+        bits.atomicOperation := 0.U(5)
+        bits.cacheOperation := 0.U(2)
+        bits.refillSize := 0.U(3)
+        bits.pbmt.foreach(_ := request.pbmt.get)
+        bits.debug.foreach(_ := request.debug.get)
+        up.response.valid := port.response.valid
+        up.response.bits.data := axi.io.vectorReadData.get
+        up.response.bits.fault := port.response.bits.fault
+        up.response.bits.tag := port.response.bits.tag
+        up.response.bits.last.foreach(_ := port.response.bits.last)
+        port.response.ready := up.response.ready
+        port
+      }
+    }
     val exclusive = readers.map { queue =>
       given ClockScope = ClockScope.posedge(io.clock)
       given ResetScope = ResetScope.syncActiveHigh(io.reset)
@@ -44,8 +135,13 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       }
       val readWaiting = ports.indices.map(i => ports(i).request.valid & ordinary(i)).reduce(_ | _)
       val exclusiveWaiting = ports.indices.map(i => ports(i).request.valid & !ordinary(i)).reduce(_ | _)
-      val allowRead = !active & (!exclusiveWaiting | preferRead)
+      val wideWaiting = io.wideMem.map(p => (0 until parameter.hartCount).map[Referable[Bool]](h => p(h).request.valid).reduce(_ | _)).getOrElse(false.B)
+      val allowRead = !active & (!(exclusiveWaiting | wideWaiting) | preferRead)
       val allowExclusive = queue.io.empty & !(preferRead & readWaiting)
+      wideAllowed := allowExclusive
+      for port <- widePorts do
+        when(port.request.valid & port.request.ready) { active := true.B }
+        when(port.response.valid & port.response.ready & port.response.bits.last) { active := false.B; preferRead := true.B }
       for i <- ports.indices do
         val port = ports(i)
         val read = queue.io.ports(i)
@@ -101,6 +197,8 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       coherence.io.clock := io.clock
       coherence.io.reset := io.reset
       coherence.io.hartId := arbiter.io.hartId
+      coherence.io.vectorReadLen.foreach(_ := probeLen)
+      coherence.io.vectorWriteLen.foreach(_ := probeWriteLen)
       io.probe.get :<>= coherence.io.probe
       if parameter.dCacheWriteback then
         coherence.io.upstream :<>= serialized
@@ -162,10 +260,11 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       localInterrupts.io.memory.response.ready := port.response.ready & responseLocal
     io.axi :<>= axi.io.axi
     readers.foreach { queue =>
-      io.axi.ar.valid := exclusive.?(axi.io.axi.ar.valid, queue.io.ar.valid)
-      when(!exclusive) { io.axi.ar.bits :<= queue.io.ar.bits }
-      axi.io.axi.ar.ready := io.axi.ar.ready & exclusive
-      queue.io.ar.ready := io.axi.ar.ready & !exclusive
+      val axiArOwner = exclusive | wideArFast
+      io.axi.ar.valid := axiArOwner.?(axi.io.axi.ar.valid, queue.io.ar.valid)
+      when(!axiArOwner) { io.axi.ar.bits :<= queue.io.ar.bits }
+      axi.io.axi.ar.ready := io.axi.ar.ready & axiArOwner
+      queue.io.ar.ready := io.axi.ar.ready & !axiArOwner
       queue.io.r.bits :<= io.axi.r.bits
       queue.io.r.valid := io.axi.r.valid & !exclusive
       axi.io.axi.r.valid := io.axi.r.valid & exclusive

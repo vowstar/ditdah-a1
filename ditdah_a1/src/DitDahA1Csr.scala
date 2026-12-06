@@ -74,6 +74,7 @@ class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val sret = Flipped(Bool())
   val sretLegal = Aligned(Bool())
   val trapVector = Aligned(UInt(64))
+  val trapEpcBank = Option.when(parameter.enableVector && parameter.enableMisaligned)(Aligned(UInt(2)))
   val returnPc = Aligned(UInt(64))
 
 @generator
@@ -482,6 +483,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val delegation = io.trapCause.asBits.bit(63).?(hideleg.get, hedeleg.get)
       virtualMode & supervisorTrap & (delegation >> io.trapCause.asBits.bits(5, 0).asUInt).asBits.bit(0)
     else false.B
+    io.trapEpcBank.foreach(_ := guestTrap.?(2.U(2), supervisorTrap.?(1.U(2), 3.U(2))))
     io.trapVector := (if parameter.enableSupervisorMode then supervisorTrap.?(guestTrap.?(vstvec.getOrElse(0.U(64)), stvec.get), mtvec) else mtvec)
     io.returnPc := (if parameter.enableSupervisorMode then io.sret.?(virtualMode.?(vsepc.getOrElse(0.U(64)), sepc.get), mepc) else mepc)
     if parameter.enableJtag then

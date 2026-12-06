@@ -84,12 +84,24 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
             }
           }
       }
-    if parameter.enableBurstRefill then
+    if parameter.enableBurstRefill || parameter.wideUncachedFetch then
       when(request.fetch & !request.write & !request.atomic & (request.size === 6.U(3)) &
         (request.address.asBits.bits(5, 0) === 0.B(6))) { allowed := executable(parameter, request.address, 64) }
     if parameter.enableDataBurstRefill then
       when(!request.fetch & !request.write & !request.atomic & (request.size === 6.U(3)) &
         (request.address.asBits.bits(5, 0) === 0.B(6))) { allowed := dataCacheable(parameter, request.address, 64) }
+    request.wide.foreach { wide =>
+      val bytes = parameter.memoryPortBits / 8
+      val shift = Integer.numberOfTrailingZeros(bytes)
+      val writable = parameter.memoryRegions.filter(r => r.writable && r.readable && r.dataCacheable && !r.device && r.size >= bytes)
+        .map(r => (request.address >= r.base.U(64)) & (request.address <= (r.base + r.size - bytes).U(64)))
+        .foldLeft[Referable[Bool]](false.B)(_ | _)
+      when(wide) {
+        allowed := !request.fetch & !request.atomic & (request.cacheOperation === 0.U(2)) &
+          (request.size === shift.U(3)) & (request.address.asBits.bits(shift - 1, 0) === 0.B(shift)) &
+          request.write.?(writable & (request.mask =/= 0.U(8)), dataCacheable(parameter, request.address, bytes))
+      }
+    }
     when(request.cacheOperation === 3.U(2)) { allowed := managementPermitted(parameter, request) }
     request.pbmt.foreach(value => when((value === 3.U(2)) | ((value =/= 0.U(2)) & (request.size > 3.U(3)))) { allowed := false.B })
     allowed

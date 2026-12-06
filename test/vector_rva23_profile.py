@@ -464,6 +464,9 @@ int main(int argc, char** argv) {{
     const char* trace_path = argv[3];
     uint64_t tick_period = (argc >= 5) ? std::strtoull(argv[4], nullptr, 10) : 0;
 
+    uint64_t store_fault_addr = argc > 5 ? std::strtoull(argv[5], nullptr, 0) : 0;
+    unsigned first_byte_writes = 0;
+    bool injected = false;
     std::vector<uint8_t> ram(RAM_BYTES, 0);
     {{
         std::ifstream f(bin_path, std::ios::binary);
@@ -698,13 +701,20 @@ int main(int argc, char** argv) {{
             aw_excl_ok = !aw_lock || (excl.valid && excl.addr == aw_addr && excl.bytes == aw_size);
         }}
         if (w_fire) {{
-            if (!aw_lock || aw_excl_ok) write_beat(aw_addr, cur_w_data, cur_w_strb);
+            bool fail_byte = store_fault_addr && aw_addr == store_fault_addr && aw_size == 1 && !injected;
+            if (fail_byte) injected = true;
+            else if (!aw_lock || aw_excl_ok) {{
+                write_beat(aw_addr, cur_w_data, cur_w_strb);
+                uint64_t first = store_fault_addr - 1;
+                if (store_fault_addr && (aw_addr >> 3) == (first >> 3) && ((cur_w_strb >> (first & 7)) & 1))
+                    ++first_byte_writes;
+            }}
             aw_addr += aw_size;
             if (cur_w_last) {{
                 aw_active = false;
                 uint8_t bresp = (aw_lock && aw_excl_ok) ? 1 : 0;
                 if (aw_lock) excl.valid = false;
-                b_queue.push_back(WriteResp{{aw_id, bresp}});
+                b_queue.push_back(WriteResp{{aw_id, static_cast<uint8_t>(fail_byte ? 2 : bresp)}});
             }}
         }}
         if (ar_fire) {{
@@ -725,6 +735,7 @@ int main(int argc, char** argv) {{
     }}
 
     std::fclose(tf);
+    if (store_fault_addr) std::printf("INJECTED=%d FIRST_BYTE_WRITES=%u\\n", injected, first_byte_writes);
     std::printf("TOHOST=%llu WRITTEN=%d\\n", (unsigned long long)tohost_val, tohost_written ? 1 : 0);
     return (tohost_written && tohost_val == 1) ? 0 : 1;
 }}
@@ -1014,6 +1025,149 @@ def assemble_rva23_elf(asm_source: str, work_dir: Path, name: str) -> tuple[Path
     ])
     vd.elf_to_bin(elf_path, bin_path, ram_base=RAM_BASE, size=RAM_BYTES)
     return elf_path, bin_path
+
+
+def check_split_store_restart(sim: Path, out: Path) -> None:
+    # Use a non-cacheable supervisor mapping so every accepted byte is visible at AXI.
+    asm = r"""
+.section .text.init,"ax"
+.globl _start
+_start:
+  la t0, trap
+  csrw mtvec, t0
+  li t0, -1
+  csrw pmpaddr0, t0
+  li t0, 15
+  csrw pmpcfg0, t0
+  li t0, 1 << 62
+  csrs menvcfg, t0
+  li t0, 0x80018010
+  li t1, (1<<61) | (0x80000<<10) | 0xcf
+  sd t1, 0(t0)
+  fence rw,rw
+  li t0, (8<<60) | 0x80018
+  csrw satp, t0
+  sfence.vma
+  li t0, (3<<9) | (1<<11)
+  csrs mstatus, t0
+.if nested
+  la t0, trap
+  csrw stvec, t0
+.if nested == 1
+  la t0, timer
+  csrw mtvec, t0
+.endif
+  li t0, 1<<63
+  csrs menvcfg, t0
+  csrwi mcounteren, 2
+  li t0, -1
+  csrw stimecmp, t0
+.if nested == 1
+  li t0, 1<<7
+  csrs medeleg, t0
+.endif
+  li t0, 1<<5
+  csrc mideleg, t0
+  csrs mie, t0
+  li s3, 0
+.endif
+  la t0, run
+  csrw mepc, t0
+  li s1, 0
+  mret
+run:
+  li s0, 0x8001233f
+  vsetivli zero, 1, e32, m1, tu, mu
+  li s2, 0x7654321f
+  vmv.v.x v8, s2
+store:
+  vse32.v v8, (s0)
+  li t0, 1
+  bne s1,t0,fail
+.if nested
+  bne s3,t0,fail
+.endif
+  lw t1, 0(s0)
+  bne s2,t1,fail
+  li a0,1
+  j done
+.balign 4
+trap:
+.if nested == 2
+  csrr t0,mcause
+  bltz t0,timer
+.endif
+  addi s1,s1,1
+  csrr t0,{level}cause
+  li t1, 7
+  bne t0,t1,fail
+  csrr t0,{level}tval
+  li t1, 0x80012340
+  bne t0,t1,fail
+  csrr t0,vstart
+  bnez t0,fail
+  csrr t0,{level}epc
+  la t1,store
+  bne t0,t1,fail
+  csrw {level}epc, t0
+.if nested
+.if nested == 2
+  csrr s4,mepc
+  csrr s5,mstatus
+.endif
+  csrw stimecmp, zero
+.if nested == 2
+  csrsi mstatus,8
+.endif
+wait_timer:
+  beqz s3, wait_timer
+.if nested == 2
+  csrci mstatus,8
+  csrw mstatus,s5
+  csrw mepc,s4
+.endif
+.endif
+.if fresh_return
+  la t0, fresh
+  csrw {level}epc, t0
+.endif
+  {level}ret
+.if nested
+.balign 4
+timer:
+  csrr t0, mcause
+  li t1, (1<<63) | 5
+  bne t0,t1,fail
+  csrr t0, mepc
+.if nested == 2
+  csrw mepc,t0
+.endif
+  la t1, wait_timer
+  bne t0,t1,fail
+  li t0, -1
+  csrw stimecmp, t0
+  addi s3,s3,1
+  mret
+.endif
+fresh:
+  li s2, 0x43210aa5
+  vmv.v.x v8, s2
+  j store
+fail:
+  li a0,3
+done:
+  li t0,0x80001000
+  sd a0,0(t0)
+  j .
+"""
+    for case, nested in (("retry", 0), ("fresh", 0), ("supervisor_handler", 1), ("machine_handler", 2)):
+        work = out / case
+        fresh = int(case == "fresh")
+        program = f".equ fresh_return, {fresh}\n.equ nested, {nested}\n" + asm.format(level="s" if nested == 1 else "m")
+        _, image = assemble_rva23_elf(program, work, "split_store")
+        result = vd.run_cmd([str(sim), str(image), "100000", str(work / "dut.jsonl"), "0", "0x80012340"])
+        assert f"INJECTED=1 FIRST_BYTE_WRITES={1 + fresh}" in result.stdout.splitlines(), result.stdout
+        assert "TOHOST=1 WRITTEN=1" in result.stdout.splitlines(), result.stdout
 
 
 def run_spike_rva23(elf_path: Path, vlen: int, log_path: Path) -> list[dict[str, Any]]:
@@ -2867,6 +3021,8 @@ def main() -> None:
     sstc_events = run_dut_rva23(sim_1h, sstc_bin, sstc_dir / "dut.jsonl", max_cycles=100000, tick_period=8)
     print(f"[SUITE B2 PASS] Live Sstc STIP+VSTIP timer interrupts: commits={len(sstc_events)}")
 
+    check_split_store_restart(sim_1h, out / "split_store")
+    print("Split store passed after retry and after return to a fresh store")
     timer_summary = verify_vector_timer(sim_1h, out)
 
     # Suite C: 2-hart coherent SMP software on full-on RVA23S64 2-hart RTL

@@ -958,7 +958,7 @@ def compile_dut_sim(rtl_dir: Path, build_dir: Path) -> tuple[Path, dict[str, Any
             str(wrapper_sv),
             str(harness_cpp),
         ],
-        timeout=300,
+        timeout=900,
     )
     return obj_dir / "VDitDahA1DiffTop", meta
 

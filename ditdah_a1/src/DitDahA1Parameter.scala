@@ -224,9 +224,14 @@ case class DitDahA1Parameter(
   def vectorBeatBits: Int = if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorWordsPerRegPerLane))) else 1
   def vectorGroupBeatBits: Int = if enableVector then 3 + Integer.numberOfTrailingZeros(vectorWordsPerRegPerLane) else 1
   def vectorQueueIdBits: Int = if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorQueueEntries))) else 1
+  def hasNativeVectorMemory: Boolean = enableVector && vectorMemBits > 64 && vectorMemBits <= axiDataBits
+  def vectorReadBursts: Boolean = hasNativeVectorMemory && vectorMemBits == axiDataBits && (!dCacheWriteback || vectorMemBits == 512)
+  def wideUncachedFetch: Boolean = iCacheBytes == 0 && hasNativeVectorMemory && !enableC && axiDataBits == 512
+  def fabricRequesters: Int = hartCount * (if hasNativeVectorMemory then 3 else 2)
+  def memoryPortBits: Int = if hasNativeVectorMemory then vectorMemBits else 64
   def vectorMemBytes: Int = if enableVector then vectorMemBits / 8 else 0
   def vectorVrfBytesPerHart: Int = if enableVector then 32 * vectorVlenBytes else 0
-  def vectorVrfBanksPerLane: Int = if !enableVector then 0 else if vectorLaneDepth >= 128 then 4 else if vectorLaneDepth >= 64 then 2 else 1
+  def vectorVrfBanksPerLane: Int = if enableVector then 4 else 0
   val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(hartCount, resolvedFabricReadSlots) - 1))
   def axiParameter: AxiParameter = AxiParameter(physicalAddressBits, axiDataBits, axiIdBits)
   val registerCount: Int = 32

@@ -621,6 +621,9 @@ verify-bitmanip-isa:
 VECTOR_DIFF_OUTPUT ?= result/vector-diff
 verify-vector-diff: config check
 	python3 test/vector_diff.py --output $(VECTOR_DIFF_OUTPUT)
+	verilator --binary --timing --build-jobs 4 -Wno-fatal --top-module VectorStreamTest --Mdir $(VECTOR_DIFF_OUTPUT)/lane-stream \
+	  $(addprefix $(VECTOR_DIFF_OUTPUT)/rtl/rtl_128_64/,DitDahA1FloatLibrary.sv DitDahA1VectorFpu.sv DitDahA1VectorFp.sv DitDahA1VectorInt.sv) test/vector_stream.sv
+	$(VECTOR_DIFF_OUTPUT)/lane-stream/VVectorStreamTest
 
 VECTOR_SYSTEM_OUTPUT ?= result/vector-system
 verify-vector-system: config check

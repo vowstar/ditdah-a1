@@ -18,6 +18,9 @@ class DitDahA1PmpIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val executeRead = Option.when(parameter.enableHypervisorMode)(Flipped(Bool()))
   val management = Option.when(parameter.enableZicbom)(Flipped(Bool()))
   val privilege = Flipped(UInt(2))
+  val alignedAccess = Option.when(parameter.hasNativeVectorMemory)(Flipped(Bool()))
+  val vectorEntries = Option.when(parameter.enableVector && parameter.pmpEntries > 0)(
+    Aligned(Bits(3 + 2 * parameter.pmpEntries)))
   val allowed = Aligned(Bool())
   val permissions = Option.when(parameter.enableZicboz || parameter.enableZicbom)(Aligned(UInt(3)))
 
@@ -51,11 +54,12 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     // a carry requires nonzero low size bits and ones between size and k.
     def addressCarry(bit: Int): Referable[Bool] =
       val lowNonzero = address.bits(bit - 1, 0) =/= 0.B(bit)
-      nonzeroSizes.map { (shift, selected, lowNonzeroAtSize) =>
+      val carry = nonzeroSizes.map { (shift, selected, lowNonzeroAtSize) =>
         if shift >= bit then selected & lowNonzero
         else selected & lowNonzeroAtSize &
           (address.bits(bit - 1, shift) === ((BigInt(1) << (bit - shift)) - 1).B(bit - shift))
       }.foldLeft(empty & lowNonzero)(_ | _)
+      carry & !io.alignedAccess.getOrElse(false.B)
 
     // A short access carries into the upper word at most once. Compare its
     // upper address before applying that carry.
@@ -169,5 +173,9 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val dataLine = if parameter.enableDataBurstRefill then !io.fetch & !io.write & !io.atomic & (io.size === 6.U(3)) else false.B
     val positiveFits = !startHigh & !address.bit(physicalBits) & !addressCarry(physicalBits)
     val fits = if checkEmpty then empty.?(io.address <= (BigInt(1) << physicalBits).U(64), positiveFits) else positiveFits
-    io.allowed := hasLast.?(grant, machine) & fits &
-      (pageCheck | (io.size <= 3.U(3)) | (io.fetch & !io.write & !io.atomic & fetchSize) | dataLine)
+    val range = fits & (pageCheck | (io.size <= 3.U(3)) | (io.fetch & !io.write & !io.atomic & fetchSize) | dataLine)
+    io.allowed := hasLast.?(grant, machine) & range
+    io.vectorEntries.foreach { encoded =>
+      val decisions = entries.reverse.map { (hit, grant, _) => hit.asBits ## grant.asBits }
+      encoded := decisions.reduce(_ ## _) ## hasLast.asBits ## machine.asBits ## range.asBits
+    }

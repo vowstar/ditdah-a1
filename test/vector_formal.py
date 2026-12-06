@@ -83,7 +83,7 @@ def run_sby(
     elif mode == "bmc" and expect_pass:
         engine = "abc bmc3"
     else:
-        engine = "smtbmc z3"
+        engine = "smtbmc bitwuzla" if shutil.which("bitwuzla") else "smtbmc z3"
     prep_lines = [f"prep -flatten -top {top}"]
     if mode in ("prove", "bmc"):
         prep_lines += ["chformal -cover -remove", "opt -fast", "opt_clean -purge"]
@@ -597,56 +597,54 @@ module formal_vector_vrf(
 
   wire w_fire = w_valid && w_req_rdy;
   wire aw_fire = aw_valid && aw_req_rdy;
-  wire [5:0] eff_w_addr = w_fire ? w_addr : aw_addr;
-  wire r0_fire = r0_valid && r0_req_rdy;
-  wire r1_fire = r1_valid && r1_req_rdy;
-  wire r2_fire = r2_valid && r2_req_rdy;
-  wire ar_fire = ar_valid && ar_req_rdy;
-  wire [2:0] r_fire_cnt = {2'b0, r0_fire} + {2'b0, r1_fire} + {2'b0, r2_fire} + {2'b0, ar_fire};
+  wire [3:0] fire = {ar_valid && ar_req_rdy, r2_valid && r2_req_rdy,
+                     r1_valid && r1_req_rdy, r0_valid && r0_req_rdy};
+  wire [3:0] valid = {ar_resp_v, r2_resp_v, r1_resp_v, r0_resp_v};
+  wire [3:0] ready = {ar_rdy, r2_rdy, r1_rdy, r0_rdy};
+  wire [5:0] addr [0:3];
+  assign {addr[3], addr[2], addr[1], addr[0]} = {ar_addr, r2_addr, r1_addr, r0_addr};
+  wire [63:0] data [0:3];
+  assign {data[3], data[2], data[1], data[0]} = {ar_data, r2_data, r1_data, r0_data};
 
-  // Independent reference model of architectural v0 (128 bits = addr 0 low 64b, addr 1 high 64b)
+  function [1:0] bank(input [5:0] a);
+    bank = a[5:4] ^ a[1:0];
+  endfunction
+
   reg [127:0] ref_v0;
-  integer bi;
   always @(posedge clock) begin
-    if (reset) begin
-      ref_v0 <= 128'd0;
-    end else begin
-      // Property 1: v0Full shadow matches independent byte-masked reference model
+    if (reset) ref_v0 <= 0;
+    else begin
       assert(v0_full == ref_v0);
-      // Property 2: primary and aux write never simultaneously accept on single write bank
-      assert(!(w_fire && aw_fire));
-      // Property 3: at most one read port is granted per cycle (1R1W SRAM bank contract)
-      assert(r_fire_cnt <= 3'd1);
-      // Property 4: same-address read/write hazard never fires on the same cycle
-      if (w_fire || aw_fire) begin
-        if (r0_fire) assert(r0_addr != eff_w_addr);
-        if (r1_fire) assert(r1_addr != eff_w_addr);
-        if (r2_fire) assert(r2_addr != eff_w_addr);
-        if (ar_fire) assert(ar_addr != eff_w_addr);
+      assert(w_req_rdy);
+      assert(aw_req_rdy == (!w_valid || bank(w_addr) != bank(aw_addr)));
+      for (integer b = 0; b < 8; b = b + 1) begin
+        if (w_fire && w_addr < 2 && w_bm[b])
+          ref_v0[(64*w_addr[0]+8*b) +: 8] <= w_data[8*b +: 8];
+        if (aw_fire && aw_addr < 2 && aw_bm[b])
+          ref_v0[(64*aw_addr[0]+8*b) +: 8] <= aw_data[8*b +: 8];
       end
+      cover(w_fire && w_addr == 0 && w_bm == 8'h05);
+      cover(aw_fire && aw_addr == 1 && aw_bm == 8'h80);
+      cover(w_fire && w_addr == 2 && v0_full != 0);
+      cover((&fire) && w_fire && aw_fire);
+      cover((&fire) && $past(&fire) && (&valid));
+    end
+  end
 
-      // Update reference v0 on accepted write to addr 0 or addr 1
-      if (w_valid && w_req_rdy) begin
-        if (w_addr == 6'd0) begin
-          for (bi = 0; bi < 8; bi = bi + 1)
-            if (w_bm[bi]) ref_v0[8*bi +: 8] <= w_data[8*bi +: 8];
-        end else if (w_addr == 6'd1) begin
-          for (bi = 0; bi < 8; bi = bi + 1)
-            if (w_bm[bi]) ref_v0[64 + 8*bi +: 8] <= w_data[8*bi +: 8];
-        end
-      end else if (aw_valid && aw_req_rdy) begin
-        if (aw_addr == 6'd0) begin
-          for (bi = 0; bi < 8; bi = bi + 1)
-            if (aw_bm[bi]) ref_v0[8*bi +: 8] <= aw_data[8*bi +: 8];
-        end else if (aw_addr == 6'd1) begin
-          for (bi = 0; bi < 8; bi = bi + 1)
-            if (aw_bm[bi]) ref_v0[64 + 8*bi +: 8] <= aw_data[8*bi +: 8];
-        end
-      end
-
-      cover((w_valid && w_req_rdy) && (w_addr == 6'd0) && (w_bm == 8'h05));
-      cover((aw_valid && aw_req_rdy) && (aw_addr == 6'd1) && (aw_bm == 8'h80));
-      cover((w_valid && w_req_rdy) && (w_addr == 6'd2) && (v0_full != 128'd0));
+  for (genvar p = 0; p < 4; p = p + 1) begin
+    for (genvar q = p + 1; q < 4; q = q + 1) begin
+      always @(posedge clock) if (!reset && fire[p] && fire[q] && bank(addr[p]) == bank(addr[q]))
+        assert(addr[p] == addr[q]);
+    end
+    always @(posedge clock) if (!init && !$past(reset)) begin
+      assert(valid[p] == $past(fire[p] || (valid[p] && !ready[p])));
+      if ($past(valid[p] && !ready[p])) assert(data[p] == $past(data[p]));
+      if ($past(fire[p] && w_fire && addr[p] == w_addr))
+        for (integer b = 0; b < 8; b = b + 1)
+          if ($past(w_bm[b])) assert(data[p][8*b +: 8] == $past(w_data[8*b +: 8]));
+      if ($past(fire[p] && aw_fire && addr[p] == aw_addr))
+        for (integer b = 0; b < 8; b = b + 1)
+          if ($past(aw_bm[b])) assert(data[p][8*b +: 8] == $past(aw_data[8*b +: 8]));
     end
   end
 endmodule
@@ -792,8 +790,32 @@ endmodule
 """
 
 
-def make_lsu_wrapper() -> str:
-    return """// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+def make_lsu_wrapper(native: bool = False) -> str:
+    lanes, vlen = (8, 512) if native else (1, 128)
+    lane_ports = "\n".join(
+        f"    .vrfRead_{l}_req_ready(vrfRead_req_ready[{l}]), .vrfRead_{l}_resp_valid(vrfRead_resp_valid[{l}]),\n"
+        f"    .vrfRead_{l}_resp_bits_data(vrfRead_resp_data[{64*l} +: 64]), .vrfWrite_{l}_req_ready(vrfWrite_req_ready[{l}]),"
+        for l in range(lanes)
+    )
+    native_ports = """
+    .wideMem_request_bits_mask(wide_mask), .wideMem_request_bits_address(wide_address),
+    .wideMem_request_bits_readLen(read_len), .wideMem_response_bits_last(wide_last),
+    .wideMem_writeBeat_ready(wide_write_beat_ready),
+    .preReadValid(pre_read_valid), .preReadData(pre_read_data),
+    .storeBeatReq_ready(store_beat_req_ready),
+    .storeBeatResp_valid(store_beat_resp_valid), .storeBeatResp_bits(store_beat_resp_bits),
+    .translation_request_bits_address(request_va),""" if native else ""
+    native_checks = """
+  wire [6:0] first_line = wide_address[11:6];
+  reg [11:0] page_offset;
+  always @(posedge clock) if (xlat_req_valid && xlat_req_ready) page_offset <= request_va[11:0];
+  always @* if (xlat_resp_valid && !xlat_resp_fault) assume(xlat_resp_addr[11:0] == page_offset);
+  always @(posedge clock) if (!reset && wide_req_valid) begin
+    assert(!slow_req_valid && wide_address[5:0] == 0);
+    assert(first_line + read_len < 64);
+    if (wide_req_write) assert(wide_mask != 0 && read_len == 0);
+  end""" if native else ""
+    return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
 module formal_vector_lsu(
   input clock,
@@ -808,23 +830,29 @@ module formal_vector_lsu(
   (* anyseq *) reg [2:0] req_bits_nf;
   (* anyseq *) reg [1:0] req_bits_dataEew, req_bits_indexEew;
   (* anyseq *) reg req_bits_masked, req_bits_ta, req_bits_ma;
-  (* anyseq *) reg [7:0] req_bits_vl;
-  (* anyseq *) reg [6:0] req_bits_vstart;
+  (* anyseq *) reg [{vlen.bit_length()-1}:0] req_bits_vl;
+  (* anyseq *) reg [{vlen.bit_length()-2}:0] req_bits_vstart;
   (* anyseq *) reg [4:0] req_bits_vd, req_bits_vs2;
   (* anyseq *) reg [63:0] req_bits_baseAddr, req_bits_stride;
-  (* anyseq *) reg [127:0] req_bits_v0Mask;
+  (* anyseq *) reg [{vlen-1}:0] req_bits_v0Mask;
   (* anyseq *) reg [1:0] req_bits_privilege;
   (* anyseq *) reg resp_ready;
-  (* anyseq *) reg vrfRead_req_ready, vrfRead_resp_valid;
-  (* anyseq *) reg [63:0] vrfRead_resp_data;
-  (* anyseq *) reg vrfWrite_req_ready;
+  (* anyseq *) reg [{lanes-1}:0] vrfRead_req_ready, vrfRead_resp_valid, vrfWrite_req_ready;
+  (* anyseq *) reg [{64*lanes-1}:0] vrfRead_resp_data;
   (* anyseq *) reg xlat_req_ready, xlat_resp_valid, xlat_resp_fault;
   (* anyseq *) reg [63:0] xlat_resp_addr, xlat_resp_cause;
   (* anyseq *) reg slow_req_ready, slow_resp_valid, slow_resp_fault;
   (* anyseq *) reg [63:0] slow_resp_data;
   (* anyseq *) reg wide_req_ready, wide_resp_valid, wide_resp_fault;
-  (* anyseq *) reg [63:0] wide_resp_data;
+  (* anyseq *) reg [{64*lanes-1}:0] wide_resp_data;
   (* anyseq *) reg [7:0] wide_resp_tag;
+  (* anyseq *) reg [127:0] pmp_cfg;
+  (* anyseq *) reg [479:0] pmp_addr;
+  (* anyseq *) reg wide_last;
+  (* anyseq *) reg wide_write_beat_ready, pre_read_valid, store_beat_req_ready, store_beat_resp_valid;
+  (* anyseq *) reg [{64*lanes-1}:0] pre_read_data, store_beat_resp_bits;
+  wire [63:0] wide_mask, wide_address, request_va;
+  wire [2:0] read_len;
 
   reg init = 1'b1;
   always @(posedge clock) init <= 1'b0;
@@ -852,10 +880,9 @@ module formal_vector_lsu(
     .req_bits_baseAddr(req_bits_baseAddr), .req_bits_stride(req_bits_stride),
     .req_bits_v0Mask(req_bits_v0Mask), .req_bits_privilege(req_bits_privilege),
     .resp_ready(resp_ready), .resp_valid(resp_valid),
-    .vrfRead_0_req_ready(vrfRead_req_ready), .vrfRead_0_resp_valid(vrfRead_resp_valid),
-    .vrfRead_0_resp_bits_data(vrfRead_resp_data),
-    .vrfWrite_0_req_ready(vrfWrite_req_ready),
-    .pmp_config(128'd0), .pmp_address(480'd0),
+{lane_ports}
+{native_ports}
+    .pmp_config({"pmp_cfg" if native else "128'd0"}), .pmp_address({"pmp_addr" if native else "480'd0"}),
     .translation_request_ready(xlat_req_ready), .translation_request_valid(xlat_req_valid),
     .translation_response_valid(xlat_resp_valid),
     .translation_response_bits_address(xlat_resp_addr),
@@ -874,7 +901,7 @@ module formal_vector_lsu(
     .slowMem_response_bits_fault(slow_resp_fault)
   );
 
-  // Track if active request has masked=1 and v0Mask==0 (zero active elements -> zero bus txns!)
+{native_checks}
   reg zero_mask_active;
   always @(posedge clock) begin
     if (reset) begin
@@ -899,7 +926,7 @@ module formal_vector_lsu(
       assert(!(req_ready && resp_valid));
 
       if (req_valid && req_ready && !flush) begin
-        zero_mask_active <= req_bits_masked && !req_bits_wholeReg && !req_bits_maskMem && (req_bits_v0Mask == 128'd0);
+        zero_mask_active <= req_bits_masked && !req_bits_wholeReg && !req_bits_maskMem && (req_bits_v0Mask == 0);
       end else if ((resp_valid && resp_ready) || flush) begin
         zero_mask_active <= 1'b0;
       end
@@ -1031,31 +1058,35 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
     take_irq = re.search(r"\b(takeInterrupt(?:_layerCapture)?)\s*=\s*([^;]+);", backend)
     assert take_irq is not None, "Missing takeInterrupt assignment in DitDahA1Backend.sv"
     interrupt_eligible = "interruptEligible" if re.search(r"\binterruptEligible\b", backend) else "_csr_interruptPending"
+    redirect_sig = "redirect_layerCapture" if re.search(r"\bredirect_layerCapture\b", backend) else "redirect_0"
+    commit_valid_sig = (
+        "commit_output_valid_layerCapture"
+        if re.search(r"\bcommit_output_valid_layerCapture\b", backend)
+        else "_commit_output_valid"
+    )
     monitor = f"""
-  wire vector_retired = _commit_output_valid && commitPackets_0_vector && !commitPackets_0_instruction_fault;
-  reg instruction_in_flight;
+  wire vector_retired = {commit_valid_sig} && commitPackets_0_vector && !commitPackets_0_instruction_fault;
   reg vec_mutated_unretired;
   reg irq_waiting, irq_after_retire;
   always @(posedge clock) begin
     if (reset) begin
-      instruction_in_flight <= 1'b0;
       vec_mutated_unretired <= 1'b0;
       irq_waiting <= 1'b0;
       irq_after_retire <= 1'b0;
     end else begin
-      // Feed one vector instruction at a time, with arbitrary gaps and IRQ timing.
-      if (instruction_in_flight) assume(!instruction_valid);
-      if (redirect_0 || _commit_output_valid) instruction_in_flight <= 1'b0;
-      else if (instruction_valid && instruction_ready) instruction_in_flight <= 1'b1;
       if (vector_retired) vec_mutated_unretired <= 1'b0;
-      if (commitConsume && !vecCommitBits_fault) vec_mutated_unretired <= 1'b1;
+      if (commitConsume && !vecCommitBits_fault) begin
+        assert(!vec_mutated_unretired || vector_retired);
+        vec_mutated_unretired <= 1'b1;
+      end
       if (vec_mutated_unretired) begin
-        no_vector_flush: assert(!{take_irq[1]} && !redirect_0);
+        no_vector_flush: assert(!{take_irq[1]} && !{redirect_sig});
       end
 
       irq_waiting <= vec_mutated_unretired && {interrupt_eligible} && !vector_retired;
-      irq_after_retire <= irq_waiting && vector_retired && {interrupt_eligible} && !redirect_0;
+      irq_after_retire <= irq_waiting && vector_retired && {interrupt_eligible} && !{redirect_sig};
       irq_after_clean_retire: cover(irq_after_retire && !vec_mutated_unretired && {take_irq[1]});
+      dispatch_during_retire: cover(vec_mutated_unretired && _vector_dispatch_ready && vecDispValid && !vecFlushReg);
     end
   end
 """
@@ -1283,7 +1314,55 @@ endmodule
         lsu_svs = [args.rtl_128 / "DitDahA1VectorLsu.sv", args.rtl_128 / "DitDahA1Pmp.sv"]
         lsu_wrap = make_lsu_wrapper()
         reports.append(run_sby(args.output, "lsu_prove", "formal_vector_lsu", "prove", 8, lsu_svs, lsu_wrap))
-        reports.append(run_sby(args.output, "lsu_cover", "formal_vector_lsu", "cover", 14, lsu_svs, lsu_wrap))
+        reports.append(run_sby(args.output, "lsu_cover", "formal_vector_lsu", "cover", 15, lsu_svs, lsu_wrap))
+        cfg = json.loads((args.rtl_128 / "ditdah_a1_config.json").read_text())["parameters"]
+        cfg.update(vectorVlen=512, vectorDlen=512, vectorMemBits=512, axiDataBits=512,
+                   hartCount=1, issueWidth=3, dCacheBytes=8192, dCacheWays=2, dCacheWriteback=True,
+                   dCacheRefillBytes=64, loadQueueEntries=2, fabricReadSlots=2)
+        cfg_path = args.output / "native_config.json"
+        cfg_path.write_text(json.dumps(cfg))
+        wide_rtl = args.output / "native_rtl"
+        subprocess.run(["build-ditdah-a1", "--no-trace", "--config", str(cfg_path),
+                        "--output", str(wide_rtl)], check=True)
+        reports.append(run_sby(args.output, "native_lsu_prove", "formal_vector_lsu", "prove", 12,
+                               [wide_rtl / src.name for src in lsu_svs], make_lsu_wrapper(native=True), timeout=900))
+        cache_checks = """
+  always @(posedge clock) begin
+    if (!reset && probe_clean)
+      assert(dirtyLines == 0 && state == 0 && probeState == 0 &&
+             !upstream_request_valid && !parkedValid && !replayValid);
+    if (!$initstate && !$past(reset) && $past(probe_dropSet && probe_clean)) begin
+      assert(((valid >> {$past(probe_request_bits_address[11:6]), 3'b0}) & 255) == 0);
+      assert(((valid[1023:512] >> {$past(probe_request_bits_address[11:6]), 3'b0}) & 255) == 0);
+    end
+  end
+"""
+        coherence_checks = """
+  always @(posedge clock) begin
+    if (probe_0_dropSet) begin
+      assert(state == 0 && upstream_request_valid && coherent && probe_0_clean);
+      assert(upstream_request_bits_wide && upstream_request_bits_write && !upstream_request_bits_atomic);
+      assert(upstream_request_bits_cacheOperation == 0 && probe_0_request_bits_address == upstream_request_bits_address);
+    end
+    if (state == 0 && upstream_request_valid && coherent && downstream_request_valid)
+      assert(probe_0_clean && upstream_request_bits_wide && !upstream_request_bits_atomic &&
+             upstream_request_bits_cacheOperation == 0 && (!upstream_request_bits_write || probe_0_dropSet));
+    if (!$initstate && !$past(reset) && $past(state) == 0 && state == 4)
+      assert($past(probe_0_clean && upstream_request_bits_wide && !upstream_request_bits_atomic &&
+                   upstream_request_bits_cacheOperation == 0));
+    cover(probe_0_dropSet && downstream_request_ready);
+    cover(!$initstate && !$past(reset) && $past(state) == 0 && state == 4);
+  end
+"""
+        for unit, checks, leaves, modes in [
+            ("DitDahA1DataCache", cache_checks, sorted(wide_rtl.glob("data*.sv")), ["prove"]),
+            ("DitDahA1Coherence", coherence_checks, [], ["prove", "cover"]),
+        ]:
+            design = (wide_rtl / f"{unit}.sv").read_text()
+            assert design.count("endmodule") == 1
+            for mode in modes:
+                reports.append(run_sby(args.output, f"{unit}_{mode}", unit, mode, 10,
+                                       leaves, design.replace("endmodule", checks + "endmodule")))
         mut_lsu = args.output / "mut_DitDahA1VectorLsu.sv"
         lsu_txt = (args.rtl_128 / "DitDahA1VectorLsu.sv").read_text()
         m_sw = re.search(r"assign slowMem_request_valid = ([^;]+);", lsu_txt)

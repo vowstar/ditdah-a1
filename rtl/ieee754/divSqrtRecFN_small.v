@@ -224,7 +224,7 @@ module
         | (!inReady && !sqrtOp_Z  ? {1'b1, fractB_Z}<<1 : 0)
         | (!inReady &&  sqrtOp_Z  ? sigX_Z<<1 | bitMask : 0);
     wire signed [(sigWidth + 3):0] trialRem = rem - trialTerm;
-    wire newBit = (0 <= trialRem);
+    wire newBit = (rem >= trialTerm);
     always @(posedge clock) begin
         if (entering_normalCase || (cycleNum > 2)) begin
             rem_Z <= newBit ? trialRem : rem;
@@ -234,7 +234,7 @@ module
             (entering && isNaN_S) || entering_normalCase
                 || (!inReady && newBit)
         ) begin
-            notZeroRem_Z <= (trialRem != 0);
+            notZeroRem_Z <= (rem != trialTerm);
             sigX_Z <=
                   (inReady &&  isNaN_S         ? {1'b1, fractNaN_S, 2'b00} : 0)
                 | (inReady && !isNaN_S && !sqrtOp ? newBit<<(sigWidth + 1) : 0)
@@ -245,7 +245,7 @@ module
         end
 `else
         if (entering_normalCase || (!inReady && newBit)) begin
-            notZeroRem_Z <= (trialRem != 0);
+            notZeroRem_Z <= (rem != trialTerm);
             sigX_Z <=
                   ( inReady && !sqrtOp   ? newBit<<(sigWidth + 1) : 0)
                 | ( inReady &&  sqrtOp   ? 1<<sigWidth            : 0)

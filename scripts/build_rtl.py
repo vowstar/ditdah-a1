@@ -51,7 +51,13 @@ def main():
         manifest["top"] = args.top
         manifest["validationScope"] = scope
         manifest["implementation"]["hartCount"] = manifest["parameters"]["hartCount"] if args.top == "DitDahA1" else int(args.top == "DitDahA1Core")
-        manifest["implementation"]["fabricRequesters"] = 2 * manifest["parameters"]["hartCount"] if args.top in ("DitDahA1", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue") else 0
+        params = manifest["parameters"]
+        native_vector = params["enableVector"] and 64 < params["vectorMemBits"] <= params["axiDataBits"]
+        requesters = (2 + int(native_vector)) * params["hartCount"]
+        if args.top == "DitDahA1ReadQueue":
+            requesters = 2 * params["hartCount"]
+        manifest["implementation"]["fabricRequesters"] = requesters if args.top in (
+            "DitDahA1", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue") else 0
         if args.top not in ("DitDahA1", "DitDahA1MemoryFabric", "DitDahA1ReadQueue"):
             manifest["implementation"]["fabricReadSlots"] = 0
         manifest["implementation"]["enableBranchPrediction"] = bool(manifest["parameters"]["enableBranchPrediction"] and args.top in ("DitDahA1", "DitDahA1Core", "DitDahA1Frontend"))

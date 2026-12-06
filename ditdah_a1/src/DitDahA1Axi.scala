@@ -10,7 +10,14 @@ import java.lang.foreign.Arena
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DitDahA1AxiIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
-  val writeEvent = Option.when(parameter.enableA)(Aligned(new MemoryWriteEvent))
+  val writeEvent = Option.when(parameter.enableA)(Aligned(new MemoryWriteEvent(parameter)))
+  val vectorWriteData = Option.when(parameter.hasNativeVectorMemory)(Flipped(UInt(parameter.vectorMemBits)))
+  val vectorWriteMask = Option.when(parameter.hasNativeVectorMemory)(Flipped(UInt(parameter.vectorMemBytes)))
+  val vectorReadData = Option.when(parameter.hasNativeVectorMemory)(Aligned(UInt(parameter.vectorMemBits)))
+  val fetchLine = Option.when(parameter.wideUncachedFetch)(Aligned(UInt(512)))
+  val vectorReadLen = Option.when(parameter.vectorReadBursts)(Flipped(UInt(3)))
+  val vectorWriteLen = Option.when(parameter.vectorReadBursts)(Flipped(UInt(3)))
+  val vectorWriteBeat = Option.when(parameter.vectorReadBursts)(Flipped(new Decoupled(UInt(parameter.vectorMemBits))))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val hartId = Flipped(UInt(4))
@@ -30,12 +37,15 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     channel.lock := request.atomic
     channel.cache := 0.U(4)
     if parameter.l2CacheBytes != 0 then
-      for size <- Seq(0, 1, 2, 3, 6) do
+      val scalarSizes = Seq(0, 1, 2, 3, 6)
+      val vectorSize = Option.when(parameter.hasNativeVectorMemory)(Integer.numberOfTrailingZeros(parameter.vectorMemBytes))
+      for size <- (scalarSizes ++ vectorSize).distinct do
         val bytes = 1 << size
+        val selected = (request.size === size.U(3)) & (if scalarSizes.contains(size) then true.B else request.wide.get)
         val cacheable = request.fetch.?(DitDahA1Memory.executable(parameter, request.address, bytes),
           DitDahA1Memory.dataCacheable(parameter, request.address, bytes)) & !request.atomic
         for region <- parameter.memoryRegions.filter(r => !r.device && r.size >= bytes) do
-          when((request.size === size.U(3)) & (request.address >= region.base.U(64)) &
+          when(selected & (request.address >= region.base.U(64)) &
             (request.address <= (region.base + region.size - bytes).U(64))) {
             channel.cache := cacheable.?(request.write.?(6.U(4), 14.U(4)), 2.U(4))
           }
@@ -50,7 +60,7 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     (using Arena, Context, Block, InstanceContext): Referable[Bool] =
     val client = (if parameter.enableBurstRefill then request.fetch else false.B) |
       (if parameter.enableDataBurstRefill then !request.fetch else false.B)
-    client & !request.write & !request.atomic & (request.size === 6.U(3))
+    client & !request.wide.getOrElse(false.B) & !request.write & !request.atomic & (request.size === 6.U(3))
 
   def readAddress(parameter: DitDahA1Parameter, channel: Referable[AxiAddress], request: Referable[MemoryRequest],
     id: Referable[UInt])(using Arena, Context, Block, InstanceContext): Unit =
@@ -133,6 +143,22 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val writeData = amo.?((request.size === 2.U(3)).?(update.asBits.bits(31, 0).asUInt, update), request.data)
     w.bits.data := (writeData << byteShift).asBits.bits(parameter.axiDataBits - 1, 0).asUInt
     w.bits.strb := (request.mask << lane).asBits.bits(parameter.axiDataBits / 8 - 1, 0).asUInt
+    request.wide.foreach { wide =>
+      when(wide) {
+        w.bits.data := (io.vectorWriteData.get << byteShift).asBits.bits(parameter.axiDataBits - 1, 0).asUInt
+        w.bits.strb := (io.vectorWriteMask.get << lane).asBits.bits(parameter.axiDataBits / 8 - 1, 0).asUInt
+      }
+    }
+    val vectorRead = io.vectorReadData.map { port =>
+      val value = Reg(UInt(parameter.vectorMemBits))
+      port := value
+      value
+    }
+    val fetchLineReg = io.fetchLine.map { port =>
+      val value = Reg(UInt(512))
+      port := value
+      value
+    }
     val readValue = readData(request.size, r.bits.data, byteShift)
     r.ready := (state === 2.U(3)) | (if parameter.enableLineRefill then state === 6.U(3) else false.B)
     b.ready := state === 3.U(3)
@@ -157,6 +183,12 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     when((state === 1.U(3)) & request.write & (awDone | (aw.valid & aw.ready)) & (wDone | (w.valid & w.ready))) { state := 3.U(3) }
     when(r.valid & r.ready) {
       data := readValue
+      request.wide.foreach { wide =>
+        when(wide) { vectorRead.get := (r.bits.data >> byteShift).asBits.bits(parameter.vectorMemBits - 1, 0).asUInt }
+      }
+      fetchLineReg.foreach { lineReg =>
+        when(request.fetch) { lineReg := r.bits.data }
+      }
       val readFault = fault | (r.bits.resp =/= request.atomic.?(1.U(2), 0.U(2))) | (r.bits.id =/= hartId) | !r.bits.last
       fault := readFault
       when(r.bits.last) {
@@ -184,6 +216,7 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         (b.bits.resp === request.atomic.?(1.U(2), 0.U(2))) & (request.mask =/= 0.U(8))
       event.address := (request.address.asBits.bits(63, 3) ## 0.B(3)).asUInt
       event.mask := (request.mask << request.address.asBits.bits(2, 0).asUInt).asBits.bits(7, 0).asUInt
+      request.wide.foreach(wide => when(wide) { event.mask := io.vectorWriteMask.get })
     }
     when(b.valid & b.ready) {
       when(amo & (b.bits.resp === 0.U(2)) & (b.bits.id === hartId)) {
@@ -211,4 +244,88 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             state := terminal.get.?(0.U(3), (beat.get === (512 / parameter.axiDataBits - 1).U(3)).?(6.U(3), 2.U(3)))
           }
         }
+    }
+    io.vectorWriteBeat.foreach(_.ready := false.B)
+    io.vectorReadLen.foreach { len =>
+      val wLen = io.vectorWriteLen.get
+      val wBeatPort = io.vectorWriteBeat.get
+      val latchedReadLen = RegInit(0.U(3))
+      val latchedWriteLen = RegInit(0.U(3))
+      val wideRead = request.wide.get & !request.write
+      val wideWrite = request.wide.get & request.write
+      val received = RegInit(0.U(3))
+      val wBeat = RegInit(0.U(3))
+      val reqIn = io.memory.request.bits
+      val inWide = (state === 0.U(3)) & io.memory.request.valid & reqIn.wide.get
+      val inWideRead = inWide & !reqIn.write
+      val inWideWrite = inWide & reqIn.write
+      val inHartId = io.hartId.asBits.bits(idBits - 1, 0).asUInt
+      val inLane = reqIn.address.asBits.bits(laneBits - 1, 0).asUInt
+      val inByteShift = (inLane.asBits ## 0.B(3)).asUInt
+      when(io.memory.request.valid & io.memory.request.ready) {
+        latchedReadLen := len
+        latchedWriteLen := wLen
+      }
+      when(wideRead) { ar.bits.len := (0.B(5) ## latchedReadLen.asBits).asUInt }
+      when(wideWrite) {
+        aw.bits.len := (0.B(5) ## latchedWriteLen.asBits).asUInt
+        w.bits.last := latchedWriteLen === 0.U(3)
+      }
+      when(inWideRead) {
+        ar.valid := true.B
+        readAddress(parameter, ar.bits, reqIn, inHartId)
+        ar.bits.len := (0.B(5) ## len.asBits).asUInt
+        when(ar.ready) {
+          received := 0.U(3)
+          state := 2.U(3)
+        }
+      }
+      when(inWideWrite) {
+        aw.valid := true.B
+        address(parameter, aw.bits, reqIn, inHartId)
+        aw.bits.len := (0.B(5) ## wLen.asBits).asUInt
+        w.valid := true.B
+        w.bits.data := (io.vectorWriteData.get << inByteShift).asBits.bits(parameter.axiDataBits - 1, 0).asUInt
+        w.bits.strb := (io.vectorWriteMask.get << inLane).asBits.bits(parameter.axiDataBits / 8 - 1, 0).asUInt
+        w.bits.last := wLen === 0.U(3)
+        awDone := aw.ready
+        wDone := w.ready
+        wBeat := 1.U(3)
+        when(aw.ready & w.ready) { state := (wLen === 0.U(3)).?(3.U(3), 7.U(3)) }
+      }
+      when(ar.valid & ar.ready) { received := 0.U(3) }
+      when((state === 1.U(3)) & wideWrite & (awDone | (aw.valid & aw.ready)) & (wDone | (w.valid & w.ready))) {
+        wBeat := 1.U(3)
+        state := (latchedWriteLen === 0.U(3)).?(3.U(3), 7.U(3))
+      }
+      when(state === 7.U(3)) {
+        w.valid := wBeatPort.valid
+        w.bits.data := wBeatPort.bits
+        w.bits.strb := ((BigInt(1) << (parameter.axiDataBits / 8)) - 1).U(parameter.axiDataBits / 8)
+        w.bits.last := wBeat === latchedWriteLen
+        wBeatPort.ready := w.ready
+        when(w.valid & w.ready) {
+          when(wBeat === latchedWriteLen) { state := 3.U(3) }
+            .otherwise { wBeat := (wBeat + 1.U(3)).asBits.bits(2, 0).asUInt }
+        }
+      }
+      when(wideRead & (state === 2.U(3))) {
+        io.vectorReadData.get := (r.bits.data >> byteShift).asBits.bits(parameter.vectorMemBits - 1, 0).asUInt
+        io.memory.response.valid := r.valid
+        io.memory.response.bits.last := r.bits.last
+        io.memory.response.bits.fault := (r.bits.id =/= hartId) | (r.bits.resp =/= 0.U(2)) |
+          (r.bits.last =/= (received === latchedReadLen))
+        r.ready := io.memory.response.ready
+        when(r.valid & r.ready) {
+          received := (received + 1.U(3)).asBits.bits(2, 0).asUInt
+          state := r.bits.last.?(0.U(3), 2.U(3))
+        }
+      }
+      when(wideWrite & (state === 3.U(3))) {
+        io.memory.response.valid := b.valid
+        io.memory.response.bits.last := true.B
+        io.memory.response.bits.fault := (b.bits.resp =/= 0.U(2)) | (b.bits.id =/= hartId)
+        b.ready := io.memory.response.ready
+        when(b.valid & b.ready) { state := 0.U(3) }
+      }
     }

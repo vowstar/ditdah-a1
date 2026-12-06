@@ -379,6 +379,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       pmp.io.pageSize.foreach(_ := checkingLeaf.?(leafPageCode, 0.U(3)))
       pmp.io.write := false.B
       pmp.io.fetch := checkingLeaf
+      pmp.io.alignedAccess.foreach(_ := false.B)
       pmp.io.executeRead.foreach(_ := false.B)
       pmp.io.atomic := false.B
       pmp.io.management.foreach(_ := false.B)
@@ -408,6 +409,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     read.bits.cacheOperation := 0.U(2)
     read.bits.debug.foreach(_ := false.B)
     read.bits.scEligible := false.B
+    read.bits.wide.foreach(_ := false.B)
     read.bits.refillSize := 0.U(3)
     read.bits.pbmt.foreach(_ := pageTablePbmt.getOrElse(0.U(2)))
     response.ready := state === 3.U(3)

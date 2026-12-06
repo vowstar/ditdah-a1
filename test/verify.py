@@ -2309,7 +2309,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             recipients = writers[0].setdefault('invalidated', set())
             assert recipient not in recipients and not writers[0]['bus'], 'Duplicate or late write invalidation'
             recipients.add(recipient)
-            for access in (lsu_slots[recipient].values() if dual else (architectural[recipient],)):
+            for access in (lsu_slots[recipient].values() if tracked_lsu else (architectural[recipient],)):
                 if access and 'event' in access and access['event'][0] == 'read' and 'lineValue' not in access and (
                         address // 64) % (config['dCacheBytes'] // (64 * config.get('dCacheWays', 1))) == (access['event'][1] // 64) % (config['dCacheBytes'] // (64 * config.get('dCacheWays', 1))):
                     access['invalidated'] = True
@@ -4490,7 +4490,8 @@ def main():
         Path('result/frontend-input.json').write_text(json.dumps(frontend_config, indent=2) + '\n')
         fabric_config = dict(frontend_config, resetVector='2', hartCount=16, virtualAddressBits=48, pmpEntries=16)
         Path('result/fabric-input.json').write_text(json.dumps(fabric_config, indent=2) + '\n')
-        backend_config = dict(fabric_config, issueWidth=1, pmpEntries=0, enableInterrupts=False, iCacheBytes=0)
+        backend_config = dict(fabric_config, issueWidth=1, pmpEntries=0, enableInterrupts=False,
+                              virtualAddressBits=0, iCacheBytes=0)
         Path('result/backend-input.json').write_text(json.dumps(backend_config, indent=2) + '\n')
     assert frozen_sources
     for name, digest in frozen_sources.items():

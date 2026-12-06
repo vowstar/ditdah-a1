@@ -86,12 +86,15 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val hit = cacheable & (storedTag === tag) & ((valid & requested) === requested)
     val maintaining = io.maintenance.map(_.valid).getOrElse(false.B)
     val allowWrite = !maintaining | writing
-    up.ar.ready := idle & !writing & !up.aw.valid & !up.w.valid & !maintaining
-    down.ar.valid := state === 2.U(3)
-    down.ar.bits :<= address
-    up.r.valid := (state === 4.U(3)) | ((state === 3.U(3)) & down.r.valid)
+    val fastNative = parameter.hasNativeVectorMemory && sectors == 1
+    val fastBurst = fastNative.B & idle & !writing & !up.aw.valid & !up.w.valid & !maintaining & (up.ar.bits.len =/= 0.U(8))
+    val fastHit = fastNative.B & (state === 1.U(3)) & hit & (address.len === 0.U(8))
+    up.ar.ready := idle & !writing & !up.aw.valid & !up.w.valid & !maintaining & (!fastBurst | down.ar.ready)
+    down.ar.valid := (state === 2.U(3)) | (fastBurst & up.ar.valid)
+    down.ar.bits :<= fastBurst.?(up.ar.bits, address)
+    up.r.valid := (state === 4.U(3)) | fastHit | ((state === 3.U(3)) & down.r.valid)
     up.r.bits :<= down.r.bits
-    when(state === 4.U(3)) {
+    when((state === 4.U(3)) | fastHit) {
       up.r.bits.data := data
       up.r.bits.id := address.id
       up.r.bits.resp := 0.U(2)
@@ -107,12 +110,12 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     up.b.valid := down.b.valid & awDone & wDone
     up.b.bits :<= down.b.bits
     down.b.ready := up.b.ready & awDone & wDone
-    when(readAccepted) { address :<= up.ar.bits; beat := 0.U(8); failed := false.B; state := 1.U(3) }
+    when(readAccepted) { address :<= up.ar.bits; beat := 0.U(8); failed := false.B; state := fastBurst.?(3.U(3), 1.U(3)) }
     when(state === 1.U(3)) {
-      state := hit.?(4.U(3), 2.U(3))
+      state := fastHit.?(up.r.ready.?(0.U(3), 4.U(3)), hit.?(4.U(3), 2.U(3)))
       when((!hit & allocate) | address.lock) { valid := valid & ~lineMask }
     }
-    when(down.ar.valid & down.ar.ready) { state := 3.U(3) }
+    when(down.ar.valid & down.ar.ready & (state === 2.U(3))) { state := 3.U(3) }
     when(responseAccepted) {
       beat := (beat + 1.U(1)).asBits.bits(7, 0).asUInt
       failed := failed | responseFault
@@ -128,7 +131,13 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       val writeSet = up.aw.bits.addr.asBits.bits(capacityBits - 1, 6).asUInt
       val writeShift = if beatBits == 6 then writeSet else (writeSet.asBits ## 0.B(6 - beatBits)).asUInt
       val mask = (((1 << sectors) - 1).U(rows) << writeShift).asBits.bits(rows - 1, 0)
-      valid := (up.aw.bits.len === 0.U(8)).?(valid & ~mask, 0.B(rows))
+      if fastNative then
+        val burstMask = (0 until 8).map { k =>
+          val s = (writeSet + k.U(rowBits)).asBits.bits(rowBits - 1, 0).asUInt
+          (k.U(8) <= up.aw.bits.len).?((1.U(rows) << s).asBits.bits(rows - 1, 0), 0.B(rows))
+        }.reduce(_ | _)
+        valid := (up.aw.bits.len <= 7.U(8)).?(valid & ~burstMask, 0.B(rows))
+      else valid := (up.aw.bits.len === 0.U(8)).?(valid & ~mask, 0.B(rows))
     }
     when(dataAccepted) { writing := true.B; when(up.w.bits.last) { wDone := true.B } }
     when(up.b.valid & up.b.ready) { writing := false.B; awDone := false.B; wDone := false.B }

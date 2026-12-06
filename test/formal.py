@@ -1380,7 +1380,7 @@ def protection_cases(parameters):
   wire [15:0] formal_lb = {{PMP_LB_SIGNALS}};
   wire [15:0] formal_si = {{PMP_SI_SIGNALS}};
   wire [15:0] formal_li = {{PMP_LI_SIGNALS}};
-  reg carry;
+  reg formal_napot_carry;
   reg [7:0] cfg;
   reg [64:0] point, low, high, length, start_w, last_w, end_a, wmask;
   integer i, b;
@@ -1388,17 +1388,17 @@ def protection_cases(parameters):
     start_w = {{1'b0, address}} >> 2;
     end_a = {{1'b0, address}} + (65'd1 << size);
     last_w = (end_a - 65'd1) >> 2;
-    cfg = 0; point = 0; low = 0; high = 0; length = 0; wmask = 0; carry = 0;
+    cfg = 0; point = 0; low = 0; high = 0; length = 0; wmask = 0; formal_napot_carry = 0;
     if (({supported}) && end_a <= (65'd1 << {width + 2})) begin
       assert(formal_less(state_address[0 +: {width}], state_address[{width} +: {width}]) ==
         (state_address[0 +: {width}] < state_address[{width} +: {width}]));
       for (i = 0; i < 16; i = i + 1) begin
         cfg = state_config[i*8 +: 8];
         point = state_address[i*{width} +: {width}];
-        length = 7; carry = 1;
+        length = 7; formal_napot_carry = 1;
         for (b = 0; b < {width}; b = b + 1) begin
-          carry = carry & point[b];
-          length[b+3] = carry;
+          formal_napot_carry = formal_napot_carry & point[b];
+          length[b+3] = formal_napot_carry;
         end
         wmask = cfg[3] ? (length >> 2) : 65'd0;
         if (i == 0) begin
@@ -9238,7 +9238,7 @@ endmodule''', 1)
                 checks.append(('mutation-probe-reply', reply, reply.replace('=', '= probe_0_request_valid |', 1)))
             tag_reply = re.search(r'assign\s+data_0_response_bits_tag\s*=[^;]+;', original).group()
             checks.append(('mutation-response-tag', tag_reply, tag_reply.replace('=', "= 8'h80 ^ (", 1).replace(';', ');')))
-            drain = re.search(r'wire\s+allowExclusive\s*=[^;]+;', original).group()
+            drain, = re.findall(r'\bwire\s+\w+\s*=\s*_readers_empty\s*&[^;]*\bpreferRead\b[^;]*;', original)
             isolate = re.search(r'wire\s+allowRead\s*=[^;]+;', original).group()
             checks += [('mutation-drain', drain, drain.replace('_readers_empty', "1'h1")),
                        ('mutation-isolation', isolate, isolate.replace('~active', "1'h1")),
@@ -11141,6 +11141,8 @@ endmodule''', 1)
             if name in ('WfiBackend', 'SynchronizationBackend') and task == 'prove':
                 engine = 'smtbmc --syn --unroll z3'
             timeout = 120 if name == 'CounterBackend' and task != 'prove' else 90 if name == 'FloatingBackend' and task != 'prove' else 180 if name in ('SharedCache', 'InterruptBackend', 'SynchronizationBackend') and task == 'cover' else 60
+            if unit == 'MulDiv' and mode == 'cover-long':
+                timeout = 180
             if name == 'PipelineBackend' and mode == 'cover-recovery' and manifest['parameters']['issueWidth'] >= 2:
                 timeout = 120
             if name == 'InterruptBackend' and task == 'cover' and manifest['parameters']['issueWidth'] == 3:
@@ -11207,6 +11209,8 @@ endmodule''', 1)
                     all(manifest['parameters'].get(key) is None for key in ('localInterruptBase', 'debugBase'))):
                 engine, timeout = 'smtbmc --unroll z3', 240
             if unit == 'MemoryFabric' and mutating and manifest['parameters']['hartCount'] == 16:
+                timeout = 180
+            if unit == 'MemoryFabric' and mode == 'cover' and manifest['parameters']['hartCount'] == 16 and manifest['parameters'].get('dCacheWriteback'):
                 timeout = 180
             if unit == 'PlatformMemory':
                 engine = 'smtbmc z3'

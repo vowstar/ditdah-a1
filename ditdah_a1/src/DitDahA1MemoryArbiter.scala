@@ -12,7 +12,7 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 class DitDahA1MemoryArbiterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val ports = Flipped(Vec(2 * parameter.hartCount, new MemoryPort(parameter)))
+  val ports = Flipped(Vec(parameter.fabricRequesters, new MemoryPort(parameter)))
   val downstream = Aligned(new MemoryPort(parameter))
   val hartId = Aligned(UInt(4))
 
@@ -23,10 +23,16 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val io = summon[Interface[DitDahA1MemoryArbiterIO]]
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
-    val owner = arbitrate(parameter, (0 until 2 * parameter.hartCount).map(io.ports(_)), io.downstream)
-    io.hartId := (if parameter.hartCount == 1 then 0.U(4) else owner.asBits.bits(32 - Integer.numberOfLeadingZeros(2 * parameter.hartCount - 1) - 1, 1).asUInt)
+    val owner = arbitrate(parameter, (0 until parameter.fabricRequesters).map(io.ports(_)), io.downstream,
+      enableBypass = parameter.hasNativeVectorMemory)
+    io.hartId := 0.U(4)
+    for hart <- 1 until parameter.hartCount do
+      val scalar = (owner === (2 * hart).U) | (owner === (2 * hart + 1).U)
+      val vector = if parameter.hasNativeVectorMemory then owner === (2 * parameter.hartCount + hart).U else false.B
+      when(scalar | vector) { io.hartId := hart.U(4) }
 
-  def arbitrate(parameter: DitDahA1Parameter, ports: Seq[Referable[MemoryPort]], down: Referable[MemoryPort])
+  def arbitrate(parameter: DitDahA1Parameter, ports: Seq[Referable[MemoryPort]], down: Referable[MemoryPort],
+      enableBypass: Boolean = false)
     (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[UInt] =
     val state = RegInit(0.U(2))
     val count = ports.size
@@ -37,8 +43,13 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val idle = state === 0.U(2)
     val valid = (0 until count).map(i => ports(i).request.valid)
     val selected = select(valid, next)
-    down.request.valid := state === 1.U(2)
+    val anyValid = valid.foldLeft[Referable[Bool]](false.B)(_ | _)
+    val bypass = enableBypass.B & idle & anyValid
+    down.request.valid := (state === 1.U(2)) | bypass
     down.request.bits :<= request
+    if enableBypass then
+      for i <- 0 until count do
+        when(bypass & (selected === i.U(bits))) { down.request.bits :<= ports(i).request.bits }
     for i <- 0 until count do
       val port = ports(i)
       port.request.ready := idle & (selected === i.U(bits))
@@ -57,7 +68,7 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       next := (owner === (count - 1).U(bits)).?(0.U(bits), (owner + 1.U(bits)).asBits.bits(bits - 1, 0).asUInt)
       state := 0.U(2)
     }
-    owner
+    if enableBypass then idle.?(selected, owner) else owner
 
   def dataTranslation(data: Referable[MemoryPort], translation: Referable[MemoryPort], down: Referable[MemoryPort])
     (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
