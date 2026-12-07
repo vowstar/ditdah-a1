@@ -136,11 +136,17 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       val readWaiting = ports.indices.map(i => ports(i).request.valid & ordinary(i)).reduce(_ | _)
       val exclusiveWaiting = ports.indices.map(i => ports(i).request.valid & !ordinary(i)).reduce(_ | _)
       val wideWaiting = io.wideMem.map(p => (0 until parameter.hartCount).map[Referable[Bool]](h => p(h).request.valid).reduce(_ | _)).getOrElse(false.B)
-      val allowRead = !active & (!(exclusiveWaiting | wideWaiting) | preferRead)
-      val allowExclusive = queue.io.empty & !(preferRead & readWaiting)
+      val wideStreak = RegInit(0.U(2))
+      val widePriority = wideWaiting & (wideStreak =/= 3.U(2))
+      val allowRead = !active & (!(exclusiveWaiting | wideWaiting) | (preferRead & !widePriority))
+      val allowExclusive = queue.io.empty & (!(preferRead & readWaiting) | widePriority)
       wideAllowed := allowExclusive
+      when(!readWaiting) { wideStreak := 0.U(2) }
       for port <- widePorts do
-        when(port.request.valid & port.request.ready) { active := true.B }
+        when(port.request.valid & port.request.ready) {
+          active := true.B
+          when(readWaiting & (wideStreak =/= 3.U(2))) { wideStreak := (wideStreak + 1.U(2)).asBits.bits(1, 0).asUInt }
+        }
         when(port.response.valid & port.response.ready & port.response.bits.last) { active := false.B; preferRead := true.B }
       for i <- ports.indices do
         val port = ports(i)
@@ -156,7 +162,7 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
         when(read.response.valid) { port.response.bits :<= read.response.bits }
         read.response.ready := port.response.ready
         single.response.ready := port.response.ready
-        when(read.request.valid & read.request.ready) { preferRead := false.B }
+        when(read.request.valid & read.request.ready) { preferRead := false.B; wideStreak := 0.U(2) }
         when(single.request.valid & single.request.ready) { active := true.B }
         when(single.response.valid & single.response.ready & single.response.bits.last) {
           active := false.B

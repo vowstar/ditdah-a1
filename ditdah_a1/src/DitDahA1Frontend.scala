@@ -36,12 +36,13 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     fetch.io.request.bits.pc := requestPc
     fetch.io.request.bits.tag := tag
     fetch.io.cancel := io.redirect
-    if parameter.iCacheBytes != 0 then fetch.io.invalidate.get := io.invalidate.get
+    if parameter.iCacheBytes != 0 || parameter.wideUncachedFetch then fetch.io.invalidate.get := io.invalidate.get
     io.memory :<>= fetch.io.memory
     fetch.io.fetchLine.foreach(_ := io.fetchLine.get)
     val width = parameter.issueWidth
-    val words = parameter.fetchWords
-    val twoOwners = words > 1
+    val words = parameter.frontendFetchWords
+    val fetchCountBits = parameter.frontendFetchCountBits
+    val twoOwners = parameter.fetchWords > 1
     val capacity = parameter.frontendCapacity
     val countBits = 32 - Integer.numberOfLeadingZeros(capacity + words)
     val queued = RegInit(0.U(countBits))
@@ -53,7 +54,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val pendingCount = Option.when(twoOwners)(RegInit(0.U(2)))
     val cancelTail = Option.when(twoOwners)(RegInit(false.B))
     fetch.io.cancelYounger.foreach(_ := cancelTail.get)
-    val reserved = Reg(UInt(parameter.fetchCountBits))
+    val reserved = Reg(UInt(fetchCountBits))
     val faultPending = RegInit(false.B)
     val flush = io.redirect | io.invalidate.getOrElse(false.B)
     val entries = parameter.branchPredictorEntries
@@ -217,10 +218,10 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       incoming(i).guestValue.foreach(_ := (if i == 0 then fetched.guestValue.get else 0.U(62)))
       incoming(i).implicitRead.foreach(_ := (if i == 0 then fetched.implicitRead.get else false.B))
       incoming(i).gva.foreach(_ := (if i == 0 then fetched.gva.get else false.B))
-    val returnedCount = Wire(UInt(parameter.fetchCountBits))
-    returnedCount := returned.?(fetched.count.getOrElse(1.U(1)), 0.U(parameter.fetchCountBits))
-    val localReturnedCount = Wire(UInt(parameter.fetchCountBits))
-    localReturnedCount := localReturned.?(fetched.count.getOrElse(1.U(1)), 0.U(parameter.fetchCountBits))
+    val returnedCount = Wire(UInt(fetchCountBits))
+    returnedCount := returned.?(fetched.count.getOrElse(1.U(1)), 0.U(fetchCountBits))
+    val localReturnedCount = Wire(UInt(fetchCountBits))
+    localReturnedCount := localReturned.?(fetched.count.getOrElse(1.U(1)), 0.U(fetchCountBits))
     val predicted = Wire(Bool())
     predicted := false.B
     val localPredicted = Wire(Bool())
@@ -326,7 +327,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           predMatchedTarget := matchVec(i)
           predSlotOff := (fetched.pc.asBits.bits(3, 2).asUInt + i.U(2)).asBits.bits(1, 0).asUInt
           predKind := isRetVec(i).?(2.U(2), isCallVec(i).?(3.U(2), branchVec(i).?(1.U(2), 0.U(2))))
-          returnedCount := (i + 1).U(parameter.fetchCountBits)
+          returnedCount := (i + 1).U(fetchCountBits)
           predictedPc := targetVec(i)
           if !twoOwners then requestPc := targetVec(i)
           rasPush := isCallVec(i)
@@ -336,7 +337,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         when(localReturned & !fetched.fault & (i.U < fetched.count.getOrElse(1.U(1))) & takenVec(i)) {
           localPredicted := true.B
           localPredMatchedTarget := matchVec(i)
-          localReturnedCount := (i + 1).U(parameter.fetchCountBits)
+          localReturnedCount := (i + 1).U(fetchCountBits)
         }
       predictor.foreach { (_, _, specGhr, retGhr, nextRetGhr, _, _, _, _, _, _) =>
         val update = io.prediction.get
@@ -415,12 +416,12 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     io.output.bits.count := offered
     for i <- 0 until width do io.output.bits.packets(i) :<= view(i)
     fetch.io.output.ready := fetchReady
-    val expected = if words == 1 then 1.U(parameter.fetchCountBits) else
-      (words.U(parameter.fetchCountBits) - requestPc.asBits.bits(Integer.numberOfTrailingZeros(words) + 1, 2).asUInt)
-        .asBits.bits(parameter.fetchCountBits - 1, 0).asUInt
-    val owned = remaining + (pending & !returned).?(reserved, 0.U(parameter.fetchCountBits))
+    val expected = if words == 1 then 1.U(fetchCountBits) else
+      (words.U(fetchCountBits) - requestPc.asBits.bits(Integer.numberOfTrailingZeros(words) + 1, 2).asUInt)
+        .asBits.bits(fetchCountBits - 1, 0).asUInt
+    val owned = remaining + (pending & !returned).?(reserved, 0.U(fetchCountBits))
     val expectedReturn = if twoOwners then
-      (words.U(parameter.fetchCountBits) - fetched.pc.asBits.bits(Integer.numberOfTrailingZeros(words) + 1, 2).asUInt)
+      (words.U(fetchCountBits) - fetched.pc.asBits.bits(Integer.numberOfTrailingZeros(words) + 1, 2).asUInt)
     else reserved
     val predMatch = if useFbtb then headPredTaken & predicted & predMatchedTarget & !fetched.fault else false.B
     val localPredMatch = if useFbtb then headPredTaken & localPredicted & localPredMatchedTarget & !fetched.fault else false.B
@@ -436,7 +437,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val admit = if twoOwners then !cancelTail.get & !localStop &
       (if words > width then !queuedFault else queued === 0.U) &
       ((pendingCount.get =/= 2.U(2)) | localReturned)
-    else !queuedFault & !(returned & fetched.fault) & (owned + expected <= capacity.U)
+    else !queuedFault & !(returned & fetched.fault) & !short & (owned + expected <= capacity.U)
     fetch.io.localOutputReady.foreach(_ := queueCanReceive)
     fetch.io.localRequestValid.foreach(_ := !io.halt & !faultPending & admit)
     fetch.io.request.valid := !flush & !io.halt & !faultPending & admit

@@ -18,12 +18,12 @@ class DitDahA1FetchIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val privilege = Flipped(UInt(2))
   val request = Flipped(new Decoupled(new FetchRequest))
   val localRequestValid = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
-  val output = Aligned(new Decoupled(new FetchPacket(parameter.fetchWords, hypervisor = parameter.enableHypervisorMode)))
+  val output = Aligned(new Decoupled(new FetchPacket(parameter.frontendFetchWords, hypervisor = parameter.enableHypervisorMode)))
   val localOutputReady = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
   val localOutputValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val cancel = Flipped(Bool())
   val cancelYounger = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
-  val invalidate = Option.when(parameter.iCacheBytes != 0)(Flipped(Bool()))
+  val invalidate = Option.when(parameter.iCacheBytes != 0 || parameter.wideUncachedFetch)(Flipped(Bool()))
   val translation = Option.when(parameter.enableTranslation)(Aligned(new TranslationPort(parameter)))
   val translationLocalReady = Option.when(parameter.enableTranslation && parameter.fetchWords > 1)(Flipped(Bool()))
   val translationLocalResponseValid = Option.when(parameter.enableTranslation && parameter.fetchWords > 1)(Flipped(Bool()))
@@ -66,6 +66,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val pipelined = cached && !parameter.enableC
     val fastC = cached && parameter.enableC
     val wideUncached = parameter.wideUncachedFetch
+    val wideUncachedMulti = wideUncached && parameter.wideUncachedWords > 1
+    val wideFollowing = Option.when(wideUncachedMulti)(Reg(Vec(parameter.wideUncachedWords - 1, UInt(32))))
+    val wideCount = Option.when(wideUncachedMulti)(Reg(UInt(parameter.frontendFetchCountBits)))
     val fastDirect = pipelined || fastC
     val accepting = Wire(Bool())
     val localAccepting = Wire(Bool())
@@ -156,6 +159,14 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val lineFetch = Option.when(wideUncached)(RegInit(false.B))
     def selectLineWord(data: Referable[UInt], idx: Referable[UInt])(using Block) =
       (0 until 16).map(w => (idx === w.U(4)).?(data.asBits.bits(32 * w + 31, 32 * w), 0.B(32))).reduce(_ | _).asUInt
+    def fillWideLine(data: Referable[UInt], wordIdx: Referable[UInt])(using Block): Unit =
+      packet.instruction := selectLineWord(data, wordIdx)
+      wideFollowing.foreach { fw =>
+        val rem = (4.U(3) - wordIdx.asBits.bits(1, 0).asUInt).asBits.bits(2, 0).asUInt
+        wideCount.get := rem
+        for i <- 0 until parameter.wideUncachedWords - 1 do
+          fw(i) := selectLineWord(data, (wordIdx + (i + 1).U(4)).asBits.bits(3, 0).asUInt)
+      }
     val lineBaseAddr = (demandAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt
     val pmpSplitsLine = if wideUncached then io.pmp.map { cfg =>
       val wb = parameter.physicalAddressBits - 2
@@ -200,8 +211,11 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     io.output.bits.predictedTaken := false.B
     io.output.bits.predictedPc.get := 0.U(64)
     io.output.bits.predictedHistory.get := 0.U(20)
-    io.output.bits.count.foreach(_ := 1.U(parameter.fetchCountBits))
-    io.output.bits.following.foreach { words => for i <- 0 until parameter.fetchWords - 1 do words(i) := 0.U(32) }
+    io.output.bits.count.foreach(_ := wideCount.getOrElse(1.U(parameter.frontendFetchCountBits)))
+    io.output.bits.following.foreach { words =>
+      for i <- 0 until parameter.frontendFetchWords - 1 do
+        words(i) := wideFollowing.map(_(i)).getOrElse(0.U(32))
+    }
     if fastDirect then
       when(cacheOwned) {
         val pc = head.map(_.pc).getOrElse(packet.pc)
@@ -367,7 +381,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
               lineBase.get := physicalAddress.getOrElse(packet.pc).asBits.bits(63, 6).asUInt
               lineData.get := io.fetchLine.get
               linePriv.get := privilege.getOrElse(3.U(2))
-              packet.instruction := selectLineWord(io.fetchLine.get, packet.pc.asBits.bits(5, 2).asUInt)
+              fillWideLine(io.fetchLine.get, packet.pc.asBits.bits(5, 2).asUInt)
             }
           packet.fault := fault
           packet.cause := fault.?(1.U(64), 0.U(64))
@@ -375,7 +389,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           packet.gva.foreach(_ := fault & virtualMode.get)
         state := (if cached then 0 else 3).U(stateBits)
     }
-    if wideUncached then when(flush) { lineValid.get := false.B }
+    if wideUncached then when(io.invalidate.get) { lineValid.get := false.B }
     when(flush & (state =/= 0.U(stateBits))) { killed := true.B }
     when(faultResponse & (discard | io.output.ready)) { state := 0.U(stateBits) }
     when(accepted) {
@@ -396,12 +410,13 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       second.foreach(_ := false.B)
       wholeBlock.foreach(_ := true.B)
       lineFetch.foreach(_ := false.B)
+      wideCount.foreach(_ := 1.U(parameter.frontendFetchCountBits))
       state := (if parameter.enableTranslation then 5 else if fastDirect && !wide then 2 else 1).U(stateBits)
       if wide && !parameter.enableTranslation then when(enqueued) { state := 0.U(stateBits) }
       if wideUncached && !parameter.enableTranslation then
         when(aligned & demandPermitted) {
           when(lineHit) {
-            packet.instruction := selectLineWord(lineData.get, demandAddress.asBits.bits(5, 2).asUInt)
+            fillWideLine(lineData.get, demandAddress.asBits.bits(5, 2).asUInt)
             state := 3.U(stateBits)
           }.otherwise {
             lineFetch.get := lineOk
@@ -445,7 +460,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         if wideUncached then
           when(!t.response.bits.fault & demandPermitted) {
             when(lineHit) {
-              packet.instruction := selectLineWord(lineData.get, demandAddress.asBits.bits(5, 2).asUInt)
+              fillWideLine(lineData.get, demandAddress.asBits.bits(5, 2).asUInt)
               state := 3.U(stateBits)
             }.otherwise {
               lineFetch.get := lineOk

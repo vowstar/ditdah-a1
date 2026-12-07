@@ -259,6 +259,9 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val inWide = (state === 0.U(3)) & io.memory.request.valid & reqIn.wide.get
       val inWideRead = inWide & !reqIn.write
       val inWideWrite = inWide & reqIn.write
+      val inFastFetch = (state === 0.U(3)) & io.memory.request.valid & reqIn.fetch &
+        !reqIn.write & !reqIn.atomic & !reqIn.wide.get & !lineRead(parameter, reqIn)
+      val fastFetchResp = !request.wide.get & request.fetch & !request.write & !request.atomic & !line
       val inHartId = io.hartId.asBits.bits(idBits - 1, 0).asUInt
       val inLane = reqIn.address.asBits.bits(laneBits - 1, 0).asUInt
       val inByteShift = (inLane.asBits ## 0.B(3)).asUInt
@@ -279,6 +282,11 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           received := 0.U(3)
           state := 2.U(3)
         }
+      }
+      when(inFastFetch) {
+        ar.valid := true.B
+        readAddress(parameter, ar.bits, reqIn, inHartId)
+        when(ar.ready) { state := 2.U(3) }
       }
       when(inWideWrite) {
         aw.valid := true.B
@@ -320,6 +328,15 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           received := (received + 1.U(3)).asBits.bits(2, 0).asUInt
           state := r.bits.last.?(0.U(3), 2.U(3))
         }
+      }
+      when(fastFetchResp & (state === 2.U(3))) {
+        io.fetchLine.foreach(_ := r.bits.data)
+        io.memory.response.valid := r.valid
+        io.memory.response.bits.data := readValue
+        io.memory.response.bits.last := true.B
+        io.memory.response.bits.fault := (r.bits.resp =/= 0.U(2)) | (r.bits.id =/= hartId) | !r.bits.last
+        r.ready := io.memory.response.ready
+        when(r.valid & r.ready & r.bits.last) { state := 0.U(3) }
       }
       when(wideWrite & (state === 3.U(3))) {
         io.memory.response.valid := b.valid

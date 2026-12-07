@@ -57,7 +57,7 @@ endmodule
 // Round a normalized significand with guard and sticky bits. A subnormal
 // moves the rounding position within the significand; the recoded result
 // keeps its normalized representation until the IEEE output register.
-module DitDahA1FpRound #(parameter E = 11, parameter S = 53, parameter X = E+3)(
+module DitDahA1FpRound #(parameter E = 11, parameter S = 53, parameter X = E+3, parameter STAGES = 2)(
   input clock, enable, input invalid, nan, inf, zero, sign,
   input signed [X-1:0] exponent,
   input [S-1:0] discard, input [S+1:0] sig, input [2:0] rm,
@@ -70,22 +70,70 @@ module DitDahA1FpRound #(parameter E = 11, parameter S = 53, parameter X = E+3)(
   localparam [E:0] NAN_EXP = 7 << (E-2);
   wire [S+1:0] mask = {discard, 2'b11};
   wire [S+1:0] guardPos = mask & ~(mask >> 1);
-  reg [S-1:0] truncated, incrementBase, unitBit;
-  reg guardBit, sticky, oddLsb, rangeGuard, rangeExtra;
-  reg signed [X-1:0] expQ;
-  reg [2:0] mode;
-  reg nv, isNan, isInf, isZero, negative;
-  always @(posedge clock) if (enable) begin
-    truncated <= sig[S+1:2] & ~discard;
-    incrementBase <= sig[S+1:2] | discard;
-    unitBit <= guardPos[S:1];
-    guardBit <= |(sig & guardPos);
-    sticky <= |(sig & (mask >> 1));
-    oddLsb <= |(sig & (guardPos << 1));
-    rangeGuard <= sig[1];
-    rangeExtra <= sig[0];
-    {expQ, mode, nv, isNan, isInf, isZero, negative} <=
-      {exponent, rm, invalid, nan, inf, zero, sign};
+  wire [S-1:0] truncatedW = sig[S+1:2] & ~discard;
+  wire [S-1:0] incrementBaseW = sig[S+1:2] | discard;
+  wire [S-1:0] unitBitW = guardPos[S:1];
+  wire guardBitW = |(sig & guardPos);
+  wire stickyW = |(sig & (mask >> 1));
+  wire oddLsbW = |(sig & (guardPos << 1));
+  wire rangeGuardW = sig[1];
+  wire rangeExtraW = sig[0];
+
+  wire [S-1:0] truncated, incrementBase, unitBit;
+  wire guardBit, sticky, oddLsb, rangeGuard, rangeExtra;
+  wire signed [X-1:0] expQ;
+  wire [2:0] mode;
+  wire nv, isNan, isInf, isZero, negative;
+
+  if (STAGES == 2) begin : gen_pipe
+    reg [S-1:0] truncatedR, incrementBaseR, unitBitR;
+    reg guardBitR, stickyR, oddLsbR, rangeGuardR, rangeExtraR;
+    reg signed [X-1:0] expQR;
+    reg [2:0] modeR;
+    reg nvR, isNanR, isInfR, isZeroR, negativeR;
+    always @(posedge clock) if (enable) begin
+      truncatedR <= truncatedW;
+      incrementBaseR <= incrementBaseW;
+      unitBitR <= unitBitW;
+      guardBitR <= guardBitW;
+      stickyR <= stickyW;
+      oddLsbR <= oddLsbW;
+      rangeGuardR <= rangeGuardW;
+      rangeExtraR <= rangeExtraW;
+      {expQR, modeR, nvR, isNanR, isInfR, isZeroR, negativeR} <=
+        {exponent, rm, invalid, nan, inf, zero, sign};
+    end
+    assign truncated = truncatedR;
+    assign incrementBase = incrementBaseR;
+    assign unitBit = unitBitR;
+    assign guardBit = guardBitR;
+    assign sticky = stickyR;
+    assign oddLsb = oddLsbR;
+    assign rangeGuard = rangeGuardR;
+    assign rangeExtra = rangeExtraR;
+    assign expQ = expQR;
+    assign mode = modeR;
+    assign nv = nvR;
+    assign isNan = isNanR;
+    assign isInf = isInfR;
+    assign isZero = isZeroR;
+    assign negative = negativeR;
+  end else begin : gen_comb
+    assign truncated = truncatedW;
+    assign incrementBase = incrementBaseW;
+    assign unitBit = unitBitW;
+    assign guardBit = guardBitW;
+    assign sticky = stickyW;
+    assign oddLsb = oddLsbW;
+    assign rangeGuard = rangeGuardW;
+    assign rangeExtra = rangeExtraW;
+    assign expQ = exponent;
+    assign mode = rm;
+    assign nv = invalid;
+    assign isNan = nan;
+    assign isInf = inf;
+    assign isZero = zero;
+    assign negative = sign;
   end
 
   wire inexact = guardBit || sticky;
@@ -94,7 +142,7 @@ module DitDahA1FpRound #(parameter E = 11, parameter S = 53, parameter X = E+3)(
   wire increment = (directed && inexact) ||
       (nearest && expQ >= MIN_SUB-1 && guardBit && (mode == 4 || sticky || oddLsb));
   wire [S-1:0] increased;
-  DitDahA1FpAdd #(S) incSig(incrementBase, {S{1'b0}}, 1'b1, increased);
+  DitDahA1FpAdd #(S, 4) incSig(incrementBase, {S{1'b0}}, 1'b1, increased);
   wire carry = increment && (&incrementBase);
   wire [S-1:0] rounded = increment ? increased[S-1:0] :
                          truncated | ((mode == 6 && inexact) ? unitBit : {S{1'b0}});
@@ -154,58 +202,74 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   input [E+S:0] a, b, c, input [2:0] roundingMode,
   output outValid, output [E+S:0] result, output [4:0] flags
 );
-  reg [E+S:0] operandA, operandB, operandC;
-  reg [1:0] op;
-  reg [2:0] rm;
-  always @(posedge clock) if (enable) {operandA, operandB, operandC, op, rm} <= {a, b, c, operation, roundingMode};
   // Recoded exponent prefixes identify zero, infinity and NaN without unpacking.
-  wire [2:0] kindA = operandA[E+S-1 -: 3], kindB = operandB[E+S-1 -: 3], kindC = operandC[E+S-1 -: 3];
+  wire [2:0] kindA = a[E+S-1 -: 3], kindB = b[E+S-1 -: 3], kindC = c[E+S-1 -: 3];
   wire zeroAB = kindA == 0 || kindB == 0;
   wire infAB = kindA == 6 || kindB == 6;
-  wire signAB = operandA[E+S] ^ operandB[E+S] ^ op[1];
-  wire signC = operandC[E+S] ^ op[0];
+  wire signAB = a[E+S] ^ b[E+S] ^ operation[1];
+  wire signC = c[E+S] ^ operation[0];
   wire nan = kindA == 7 || kindB == 7 || kindC == 7;
-  wire invalid = (kindA == 7 && !operandA[S-2]) || (kindB == 7 && !operandB[S-2]) ||
-                 (kindC == 7 && !operandC[S-2]) || (zeroAB && infAB) ||
+  wire invalid = (kindA == 7 && !a[S-2]) || (kindB == 7 && !b[S-2]) ||
+                 (kindC == 7 && !c[S-2]) || (zeroAB && infAB) ||
                  (!nan && infAB && kindC == 6 && signAB != signC);
-  wire [S-1:0] left = {kindA != 0, operandA[S-2:0]};
-  wire [S-1:0] right = {kindB != 0, operandB[S-2:0]};
-  localparam N = S > 32 ? 6 : 4;
+  wire [S-1:0] left = {kindA != 0, a[S-2:0]};
+  wire [S-1:0] right = {kindB != 0, b[S-2:0]};
+  localparam N = S > 32 ? 8 : 4;
   localparam LIMB = (S+N-1)/N;
   localparam P = 2*S;
+  localparam MERGE_MUL = 0;
   wire [N*LIMB-1:0] lhs = (N*LIMB)'(left), rhs = (N*LIMB)'(right);
   wire [N*N*P-1:0] terms;
   for (genvar i = 0; i < N; i = i+1) begin : row
     for (genvar j = 0; j < N; j = j+1) begin : column
-      reg [2*LIMB-1:0] product;
-      always @(posedge clock) if (enable) product <= lhs[i*LIMB +: LIMB] * rhs[j*LIMB +: LIMB];
-      assign terms[(N*i+j)*P +: P] = P'(product) << ((i+j)*LIMB);
+      if (MERGE_MUL) begin : comb_mul
+        wire [2*LIMB-1:0] product = lhs[i*LIMB +: LIMB] * rhs[j*LIMB +: LIMB];
+        assign terms[(N*i+j)*P +: P] = P'(product) << ((i+j)*LIMB);
+      end else begin : pipe_mul
+        reg [2*LIMB-1:0] product;
+        always @(posedge clock) if (enable) product <= lhs[i*LIMB +: LIMB] * rhs[j*LIMB +: LIMB];
+        assign terms[(N*i+j)*P +: P] = P'(product) << ((i+j)*LIMB);
+      end
     end
   end
   wire [P-1:0] sum, carry;
   DitDahA1FpCompress #(P, N*N) reduce(terms, sum, carry);
-  reg [P-1:0] sumQ, carryQ, product;
+  reg [P-1:0] sumQ, carryQ;
+  always @(posedge clock) if (enable) {sumQ, carryQ} <= {sum, carry};
   wire [P-1:0] productSum;
   DitDahA1FpAdd #(P) addProduct(sumQ, carryQ, 1'b0, productSum);
-  always @(posedge clock) if (enable) begin
-    {sumQ, carryQ} <= {sum, carry};
-    product <= productSum;
-  end
 
   localparam EW = E+3;
-  reg signed [EW-1:0] prodExp, addExp;
-  reg [S-1:0] addSig;
-  reg pZero, cZero, pSign, cSign;
-  always @(posedge clock) if (enable) begin
-    prodExp <= EW'(operandA[E+S-1:S-1]) + EW'(operandB[E+S-1:S-1]) - (1<<E);
-    addExp <= EW'(operandC[E+S-1:S-1]);
-    addSig <= {kindC != 0, operandC[S-2:0]};
-    {pZero, cZero, pSign, cSign} <= {zeroAB, kindC == 0, signAB, signC};
-  end
   // The common binary point is at 2*S+1. Three extra low bits retain
   // guard, round and sticky information when the smaller operand shifts.
   localparam W = P+5;
   localparam D = $clog2(W);
+  wire signed [EW-1:0] prodExpW = EW'(a[E+S-1:S-1]) + EW'(b[E+S-1:S-1]) - (1<<E);
+  wire signed [EW-1:0] addExpW  = EW'(c[E+S-1:S-1]);
+  wire [S-1:0] addSigW = {kindC != 0, c[S-2:0]};
+  wire signed [EW-1:0] prodExp, addExp;
+  wire [S-1:0] addSig;
+  wire pZero, cZero, pSign, cSign;
+  if (MERGE_MUL) begin : comb_exp
+    assign prodExp = prodExpW;
+    assign addExp  = addExpW;
+    assign addSig  = addSigW;
+    assign {pZero, cZero, pSign, cSign} = {zeroAB, kindC == 0, signAB, signC};
+  end else begin : pipe_exp
+    reg signed [EW-1:0] prodExpR, addExpR;
+    reg [S-1:0] addSigR;
+    reg pZeroR, cZeroR, pSignR, cSignR;
+    always @(posedge clock) if (enable) begin
+      prodExpR <= prodExpW;
+      addExpR  <= addExpW;
+      addSigR  <= addSigW;
+      {pZeroR, cZeroR, pSignR, cSignR} <= {zeroAB, kindC == 0, signAB, signC};
+    end
+    assign prodExp = prodExpR;
+    assign addExp  = addExpR;
+    assign addSig  = addSigR;
+    assign {pZero, cZero, pSign, cSign} = {pZeroR, cZeroR, pSignR, cSignR};
+  end
   wire signed [EW-1:0] difference = prodExp - addExp;
   wire useC = pZero || (!cZero && difference < 0);
   wire [EW-1:0] gap = useC ? -difference : difference;
@@ -218,81 +282,69 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
     baseExp <= useC ? addExp : prodExp;
     {alignedC, dominantC, primarySign, subtract} <= {addSig, useC, useC ? cSign : pSign, pSign ^ cSign};
   end
-  wire [D-1:0] shift;
-  wire [S-1:0] cSig;
-  wire chooseC;
-  DitDahA1FpDelay #(D+S+1) alignControl(clock, enable, {distance, alignedC, dominantC}, {shift, cSig, chooseC});
-  wire [W-1:0] prodExt = {2'b0, product, 3'b0};
-  wire [W-1:0] cExt = {3'b0, cSig, {(S+2){1'b0}}};
-  wire [W-1:0] largeMag = chooseC ? cExt : prodExt;
-  wire [W-1:0] smallMag = chooseC ? prodExt : cExt;
-  wire [W-1:0] shifted = smallMag >> shift;
-  wire [W-1:0] lostMask = ~({W{1'b1}} << shift);
-  reg [W-1:0] largeQ, smallQ, total;
+  wire [W-1:0] prodExt = {2'b0, productSum, 3'b0};
+  wire [W-1:0] cExt = {3'b0, alignedC, {(S+2){1'b0}}};
+  wire [W-1:0] largeMag = dominantC ? cExt : prodExt;
+  wire [W-1:0] smallMag = dominantC ? prodExt : cExt;
+  wire [W-1:0] shifted = smallMag >> distance;
+  wire [W-1:0] lostMask = ~({W{1'b1}} << distance);
+  reg [W-1:0] largeQ, smallQ;
   always @(posedge clock) if (enable) {largeQ, smallQ} <= {largeMag, shifted[W-1:1], shifted[0] || (|(smallMag & lostMask))};
   wire sub;
-  DitDahA1FpDelay #(1,2) alignSub(clock, enable, subtract, sub);
+  DitDahA1FpDelay #(1,1) alignSub(clock, enable, subtract, sub);
   wire [W-1:0] combined;
   DitDahA1FpAdd #(W) addAligned(largeQ, smallQ ^ {W{sub}}, sub, combined);
-  always @(posedge clock) if (enable) total <= combined;
   wire [W-1:0] magnitude;
   for (genvar lo = 0; lo < W; lo = lo+6) begin : absoluteDigit
-    localparam N = W-lo < 6 ? W-lo : 6;
-    reg complement;
-    reg [N-1:0] digit, localAbs;
-    if (lo == 0) begin
-      always @(posedge clock) if (enable) complement <= 1'b0;
-    end else begin
-      always @(posedge clock) if (enable) complement <= total[W-1] && (|total[lo-1:0]);
-    end
-    always @(posedge clock) if (enable) begin
-      digit <= total[lo +: N];
-      localAbs <= total[W-1] ? -total[lo +: N] : total[lo +: N];
-    end
-    assign magnitude[lo +: N] = complement ? ~digit : localAbs;
+    localparam NB = W-lo < 6 ? W-lo : 6;
+    wire complement = (lo == 0) ? 1'b0 : (combined[W-1] && (|combined[lo-1:0]));
+    wire [NB-1:0] digit = combined[lo +: NB];
+    wire [NB-1:0] localAbs = combined[W-1] ? -digit : digit;
+    assign magnitude[lo +: NB] = complement ? ~digit : localAbs;
   end
+  reg [W-1:0] absMag;
+  always @(posedge clock) if (enable) absMag <= magnitude;
   wire [D-1:0] leading;
-  DitDahA1FpClz #(W) clz(magnitude, leading);
-  reg [W-1:0] normMagnitude;
-  reg [D-1:0] normLeading;
-  always @(posedge clock) if (enable) {normMagnitude, normLeading} <= {magnitude, leading};
-  wire [W-1:0] normalized = normMagnitude << normLeading;
+  DitDahA1FpClz #(W) clz(absMag, leading);
+  wire [W-1:0] normalized = absMag << leading;
   reg [S+1:0] sig;
   reg signed [EW-1:0] exponent;
   wire signed [EW-1:0] commonExp;
-  DitDahA1FpDelay #(EW,5) alignExp(clock, enable, baseExp, commonExp);
+  DitDahA1FpDelay #(EW,2) alignExp(clock, enable, baseExp, commonExp);
   always @(posedge clock) if (enable) begin
     sig <= {normalized[W-1 -: S+1], |normalized[W-S-2:0]};
-    exponent <= commonExp + 3 - EW'(normLeading);
+    exponent <= commonExp + 3 - EW'(leading);
   end
 
   wire primary;
-  DitDahA1FpDelay #(1,3) alignSign(clock, enable, primarySign, primary);
-  wire sumSign;
-  DitDahA1FpDelay #(1,2) absSign(clock, enable, primary ^ total[W-1], sumSign);
+  DitDahA1FpDelay #(1,1) alignSign(clock, enable, primarySign, primary);
+  reg sumSign;
+  always @(posedge clock) if (enable) sumSign <= primary ^ combined[W-1];
   wire infSign = infAB ? signAB : signC;
-  wire zeroSign = signAB == signC ? signAB : rm == 2;
+  wire zeroSign = signAB == signC ? signAB : roundingMode == 2;
   wire inf, nanQ, invalidQ, specialSign, cancelSign;
   wire [2:0] mode;
-  DitDahA1FpDelay #(8,7) alignClass(clock, enable,
-    {infAB || kindC == 6, nan, invalid, infSign, zeroSign, rm},
+  DitDahA1FpDelay #(8, MERGE_MUL ? 3 : 4) alignClass(clock, enable,
+    {infAB || kindC == 6, nan, invalid, infSign, zeroSign, roundingMode},
     {inf, nanQ, invalidQ, specialSign, cancelSign, mode});
   reg infOut, nanOut, invalidOut, zeroOut, signOut;
   reg [2:0] roundMode;
   always @(posedge clock) if (enable) begin
-    {infOut, nanOut, invalidOut, zeroOut, roundMode} <= {inf, nanQ, invalidQ, normMagnitude == 0, mode};
-    signOut <= inf ? specialSign : normMagnitude == 0 ? cancelSign : sumSign;
+    {infOut, nanOut, invalidOut, zeroOut, roundMode} <= {inf, nanQ, invalidQ, absMag == 0, mode};
+    signOut <= inf ? specialSign : absMag == 0 ? cancelSign : sumSign;
   end
   wire [S-1:0] discard;
   for (genvar j = 0; j < S; j = j+1)
     assign discard[j] = exponent < $signed(EW'((1<<(E-1))+2-j));
-  DitDahA1FpRound #(E,S) roundResult(clock, enable, invalidOut, nanOut, infOut, zeroOut, signOut,
+  localparam ROUND_STG = 1;
+  DitDahA1FpRound #(E, S, E+3, ROUND_STG) roundResult(clock, enable, invalidOut, nanOut, infOut, zeroOut, signOut,
     exponent, discard, sig, roundMode, result, flags);
 
   // Widening issues adjacent elements, so keep their valid bits independent.
-  reg [10:0] valid;
-  always @(posedge clock) if (reset) valid <= 0; else if (enable) valid <= {valid[9:0], inValid};
-  assign outValid = valid[10];
+  localparam STG = (MERGE_MUL ? 4 : 5) + ROUND_STG;
+  reg [STG-1:0] valid;
+  always @(posedge clock) if (reset) valid <= 0; else if (enable) valid <= {valid[STG-2:0], inValid};
+  assign outValid = valid[STG-1];
 endmodule
 
 module DitDahA1VectorEst7 #(parameter W = 32)(
@@ -875,24 +927,85 @@ module DitDahA1FpEncode #(parameter E = 11, parameter S = 53)(
   localparam [E:0] BIAS = (1 << (E-1)) + 1;
   wire [E-1:0] exponent = bits[F +: E];
   wire [F-1:0] fraction = bits[F-1:0];
-  wire [$clog2(F)-1:0] leading;
-  DitDahA1FpClz #(F) count(fraction, leading);
-  wire [F-1:0] normalized = (fraction << leading) << 1;
   wire [E:0] normalExp = {1'b0, exponent} + BIAS;
-  wire [F:0] first;
-  assign first[F] = !(|fraction);
-  for (genvar n = 0; n < F; n = n+1) begin
-    if (n == 0) assign first[n] = fraction[F-1];
-    else assign first[n] = fraction[F-1-n] && !(|fraction[F-1 -: n]);
-  end
-  wire [E:0] subExp;
-  for (genvar b = 0; b <= E; b = b+1) begin
-    wire [F:0] terms;
-    for (genvar n = 0; n <= F; n = n+1)
-      assign terms[n] = first[n] && (((BIAS-n) >> b) & 1) && (n < F || b < E-2);
-    assign subExp[b] = |terms;
-  end
   wire [E:0] specialExp = {2'b11, |fraction, {(E-2){1'b0}}};
+
+  function automatic [2:0] clz6(input [5:0] x);
+    begin
+      if (x[5])      clz6 = 3'd0;
+      else if (x[4]) clz6 = 3'd1;
+      else if (x[3]) clz6 = 3'd2;
+      else if (x[2]) clz6 = 3'd3;
+      else if (x[1]) clz6 = 3'd4;
+      else           clz6 = 3'd5;
+    end
+  endfunction
+
+  wire [F-1:0] normalized;
+  wire [E:0] subExp;
+  generate
+    if (F == 23) begin : gen_fp32
+      wire [23:0] f24 = {fraction, 1'b0};
+      wire nz3 = |f24[23:18];
+      wire nz2 = |f24[17:12];
+      wire nz1 = |f24[11:6];
+      wire nz0 = |f24[5:0];
+      wire [2:0] fn3 = clz6(f24[23:18]);
+      wire [2:0] fn2 = clz6(f24[17:12]);
+      wire [2:0] fn1 = clz6(f24[11:6]);
+      wire [2:0] fn0 = clz6(f24[5:0]);
+      wire [1:0] grp = {!nz3 && !nz2, !nz3 && (nz2 || !nz1)};
+      wire [23:0] coarse = (grp == 2'd0) ? f24 :
+                           (grp == 2'd1) ? {f24[17:0], 6'b0} :
+                           (grp == 2'd2) ? {f24[11:0], 12'b0} :
+                                           {f24[5:0], 18'b0};
+      wire [2:0] fine = (grp == 2'd0) ? fn3 :
+                        (grp == 2'd1) ? fn2 :
+                        (grp == 2'd2) ? fn1 : fn0;
+      wire [23:0] sh2 = fine[2] ? {coarse[19:0], 4'b0} :
+                        fine[1] ? {coarse[21:0], 2'b0} : coarse;
+      assign normalized = fine[0] ? {sh2[21:0], 1'b0} : sh2[22:0];
+      wire [E:0] grpBase = (grp == 2'd0) ? BIAS :
+                           (grp == 2'd1) ? (BIAS - (E+1)'(6)) :
+                           (grp == 2'd2) ? (BIAS - (E+1)'(12)) :
+                                           (BIAS - (E+1)'(18));
+      assign subExp = (nz3 || nz2 || nz1 || nz0) ? (grpBase - {{(E-2){1'b0}}, fine}) : {(E+1){1'b0}};
+    end else if (F == 52) begin : gen_fp64
+      wire [53:0] f54 = {fraction, 2'b0};
+      wire [8:0] nz;
+      wire [2:0] fn [0:8];
+      genvar k;
+      for (k = 0; k < 9; k = k + 1) begin : gen_c6
+        assign nz[k] = |f54[6*k +: 6];
+        assign fn[k] = clz6(f54[6*k +: 6]);
+      end
+      wire any2 = nz[8] || nz[7] || nz[6];
+      wire any1 = nz[5] || nz[4] || nz[3];
+      wire any0 = nz[2] || nz[1] || nz[0];
+      wire [53:0] shG2 = nz[8] ? f54 : nz[7] ? {f54[47:0], 6'b0} : {f54[41:0], 12'b0};
+      wire [53:0] shG1 = nz[5] ? {f54[35:0], 18'b0} : nz[4] ? {f54[29:0], 24'b0} : {f54[23:0], 30'b0};
+      wire [53:0] shG0 = nz[2] ? {f54[17:0], 36'b0} : nz[1] ? {f54[11:0], 42'b0} : {f54[5:0], 48'b0};
+      wire [2:0]  fnG2 = nz[8] ? fn[8] : nz[7] ? fn[7] : fn[6];
+      wire [2:0]  fnG1 = nz[5] ? fn[5] : nz[4] ? fn[4] : fn[3];
+      wire [2:0]  fnG0 = nz[2] ? fn[2] : nz[1] ? fn[1] : fn[0];
+      wire [E:0] base2 = nz[8] ? BIAS : nz[7] ? (BIAS - (E+1)'(6)) : (BIAS - (E+1)'(12));
+      wire [E:0] base1 = nz[5] ? (BIAS - (E+1)'(18)) : nz[4] ? (BIAS - (E+1)'(24)) : (BIAS - (E+1)'(30));
+      wire [E:0] base0 = nz[2] ? (BIAS - (E+1)'(36)) : nz[1] ? (BIAS - (E+1)'(42)) : (BIAS - (E+1)'(48));
+      wire [53:0] coarse = any2 ? shG2 : any1 ? shG1 : shG0;
+      wire [2:0]  fine   = any2 ? fnG2 : any1 ? fnG1 : fnG0;
+      wire [E:0]  grpBase = any2 ? base2 : any1 ? base1 : base0;
+      wire [53:0] sh2 = fine[2] ? {coarse[49:0], 4'b0} :
+                        fine[1] ? {coarse[51:0], 2'b0} : coarse;
+      assign normalized = fine[0] ? sh2[51:0] : sh2[52:1];
+      assign subExp = (any2 || any1 || any0) ? (grpBase - {{(E-2){1'b0}}, fine}) : {(E+1){1'b0}};
+    end else begin : gen_generic
+      wire [$clog2(F)-1:0] leading;
+      DitDahA1FpClz #(F) count(fraction, leading);
+      assign normalized = (fraction << leading) << 1;
+      assign subExp = (|fraction) ? (BIAS - {{(E+1-$clog2(F)){1'b0}}, leading}) : {(E+1){1'b0}};
+    end
+  endgenerate
+
   always @(posedge clock) if (enable) result <= {bits[E+S-1],
     exponent == 0 ? subExp : (&exponent) ? specialExp : normalExp,
     exponent == 0 ? normalized : fraction};
@@ -902,37 +1015,189 @@ module DitDahA1FpDivSqrt #(parameter E = 11, parameter S = 53)(
   input clock, reset, flush, input inValid, sqrt, input [E+S:0] a, b, input [2:0] rm,
   output ready, outValid, output [E+S-1:0] result, output [4:0] flags
 );
-  wire rawValid, nv, dz, nan, inf, zero, sign;
-  wire [2:0] rawMode;
-  wire signed [E+1:0] rawExp;
-  wire [S+2:0] rawSig;
-  divSqrtRecFNToRaw_small #(E,S,0) divide(~reset, clock, 1'b1, ready,
-    inValid && !flush, sqrt, a, b, rm, rawValid, , rawMode, nv, dz, nan, inf, zero, sign, rawExp, rawSig);
+  // Constant-time radix-4 restoring divider and square-root unit (2 bits/cycle).
+  localparam K  = (S + 1) / 2;   // 12 for FP32 (24 bits), 27 for FP64 (54 bits)
+  localparam P  = 2 * K;         // 24 for FP32, 54 for FP64
+  localparam SH = P - (S - 1);   // 1 for FP32, 2 for FP64
+  localparam RW = P + 6;         // signed remainder/trial width (30b FP32, 60b FP64)
+  localparam CW = $clog2(K + 1);
 
-  reg signed [E+2:0] exponent;
-  reg [S+1:0] sig;
-  reg invalid, isNan, isInf, isZero, negative;
-  reg [2:0] mode;
+  wire isNaNA, isInfA, isZeroA, signA;
+  wire signed [E+1:0] sExpA;
+  wire [S:0] sigAFull;
+  recFNToRawFN #(E, S) rawA(a, isNaNA, isInfA, isZeroA, signA, sExpA, sigAFull);
+  wire isSigNaNA;
+  isSigNaNRecFN #(E, S) sNaNA(a, isSigNaNA);
+
+  wire isNaNB, isInfB, isZeroB, signB;
+  wire signed [E+1:0] sExpB;
+  wire [S:0] sigBFull;
+  recFNToRawFN #(E, S) rawB(b, isNaNB, isInfB, isZeroB, signB, sExpB, sigBFull);
+  wire isSigNaNB;
+  isSigNaNRecFN #(E, S) sNaNB(b, isSigNaNB);
+
+  wire [S-1:0] sigA = sigAFull[S-1:0];
+  wire [S-1:0] sigB = sigBFull[S-1:0];
+
+  wire nvDiv   = (isZeroA && isZeroB) || (isInfA && isInfB);
+  wire nvSqrt  = !isNaNA && !isZeroA && signA;
+  wire majorExc = sqrt ? (isSigNaNA || nvSqrt)
+                       : (isSigNaNA || isSigNaNB || nvDiv || (!isNaNA && !isInfA && isZeroB));
+  wire isNaNIn  = sqrt ? (isNaNA || nvSqrt) : (isNaNA || isNaNB || nvDiv);
+  wire nvIn     = majorExc && isNaNIn;
+  wire dzIn     = majorExc && !isNaNIn;
+  wire isInfIn  = sqrt ? isInfA : (isInfA || isZeroB);
+  wire isZeroIn = sqrt ? isZeroA : (isZeroA || isInfB);
+  wire signIn   = sqrt ? signA : (signA ^ signB);
+
+  // Initial remainder, divisor multiples, and normalized exponent.
+  wire [S:0] diffAB, diff2AB;
+  DitDahA1FpAdd #(S+1) subAB({1'b0, sigA}, ~{1'b0, sigB}, 1'b1, diffAB);
+  DitDahA1FpAdd #(S+1) sub2AB({sigA, 1'b0}, ~{1'b0, sigB}, 1'b1, diff2AB);
+  wire aLtB = diffAB[S];
+  wire [S-1:0] divR0Raw = aLtB ? diff2AB[S-1:0] : diffAB[S-1:0];
+  wire [RW-1:0] divR0 = {{(RW-P-1){1'b0}}, divR0Raw, {SH{1'b0}}};
+
+  wire [RW-1:0] sqrtR0Even = {{(RW-P-1){1'b0}}, 1'b0, sigA[S-2:0], {SH{1'b0}}};
+  wire [RW-1:0] sqrtR0Odd  = {{(RW-P-2){1'b0}}, sigA[S-2], !sigA[S-2], sigA[S-3:0], {(SH+1){1'b0}}};
+  wire [RW-1:0] initR = sqrt ? (sExpA[0] ? sqrtR0Odd : sqrtR0Even) : divR0;
+
+  wire [P:0] divD = {sigB, {SH{1'b0}}};
+  wire [P+2:0] divD3;
+  DitDahA1FpAdd #(P+3) addD3({2'b0, divD}, {1'b0, divD, 1'b0}, 1'b0, divD3);
+
+  wire signed [E+2:0] divExp0 = (E+3)'(sExpA) - (E+3)'(sExpB) + $signed((E+3)'(1 << E));
+  wire signed [E+2:0] divExp1 = (E+3)'(sExpA) - (E+3)'(sExpB) + $signed((E+3)'((1 << E) - 1));
+  wire signed [E+2:0] divExp  = aLtB ? divExp1 : divExp0;
+  wire signed [E+2:0] sqrtExp = $signed({sExpA[E+1], sExpA}) >>> 1;
+  wire signed [E+2:0] initExp = sqrt ? (sqrtExp + $signed((E+3)'(1 << (E - 1)))) : divExp;
+
+  reg [CW-1:0] cycleCnt;
+  reg sqrtQ, invalidQ, dzQ, isNanQ, isInfQ, isZeroQ, signQ;
+  reg [2:0] modeQ;
+  reg signed [E+2:0] expQ;
+  reg [RW-1:0] remQ;
+  reg [P:0] quotQ;
+  reg [P:0] divDQ;
+  reg [P+2:0] q3Q;
+  reg [P-1:0] unitQ;
+  reg [RW-1:0] neg9Q;
+
+  reg doneRoundIn;
+  assign ready = (cycleCnt == {CW{1'b0}}) && !doneRoundIn;
+  wire start = inValid && ready && !flush;
+
+  // Radix-4 iteration datapath: compute T - C1, T - C2, T - C3 in parallel.
+  wire [RW-1:0] trialT = {remQ[RW-3:0], 2'b00};
+  wire [RW-1:0] unitExt = {{(RW-P){1'b0}}, unitQ};
+  wire [RW-1:0] c1Term = sqrtQ ? ({{(RW-P-2){1'b0}}, quotQ, 1'b0} | unitExt)
+                               : {{(RW-P-1){1'b0}}, divDQ};
+  wire [RW-1:0] c2Term = sqrtQ ? ({{(RW-P-3){1'b0}}, quotQ, 2'b00} | {unitExt[RW-3:0], 2'b00})
+                               : {{(RW-P-2){1'b0}}, divDQ, 1'b0};
+  wire [RW-1:0] c3Base = sqrtQ ? {{(RW-P-4){1'b0}}, q3Q, 1'b0}
+                               : {{(RW-P-3){1'b0}}, q3Q};
+  wire [RW-1:0] c3Const = sqrtQ ? neg9Q : {RW{1'b0}};
+  wire [RW-1:0] c3Not = ~c3Base;
+  wire [RW-1:0] csaS = trialT ^ c3Not ^ c3Const;
+  wire [RW-1:0] csaC = ((trialT & c3Not) | (trialT & c3Const) | (c3Not & c3Const)) << 1;
+
+  wire [RW-1:0] diff1, diff2, diff3;
+  DitDahA1FpAdd #(RW) sub1(trialT, ~c1Term, 1'b1, diff1);
+  DitDahA1FpAdd #(RW) sub2(trialT, ~c2Term, 1'b1, diff2);
+  DitDahA1FpAdd #(RW) sub3(csaS, csaC, 1'b1, diff3);
+
+  wire ge1 = !diff1[RW-1];
+  wire ge2 = !diff2[RW-1];
+  wire ge3 = !diff3[RW-1];
+  wire [1:0] digit = ge3 ? 2'd3 : ge2 ? 2'd2 : ge1 ? 2'd1 : 2'd0;
+  wire [RW-1:0] nextRem = ge3 ? diff3 : ge2 ? diff2 : ge1 ? diff1 : trialT;
+  wire [P:0] unitShift1 = {unitQ, 1'b0};
+  wire [P:0] nextQuot = quotQ | (digit[0] ? {1'b0, unitQ} : {(P+1){1'b0}})
+                              | (digit[1] ? unitShift1 : {(P+1){1'b0}});
+
+  // Parallel Q3 updates for sqrt (Q3 <= Q3 + 3*d*unit).
+  wire [P+2:0] u3 = {2'b0, unitQ, 1'b0} | {3'b0, unitQ};
+  wire [P+2:0] u6 = {1'b0, unitQ, 2'b0} | {2'b0, unitQ, 1'b0};
+  wire [P+2:0] u9 = {unitQ, 3'b0} | {3'b0, unitQ};
+  wire [P+2:0] q3P3, q3P6, q3P9;
+  DitDahA1FpAdd #(P+3) addQ3_3(q3Q, u3, 1'b0, q3P3);
+  DitDahA1FpAdd #(P+3) addQ3_6(q3Q, u6, 1'b0, q3P6);
+  DitDahA1FpAdd #(P+3) addQ3_9(q3Q, u9, 1'b0, q3P9);
+  wire [P+2:0] nextQ3 = !sqrtQ ? q3Q :
+                        ge3 ? q3P9 :
+                        ge2 ? q3P6 :
+                        ge1 ? q3P3 : q3Q;
+
+  localparam [P-1:0] INIT_UNIT = {{1'b0}, 1'b1, {(P-2){1'b0}}};
+  localparam [RW-1:0] INIT_NEG9 = -({{(RW-4){1'b0}}, 4'd9} << (P - 2));
+
+  reg signed [E+2:0] finExp;
+  reg finInvalid, finDz, finNan, finInf, finZero, finSign;
+  reg [2:0] finMode;
+
+  wire lastIter = (cycleCnt == {{(CW-1){1'b0}}, 1'b1});
+  wire [S+1:0] finSig = (P == S) ? {quotQ[P:0], |remQ}
+                                 : {quotQ[P:1], quotQ[0] | (|remQ)};
+
   always @(posedge clock) begin
-    exponent <= (E+3)'(rawExp) + $signed((E+3)'(rawSig[S+2]));
-    sig <= rawSig[S+2] ? {rawSig[S+2:2], |rawSig[1:0]} : rawSig[S+1:0];
-    {invalid, isNan, isInf, isZero, negative, mode} <= {nv, nan, inf || dz, zero, sign, rawMode};
+    if (reset || flush) begin
+      cycleCnt    <= {CW{1'b0}};
+      doneRoundIn <= 1'b0;
+    end else begin
+      doneRoundIn <= 1'b0;
+      if (start) begin
+        cycleCnt <= K[CW-1:0];
+        sqrtQ    <= sqrt;
+        invalidQ <= nvIn;
+        dzQ      <= dzIn;
+        isNanQ   <= isNaNIn;
+        isInfQ   <= isInfIn;
+        isZeroQ  <= isZeroIn;
+        signQ    <= signIn;
+        modeQ    <= rm;
+        expQ     <= initExp;
+        remQ     <= initR;
+        quotQ    <= {1'b1, {P{1'b0}}};
+        divDQ    <= divD;
+        q3Q      <= sqrt ? {3'b011, {P{1'b0}}} : divD3;
+        unitQ    <= INIT_UNIT;
+        neg9Q    <= INIT_NEG9;
+      end else if (cycleCnt != {CW{1'b0}}) begin
+        cycleCnt <= cycleCnt - {{(CW-1){1'b0}}, 1'b1};
+        remQ     <= nextRem;
+        quotQ    <= nextQuot;
+        q3Q      <= nextQ3;
+        unitQ    <= {2'b00, unitQ[P-1:2]};
+        neg9Q    <= {2'b11, neg9Q[RW-1:2]};
+        if (lastIter) begin
+          doneRoundIn <= 1'b1;
+          finExp      <= expQ;
+          finInvalid  <= invalidQ;
+          finDz       <= dzQ;
+          finNan      <= isNanQ;
+          finInf      <= isInfQ || dzQ;
+          finZero     <= isZeroQ;
+          finSign     <= signQ;
+          finMode     <= modeQ;
+        end
+      end
+    end
   end
 
   wire [S-1:0] discard;
   for (genvar j = 0; j < S; j = j+1)
-    assign discard[j] = exponent < $signed((E+3)'((1<<(E-1))+2-j));
+    assign discard[j] = finExp < $signed((E+3)'((1<<(E-1))+2-j));
   wire [E+S:0] rec;
   wire [4:0] roundFlags;
-  DitDahA1FpRound #(E,S) roundResult(clock, 1'b1, invalid, isNan, isInf, isZero, negative,
-    exponent, discard, sig, mode, rec, roundFlags);
+  DitDahA1FpRound #(E,S) roundResult(clock, 1'b1, finInvalid, finNan, finInf, finZero, finSign,
+    finExp, discard, finSig, finMode, rec, roundFlags);
   recFNToFN #(E,S) decode(rec, result);
 
-  reg [2:0] valid;
-  always @(posedge clock) valid <= reset || flush ? 0 : {valid[1:0], rawValid};
-  assign outValid = valid[2];
+  reg [1:0] valid;
+  always @(posedge clock) valid <= (reset || flush) ? 2'b0 : {valid[0], doneRoundIn};
+  assign outValid = valid[1];
   wire divideByZero;
-  DitDahA1FpDelay #(1,3) alignException(clock, 1'b1, dz, divideByZero);
+  DitDahA1FpDelay #(1,2) alignException(clock, 1'b1, finDz, divideByZero);
   assign flags = {roundFlags[4], divideByZero, roundFlags[2:0]};
 endmodule
 
@@ -1077,18 +1342,20 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
 
   wire streamRequest = !req_bits_widening && req_bits_sew[1] &&
                        (req_bits_op <= OP_MUL || (req_bits_op >= OP_MACC && req_bits_op <= OP_NMSUB));
-  reg [12:0] streamValid;
-  wire streamOut = streamValid[12];
+  wire streamAccept = accept && streamRequest;
+  reg [6:0] streamValid;
+  wire streamOut = streamValid[6];
   wire advance = !streamOut || resp_ready;
-  always @(posedge clock)
+  always @(posedge clock) begin
     if (reset || flush) streamValid <= 0;
-    else if (advance) streamValid <= {streamValid[11:0], accept && streamRequest};
+    else if (advance) streamValid <= {streamValid[5:0], streamAccept};
+  end
 
   wire [3:0] streamTag;
   wire [7:0] streamMask, streamMaskHi;
   wire [1:0] streamActive;
   wire streamDouble;
-  DitDahA1FpDelay #(23,13) responseControl(clock, advance,
+  DitDahA1FpDelay #(23, 7) responseControl(clock, advance,
     {req_bits_tag, req_bits_byteMask, req_bits_byteMaskHi, req_bits_elemActive[1:0], req_bits_sew[0]},
     {streamTag, streamMask, streamMaskHi, streamActive, streamDouble});
 
@@ -1164,24 +1431,29 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
   wire [4:0]  vs1WidenFl [0:1];
   wire [4:0]  vs2WidenFl [0:1];
 
+  wire useReqEnc = (st == ST_IDLE);
+  wire [63:0] encVs1Src = useReqEnc ? req_bits_vs1 : cmdVs1;
+  wire [63:0] encVs2Src = useReqEnc ? req_bits_vs2 : cmdVs2;
+  wire [63:0] encVdSrc  = useReqEnc ? req_bits_vd  : cmdVd;
+
   genvar i;
   generate
     for (i = 0; i < 2; i = i + 1) begin : gen_enc32
-      DitDahA1FpEncode #(8, 24) eVs1(clock, advance, cmdVs1[32*i +: 32], vs1Rec32[i]);
-      DitDahA1FpEncode #(8, 24) eVs2(clock, advance, cmdVs2[32*i +: 32], vs2Rec32[i]);
-      DitDahA1FpEncode #(8, 24) eVd(clock, advance, cmdVd [32*i +: 32], vdRec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs1(clock, advance, encVs1Src[32*i +: 32], vs1Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs2(clock, advance, encVs2Src[32*i +: 32], vs2Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVd(clock, advance, encVdSrc [32*i +: 32], vdRec32[i]);
       recFNToRecFN #(8, 24, 11, 53) wVs1(1'b1, vs1Rec32[i], cmdFrm, vs1Widen64[i], vs1WidenFl[i]);
       recFNToRecFN #(8, 24, 11, 53) wVs2(1'b1, vs2Rec32[i], cmdFrm, vs2Widen64[i], vs2WidenFl[i]);
     end
   endgenerate
 
-  // FP64 Recoding
+  // FP64 Recoding (uniform 7-cycle stream with 3x3 6-bit-chunk encoder)
   wire [64:0] vs1Rec64, vs2Rec64, vs2HiRec64, vdRec64, oneRec64;
   fNToRecFN #(11, 53) encOne64  (ONE64,          oneRec64);
-  DitDahA1FpEncode #(11, 53) encVs1_64(clock, advance, cmdVs1,   vs1Rec64);
-  DitDahA1FpEncode #(11, 53) encVs2_64(clock, advance, cmdVs2,   vs2Rec64);
+  DitDahA1FpEncode #(11, 53) encVs1_64(clock, advance, encVs1Src, vs1Rec64);
+  DitDahA1FpEncode #(11, 53) encVs2_64(clock, advance, encVs2Src, vs2Rec64);
   DitDahA1FpEncode #(11, 53) encVs2H_64(clock, advance, cmdVs2Hi, vs2HiRec64);
-  DitDahA1FpEncode #(11, 53) encVd_64(clock, advance, cmdVd,    vdRec64);
+  DitDahA1FpEncode #(11, 53) encVd_64(clock, advance, encVdSrc,   vdRec64);
 
   // Helper: map VectorFpOp to mulAddRecFN 2-bit op
   function automatic [1:0] decodeFmaOp(input [5:0] op);
@@ -1198,8 +1470,11 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
   reg [5:0] encodedOp;
   reg [2:0] encodedFrm;
   reg encodedWide, encodedDouble;
-  always @(posedge clock) if (advance)
-    {encodedOp, encodedFrm, encodedWide, encodedDouble} <= {cmdOp, cmdFrm, cmdWidening, cmdSew[0]};
+  always @(posedge clock) if (advance) begin
+    {encodedOp, encodedFrm, encodedWide, encodedDouble} <= useReqEnc ?
+      {req_bits_op, req_bits_frm, req_bits_widening, req_bits_sew[0]} :
+      {cmdOp, cmdFrm, cmdWidening, cmdSew[0]};
+  end
   wire [1:0] fmaOpCode = decodeFmaOp(encodedOp);
 
   // Dual FP32 FMA Pipelines (parallel single-width FP32)
@@ -1231,7 +1506,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
                          isMaccGrp ? vdRec32[i] : vs2Rec32[i];
 
       DitDahA1VectorFmaPipe #(8, 24) pipe32(
-        clock, advance, reset || flush, (streamValid[1] && !encodedDouble) || (issue && isFma32), fmaOpCode,
+        clock, advance, reset || flush, (streamValid[0] && !encodedDouble) || (issue && isFma32), fmaOpCode,
         fma32A[i], fma32B[i], fma32C[i], encodedFrm,
         fma32OutValid[i], fma32OutRec[i], fma32OutFl[i]
       );
@@ -1275,7 +1550,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
   wire [4:0] preFl0 = isWWAddSub ? vs1WidenFl[0] : (vs1WidenFl[0] | vs2WidenFl[0]);
   wire [4:0] preFl1 = isWWAddSub ? vs1WidenFl[1] : (vs1WidenFl[1] | vs2WidenFl[1]);
 
-  wire        fma64InValid = (streamValid[1] && encodedDouble) || (issue && isFma64) || widenFeed1;
+  wire        fma64InValid = (streamValid[0] && encodedDouble) || (issue && isFma64) || widenFeed1;
   wire [64:0] fma64InA     = widenFeed1 ? fma64A_e1 : fma64A_e0;
   wire [64:0] fma64InB     = widenFeed1 ? fma64B_e1 : fma64B_e0;
   wire [64:0] fma64InC     = widenFeed1 ? fma64C_e1 : fma64C_e0;
@@ -1538,4 +1813,154 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
       end
     end
   end
+endmodule
+
+// Streaming-only single-width FP32/FP64 FMA lane for dual-FMA configurations.
+module DitDahA1VectorFmaOnly #(
+  parameter ZVFHMIN = 1
+) (
+  input         clock,
+  input         reset,
+  input         flush,
+  input         req_valid,
+  output        req_ready,
+  input  [3:0]  req_bits_tag,
+  input  [5:0]  req_bits_op,
+  input  [1:0]  req_bits_sew,
+  input  [2:0]  req_bits_frm,
+  input         req_bits_widening,
+  input         req_bits_narrowing,
+  input         req_bits_masked,
+  input  [63:0] req_bits_vs1,
+  input  [63:0] req_bits_vs2,
+  input  [63:0] req_bits_vs2Hi,
+  input  [63:0] req_bits_vd,
+  input  [3:0]  req_bits_mask,
+  input  [3:0]  req_bits_elemActive,
+  input  [7:0]  req_bits_byteMask,
+  input  [7:0]  req_bits_byteMaskHi,
+  output        resp_valid,
+  input         resp_ready,
+  output [3:0]  resp_bits_tag,
+  output [63:0] resp_bits_result,
+  output [63:0] resp_bits_resultHi,
+  output [3:0]  resp_bits_maskResult,
+  output [7:0]  resp_bits_byteMask,
+  output [7:0]  resp_bits_byteMaskHi,
+  output [4:0]  resp_bits_fflags
+);
+  localparam [5:0] OP_ADD   = 6'd0;
+  localparam [5:0] OP_SUB   = 6'd1;
+  localparam [5:0] OP_RSUB  = 6'd2;
+  localparam [5:0] OP_MUL   = 6'd3;
+  localparam [5:0] OP_MACC  = 6'd9;
+  localparam [5:0] OP_NMACC = 6'd10;
+  localparam [5:0] OP_MSAC  = 6'd11;
+  localparam [5:0] OP_NMSAC = 6'd12;
+  localparam [5:0] OP_NMADD = 6'd14;
+  localparam [5:0] OP_MSUB  = 6'd15;
+  localparam [5:0] OP_NMSUB = 6'd16;
+  localparam [31:0] ONE32   = 32'h3f800000;
+  localparam [63:0] ONE64   = 64'h3ff0000000000000;
+
+  reg [6:0] streamValid;
+  wire streamOut = streamValid[6];
+  wire advance = !streamOut || resp_ready;
+  assign req_ready = advance;
+  wire accept = req_valid && req_ready && !flush;
+  always @(posedge clock) begin
+    if (reset || flush) streamValid <= 0;
+    else if (advance) streamValid <= {streamValid[5:0], accept};
+  end
+
+  wire [3:0] streamTag;
+  wire [7:0] streamMask, streamMaskHi;
+  wire [1:0] streamActive;
+  wire streamDouble;
+  DitDahA1FpDelay #(23, 7) responseControl(clock, advance,
+    {req_bits_tag, req_bits_byteMask, req_bits_byteMaskHi, req_bits_elemActive[1:0], req_bits_sew[0]},
+    {streamTag, streamMask, streamMaskHi, streamActive, streamDouble});
+
+  wire [32:0] vs1Rec32 [0:1], vs2Rec32 [0:1], vdRec32 [0:1], oneRec32;
+  fNToRecFN #(8, 24) encOne32(ONE32, oneRec32);
+  genvar i;
+  generate
+    for (i = 0; i < 2; i = i + 1) begin : gen_enc32
+      DitDahA1FpEncode #(8, 24) eVs1(clock, advance, req_bits_vs1[32*i +: 32], vs1Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs2(clock, advance, req_bits_vs2[32*i +: 32], vs2Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVd(clock, advance, req_bits_vd [32*i +: 32], vdRec32[i]);
+    end
+  endgenerate
+
+  wire [64:0] vs1Rec64, vs2Rec64, vdRec64, oneRec64;
+  fNToRecFN #(11, 53) encOne64(ONE64, oneRec64);
+  DitDahA1FpEncode #(11, 53) encVs1_64(clock, advance, req_bits_vs1, vs1Rec64);
+  DitDahA1FpEncode #(11, 53) encVs2_64(clock, advance, req_bits_vs2, vs2Rec64);
+  DitDahA1FpEncode #(11, 53) encVd_64(clock, advance, req_bits_vd,  vdRec64);
+
+  function automatic [1:0] decodeFmaOp(input [5:0] op);
+    begin
+      case (op)
+        OP_SUB, OP_RSUB, OP_MSAC, OP_MSUB: decodeFmaOp = 2'b01;
+        OP_NMSAC, OP_NMSUB:                decodeFmaOp = 2'b10;
+        OP_NMACC, OP_NMADD:                decodeFmaOp = 2'b11;
+        default:                           decodeFmaOp = 2'b00;
+      endcase
+    end
+  endfunction
+
+  reg [5:0] encodedOp;
+  reg [2:0] encodedFrm;
+  reg encodedDouble;
+  always @(posedge clock) if (advance) begin
+    {encodedOp, encodedFrm, encodedDouble} <= {req_bits_op, req_bits_frm, req_bits_sew[0]};
+  end
+  wire [1:0] fmaOpCode = decodeFmaOp(encodedOp);
+  wire isAddSub  = (encodedOp == OP_ADD) || (encodedOp == OP_SUB);
+  wire isRSub    = (encodedOp == OP_RSUB);
+  wire isMul     = (encodedOp == OP_MUL);
+  wire isMaccGrp = (encodedOp >= OP_MACC) && (encodedOp <= OP_NMSAC);
+
+  wire [32:0] fma32OutRec [0:1];
+  wire [31:0] fma32OutFn  [0:1];
+  wire [4:0]  fma32OutFl  [0:1];
+  wire        fma32OutValid [0:1];
+  generate
+    for (i = 0; i < 2; i = i + 1) begin : gen_fma32
+      wire [32:0] mulZeroRec = {vs2Rec32[i][32] ^ vs1Rec32[i][32], 32'b0};
+      wire [32:0] fA = isRSub ? vs1Rec32[i] : (isAddSub || isMul) ? vs2Rec32[i] : vs1Rec32[i];
+      wire [32:0] fB = (isAddSub || isRSub) ? oneRec32 : isMul ? vs1Rec32[i] : isMaccGrp ? vs2Rec32[i] : vdRec32[i];
+      wire [32:0] fC = isAddSub ? vs1Rec32[i] : isRSub ? vs2Rec32[i] : isMul ? mulZeroRec : isMaccGrp ? vdRec32[i] : vs2Rec32[i];
+      DitDahA1VectorFmaPipe #(8, 24) pipe32(
+        clock, advance, reset || flush, streamValid[0] && !encodedDouble, fmaOpCode,
+        fA, fB, fC, encodedFrm, fma32OutValid[i], fma32OutRec[i], fma32OutFl[i]
+      );
+      recFNToFN #(8, 24) decFma32(fma32OutRec[i], fma32OutFn[i]);
+    end
+  endgenerate
+
+  wire [64:0] mulZero64 = {vs2Rec64[64] ^ vs1Rec64[64], 64'b0};
+  wire [64:0] f64A = isRSub ? vs1Rec64 : (isAddSub || isMul) ? vs2Rec64 : vs1Rec64;
+  wire [64:0] f64B = (isAddSub || isRSub) ? oneRec64 : isMul ? vs1Rec64 : isMaccGrp ? vs2Rec64 : vdRec64;
+  wire [64:0] f64C = isAddSub ? vs1Rec64 : isRSub ? vs2Rec64 : isMul ? mulZero64 : isMaccGrp ? vdRec64 : vs2Rec64;
+  wire        fma64OutValid;
+  wire [64:0] fma64OutRec;
+  wire [63:0] fma64OutFn;
+  wire [4:0]  fma64OutFl;
+  DitDahA1VectorFmaPipe #(11, 53) pipe64(
+    clock, advance, reset || flush, streamValid[0] && encodedDouble, fmaOpCode,
+    f64A, f64B, f64C, encodedFrm, fma64OutValid, fma64OutRec, fma64OutFl
+  );
+  recFNToFN #(11, 53) decFma64(fma64OutRec, fma64OutFn);
+
+  wire [4:0] streamFlags = (streamActive[0] ? (streamDouble ? fma64OutFl : fma32OutFl[0]) : 5'b0) |
+                           (streamActive[1] && !streamDouble ? fma32OutFl[1] : 5'b0);
+  assign resp_valid           = streamOut;
+  assign resp_bits_tag        = streamTag;
+  assign resp_bits_result     = streamDouble ? fma64OutFn : {fma32OutFn[1], fma32OutFn[0]};
+  assign resp_bits_resultHi   = 64'b0;
+  assign resp_bits_maskResult = 4'b0;
+  assign resp_bits_byteMask   = streamMask;
+  assign resp_bits_byteMaskHi = streamMaskHi;
+  assign resp_bits_fflags     = streamFlags;
 endmodule

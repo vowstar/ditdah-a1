@@ -66,6 +66,7 @@ object DitDahA1Config:
         "vectorLanes" -> parameter.vectorLanes,
         "vectorQueueEntries" -> (if parameter.enableVector then parameter.vectorQueueEntries else 0),
         "vectorMemBits" -> (if parameter.enableVector then parameter.vectorMemBits else 0),
+        "vectorFmaPipes" -> (if parameter.enableVector then parameter.vectorFmaPipes else 0),
         "isaComplete" -> false
       ),
       "target" -> ujson.Obj(

@@ -381,6 +381,13 @@ object DitDahA1VectorFpu
     DitDahA1VectorFpuParameters(if parameter.enableZvfhmin then 1 else 0)
 
 @generator
+object DitDahA1VectorFmaOnly
+    extends VerilogWrapper[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1VectorFpIO, DitDahA1UnitProbe, DitDahA1VectorFpuParameters]:
+  def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFmaOnly"
+  def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
+    DitDahA1VectorFpuParameters(if parameter.enableZvfhmin then 1 else 0)
+
+@generator
 object DitDahA1VectorFp
     extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1VectorFpIO, DitDahA1UnitProbe]:
   override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFp"

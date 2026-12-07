@@ -635,9 +635,39 @@ int main(int argc, char** argv) {{
             uint32_t fflags = dut.tr_vec_fflags;
             uint32_t vs = dut.tr_vec_vs;
             uint32_t fs = dut.tr_vec_fs;
+            auto is_mem_insn = [](uint32_t insn, bool trap) -> bool {{
+                if (trap) return true;
+                if ((insn & 3u) != 3u) {{
+                    uint32_t q = insn & 3u;
+                    uint32_t f3 = (insn >> 13) & 7u;
+                    return (q == 0u && f3 != 0u) ||
+                           (q == 2u && (f3 == 1u || f3 == 2u || f3 == 3u || f3 == 5u || f3 == 6u || f3 == 7u));
+                }}
+                uint32_t op7 = insn & 0x7fu;
+                uint32_t f3 = (insn >> 12) & 7u;
+                return op7 == 0x03u || op7 == 0x07u || op7 == 0x23u || op7 == 0x27u ||
+                       op7 == 0x2fu || op7 == 0x0fu || (op7 == 0x73u && f3 == 4u);
+            }};
+            size_t mem_slot = retired.size();
+            for (size_t j = 0; j < retired.size(); j++) {{
+                uint32_t jop = retired[j].insn & 0x7fu;
+                uint32_t jf3 = (retired[j].insn >> 12) & 0x7u;
+                if ((jop == 0x07u || jop == 0x27u) && (jf3 == 0u || jf3 >= 5u)) {{
+                    mem_slot = j;
+                    break;
+                }}
+            }}
+            if (mem_slot == retired.size()) {{
+                for (size_t j = 0; j < retired.size(); j++) {{
+                    if (is_mem_insn(retired[j].insn, retired[j].trap)) {{
+                        mem_slot = j;
+                        break;
+                    }}
+                }}
+            }}
             for (size_t idx = 0; idx < retired.size(); idx++) {{
                 const auto& r = retired[idx];
-                bool last_slot = (idx + 1 == retired.size());
+                bool mem_here = (idx == mem_slot);
                 std::fprintf(
                     tf,
                     "{{\\"cycle\\":%llu,\\"order\\":%llu,\\"pc\\":%llu,\\"insn\\":%u,\\"next_pc\\":%llu,"
@@ -655,7 +685,11 @@ int main(int argc, char** argv) {{
                     (unsigned long long)vl, (unsigned long long)vtype, (unsigned long long)vstart,
                     (unsigned)vxrm, (unsigned)vxsat, (unsigned)fflags, (unsigned)vs, (unsigned)fs
                 );
-                if (last_slot && dirty_vregs != 0) {{
+                uint32_t op7 = r.insn & 0x7fu;
+                uint32_t f3 = (r.insn >> 12) & 0x7u;
+                bool vec_vrf_insn = (op7 == 0x57u && f3 != 7u && !r.trap) ||
+                                    (op7 == 0x07u && (f3 == 0u || f3 >= 5u));
+                if (idx == 0 && vec_vrf_insn && dirty_vregs != 0) {{
                     bool first = true;
                     for (int vr = 0; vr < 32; vr++) {{
                         if (!(dirty_vregs & (1u << vr))) continue;
@@ -667,9 +701,11 @@ int main(int argc, char** argv) {{
                         }}
                         std::fputc('"', tf);
                     }}
+                    dirty_vregs = 0;
                 }}
+                if (r.trap) dirty_vregs = 0;
                 std::fprintf(tf, "}},\\"mem\\":[");
-                if (last_slot) {{
+                if (mem_here) {{
                     for (size_t m = 0; m < pending_mem.size(); m++) {{
                         if (m) std::fputc(',', tf);
                         const auto& t = pending_mem[m];
@@ -685,8 +721,7 @@ int main(int argc, char** argv) {{
                 }}
                 std::fprintf(tf, "]}}\\n");
             }}
-            dirty_vregs = 0;
-            pending_mem.clear();
+            if (mem_slot < retired.size()) pending_mem.clear();
             if (tohost_written) stop_after_retire = true;
         }}
 
@@ -2608,10 +2643,14 @@ def run_vector_timer_sweep(sim: Path, work_dir: Path) -> int:
             phases += 1
             try:
                 check_result(events)
-                # Each tick lands after the target has started. Even vsetvli,
-                # whose final result is idempotent, must retire before the trap.
-                assert irq["pc"] > pc, "interrupted before vector retirement"
-                assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (2, 0x18, 0, 3)
+                if op == "vsetvli" and offset <= -4 and irq["pc"] == pc:
+                    # Direct vsetvli completes in under four cycles; an earlier tick may
+                    # trap cleanly before issue, leaving pre-vsetvli CSR state intact.
+                    assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (4, 0xd8, 1, 2)
+                else:
+                    # Once in flight, even vsetvli must retire before the trap.
+                    assert irq["pc"] > pc, "interrupted before vector retirement"
+                    assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (2, 0x18, 0, 3)
             except AssertionError as exc:
                 failures.append(f"{op} tick={tick} offset={offset} sepc={irq['pc']:#x}: {exc}")
     assert not failures, f"{len(failures)}/{phases} timer phases failed\n" + "\n".join(failures)

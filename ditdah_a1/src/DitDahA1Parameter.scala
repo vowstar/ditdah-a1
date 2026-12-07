@@ -47,6 +47,7 @@ case class DitDahA1Parameter(
   vectorDlen: Int = 512,
   vectorQueueEntries: Int = 8,
   vectorMemBits: Int = 256,
+  vectorFmaPipes: Int = 1,
   enableZvfhmin: Boolean = false,
   enableZvbb: Boolean = false,
   enableCounters: Boolean = false,
@@ -106,6 +107,7 @@ case class DitDahA1Parameter(
   require(vectorDlen <= vectorVlen, "vectorDlen must not exceed vectorVlen")
   require(Set(1, 4, 8).contains(vectorQueueEntries), "vectorQueueEntries must be 1, 4, or 8")
   require(Set(64, 128, 256, 512).contains(vectorMemBits), "vectorMemBits must be 64, 128, 256, or 512")
+  require(Set(1, 2).contains(vectorFmaPipes), "vectorFmaPipes must be 1 or 2")
   require(!enableVector || vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
   require(!enableZvfhmin || enableVector, "Zvfhmin requires V")
   require(!enableZvbb || enableVector, "Zvbb requires V")
@@ -239,7 +241,10 @@ case class DitDahA1Parameter(
   val cacheLineBytes: Int = 64
   val fetchWords: Int = if iCacheBytes == 0 || enableC then 1 else if issueWidth >= 2 then 4 else 1
   val fetchCountBits: Int = 32 - Integer.numberOfLeadingZeros(fetchWords)
-  val frontendCapacity: Int = if iCacheBytes == 0 || enableC then issueWidth else 2 * math.max(1, fetchWords - 1)
+  val wideUncachedWords: Int = if wideUncachedFetch && issueWidth >= 2 then 4 else 1
+  val frontendFetchWords: Int = math.max(fetchWords, wideUncachedWords)
+  val frontendFetchCountBits: Int = 32 - Integer.numberOfLeadingZeros(frontendFetchWords)
+  val frontendCapacity: Int = if (iCacheBytes != 0 && !enableC) || wideUncachedWords > 1 then 2 * math.max(1, frontendFetchWords - 1) else issueWidth
   val issueCountBits: Int = 32 - Integer.numberOfLeadingZeros(issueWidth)
   val backendCapacity: Int = (6 + loadQueueEntries) * issueWidth
   val pipelineOccupancyBits: Int = 32 - Integer.numberOfLeadingZeros(backendCapacity)

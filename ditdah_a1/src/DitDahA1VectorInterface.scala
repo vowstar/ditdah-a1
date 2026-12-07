@@ -104,10 +104,13 @@ class VectorVrfWritePort(parameter: DitDahA1Parameter) extends Bundle:
 
 class VectorVrfPort(parameter: DitDahA1Parameter) extends Bundle:
   val read = Aligned(Vec(3, new VectorVrfReadPort(parameter)))
+  val read2 = Option.when(parameter.vectorFmaPipes == 2)(Aligned(Vec(3, new VectorVrfReadPort(parameter))))
   val auxRead = Aligned(new VectorVrfReadPort(parameter))
   val write = Aligned(new VectorVrfWritePort(parameter))
   val auxWrite = Aligned(new VectorVrfWritePort(parameter))
   val v0Mask = Flipped(UInt(8))
+  val auxReadAvail = Flipped(Bool())
+  val read1Avail = Flipped(Bool())
 
 // ============================================================================
 // Engine 1: Per-Lane 64-Bit Integer / Fixed-Point / Zvbb / Mask-Logic Unit
@@ -223,9 +226,11 @@ class DitDahA1VectorPermIO(parameter: DitDahA1Parameter) extends HWBundle(parame
   val req = Flipped(new Decoupled(new VectorPermReq(parameter)))
   val resp = Aligned(new Decoupled(new VectorPermResp(parameter)))
   val vrfRead = Aligned(Vec(parameter.vectorLanes.max(1), new VectorVrfReadPort(parameter)))
+  val vrfRead2 = Option.when(parameter.vectorLanes >= 8)(Aligned(Vec(parameter.vectorLanes, new VectorVrfReadPort(parameter))))
   val vrfWrite = Aligned(Vec(parameter.vectorLanes.max(1), new VectorVrfWritePort(parameter)))
   val fpRedReq = Aligned(new Decoupled(new VectorFpReq))
   val fpRedResp = Flipped(new Decoupled(new VectorFpResp))
+  val readIdle = Aligned(Bool())
 
 // ============================================================================
 // Engine 4: Two-Tier Vector LSU (Wide Fast Path + Element-Exact Slow Path)
@@ -308,11 +313,21 @@ class DitDahA1VectorLsuIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val translation = Option.when(parameter.enableTranslation)(Aligned(new TranslationPort(parameter)))
   val wideMem = Aligned(new VectorWideMemPort(parameter))
   val slowMem = Aligned(new MemoryPort(parameter))
+  val fastWrAddr = Aligned(UInt(parameter.vectorLaneAddrBits))
+  val fastWrBurst = Aligned(Bool())
   val preReadValid = Option.when(parameter.vectorReadBursts)(Flipped(Bool()))
   val preReadData = Option.when(parameter.vectorReadBursts)(Flipped(UInt(parameter.vectorMemBits)))
   val storeBeatReq = Option.when(parameter.vectorReadBursts)(Aligned(new Decoupled(UInt(parameter.vectorLaneAddrBits))))
   val storeBeatResp = Option.when(parameter.vectorReadBursts)(Flipped(new Decoupled(UInt(parameter.vectorMemBits))))
   val enterWriteStream = Option.when(parameter.vectorReadBursts)(Aligned(Bool()))
+  val laMode = Option.when(parameter.vectorReadBursts)(Flipped(Bool()))
+  val laDisjointRef = Option.when(parameter.vectorReadBursts)(Flipped(UInt(64)))
+  val laDisjointLen = Option.when(parameter.vectorReadBursts)(Flipped(UInt(3)))
+  val laBeatValid = Option.when(parameter.vectorReadBursts)(Aligned(Bool()))
+  val laBeatIdx = Option.when(parameter.vectorReadBursts)(Aligned(UInt(2)))
+  val laBeatData = Option.when(parameter.vectorReadBursts)(Aligned(UInt(parameter.vectorMemBits)))
+  val laDone = Option.when(parameter.vectorReadBursts)(Aligned(Bool()))
+  val laOk = Option.when(parameter.vectorReadBursts)(Aligned(Bool()))
 
 // ============================================================================
 // Subsystem Structural IOs: VectorVrf, VectorLane, VectorTop

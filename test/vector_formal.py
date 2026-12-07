@@ -58,6 +58,7 @@ def run_sby(
     expect_pass: bool = True,
     timeout: int = 180,
     failed_assertion: str | None = None,
+    engine_override: str | None = None,
 ) -> dict[str, Any]:
     task_dir = work_dir / task_name
     if task_dir.exists():
@@ -78,10 +79,12 @@ def run_sby(
 
     read_lines = [f"read -formal -sv {p.name}" for p in local_svs] + [f"read -formal -sv {wrapper_path.name}"]
     file_lines = [str(p.resolve()) for p in local_svs] + [str(wrapper_path.resolve())]
-    if mode == "prove":
+    if engine_override is not None:
+        engine = engine_override
+    elif mode == "prove":
         engine = "abc pdr"
     elif mode == "bmc" and expect_pass:
-        engine = "abc bmc3"
+        engine = "smtbmc bitwuzla" if shutil.which("bitwuzla") else "abc bmc3"
     else:
         engine = "smtbmc bitwuzla" if shutil.which("bitwuzla") else "smtbmc z3"
     prep_lines = [f"prep -flatten -top {top}"]
@@ -443,8 +446,20 @@ endmodule
 """
 
 
-def make_fp_slide1_zvkt_wrapper() -> str:
-    return """// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+def make_fp_slide1_zvkt_wrapper(inductive_width: int | None = None) -> str:
+    ind_decls = (
+        f"  wire [{inductive_width - 1}:0] a_ctrl, b_ctrl;\n  wire a_dom_ok, b_dom_ok;\n"
+        if inductive_width is not None
+        else ""
+    )
+    ind_a = ".formal_ctrl(a_ctrl), .formal_dom_ok(a_dom_ok), " if inductive_width is not None else ""
+    ind_b = ".formal_ctrl(b_ctrl), .formal_dom_ok(b_dom_ok), " if inductive_width is not None else ""
+    ind_asserts = (
+        "      assert(a_ctrl == b_ctrl);\n      assert(a_dom_ok && b_dom_ok);\n"
+        if inductive_width is not None
+        else ""
+    )
+    return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
 module formal_vector_zvkt_fpslide(
   input clock,
@@ -469,8 +484,8 @@ module formal_vector_zvkt_fpslide(
 
   // Encoding for vfslide1up.vf (f6=0x0e, f3=5) and vfslide1down.vf (f6=0x0f, f3=5)
   wire [5:0] f6 = is_down ? 6'h0f : 6'h0e;
-  wire [31:0] insn = {f6, vm, vs2, rs1, 3'd5, vd, 7'h57};
-  wire [63:0] vtype = {56'd0, ma, ta, sew, lmul};
+  wire [31:0] insn = {{f6, vm, vs2, rs1, 3'd5, vd, 7'h57}};
+  wire [63:0] vtype = {{56'd0, ma, ta, sew, lmul}};
 
   reg init = 1'b1;
   always @(posedge clock) init <= 1'b0;
@@ -478,17 +493,17 @@ module formal_vector_zvkt_fpslide(
     if (init) assume(reset);
     else assume(!reset);
     assume(sew == 3'd2 || sew == 3'd3); // FP32 or FP64
-    assume(lmul == 3'd0);               // m1 for fast bounded induction
+    assume(lmul == 3'd0);               // m1 for fast unbounded induction
     assume(frm <= 3'd4);
     assume(vl <= 8'd4);
   end
 
   wire a_idle, a_disp_ready, a_comm_valid, a_fault;
   wire b_idle, b_disp_ready, b_comm_valid, b_fault;
-
+{ind_decls}
   DitDahA1VectorTop dut_a(
     .clock(clock), .reset(reset), .flush(flush), .storeAllowed(1'b1),
-    .idle(a_idle), .dispatch_ready(a_disp_ready), .dispatch_valid(dispatch_valid),
+    .idle(a_idle), {ind_a}.dispatch_ready(a_disp_ready), .dispatch_valid(dispatch_valid),
     .dispatch_bits_tag(tag), .dispatch_bits_instruction(insn), .dispatch_bits_pc(64'h80000000),
     .dispatch_bits_scalar1(a_s1), .dispatch_bits_scalar2(a_s2), .dispatch_bits_fpScalar(a_fpScalar),
     .dispatch_bits_csr_vstart(7'd0), .dispatch_bits_csr_vxsat(1'b0), .dispatch_bits_csr_vxrm(2'd0),
@@ -509,7 +524,7 @@ module formal_vector_zvkt_fpslide(
 
   DitDahA1VectorTop dut_b(
     .clock(clock), .reset(reset), .flush(flush), .storeAllowed(1'b1),
-    .idle(b_idle), .dispatch_ready(b_disp_ready), .dispatch_valid(dispatch_valid),
+    .idle(b_idle), {ind_b}.dispatch_ready(b_disp_ready), .dispatch_valid(dispatch_valid),
     .dispatch_bits_tag(tag), .dispatch_bits_instruction(insn), .dispatch_bits_pc(64'h80000000),
     .dispatch_bits_scalar1(b_s1), .dispatch_bits_scalar2(b_s2), .dispatch_bits_fpScalar(b_fpScalar),
     .dispatch_bits_csr_vstart(7'd0), .dispatch_bits_csr_vxsat(1'b0), .dispatch_bits_csr_vxrm(2'd0),
@@ -534,13 +549,199 @@ module formal_vector_zvkt_fpslide(
       assert(a_disp_ready == b_disp_ready);
       assert(a_comm_valid == b_comm_valid);
       if (a_comm_valid) assert(a_fault == b_fault);
-      // Cover both vfslide1up.vf and vfslide1down.vf completing with distinct FP scalars
+{ind_asserts}      // Cover both vfslide1up.vf and vfslide1down.vf completing with distinct FP scalars
       cover(a_comm_valid && !a_fault && !is_down && (a_fpScalar != b_fpScalar));
       cover(a_comm_valid && !a_fault && is_down && (a_fpScalar != b_fpScalar));
     end
   end
 endmodule
 """
+
+
+def instrument_fpslide_inductive(rtl_dir: Path, out_dir: Path) -> tuple[Path, Path, Path, int]:
+    """Attach read-only control-equality and domain probes for k-induction."""
+    vrf_txt = (rtl_dir / "DitDahA1VectorVrf.sv").read_text()
+    vrf_out = out_dir / "formal_DitDahA1VectorVrf.sv"
+    vrf_port = "  output [127:0] v0Full\n);"
+    assert vrf_port in vrf_txt, "Could not locate v0Full port in DitDahA1VectorVrf.sv"
+    vrf_txt = vrf_txt.replace(
+        vrf_port,
+        "  output [127:0] v0Full,\n  output [7:0]   formal_vrf_ctrl\n);",
+        1,
+    )
+    vrf_txt = vrf_txt.replace(
+        "endmodule",
+        "  assign formal_vrf_ctrl = {fresh, fresh_0, fresh_1, fresh_2, held, held_0, held_1, held_2};\nendmodule",
+        1,
+    )
+    vrf_out.write_text(vrf_txt)
+
+    sram_out = out_dir / "vrf_l0_bank_16x8.sv"
+    sram_out.write_text("""module vrf_l0_bank_16x8(
+  input  [3:0] R0_addr,
+  input        R0_en,
+               R0_clk,
+  output [7:0] R0_data,
+  input  [3:0] W0_addr,
+  input        W0_en,
+               W0_clk,
+  input  [7:0] W0_data
+);
+  (* anyseq *) reg [7:0] any_rdata;
+  assign R0_data = any_rdata;
+endmodule
+""")
+
+    top_txt = (rtl_dir / "DitDahA1VectorTop.sv").read_text()
+    widths: dict[str, int] = {}
+    for m in re.finditer(r"^\s*reg\s+(?:\[(\d+):0\]\s+)?(\w+);", top_txt, re.M):
+        widths[m.group(2)] = int(m.group(1)) + 1 if m.group(1) else 1
+
+    def sum_w(names: list[str]) -> int:
+        return sum(widths[n] for n in names)
+
+    q_fields = [
+        "disp_tag", "disp_instruction", "disp_vl", "disp_vtypeLo", "disp_vill",
+        "disp_vstart", "disp_frm", "engine", "isVset", "noBody",
+        "vstartNonZero", "lastBeat", "vlMinus1", "fpOp", "fpKind", "fpScalarVf",
+        "fpWid", "fpNar", "fpWideVs2", "fpRdVs1", "fpRdVs2", "fpRdVd",
+        "fpWrMask", "fpWidenRed", "fpIsMerge", "canStream", "streamClass",
+        "isStreamVid",
+    ]
+    q_w = sum_w([f"decQ_0_{f}" for f in q_fields])
+
+    d1_fields = [
+        "d1Disp_tag", "d1Disp_csr_vl", "d1Disp_csr_vtype", "d1Disp_csr_vstart",
+        "d1Disp_csr_frm", "d1Disp_instruction", "d1Disp_csr_vectorEnabled",
+        "d1Disp_csr_fpEnabled", "d1LastBeat", "d1VlMinus1", "d1FpOp",
+        "d1FpScalarVf", "d1FpIsMerge", "d1NarrowRegs", "d1WideEmul",
+        "d1WideEmulOk", "d1WideLmulFp", "d1Emul16Ok", "d1Emul16U3",
+        "d1Emul16Regs", "d1ExtOk0", "d1ExtOk1", "d1ExtOk2", "d1IntOp",
+        "d1IntSigned", "d1IntWid", "d1IntNar", "d1IntWideVs2", "d1IntWideVd",
+        "d1IntMaskDest", "d1IntCarryMask", "d1IntNeedsVs1", "d1IntNeedsVs2",
+        "d1IntNeedsVd", "d1IntExtShift",
+    ]
+    d1_w = sum_w(d1_fields)
+
+    disp_fields = [
+        "disp_tag", "disp_vl", "disp_vtypeLo", "disp_vstart",
+        "disp_frm", "disp_instruction",
+    ]
+    disp_w = sum_w(disp_fields)
+    cb_w = widths["commitBuf_tag"]
+    cs_w = widths["commitSlots_0_tag"] + widths["commitSlots_0_fault"]
+
+    direct_ctrl = [
+        "state", "isBeatStreamReg", "activeLoaded", "faulted", "curStreamClass",
+        "vlMinus1Reg", "decEngine", "decNoBody", "decVstartNonZero",
+        "decLastBeat", "isStreamMaskCmpReg", "isStreamVidReg", "beatIdx",
+        "lastBeatReg", "maskBeatIdx", "rdSent", "rdSent_0", "rdSent_1",
+        "rdSent_2", "rdGot", "rdGot_0", "rdGot_1", "rdGot_2", "execSent",
+        "execGot", "wrSent", "fpAuxRdEn", "fpAuxWrEn", "fpAuxAddr", "fpOpReg",
+        "fpKindReg", "fpWidReg", "fpNarReg", "fpWideVs2Reg", "fpRdVs1Reg",
+        "fpRdVs2Reg", "fpRdVdReg", "fpWrMaskReg", "fpWidenRedReg",
+        "fpIsMergeReg", "fpRedPhase", "fpSlidePhase", "fpSlideEdgeReg",
+        "fpSlideSrcOdd", "commitSlotValid", "commitSlotValid_0",
+        "commitSlotValid_1", "commitSlotValid_2", "commitSlotValid_3",
+        "commitSlotValid_4", "commitSlotValid_5", "commitSlotValid_6",
+        "commitHeadTag", "lsuActive", "permActive", "d1Valid", "d1IsVset",
+        "d1VstartZero", "d1FpIsOpcode", "d1FpHitSew", "d1FpKind", "d1FpWid",
+        "d1FpNar", "d1FpWideVs2", "d1FpRdVs1", "d1FpRdVs2", "d1FpWrMask",
+        "d1IntValid", "d1PermMatched", "d1LsuIsOp", "decQHead", "decQTail",
+        "decQCount",
+    ]
+    fp_elem_w = widths["fpElem"]
+    ctrl_w = (
+        sum_w(direct_ctrl) + fp_elem_w + 8
+        + 10 * q_w + d1_w + disp_w + cb_w + 8 * cs_w
+    )
+
+    extra_lines: list[str] = []
+    for i in range(8):
+        extra_lines.append(f"  wire _f_occ_{i} = ((({i} - decQHead) & 3'd7) < decQCount);")
+        q_concat = ", ".join(f"decQ_{i}_{f}" for f in q_fields)
+        extra_lines.append(f"  wire [{q_w - 1}:0] _f_q_{i} = _f_occ_{i} ? {{{q_concat}}} : {q_w}'d0;")
+    q0_concat = ", ".join(f"decQ0Reg_{f}" for f in q_fields)
+    q1_concat = ", ".join(f"decQ1Reg_{f}" for f in q_fields)
+    extra_lines.append(f"  wire [{q_w - 1}:0] _f_q0 = (decQCount != 4'd0) ? {{{q0_concat}}} : {q_w}'d0;")
+    extra_lines.append(f"  wire [{q_w - 1}:0] _f_q1 = (decQCount > 4'd1) ? {{{q1_concat}}} : {q_w}'d0;")
+    extra_lines.append(f"  wire [{d1_w - 1}:0] _f_d1 = d1Valid ? {{{', '.join(d1_fields)}}} : {d1_w}'d0;")
+    extra_lines.append(
+        f"  wire [{disp_w - 1}:0] _f_disp = (state != 6'd0 || activeLoaded) ? {{{', '.join(disp_fields)}}} : {disp_w}'d0;"
+    )
+    extra_lines.append(f"  wire [{cb_w - 1}:0] _f_cb = (state == 6'd16) ? {{commitBuf_tag}} : {cb_w}'d0;")
+    cs_valids = ["commitSlotValid"] + [f"commitSlotValid_{i}" for i in range(7)]
+    for i, cv in enumerate(cs_valids):
+        extra_lines.append(
+            f"  wire [{cs_w - 1}:0] _f_cs_{i} = {cv} ? {{commitSlots_{i}_tag, commitSlots_{i}_fault}} : {cs_w}'d0;"
+        )
+
+    ctrl_terms = (
+        direct_ctrl + ["_f_fpElem", "_vrf_formal_ctrl"]
+        + [f"_f_q_{i}" for i in range(8)]
+        + ["_f_q0", "_f_q1", "_f_d1", "_f_disp", "_f_cb"]
+        + [f"_f_cs_{i}" for i in range(8)]
+    )
+    extra_lines.append(f"  assign formal_ctrl = {{{', '.join(ctrl_terms)}}};")
+
+    def q_ok(prefix: str) -> str:
+        return (
+            f"(({prefix}engine == 3'd0 || {prefix}engine == 3'd3) && !{prefix}isVset"
+            f" && !{prefix}canStream && ({prefix}fpKind == 3'd4 || {prefix}fpKind == 3'd5)"
+            f" && !{prefix}vstartNonZero)"
+        )
+
+    q0_match = " && ".join(
+        f"(!((decQCount != 4'd0) && (decQHead == 3'd{i})) || (_f_q0 == _f_q_{i}))" for i in range(8)
+    )
+    q1_match = " && ".join(
+        f"(!((decQCount > 4'd1) && (((decQHead + 3'd1) & 3'd7) == 3'd{i})) || (_f_q1 == _f_q_{i}))"
+        for i in range(8)
+    )
+    dom_terms = [
+        "!lsuActive",
+        "!permActive",
+        "!isBeatStreamReg",
+        "(state == 6'd0 || state == 6'd16 || state == 6'd23 || state == 6'd24)",
+        "((state == 6'd0 && !activeLoaded) || ((decEngine == 3'd0 || decEngine == 3'd3) && (fpKindReg == 3'd4 || fpKindReg == 3'd5)))",
+        "(decQCount <= 4'd8)",
+        "(decQTail == ((decQHead + decQCount[2:0]) & 3'd7))",
+        "(!d1Valid || (!d1IsVset && d1FpIsOpcode && d1FpHitSew && (d1FpKind == 3'd4 || d1FpKind == 3'd5)"
+        " && !d1IntValid && !d1PermMatched && !d1LsuIsOp && d1VstartZero && !d1FpWid && !d1FpNar && !d1FpWrMask)"
+        " && (d1Disp_csr_vtype[63:8] == 56'd0) && (d1Disp_csr_vtype[5:3] == 3'd2 || d1Disp_csr_vtype[5:3] == 3'd3)"
+        " && (d1Disp_csr_vtype[2:0] == 3'd0) && (d1Disp_csr_vl <= 8'd4) && (d1Disp_csr_vstart == 7'd0)"
+        " && (d1Disp_csr_frm <= 3'd4) && (d1Disp_csr_vectorEnabled == 1'b1) && (d1Disp_csr_fpEnabled == 1'b1))",
+        f"((decQCount == 4'd0) || {q_ok('decQ0Reg_')})",
+        f"((decQCount <= 4'd1) || {q_ok('decQ1Reg_')})",
+        *[f"(!_f_occ_{i} || {q_ok(f'decQ_{i}_')})" for i in range(8)],
+        f"({q0_match})",
+        f"({q1_match})",
+    ]
+    extra_lines.append("  assign formal_dom_ok = " + " &&\n    ".join(dom_terms) + ";")
+
+    top_txt = top_txt.replace(
+        "  output         idle,\n",
+        f"  output         idle,\n  output [{ctrl_w - 1}:0] formal_ctrl,\n  output         formal_dom_ok,\n  output         ",
+        1,
+    )
+    top_txt = top_txt.replace(
+        "  wire [127:0]     _vrf_v0Full;\n",
+        f"  wire [127:0]     _vrf_v0Full;\n  wire [7:0]       _vrf_formal_ctrl;\n  wire [{fp_elem_w - 1}:0]       _f_fpElem = (state == 6'd23 || state == 6'd24) ? fpElem : {fp_elem_w}'d0;\n",
+        1,
+    )
+    top_txt = top_txt.replace(
+        "    .v0Full                         (_vrf_v0Full)\n",
+        "    .v0Full                         (_vrf_v0Full),\n    .formal_vrf_ctrl                (_vrf_formal_ctrl)\n",
+        1,
+    )
+    top_txt = top_txt.replace(
+        "endmodule",
+        "\n".join(extra_lines) + "\nendmodule",
+        1,
+    )
+    top_out = out_dir / "formal_DitDahA1VectorTop.sv"
+    top_out.write_text(top_txt)
+    return top_out, vrf_out, sram_out, ctrl_w
 
 
 def make_vrf_wrapper() -> str:
@@ -607,7 +808,7 @@ module formal_vector_vrf(
   assign {data[3], data[2], data[1], data[0]} = {ar_data, r2_data, r1_data, r0_data};
 
   function [1:0] bank(input [5:0] a);
-    bank = a[5:4] ^ a[1:0];
+    bank = a[1:0] + a[3:2] + {1'b0, a[4]};
   endfunction
 
   reg [127:0] ref_v0;
@@ -804,6 +1005,7 @@ def make_lsu_wrapper(native: bool = False) -> str:
     .preReadValid(pre_read_valid), .preReadData(pre_read_data),
     .storeBeatReq_ready(store_beat_req_ready),
     .storeBeatResp_valid(store_beat_resp_valid), .storeBeatResp_bits(store_beat_resp_bits),
+    .laMode(1'b0), .laDisjointRef(64'd0), .laDisjointLen(3'd0),
     .translation_request_bits_address(request_va),""" if native else ""
     native_checks = """
   wire [6:0] first_line = wide_address[11:6];
@@ -1064,6 +1266,18 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
         if re.search(r"\bcommit_output_valid_layerCapture\b", backend)
         else "_commit_output_valid"
     )
+    commit_fault_sig = (
+        "_vector_commit_bits_fault"
+        if re.search(r"\b_vector_commit_bits_fault\b", backend)
+        else "vecCommitBits_fault"
+    )
+    disp_valid_sig = (
+        "vector_dispatch_valid"
+        if re.search(r"\bvector_dispatch_valid\b", backend)
+        else "vecDispValid"
+    )
+    for sig in (commit_valid_sig, commit_fault_sig, disp_valid_sig, "commitConsume"):
+        assert re.search(rf"\b{re.escape(sig)}\b", backend), f"Missing {sig} in DitDahA1Backend.sv"
     monitor = f"""
   wire vector_retired = {commit_valid_sig} && commitPackets_0_vector && !commitPackets_0_instruction_fault;
   reg vec_mutated_unretired;
@@ -1075,7 +1289,7 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
       irq_after_retire <= 1'b0;
     end else begin
       if (vector_retired) vec_mutated_unretired <= 1'b0;
-      if (commitConsume && !vecCommitBits_fault) begin
+      if (commitConsume && !{commit_fault_sig}) begin
         assert(!vec_mutated_unretired || vector_retired);
         vec_mutated_unretired <= 1'b1;
       end
@@ -1086,7 +1300,7 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
       irq_waiting <= vec_mutated_unretired && {interrupt_eligible} && !vector_retired;
       irq_after_retire <= irq_waiting && vector_retired && {interrupt_eligible} && !{redirect_sig};
       irq_after_clean_retire: cover(irq_after_retire && !vec_mutated_unretired && {take_irq[1]});
-      dispatch_during_retire: cover(vec_mutated_unretired && _vector_dispatch_ready && vecDispValid && !vecFlushReg);
+      dispatch_during_retire: cover(vec_mutated_unretired && _vector_dispatch_ready && {disp_valid_sig} && !vecFlushReg);
     end
   end
 """
@@ -1212,7 +1426,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     if 3 in groups:
         print(f"[3/7] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)")
-        # Stub DitDahA1VectorFpu (unused by vfslide1{up,down}.vf which are pure bit-moves) for fast SMT
+        # Sound idle stubs for units unused by vfslide1{up,down}.vf (each asserts !req_valid)
         fpu_stub = args.output / "DitDahA1VectorFpu_stub.sv"
         fpu_stub.write_text("""module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
   input clock, reset, flush,
@@ -1232,19 +1446,178 @@ def main() -> None:
   assign resp_bits_fflags = 5'd0;
 endmodule
 """)
+        int_stub = args.output / "DitDahA1VectorInt_stub.sv"
+        int_stub.write_text("""module DitDahA1VectorInt(
+  input clock, reset, flush,
+  output req_ready, input req_valid,
+  input [3:0] req_bits_tag, input [6:0] req_bits_op, input [1:0] req_bits_sew, req_bits_vxrm,
+  input req_bits_signed, req_bits_widening, req_bits_narrowing, req_bits_masked, req_bits_carryMask,
+  input [63:0] req_bits_vs1, req_bits_vs2, req_bits_vs2Hi, req_bits_vd,
+  input [7:0] req_bits_mask, req_bits_activeMask,
+  input resp_ready, output resp_valid,
+  output [3:0] resp_bits_tag, output [63:0] resp_bits_result, resp_bits_resultHi,
+  output [7:0] resp_bits_maskResult, resp_bits_byteMask, resp_bits_byteMaskHi,
+  output resp_bits_vxsat
+);
+  assign req_ready = 1'b1; assign resp_valid = 1'b0;
+  assign resp_bits_tag = 4'd0; assign resp_bits_result = 64'd0; assign resp_bits_resultHi = 64'd0;
+  assign resp_bits_maskResult = 8'd0; assign resp_bits_byteMask = 8'd0; assign resp_bits_byteMaskHi = 8'd0;
+  assign resp_bits_vxsat = 1'b0;
+  always @(posedge clock) if (!reset) assert(!req_valid);
+endmodule
+""")
+        perm_stub = args.output / "DitDahA1VectorPerm_stub.sv"
+        perm_stub.write_text("""module DitDahA1VectorPerm(
+  input clock, reset, flush,
+  output req_ready, input req_valid,
+  input [2:0] req_bits_tag, input [5:0] req_bits_op, input [1:0] req_bits_sew,
+  input [2:0] req_bits_lmul, req_bits_frm,
+  input req_bits_widening, req_bits_ordered, req_bits_masked, req_bits_ta, req_bits_ma,
+  input [7:0] req_bits_vl, input [6:0] req_bits_vstart,
+  input [4:0] req_bits_vs1, req_bits_vs2, req_bits_vd,
+  input [63:0] req_bits_scalar, input [127:0] req_bits_v0Mask,
+  input resp_ready, output resp_valid,
+  output [2:0] resp_bits_tag, output resp_bits_hasScalar, output [63:0] resp_bits_scalarResult,
+  output [4:0] resp_bits_fflags, output resp_bits_setVsDirty, resp_bits_fault,
+  output [63:0] resp_bits_cause, resp_bits_tval,
+  input vrfRead_0_req_ready, output vrfRead_0_req_valid, output [5:0] vrfRead_0_req_bits_addr,
+  output vrfRead_0_resp_ready, input vrfRead_0_resp_valid, input [63:0] vrfRead_0_resp_bits_data,
+  input vrfWrite_0_req_ready, output vrfWrite_0_req_valid, output [5:0] vrfWrite_0_req_bits_addr,
+  output [63:0] vrfWrite_0_req_bits_data, output [7:0] vrfWrite_0_req_bits_byteMask,
+  input fpRedReq_ready, output fpRedReq_valid, output [3:0] fpRedReq_bits_tag,
+  output [5:0] fpRedReq_bits_op, output [1:0] fpRedReq_bits_sew, output [2:0] fpRedReq_bits_frm,
+  output fpRedReq_bits_widening, fpRedReq_bits_narrowing, fpRedReq_bits_masked,
+  output [63:0] fpRedReq_bits_vs1, fpRedReq_bits_vs2, fpRedReq_bits_vs2Hi, fpRedReq_bits_vd,
+  output [3:0] fpRedReq_bits_mask, fpRedReq_bits_elemActive,
+  output [7:0] fpRedReq_bits_byteMask, fpRedReq_bits_byteMaskHi,
+  output fpRedResp_ready, input fpRedResp_valid, input [3:0] fpRedResp_bits_tag,
+  input [63:0] fpRedResp_bits_result, fpRedResp_bits_resultHi,
+  input [3:0] fpRedResp_bits_maskResult, input [7:0] fpRedResp_bits_byteMask, fpRedResp_bits_byteMaskHi,
+  input [4:0] fpRedResp_bits_fflags, output readIdle
+);
+  assign req_ready = 1'b1; assign resp_valid = 1'b0; assign readIdle = 1'b1;
+  assign resp_bits_tag = 3'd0; assign resp_bits_hasScalar = 1'b0; assign resp_bits_scalarResult = 64'd0;
+  assign resp_bits_fflags = 5'd0; assign resp_bits_setVsDirty = 1'b0; assign resp_bits_fault = 1'b0;
+  assign resp_bits_cause = 64'd0; assign resp_bits_tval = 64'd0;
+  assign vrfRead_0_req_valid = 1'b0; assign vrfRead_0_req_bits_addr = 6'd0; assign vrfRead_0_resp_ready = 1'b1;
+  assign vrfWrite_0_req_valid = 1'b0; assign vrfWrite_0_req_bits_addr = 6'd0;
+  assign vrfWrite_0_req_bits_data = 64'd0; assign vrfWrite_0_req_bits_byteMask = 8'd0;
+  assign fpRedReq_valid = 1'b0; assign fpRedReq_bits_tag = 4'd0; assign fpRedReq_bits_op = 6'd0;
+  assign fpRedReq_bits_sew = 2'd0; assign fpRedReq_bits_frm = 3'd0;
+  assign fpRedReq_bits_widening = 1'b0; assign fpRedReq_bits_narrowing = 1'b0; assign fpRedReq_bits_masked = 1'b0;
+  assign fpRedReq_bits_vs1 = 64'd0; assign fpRedReq_bits_vs2 = 64'd0;
+  assign fpRedReq_bits_vs2Hi = 64'd0; assign fpRedReq_bits_vd = 64'd0;
+  assign fpRedReq_bits_mask = 4'd0; assign fpRedReq_bits_elemActive = 4'd0;
+  assign fpRedReq_bits_byteMask = 8'd0; assign fpRedReq_bits_byteMaskHi = 8'd0;
+  assign fpRedResp_ready = 1'b1;
+  always @(posedge clock) if (!reset) assert(!req_valid);
+endmodule
+""")
+        lsu_stub = args.output / "DitDahA1VectorLsu_stub.sv"
+        lsu_stub.write_text("""module DitDahA1VectorLsu(
+  input clock, reset, flush, storeAllowed,
+  output faultFree, req_ready, input req_valid,
+  input [2:0] req_bits_tag, input req_bits_isStore, input [1:0] req_bits_mode,
+  input req_bits_fof, req_bits_wholeReg, req_bits_maskMem, input [2:0] req_bits_nf,
+  input [1:0] req_bits_dataEew, req_bits_indexEew, input req_bits_masked, req_bits_ta, req_bits_ma,
+  input [7:0] req_bits_vl, input [6:0] req_bits_vstart, input [4:0] req_bits_vd, req_bits_vs2,
+  input [63:0] req_bits_baseAddr, req_bits_stride, input [127:0] req_bits_v0Mask, input [1:0] req_bits_privilege,
+  input resp_ready, output resp_valid,
+  output [2:0] resp_bits_tag, output resp_bits_fofTruncated, output [7:0] resp_bits_newVl,
+  output [6:0] resp_bits_nextVstart, output resp_bits_setVsDirty, resp_bits_fault,
+  output [63:0] resp_bits_cause, resp_bits_tval,
+  input vrfRead_0_req_ready, output vrfRead_0_req_valid, output [5:0] vrfRead_0_req_bits_addr,
+  output vrfRead_0_resp_ready, input vrfRead_0_resp_valid, input [63:0] vrfRead_0_resp_bits_data,
+  input vrfWrite_0_req_ready, output vrfWrite_0_req_valid, output [5:0] vrfWrite_0_req_bits_addr,
+  output [63:0] vrfWrite_0_req_bits_data, output [7:0] vrfWrite_0_req_bits_byteMask,
+  input [127:0] pmp_config, input [479:0] pmp_address,
+  input translation_request_ready, output translation_request_valid,
+  output [63:0] translation_request_bits_address, output [1:0] translation_request_bits_privilege,
+  output translation_request_bits_fetch, translation_request_bits_write, translation_request_bits_atomic,
+  output translation_response_ready, input translation_response_valid,
+  input [63:0] translation_response_bits_address, input translation_response_bits_fault,
+  input [63:0] translation_response_bits_cause,
+  input wideMem_request_ready, output wideMem_request_valid,
+  output [63:0] wideMem_request_bits_address, wideMem_request_bits_data,
+  output [7:0] wideMem_request_bits_mask, output wideMem_request_bits_write,
+  output [7:0] wideMem_request_bits_tag, output wideMem_request_bits_privileged,
+  output wideMem_response_ready, input wideMem_response_valid,
+  input [63:0] wideMem_response_bits_data, input wideMem_response_bits_fault,
+  input [7:0] wideMem_response_bits_tag,
+  input slowMem_request_ready, output slowMem_request_valid,
+  output [1:0] slowMem_request_bits_cacheOperation,
+  output [63:0] slowMem_request_bits_address, slowMem_request_bits_data,
+  output [2:0] slowMem_request_bits_size, output [7:0] slowMem_request_bits_mask, slowMem_request_bits_tag,
+  output slowMem_request_bits_write, slowMem_request_bits_fetch, slowMem_request_bits_privileged,
+  output slowMem_request_bits_atomic, output [4:0] slowMem_request_bits_atomicOperation,
+  output slowMem_request_bits_scEligible, output [2:0] slowMem_request_bits_refillSize,
+  output slowMem_response_ready, input slowMem_response_valid,
+  input [63:0] slowMem_response_bits_data, input slowMem_response_bits_fault,
+  input [7:0] slowMem_response_bits_tag, input slowMem_response_bits_last,
+  output [5:0] fastWrAddr, output fastWrBurst
+);
+  assign faultFree = 1'b0; assign req_ready = 1'b1; assign resp_valid = 1'b0;
+  assign resp_bits_tag = 3'd0; assign resp_bits_fofTruncated = 1'b0; assign resp_bits_newVl = 8'd0;
+  assign resp_bits_nextVstart = 7'd0; assign resp_bits_setVsDirty = 1'b0; assign resp_bits_fault = 1'b0;
+  assign resp_bits_cause = 64'd0; assign resp_bits_tval = 64'd0;
+  assign vrfRead_0_req_valid = 1'b0; assign vrfRead_0_req_bits_addr = 6'd0; assign vrfRead_0_resp_ready = 1'b1;
+  assign vrfWrite_0_req_valid = 1'b0; assign vrfWrite_0_req_bits_addr = 6'd0;
+  assign vrfWrite_0_req_bits_data = 64'd0; assign vrfWrite_0_req_bits_byteMask = 8'd0;
+  assign translation_request_valid = 1'b0; assign translation_request_bits_address = 64'd0;
+  assign translation_request_bits_privilege = 2'd0; assign translation_request_bits_fetch = 1'b0;
+  assign translation_request_bits_write = 1'b0; assign translation_request_bits_atomic = 1'b0;
+  assign translation_response_ready = 1'b1;
+  assign wideMem_request_valid = 1'b0; assign wideMem_request_bits_address = 64'd0;
+  assign wideMem_request_bits_data = 64'd0; assign wideMem_request_bits_mask = 8'd0;
+  assign wideMem_request_bits_write = 1'b0; assign wideMem_request_bits_tag = 8'd0;
+  assign wideMem_request_bits_privileged = 1'b0; assign wideMem_response_ready = 1'b1;
+  assign slowMem_request_valid = 1'b0; assign slowMem_request_bits_cacheOperation = 2'd0;
+  assign slowMem_request_bits_address = 64'd0; assign slowMem_request_bits_data = 64'd0;
+  assign slowMem_request_bits_size = 3'd0; assign slowMem_request_bits_mask = 8'd0;
+  assign slowMem_request_bits_tag = 8'd0; assign slowMem_request_bits_write = 1'b0;
+  assign slowMem_request_bits_fetch = 1'b0; assign slowMem_request_bits_privileged = 1'b0;
+  assign slowMem_request_bits_atomic = 1'b0; assign slowMem_request_bits_atomicOperation = 5'd0;
+  assign slowMem_request_bits_scEligible = 1'b0; assign slowMem_request_bits_refillSize = 3'd0;
+  assign slowMem_response_ready = 1'b1; assign fastWrAddr = 6'd0; assign fastWrBurst = 1'b0;
+  always @(posedge clock) if (!reset) assert(!req_valid);
+endmodule
+""")
         top_svs = [
             args.rtl_128 / "DitDahA1VectorTop.sv",
             args.rtl_128 / "DitDahA1VectorVrf.sv",
-            args.rtl_128 / "DitDahA1VectorInt.sv",
+            int_stub,
             args.rtl_128 / "DitDahA1VectorFp.sv",
-            args.rtl_128 / "DitDahA1VectorPerm.sv",
-            args.rtl_128 / "DitDahA1VectorLsu.sv",
-            args.rtl_128 / "DitDahA1Pmp.sv",
+            perm_stub,
+            lsu_stub,
             fpu_stub,
             *sorted(args.rtl_128.glob("vrf_l*.sv")),
         ]
+        ind_top, ind_vrf, ind_sram, ind_w = instrument_fpslide_inductive(args.rtl_128, args.output)
+        prove_svs = [
+            ind_top,
+            ind_vrf,
+            int_stub,
+            args.rtl_128 / "DitDahA1VectorFp.sv",
+            perm_stub,
+            lsu_stub,
+            fpu_stub,
+            ind_sram,
+        ]
+        fpslide_prove_wrap = make_fp_slide1_zvkt_wrapper(inductive_width=ind_w)
         fpslide_wrap = make_fp_slide1_zvkt_wrapper()
-        reports.append(run_sby(args.output, "zvkt_fpslide_prove", "formal_vector_zvkt_fpslide", "prove", 16, top_svs, fpslide_wrap))
+        prove_engine = "smtbmc bitwuzla" if shutil.which("bitwuzla") else None
+        reports.append(
+            run_sby(
+                args.output,
+                "zvkt_fpslide_prove",
+                "formal_vector_zvkt_fpslide",
+                "prove",
+                2 if prove_engine else 16,
+                prove_svs,
+                fpslide_prove_wrap,
+                engine_override=prove_engine,
+            )
+        )
         reports.append(run_sby(args.output, "zvkt_fpslide_cover", "formal_vector_zvkt_fpslide", "cover", 16, top_svs, fpslide_wrap))
         mut_top = args.output / "mut_DitDahA1VectorTop.sv"
         top_txt = (args.rtl_128 / "DitDahA1VectorTop.sv").read_text()
@@ -1254,7 +1627,7 @@ endmodule
             args.rtl_128 / "DitDahA1VectorTop.sv",
             mut_top,
             m_cv.group(0),
-            f"assign commit_valid = ({m_cv.group(1)}) & ~disp_fpScalar[0];",
+            f"assign commit_valid = ({m_cv.group(1)}) & ~disp_scalar1[0];",
         )
         reports.append(
             run_sby(args.output, "zvkt_fpslide_neg", "formal_vector_zvkt_fpslide", "bmc", 16, [mut_top, *top_svs[1:]], fpslide_wrap, expect_pass=False)

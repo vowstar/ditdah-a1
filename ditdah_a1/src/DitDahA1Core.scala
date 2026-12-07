@@ -34,7 +34,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     if parameter.pmpEntries != 0 then frontend.io.pmp.get :<= backend.io.pmp.get
     backend.io.instruction :<>= frontend.io.output
     frontend.io.backendIdle.foreach(_ := backend.io.idle.get)
-    if parameter.iCacheBytes != 0 then frontend.io.invalidate.get := backend.io.invalidate.get
+    if parameter.iCacheBytes != 0 || parameter.wideUncachedFetch then frontend.io.invalidate.get := backend.io.invalidate.get
     frontend.io.redirect := backend.io.redirect
     frontend.io.redirectPc := backend.io.redirectPc
     frontend.io.prediction.foreach(_ :<= backend.io.prediction.get)

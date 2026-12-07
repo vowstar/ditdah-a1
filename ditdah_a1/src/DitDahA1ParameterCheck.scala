@@ -356,9 +356,13 @@ object DitDahA1ParameterCheck:
     assert(!DitDahA1Config.document(baseline)("implementation")("extensions").arr.exists(_.str == "V"))
     val vecBase = rtl.copy(floatingPointBits = 64, enableVector = true)
     assert(vecBase.vectorVlen == 512 && vecBase.vectorDlen == 512 && vecBase.vectorLanes == 8)
-    assert(vecBase.vectorQueueEntries == 8 && vecBase.vectorMemBits == 256)
+    assert(vecBase.vectorQueueEntries == 8 && vecBase.vectorMemBits == 256 && vecBase.vectorFmaPipes == 1)
     vecBase.validateRtl()
     assert(DitDahA1Config.parameter(DitDahA1Config.document(vecBase)) == vecBase)
+    val vecDualFma = vecBase.copy(vectorFmaPipes = 2)
+    vecDualFma.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(vecDualFma)) == vecDualFma)
+    assert(DitDahA1Config.document(vecDualFma)("implementation")("vectorFmaPipes").num == 2)
     val vecExts = DitDahA1Config.document(vecBase.copy(enableZvfhmin = true, enableZvbb = true))("implementation")("extensions").arr.map(_.str).toSet
     assert(Set("V", "Zvkt", "Zvfhmin", "Zvbb").subsetOf(vecExts))
     for vlen <- Seq(128, 256, 512, 1024, 2048); dlen <- Seq(64, 128, 256, 512, 1024, 2048) if dlen <= vlen do
@@ -379,6 +383,8 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorVlen = 128, vectorDlen = 64, vectorMemBits = 128); () }
     rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorQueueEntries = 2); () }
     rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorMemBits = 32); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorFmaPipes = 0); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorFmaPipes = 3); () }
     rejects { rtl.copy(floatingPointBits = 64, enableZvfhmin = true); () }
     rejects { rtl.copy(floatingPointBits = 64, enableZvbb = true); () }
     println("Configuration contracts passed")

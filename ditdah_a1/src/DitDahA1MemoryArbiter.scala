@@ -39,11 +39,24 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val bits = 32 - Integer.numberOfLeadingZeros(count - 1)
     val owner = Reg(UInt(bits))
     val next = RegInit(0.U(bits))
+    val fetchWait = Option.when(enableBypass && count == 3)(RegInit(0.U(3)))
     val request = Reg(new MemoryRequest(parameter))
     val idle = state === 0.U(2)
     val valid = (0 until count).map(i => ports(i).request.valid)
-    val selected = select(valid, next)
+    val rrSelected = select(valid, next)
     val anyValid = valid.foldLeft[Referable[Bool]](false.B)(_ | _)
+    val selected = if enableBypass && count == 3 then
+      val fw = fetchWait.get
+      val vecPreferFetch = valid(2) & valid(0) & !valid(1) & (fw =/= 7.U(3))
+      val chosen = vecPreferFetch.?(2.U(bits), rrSelected)
+      when(idle & anyValid) {
+        when(chosen === 0.U(bits)) { fw := 0.U(3) }
+          .otherwise {
+            when(valid(0) & (fw =/= 7.U(3))) { fw := (fw + 1.U(3)).asBits.bits(2, 0).asUInt }
+          }
+      }
+      chosen
+    else rrSelected
     val bypass = enableBypass.B & idle & anyValid
     down.request.valid := (state === 1.U(2)) | bypass
     down.request.bits :<= request

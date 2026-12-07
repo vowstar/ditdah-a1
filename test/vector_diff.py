@@ -830,9 +830,39 @@ int main(int argc, char** argv) {{
             bool post_vxsat = dut.tr_vec_vxsat;
             uint8_t post_fflags = dut.tr_vec_fflags;
 
+            auto is_mem_insn = [](uint32_t insn, bool trap) -> bool {{
+                if (trap) return true;
+                if ((insn & 3u) != 3u) {{
+                    uint32_t q = insn & 3u;
+                    uint32_t f3 = (insn >> 13) & 7u;
+                    return (q == 0u && f3 != 0u) ||
+                           (q == 2u && (f3 == 1u || f3 == 2u || f3 == 3u || f3 == 5u || f3 == 6u || f3 == 7u));
+                }}
+                uint32_t op7 = insn & 0x7fu;
+                uint32_t f3 = (insn >> 12) & 7u;
+                return op7 == 0x03u || op7 == 0x07u || op7 == 0x23u || op7 == 0x27u ||
+                       op7 == 0x2fu || op7 == 0x0fu || (op7 == 0x73u && f3 == 4u);
+            }};
+            size_t mem_slot = retired.size();
+            for (size_t j = 0; j < retired.size(); j++) {{
+                uint32_t jop = retired[j].insn & 0x7fu;
+                uint32_t jf3 = (retired[j].insn >> 12) & 0x7u;
+                if ((jop == 0x07u || jop == 0x27u) && (jf3 == 0u || jf3 >= 5u)) {{
+                    mem_slot = j;
+                    break;
+                }}
+            }}
+            if (mem_slot == retired.size()) {{
+                for (size_t j = 0; j < retired.size(); j++) {{
+                    if (is_mem_insn(retired[j].insn, retired[j].trap)) {{
+                        mem_slot = j;
+                        break;
+                    }}
+                }}
+            }}
             for (size_t idx = 0; idx < retired.size(); idx++) {{
                 const auto& r = retired[idx];
-                bool last_slot = (idx + 1 == retired.size());
+                bool mem_here = (idx == mem_slot);
                 std::fprintf(
                     tf,
                     "{{\\"order\\":%llu,\\"pc\\":%llu,\\"insn\\":%u,\\"priv\\":%u,\\"trap\\":%s,\\"cause\\":%llu,\\"tval\\":%llu,"
@@ -846,7 +876,11 @@ int main(int argc, char** argv) {{
                     (unsigned long long)post_vtype, (unsigned long long)post_vstart,
                     (unsigned)post_vxrm, (unsigned)post_vxsat, (unsigned)post_fflags
                 );
-                if (last_slot && dirty_vregs) {{
+                uint32_t op7 = r.insn & 0x7fu;
+                uint32_t f3 = (r.insn >> 12) & 0x7u;
+                bool vec_vrf_insn = (op7 == 0x57u && f3 != 7u && !r.trap) ||
+                                    (op7 == 0x07u && (f3 == 0u || f3 >= 5u));
+                if (idx == 0 && vec_vrf_insn && dirty_vregs) {{
                     bool first = true;
                     for (int vr = 0; vr < 32; vr++) {{
                         if (!(dirty_vregs & (1u << vr))) continue;
@@ -858,9 +892,11 @@ int main(int argc, char** argv) {{
                         }}
                         std::fputc('"', tf);
                     }}
+                    dirty_vregs = 0;
                 }}
+                if (r.trap) dirty_vregs = 0;
                 std::fprintf(tf, "}},\\"mem\\":[");
-                if (last_slot) {{
+                if (mem_here) {{
                     for (size_t m = 0; m < pending_mem.size(); m++) {{
                         if (m) std::fputc(',', tf);
                         const auto& t = pending_mem[m];
@@ -876,8 +912,7 @@ int main(int argc, char** argv) {{
                 }}
                 std::fprintf(tf, "]}}\\n");
             }}
-            dirty_vregs = 0;
-            pending_mem.clear();
+            if (mem_slot < retired.size()) pending_mem.clear();
             if (tohost_written && drain_after_tohost < 0) {{
                 drain_after_tohost = 0;
             }}

@@ -109,7 +109,9 @@ object VectorIntOp:
   val Wsll = 62
 
   def streams(op: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
-    (op === Add.U(7)) | (op === Mul.U(7)) | (op === Macc.U(7))
+    (op <= Max.U(7)) | (op === Merge.U(7)) | (op === Mv.U(7)) |
+      (op === Mul.U(7)) | (op === Macc.U(7)) | (op === Andn.U(7)) |
+      ((op >= Mseq.U(7)) & (op <= Msgt.U(7)))
 
   def isMulOp(op: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     (op === Smul.U(7)) | ((op >= Mul.U(7)) & (op <= Wmaccus.U(7)))
@@ -534,6 +536,57 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     (packBits(sumBits), bCout, eCout)
 
+  // Compact 16-nibble carry-select + 4-level prefix 64-bit segmented adder (low gate depth and small area).
+  private def segClaAdd64(a: Referable[UInt], b: Referable[UInt], cinAll: Boolean, sew: Referable[UInt])
+      (using Arena, Context, Block, InstanceContext): (Referable[UInt], Seq[Referable[Bool]]) =
+    val links = byteLinks(sew)
+    val aB = a.asBits
+    val bB = b.asBits
+    val sum0 = (0 until 16).map { ni =>
+      val x = (0.B(1) ## aB.bits(ni * 4 + 3, ni * 4)).asUInt
+      val y = (0.B(1) ## bB.bits(ni * 4 + 3, ni * 4)).asUInt
+      x + y
+    }
+    val sum1 = (0 until 16).map { ni =>
+      val x = (0.B(1) ## aB.bits(ni * 4 + 3, ni * 4)).asUInt
+      val y = (0.B(1) ## bB.bits(ni * 4 + 3, ni * 4)).asUInt
+      x + y + 1.U(5)
+    }
+    val isStart = (0 until 8).map(bi => if bi == 0 then true.B else !links(bi - 1))
+    val gInit = (0 until 16).map { ni =>
+      val g0 = sum0(ni).asBits.bit(4)
+      val g1 = sum1(ni).asBits.bit(4)
+      if cinAll && (ni % 2 == 0) then isStart(ni / 2).?(g1, g0) else g0
+    }
+    val pInit = (0 until 16).map { ni =>
+      val prop4 = sum0(ni).asBits.bits(3, 0) === 0xf.B(4)
+      if ni % 2 == 0 then !isStart(ni / 2) & prop4 else prop4
+    }
+    var g: Seq[Referable[Bool]] = gInit
+    var p: Seq[Referable[Bool]] = pInit
+    for d <- Seq(1, 2, 4, 8) do
+      val gPrev = g
+      val pPrev = p
+      g = (0 until 16).map(ni => if ni >= d then gPrev(ni) | (pPrev(ni) & gPrev(ni - d)) else gPrev(ni))
+      p = (0 until 16).map(ni => if ni >= d then pPrev(ni) & pPrev(ni - d) else pPrev(ni))
+    val out = packBits((0 until 16).map { ni =>
+      val cin =
+        if ni == 0 then cinAll.B
+        else if ni % 2 == 0 then isStart(ni / 2).?(cinAll.B, g(ni - 1))
+        else g(ni - 1)
+      cin.?(sum1(ni).asBits.bits(3, 0), sum0(ni).asBits.bits(3, 0))
+    })
+    val bCout = (0 until 8).map(bi => g(2 * bi + 1))
+    val eCout = (0 until 8).map { i =>
+      val c16 = if i < 4 then bCout(2 * i + 1) else false.B
+      val c32 = if i < 2 then bCout(4 * i + 3) else false.B
+      val c64 = if i == 0 then bCout(7) else false.B
+      val lo = sew.asBits.bit(0).?(c16, bCout(i))
+      val hi = sew.asBits.bit(0).?(c64, c32)
+      sew.asBits.bit(1).?(hi, lo)
+    }
+    (out, eCout)
+
   // Fast 6-level segmented +1 incrementer (data + elemInc) where prefix-AND runs in parallel with inc.
   private def segInc64(data: Referable[UInt], incByte: Seq[Referable[Bool]], sew: Referable[UInt])
       (using Arena, Context, Block, InstanceContext): Referable[UInt] =
@@ -817,145 +870,66 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val (s1, c1) = csa32(a, b, c, w)
     csa32(s1, c1, d, w)
 
-  // Dadda column reducer: reduces bit columns to 2 rows (sum, carry) in O(log H) FA levels (0 CPA).
-  private def daddaReduce(initCols: Seq[Seq[Referable[Bool]]], w: Int,
-                          breakAt16: Option[Referable[Bool]] = None)
-      (using Arena, Context, Block, InstanceContext): (Referable[Bits], Referable[Bits]) =
-    val cols = Array.tabulate(w)(c => collection.mutable.ArrayBuffer.from(initCols(c)))
-    val maxH = cols.map(_.size).max
-    val targets = Seq(28, 19, 13, 9, 6, 4, 3, 2).filter(_ < maxH)
-    for tgt <- targets do
-      val carryTo = Array.fill(w)(collection.mutable.ArrayBuffer.empty[Referable[Bool]])
-      for c <- 0 until w do
-        val col = cols(c)
-        val out = collection.mutable.ArrayBuffer.empty[Referable[Bool]]
-        var idx = 0
-        var rem = col.size + carryTo(c).size
-        while rem > tgt do
-          if rem >= tgt + 2 && idx + 2 < col.size then
-            val a = col(idx); val b = col(idx + 1); val d = col(idx + 2)
-            idx += 3
-            val ab = a ^ b
-            out += (ab ^ d)
-            if c + 1 < w then
-              val cy = (a & b) | (d & ab)
-              carryTo(c + 1) += (if c == 15 && breakAt16.isDefined then !breakAt16.get & cy else cy)
-            rem -= 2
-          else if idx + 1 < col.size then
-            val a = col(idx); val b = col(idx + 1)
-            idx += 2
-            out += (a ^ b)
-            if c + 1 < w then
-              val cy = a & b
-              carryTo(c + 1) += (if c == 15 && breakAt16.isDefined then !breakAt16.get & cy else cy)
-            rem -= 1
-          else
-            rem = tgt
-        while idx < col.size do
-          out += col(idx)
-          idx += 1
-        out ++= carryTo(c)
-        cols(c) = out
-    assert(cols.forall(_.size <= 2), s"daddaReduce did not converge: max=${cols.map(_.size).max}")
-    val sBits = (0 until w).map(c => if cols(c).nonEmpty then cols(c)(0).asBits else 0.B(1))
-    val cBits = (0 until w).map(c => if cols(c).size >= 2 then cols(c)(1).asBits else 0.B(1))
-    (packBits(sBits).asBits, packBits(cBits).asBits)
-
-  // Shared 32x32 segmented Dadda-tree multiplier tile (4x 16x16 CSA trees, 0 CPAs in tile stage).
-  // Returns (sLo32, cLo32, sHi32, cHi32, q01S, q01C, q10S, q10C).
+  // Shared 32x32 segmented multiplier tile using eight 17x9 signed sub-multipliers.
+  // Returns 8x 25-bit signed sub-products (p0..p7).
   private def mulTile32(x: Referable[UInt], y: Referable[UInt],
                         is8: Referable[Bool], is16: Referable[Bool],
-                        sgnA: Referable[Bool], sgnB: Referable[Bool],
-                        wide32: Referable[Bool])
-      (using Arena, Context, Block, InstanceContext):
-      (Referable[UInt], Referable[UInt], Referable[UInt], Referable[UInt],
-       Referable[UInt], Referable[UInt], Referable[UInt], Referable[UInt]) =
+                        sgnA: Referable[Bool], sgnB: Referable[Bool])
+      (using Arena, Context, Block, InstanceContext): Seq[Referable[UInt]] =
     val xB = x.asBits
     val yB = y.asBits
-    val notIs8 = !is8
+    def ext8To17(b: Referable[Bits], sgn: Referable[Bool]): Referable[Bits] =
+      (sgn & b.bit(7)).?(0x1ff.B(9), 0.B(9)) ## b
+    def ext16To17(h: Referable[Bits], sgn: Referable[Bool]): Referable[Bits] =
+      (sgn & h.bit(15)).?(1.B(1), 0.B(1)) ## h
+    def ext8To9(b: Referable[Bits], sgn: Referable[Bool]): Referable[Bits] =
+      (sgn & b.bit(7)).?(1.B(1), 0.B(1)) ## b
 
-    def build16Cols(xOff: Int, yOff: Int, gateCross: Boolean): Array[collection.mutable.ArrayBuffer[Referable[Bool]]] =
-      val cols = Array.fill(32)(collection.mutable.ArrayBuffer.empty[Referable[Bool]])
-      for i <- 0 until 16; j <- 0 until 16 do
-        val c = i + j
-        val pp =
-          if gateCross && ((i < 8) != (j < 8)) then notIs8 & xB.bit(xOff + i) & yB.bit(yOff + j)
-          else xB.bit(xOff + i) & yB.bit(yOff + j)
-        cols(c) += pp
-      cols
+    val xLo = ext16To17(xB.bits(15, 0), is16 & sgnA)
+    val xLoU = 0.B(1) ## xB.bits(15, 0)
+    val xHi = ext16To17(xB.bits(31, 16), sgnA)
+    val y0 = ext8To9(yB.bits(7, 0), is8 & sgnB).asSInt
+    val y1 = ext8To9(yB.bits(15, 8), (is8 | is16) & sgnB).asSInt
+    val y2 = ext8To9(yB.bits(23, 16), is8 & sgnB).asSInt
+    val y3 = ext8To9(yB.bits(31, 24), sgnB).asSInt
+    val y0U = (0.B(1) ## yB.bits(7, 0)).asSInt
+    val y1U = (0.B(1) ## yB.bits(15, 8)).asSInt
 
-    // lo16: x[15:0] * y[15:0] + folded SEW=8 and SEW=16 2's-complement corrections (max height <= 19 -> 6 FA levels)
-    val loCols = build16Cols(0, 0, gateCross = true)
-    val aN0 = is8 & sgnA & xB.bit(7)
-    val bN0 = is8 & sgnB & yB.bit(7)
-    val aN1 = is8 & sgnA & xB.bit(15)
-    val bN1 = is8 & sgnB & yB.bit(15)
-    val aN16Lo = is16 & sgnA & xB.bit(15)
-    val bN16Lo = is16 & sgnB & yB.bit(15)
-    val aNLoHi = (is8 | is16) & sgnA & xB.bit(15)
-    val bNLoHi = (is8 | is16) & sgnB & yB.bit(15)
-    for k <- 0 until 8 do
-      loCols(8 + k) += (aN0 & !yB.bit(k))
-      loCols(8 + k) += (bN0 & !xB.bit(k))
-      loCols(16 + k) += (aN16Lo & !yB.bit(k))
-      loCols(16 + k) += (bN16Lo & !xB.bit(k))
-      loCols(24 + k) += (aNLoHi & !yB.bit(8 + k))
-      loCols(24 + k) += (bNLoHi & !xB.bit(8 + k))
-    loCols(8) += aN0; loCols(8) += bN0
-    loCols(16) += aN16Lo; loCols(16) += bN16Lo
-    loCols(24) += aN1; loCols(24) += bN1
-    val (sLo, cLo) = daddaReduce(loCols.map(_.toSeq), 32, breakAt16 = Some(is8))
+    val a0 = is8.?(ext8To17(xB.bits(7, 0), sgnA), xLo).asSInt
+    val a1 = is8.?(ext8To17(xB.bits(15, 8), sgnA), xLo).asSInt
+    val a2 = is8.?(ext8To17(xB.bits(23, 16), sgnA), xHi).asSInt
+    val a3 = is8.?(ext8To17(xB.bits(31, 24), sgnA), xHi).asSInt
+    val pairs = Seq(
+      (a0, y0), (a1, y1), (a2, y2), (a3, y3),
+      (xLoU.asSInt, y2), (xLoU.asSInt, y3), (xHi.asSInt, y0U), (xHi.asSInt, y1U)
+    )
+    pairs.map { case (a, b) => (a * b).asBits.bits(24, 0).asUInt }
 
-    // hi16: x[31:16] * y[31:16] + mutually exclusive SEW=8 / SEW=16 / SEW=32-64 corrections (max height <= 19 -> 6 FA levels)
-    val hiCols = build16Cols(16, 16, gateCross = true)
-    val aN2 = is8 & sgnA & xB.bit(23)
-    val bN2 = is8 & sgnB & yB.bit(23)
-    val aN3 = is8 & sgnA & xB.bit(31)
-    val bN3 = is8 & sgnB & yB.bit(31)
-    val aN16Hi = is16 & sgnA & xB.bit(31)
-    val bN16Hi = is16 & sgnB & yB.bit(31)
-    val aN32 = wide32 & sgnA & xB.bit(31)
-    val bN32 = wide32 & sgnB & yB.bit(31)
-    for k <- 0 until 8 do
-      hiCols(k) += (aN32 & !yB.bit(k))
-      hiCols(k) += (bN32 & !xB.bit(k))
-      hiCols(8 + k) += ((aN2 & !yB.bit(16 + k)) | (aN32 & !yB.bit(8 + k)))
-      hiCols(8 + k) += ((bN2 & !xB.bit(16 + k)) | (bN32 & !xB.bit(8 + k)))
-      hiCols(16 + k) += ((aN16Hi | aN32) & !yB.bit(16 + k))
-      hiCols(16 + k) += ((bN16Hi | bN32) & !xB.bit(16 + k))
-      hiCols(24 + k) += ((aN3 | aN16Hi | aN32) & !yB.bit(24 + k))
-      hiCols(24 + k) += ((bN3 | bN16Hi | bN32) & !xB.bit(24 + k))
-    hiCols(0) += aN32; hiCols(0) += bN32
-    hiCols(8) += aN2; hiCols(8) += bN2
-    hiCols(16) += aN16Hi; hiCols(16) += bN16Hi
-    hiCols(24) += aN3; hiCols(24) += bN3
-    val (sHi, cHi) = daddaReduce(hiCols.map(_.toSeq), 32, breakAt16 = Some(is8))
-
-    // Cross 16x16 tiles q01 = x[15:0]*y[31:16] and q10 = x[31:16]*y[15:0] (max height 16 -> 6 FA levels)
-    val (q01S, q01C) = daddaReduce(build16Cols(0, 16, gateCross = false).map(_.toSeq), 32)
-    val (q10S, q10C) = daddaReduce(build16Cols(16, 0, gateCross = false).map(_.toSeq), 32)
-    (sLo.asUInt, cLo.asUInt, sHi.asUInt, cHi.asUInt, q01S.asUInt, q01C.asUInt, q10S.asUInt, q10C.asUInt)
-
-  // Combine registered 32x32 tile partial products via 6:2 CSA + flat 6-level segmented Kogge-Stone CPA.
-  private def combineTile32(sLo: Referable[UInt], cLo: Referable[UInt],
-                            sHi: Referable[UInt], cHi: Referable[UInt],
-                            q01S: Referable[UInt], q01C: Referable[UInt],
-                            q10S: Referable[UInt], q10C: Referable[UInt],
-                            is8: Referable[Bool], wide32: Referable[Bool])
+  // Combine registered 32x32 25-bit signed sub-products via 8:2 CSA + segmented Kogge-Stone CPA.
+  private def combineTile32(ps: Seq[Referable[UInt]], is8: Referable[Bool], wide32: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): Referable[UInt] =
-    val s64 = sHi.asBits ## sLo.asBits
-    val c64 = cHi.asBits ## cLo.asBits
-    val t0 = 0.B(16) ## q01S.asBits ## 0.B(16)
-    val t1 = 0.B(16) ## q01C.asBits ## 0.B(16)
-    val t2 = 0.B(16) ## q10S.asBits ## 0.B(16)
-    val t3 = 0.B(16) ## q10C.asBits ## 0.B(16)
-    val (a1, b1) = csa32(s64, c64, t0, 64)
-    val (a2, b2) = csa32(t1, t2, t3, 64)
-    val (csaS, csaC) = csa42(a1, b1, a2, b2, 64)
-    val addA = wide32.?(csaS, s64).asUInt
-    val addB = wide32.?(csaC, c64).asUInt
-    val combSew = is8.?(1.U(2), wide32.?(3.U(2), 2.U(2)))
-    segKsAdd64(addA, addB, Seq.fill(8)(false.B), combSew)._1
+    def sext64(p: Referable[UInt], sh: Int): Referable[Bits] =
+      val hiW = 64 - 25 - sh
+      val s = p.asBits.bit(24)
+      val hi = if hiW > 0 then s.?(((BigInt(1) << hiW) - 1).B(hiW), 0.B(hiW)) else 0.B(0)
+      val core = if hiW < 0 then p.asBits.bits(24 + hiW, 0) else p.asBits
+      if hiW > 0 && sh > 0 then hi ## core ## 0.B(sh)
+      else if hiW > 0 then hi ## core
+      else if sh > 0 then core ## 0.B(sh)
+      else core
+    val (a0, b0) = csa42(sext64(ps(0), 0), sext64(ps(1), 8), sext64(ps(4), 16), sext64(ps(6), 16), 64)
+    val (a1, b1) = csa42(sext64(ps(5), 24), sext64(ps(7), 24), sext64(ps(2), 32), sext64(ps(3), 40), 64)
+    val (wS, wC) = csa42(a0, b0, a1, b1, 64)
+    val s16A = (ps(2).asBits.bit(24).?(0x7f.B(7), 0.B(7)) ## ps(2).asBits) ##
+      (ps(0).asBits.bit(24).?(0x7f.B(7), 0.B(7)) ## ps(0).asBits)
+    val s16B = (ps(3).asBits.bits(23, 0) ## 0.B(8)) ## (ps(1).asBits.bits(23, 0) ## 0.B(8))
+    val addA = wide32.?(wS, s16A).asUInt
+    val addB = wide32.?(wC, s16B).asUInt
+    val combSew = wide32.?(3.U(2), 2.U(2))
+    val res1632 = segKsAdd64(addA, addB, Seq.fill(8)(false.B), combSew)._1
+    val res8 = (ps(3).asBits.bits(15, 0) ## ps(2).asBits.bits(15, 0) ##
+      ps(1).asBits.bits(15, 0) ## ps(0).asBits.bits(15, 0)).asUInt
+    is8.?(res8, res1632)
 
   def architecture(parameter: DitDahA1Parameter) =
     parameter.validateVectorUnit()
@@ -976,8 +950,10 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val sDivFin = 8.U(4)
     val sResp = 9.U(4)
     val sClip = 10.U(4)
+    val sDivPrep = 11.U(4)
 
     val state = RegInit(sIdle)
+    val isRespState = RegInit(false.B)
     val reqReg = Reg(new VectorIntReq)
     val respBuf = Reg(new VectorIntResp)
     val elemEnReg = Reg(UInt(8))
@@ -1012,36 +988,33 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val decAluIsSubA = Reg(Bool())
     val decAluIsSubB = Reg(Bool())
     val decAluIsRsub = Reg(Bool())
-    val decAluUseCarry = Reg(Bool())
+    val decAluByteCin = Reg(UInt(8))
+    val decAluAddSew = Reg(UInt(2))
+    val decSewPlus1 = Reg(UInt(2))
     val decRshArith = Reg(Bool())
     val decSgnCond = Reg(Bool())
     val decSgnAFixed = Reg(Bool())
     val decSgnBFixed = Reg(Bool())
+    val decIsSew8 = Reg(Bool())
+    val decIsSew16 = Reg(Bool())
+    val mulOpA = Reg(UInt(64))
+    val mulIsCross = RegInit(false.B)
+    val mulT1UseLo = RegInit(false.B)
 
     // Shared multiply / shift-round pipeline registers
-    val mulSLo0 = Reg(UInt(32))
-    val mulCLo0 = Reg(UInt(32))
-    val mulSHi0 = Reg(UInt(32))
-    val mulCHi0 = Reg(UInt(32))
-    val mulQ01S0 = Reg(UInt(32))
-    val mulQ01C0 = Reg(UInt(32))
-    val mulQ10S0 = Reg(UInt(32))
-    val mulQ10C0 = Reg(UInt(32))
-    val mulSLo1 = Reg(UInt(32))
-    val mulCLo1 = Reg(UInt(32))
-    val mulSHi1 = Reg(UInt(32))
-    val mulCHi1 = Reg(UInt(32))
-    val mulQ01S1 = Reg(UInt(32))
-    val mulQ01C1 = Reg(UInt(32))
-    val mulQ10S1 = Reg(UInt(32))
-    val mulQ10C1 = Reg(UInt(32))
+    val mulP0 = Seq.fill(8)(Reg(UInt(25)))
+    val mulP1 = Seq.fill(8)(Reg(UInt(25)))
+    val mulLh64 = Reg(UInt(64))
+    val mulHl64 = Reg(UInt(64))
     val mulProd = Reg(UInt(128))
     val shiftIncReg = Reg(UInt(8))
 
-    // Iterative constant-latency restoring divider registers
+    // Iterative constant-latency radix-4 restoring divider registers
     val divRem = Reg(UInt(64))
     val divQuot = Reg(UInt(64))
     val divDivisor = Reg(UInt(64))
+    val div3Lo = Reg(UInt(64))
+    val div3Hi = Reg(UInt(16))
     val divZeroF = Reg(UInt(8))
     val divOvfF = Reg(UInt(8))
     val divNegQF = Reg(UInt(8))
@@ -1049,19 +1022,19 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val divCnt = RegInit(0.U(7))
 
     val streaming = streams(io.req.bits.op) & !io.req.bits.widening & !io.req.bits.narrowing
-    val valid = RegInit(0.B(4))
-    val advance = !valid.bit(3) | io.resp.ready
+    val valid = RegInit(0.B(3))
+    val advance = !valid.bit(2) | io.resp.ready
     val tileSew = Reg(UInt(2))
-    val postSew = Reg(UInt(2))
     val tileAcc = Reg(UInt(64))
-    val postAcc = Reg(UInt(64))
     val tileAdd = Reg(UInt(64))
+    val tileCmpMask = Reg(UInt(8))
     val tileIsAdd = Reg(Bool())
-    val postValue = Reg(UInt(64))
-    io.req.ready := (state === sIdle) & !io.flush & advance & (streaming | (valid === 0.B(4)))
-    io.resp.valid := ((state === sResp) | valid.bit(3)) & !io.flush
-    when(advance) { valid := valid.bits(2, 0) ## (io.req.valid & io.req.ready & streaming).asBits }
-    when(io.flush) { valid := 0.B(4) }
+    io.req.ready := (state === sIdle) & !io.flush & advance & (streaming | (valid === 0.B(3)))
+    io.resp.valid := (isRespState | valid.bit(2)) & !io.flush
+    when(advance) {
+      valid := valid.bits(1, 0) ## (io.req.valid & io.req.ready & streaming).asBits
+    }
+    when(io.flush) { valid := 0.B(3) }
     io.resp.bits :<= respBuf
 
     // Shallow pre-decode expressions on io.req.bits (all <= 6 gates in->reg)
@@ -1081,7 +1054,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 
     val op = reqReg.op
     val sew = reqReg.sew
-    val sewPlus1 = (sew + 1.U(2)).asBits.bits(1, 0).asUInt
+    val sewPlus1 = decSewPlus1
     val isSew8 = sew === 0.U(2)
     val isSew16 = sew === 1.U(2)
     val isSew64 = sew === 3.U(2)
@@ -1097,20 +1070,13 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val waddAHi = decIsWaddW.?(reqReg.vs2Hi, wVs2Hi)
 
     // Dedicated sExec segmented Kogge-Stone adder (aluAdd)
-    val aluMaskBits = (0 until 8).map(i => reqReg.carryMask & reqReg.mask.asBits.bit(i))
-    val aluElemCin = (0 until 8).map { i =>
-      val m = decAluUseCarry & aluMaskBits(i)
-      decAluIsSub.?(!m, decAluIsRsub.?(true.B, m))
-    }
     val aluBaseA = decAluIsRsub.?(reqReg.vs1, reqReg.vs2)
     val aluBaseB = decAluIsRsub.?((~reqReg.vs2.asBits).asUInt, decAluIsSub.?((~reqReg.vs1.asBits).asUInt, reqReg.vs1))
     val aluAddA = decIsDiv.?(0.U(64), decIsWadd.?(waddALo, aluBaseA))
     val aluAddB = decIsDiv.?((~reqReg.vs2.asBits).asUInt,
       decIsWadd.?(decIsWsub.?((~wVs1Lo.asBits).asUInt, wVs1Lo), aluBaseB))
-    val aluAddCinE = decIsDiv.?(0xff.U(8), decIsWadd.?(decIsWsub.?(0xff.U(8), 0.U(8)), packMask8(aluElemCin)))
-    val aluAddSew = decIsWadd.?(sewPlus1, sew)
     val (aluAddSum, aluByteCout, aluElemCout) = segKsAdd64(
-      aluAddA, aluAddB, elemToByteCin((0 until 8).map(i => aluAddCinE.asBits.bit(i)), aluAddSew), aluAddSew
+      aluAddA, aluAddB, (0 until 8).map(i => decAluByteCin.asBits.bit(i)), decAluAddSew
     )
 
     // Dedicated high-half segmented Kogge-Stone adder (Wadd hi / DivPrep -vs1 / Wmacc hi)
@@ -1185,10 +1151,10 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val mulPostB = decIsWmac.?(reqReg.vd, decIsSubMac.?((~pLo64.asBits).asUInt, pLo64))
     val mulPostCin = decIsWmac.?(0.U(8), decIsSubMac.?(0xff.U(8), 0.U(8)))
     val mulPostSew = decIsWmac.?(sewPlus1, sew)
-    val postAddA = valid.bit(2).?(postAcc, isDivFinState.?(0.U(64), mulPostA))
-    val postAddB = valid.bit(2).?(postValue, isDivFinState.?((~divFinRaw.asBits).asUInt, mulPostB))
-    val postAddCinE = valid.bit(2).?(0.U(8), isDivFinState.?(0xff.U(8), mulPostCin))
-    val postAddSew = valid.bit(2).?(postSew, isDivFinState.?(sew, mulPostSew))
+    val postAddA = isDivFinState.?(0.U(64), mulPostA)
+    val postAddB = isDivFinState.?((~divFinRaw.asBits).asUInt, mulPostB)
+    val postAddCinE = isDivFinState.?(0xff.U(8), mulPostCin)
+    val postAddSew = isDivFinState.?(sew, mulPostSew)
     val (postAddSum, _, _) = segKsAdd64(
       postAddA, postAddB, elemToByteCin((0 until 8).map(i => postAddCinE.asBits.bit(i)), postAddSew), postAddSew
     )
@@ -1425,32 +1391,28 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val fastHi = decIsWadd.?(hiAddSum, decIsWsll.?(lshHi, 0.U(64)))
     val fastSat = decIsSatAddSub & satAddSubFlag
 
-    // Shared 2x 32x32 segmented Dadda multiplier tiles (reused across sExec and sMul64Cross)
-    val mulA = decIsMaddSub.?(reqReg.vd, reqReg.vs2)
+    // Shared 2x 32x32 segmented multiplier tiles (reused across sExec and sMul64Cross)
+    val mulA = mulOpA
     val mulB = reqReg.vs1
-    val isCross = state === sMul64Cross
     val t0X = mulA.asBits.bits(31, 0).asUInt
-    val t0Y = isCross.?(mulB.asBits.bits(63, 32).asUInt, mulB.asBits.bits(31, 0).asUInt)
+    val t0Y = mulIsCross.?(mulB.asBits.bits(63, 32).asUInt, mulB.asBits.bits(31, 0).asUInt)
     val t1X = mulA.asBits.bits(63, 32).asUInt
-    val t1Y = (isCross | (valid.bit(0) & isSew64)).?(mulB.asBits.bits(31, 0).asUInt, mulB.asBits.bits(63, 32).asUInt)
+    val t1Y = mulT1UseLo.?(mulB.asBits.bits(31, 0).asUInt, mulB.asBits.bits(63, 32).asUInt)
     val t0SgnA = !isSew64 & decSgnA
-    val t0SgnB = isCross.?(decSgnB, !isSew64 & decSgnB)
+    val t0SgnB = mulIsCross.?(decSgnB, !isSew64 & decSgnB)
     val t1SgnA = decSgnA
-    val t1SgnB = isCross.?(false.B, decSgnB)
+    val t1SgnB = mulIsCross.?(false.B, decSgnB)
 
-    val (ntSLo0, ntCLo0, ntSHi0, ntCHi0, ntQ01S0, ntQ01C0, ntQ10S0, ntQ10C0) =
-      mulTile32(t0X, t0Y, isSew8, isSew16, t0SgnA, t0SgnB, isWide32)
-    val (ntSLo1, ntCLo1, ntSHi1, ntCHi1, ntQ01S1, ntQ01C1, ntQ10S1, ntQ10C1) =
-      mulTile32(t1X, t1Y, isSew8, isSew16, t1SgnA, t1SgnB, isWide32)
+    val ntP0 = mulTile32(t0X, t0Y, decIsSew8, decIsSew16, t0SgnA, t0SgnB)
+    val ntP1 = mulTile32(t1X, t1Y, decIsSew8, decIsSew16, t1SgnA, t1SgnB)
 
     // Shared 2x 64-bit tile combiners (used in sMul64Cross, sMul64Fin, and sMulComb for SEW < 64)
-    val combineSew = valid.bit(1).?(tileSew, sew)
-    val comb0 = combineTile32(mulSLo0, mulCLo0, mulSHi0, mulCHi0, mulQ01S0, mulQ01C0, mulQ10S0, mulQ10C0, combineSew === 0.U(2), combineSew.asBits.bit(1))
-    val comb1 = combineTile32(mulSLo1, mulCLo1, mulSHi1, mulCHi1, mulQ01S1, mulQ01C1, mulQ10S1, mulQ10C1, combineSew === 0.U(2), combineSew.asBits.bit(1))
+    val comb0 = combineTile32(mulP0, decIsSew8, isWide32)
+    val comb1 = combineTile32(mulP1, decIsSew8, isWide32)
 
     // SEW=64 96-bit 3:2 CSA + Kogge-Stone CPA final sum: mulProd({HH,LL}) + (ext96(LH) << 32) + (ext96(HL) << 32)
-    val lh64 = (mulSHi0.asBits ## mulSLo0.asBits).asUInt
-    val hl64 = (mulSHi1.asBits ## mulSLo1.asBits).asUInt
+    val lh64 = mulLh64
+    val hl64 = mulHl64
     val lhExt96 = (decSgnB & lh64.asBits.bit(63)).?(0xffffffffL.B(32), 0.B(32)) ## lh64.asBits
     val hlExt96 = (decSgnA & hl64.asBits.bit(63)).?(0xffffffffL.B(32), 0.B(32)) ## hl64.asBits
     val (m64S, m64C) = csa32(mulProd.asBits.bits(127, 32), lhExt96, hlExt96, 96)
@@ -1542,36 +1504,129 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val divNegQE = (0 until 8).map(i => reqReg.signed & (negAE(i) ^ negBE(i)) & !divBZeroE(i) & !divOvfE(i))
     val divNegRE = (0 until 8).map(i => reqReg.signed & negAE(i) & !divBZeroE(i) & !divOvfE(i))
 
-    // Unified segmented restoring divider iteration (dedicated flat 6-level segKsAdd64)
+    // Unified segmented radix-4 restoring divider (2 bits/cycle, constant SEW/2 cycles)
     val remBytes = (0 until 8).map(b => divRem.asBits.bits(b * 8 + 7, b * 8))
     val quotBytes = (0 until 8).map(b => divQuot.asBits.bits(b * 8 + 7, b * 8))
-    val qTopE = (0 until 8).map { i =>
-      val q8 = quotBytes(i).bit(7)
-      val q16 = if i < 4 then quotBytes(2 * i + 1).bit(7) else false.B
-      val q32 = if i < 2 then quotBytes(4 * i + 3).bit(7) else false.B
-      val q64 = if i == 0 then quotBytes(7).bit(7) else false.B
-      val lo = sew.asBits.bit(0).?(q16, q8)
-      val hi = sew.asBits.bit(0).?(q64, q32)
+    val divBytes = (0 until 8).map(b => divDivisor.asBits.bits(b * 8 + 7, b * 8))
+    val dTopE = topSign(divDivisor)
+    val div2Lo = packBits((0 until 8).map { b =>
+      val isLow = if b == 0 then true.B else !links(b - 1)
+      val bit0 = if b == 0 then false.B else isLow.?(false.B, divBytes(b - 1).bit(7))
+      divBytes(b).bits(6, 0) ## bit0.asBits
+    })
+    val (div3SumLo, div3SumCout) = segClaAdd64(divDivisor, div2Lo, false, sew)
+    val div3SumHiBits = (0 until 8).map { i =>
+      val hi1 = dTopE(i) & div3SumCout(i)
+      val hi0 = dTopE(i) ^ div3SumCout(i)
+      hi1.asBits ## hi0.asBits
+    }
+    val div3SumHi = packBits(div3SumHiBits)
+
+    // Top 2 bits of each element in divQuot and divRem
+    def top2Elem(x: Referable[UInt]): Seq[Referable[UInt]] =
+      val b = x.asBits
+      (0 until 8).map { i =>
+        val v8 = b.bits(i * 8 + 7, i * 8 + 6).asUInt
+        val v16 = if i < 4 then b.bits(i * 16 + 15, i * 16 + 14).asUInt else 0.U(2)
+        val v32 = if i < 2 then b.bits(i * 32 + 31, i * 32 + 30).asUInt else 0.U(2)
+        val v64 = if i == 0 then b.bits(63, 62).asUInt else 0.U(2)
+        selSew4(sew, v8, v16, v32, v64, 2)
+      }
+    val qTop2E = top2Elem(divQuot)
+    val rTop2E = top2Elem(divRem)
+
+    // Iteration 0 (executed in sDivPrep in parallel with 3*D precomputation)
+    val dNzByte = (0 until 8).map(b => divBytes(b) =/= 0.B(8))
+    val dNzHi6 = (0 until 8).map(b => divBytes(b).bits(7, 2) =/= 0.B(6))
+    val dGe4E = (0 until 8).map { i =>
+      val g8 = dNzHi6(i)
+      val g16 = if i < 4 then dNzByte(2 * i + 1) | dNzHi6(2 * i) else false.B
+      val g32 = if i < 2 then dNzByte(4 * i + 3) | dNzByte(4 * i + 2) | dNzByte(4 * i + 1) | dNzHi6(4 * i) else false.B
+      val g64 = if i == 0 then (1 until 8).map(dNzByte).reduce(_ | _) | dNzHi6(0) else false.B
+      val lo = sew.asBits.bit(0).?(g16, g8)
+      val hi = sew.asBits.bit(0).?(g64, g32)
       sew.asBits.bit(1).?(hi, lo)
     }
-    val qTopForLowByte = elemToByteCin(qTopE, sew)
+    val dLo2E = (0 until 8).map { i =>
+      val l8 = divBytes(i).bits(1, 0).asUInt
+      val l16 = if i < 4 then divBytes(2 * i).bits(1, 0).asUInt else 0.U(2)
+      val l32 = if i < 2 then divBytes(4 * i).bits(1, 0).asUInt else 0.U(2)
+      val l64 = if i == 0 then divBytes(0).bits(1, 0).asUInt else 0.U(2)
+      selSew4(sew, l8, l16, l32, l64, 2)
+    }
+    val prepQE = (0 until 8).map { i =>
+      val t = qTop2E(i)
+      val d2 = dLo2E(i)
+      val q3 = (t === 3.U(2)).?(1.U(2), 0.U(2))
+      val q2 = (0.B(1) ## t.asBits.bit(1).asBits).asUInt
+      val qSmall = (d2 === 1.U(2)).?(t, (d2 === 2.U(2)).?(q2, (d2 === 3.U(2)).?(q3, 0.U(2))))
+      dGe4E(i).?(0.U(2), qSmall)
+    }
+    val prepRE = (0 until 8).map { i =>
+      val t = qTop2E(i)
+      val d2 = dLo2E(i)
+      val r3 = (t === 3.U(2)).?(0.U(2), t)
+      val r2 = (0.B(1) ## t.asBits.bit(0).asBits).asUInt
+      val rSmall = (d2 === 1.U(2)).?(0.U(2), (d2 === 2.U(2)).?(r2, (d2 === 3.U(2)).?(r3, 0.U(2))))
+      dGe4E(i).?(t, rSmall)
+    }
+    def elem2ToLowByte(vals: Seq[Referable[UInt]]): Seq[Referable[Bits]] =
+      val b0 = elemToByteCin(vals.map(_.asBits.bit(0)), sew)
+      val b1 = elemToByteCin(vals.map(_.asBits.bit(1)), sew)
+      (0 until 8).map(b => b1(b).asBits ## b0(b).asBits)
+    val prepQForLow = elem2ToLowByte(prepQE)
+    val prepRForLow = elem2ToLowByte(prepRE)
+    val prepDivRem = packBits((0 until 8).map { b =>
+      val isLow = if b == 0 then true.B else !links(b - 1)
+      isLow.?(0.B(6) ## prepRForLow(b), 0.B(8))
+    })
+    val prepDivQuot = packBits((0 until 8).map { b =>
+      val isLow = if b == 0 then true.B else !links(b - 1)
+      val low2 = if b == 0 then prepQForLow(0) else isLow.?(prepQForLow(b), quotBytes(b - 1).bits(7, 6))
+      quotBytes(b).bits(5, 0) ## low2
+    })
+
+    // Main radix-4 iteration (sDivLoop): compare T = (R << 2) | qTop2 against {1D, 2D, 3D}
+    val qTop2ForLow = elem2ToLowByte(qTop2E)
     val trialLo = packBits((0 until 8).map { b =>
       val isLow = if b == 0 then true.B else !links(b - 1)
-      val bit0 = if b == 0 then qTopForLowByte(0) else isLow.?(qTopForLowByte(b), remBytes(b - 1).bit(7))
-      remBytes(b).bits(6, 0) ## bit0.asBits
+      val low2 = if b == 0 then qTop2ForLow(0) else isLow.?(qTop2ForLow(b), remBytes(b - 1).bits(7, 6))
+      remBytes(b).bits(5, 0) ## low2
     })
-    val (divDiff, _, divSubCout) = segKsAdd64(trialLo, (~divDivisor.asBits).asUInt, Seq.fill(8)(true.B), sew)
-    val remTopE = topSign(divRem)
-    val divSubE = (0 until 8).map(i => remTopE(i) | divSubCout(i))
-    val divSubByte = elemBroadcastToBytes(divSubE, sew)
-    val divSubForLow = elemToByteCin(divSubE, sew)
+    val (divDiff1, divCout1) = segClaAdd64(trialLo, (~divDivisor.asBits).asUInt, true, sew)
+    val (divDiff2, divCout2) = segClaAdd64(trialLo, (~div2Lo.asBits).asUInt, true, sew)
+    val (divDiff3, divCout3) = segClaAdd64(trialLo, (~div3Lo.asBits).asUInt, true, sew)
+
+    val divGe1E = (0 until 8).map(i => (rTop2E(i) =/= 0.U(2)) | divCout1(i))
+    val divGe2E = (0 until 8).map { i =>
+      val th = rTop2E(i).asBits
+      th.bit(1) | (th.bit(0) & !dTopE(i)) | ((th.bit(0) === dTopE(i)) & divCout2(i))
+    }
+    val divGe3E = (0 until 8).map { i =>
+      val th = rTop2E(i)
+      val d3h = div3Hi.asBits.bits(i * 2 + 1, i * 2).asUInt
+      (th > d3h) | ((th === d3h) & divCout3(i))
+    }
+    val divQDigitE = (0 until 8).map { i =>
+      val q1 = divGe2E(i)
+      val q0 = divGe3E(i) | (!divGe2E(i) & divGe1E(i))
+      (q1.asBits ## q0.asBits).asUInt
+    }
+    val divGe1B = elemBroadcastToBytes(divGe1E, sew)
+    val divGe2B = elemBroadcastToBytes(divGe2E, sew)
+    val divGe3B = elemBroadcastToBytes(divGe3E, sew)
+    val divQForLow = elem2ToLowByte(divQDigitE)
     val nextDivRem = packBits((0 until 8).map { b =>
-      divSubByte(b).?(divDiff.asBits.bits(b * 8 + 7, b * 8), trialLo.asBits.bits(b * 8 + 7, b * 8))
+      val d0 = trialLo.asBits.bits(b * 8 + 7, b * 8)
+      val d1 = divDiff1.asBits.bits(b * 8 + 7, b * 8)
+      val d2 = divDiff2.asBits.bits(b * 8 + 7, b * 8)
+      val d3 = divDiff3.asBits.bits(b * 8 + 7, b * 8)
+      divGe2B(b).?(divGe3B(b).?(d3, d2), divGe1B(b).?(d1, d0))
     })
     val nextDivQuot = packBits((0 until 8).map { b =>
       val isLow = if b == 0 then true.B else !links(b - 1)
-      val bit0 = if b == 0 then divSubForLow(0) else isLow.?(divSubForLow(b), quotBytes(b - 1).bit(7))
-      quotBytes(b).bits(6, 0) ## bit0.asBits
+      val low2 = if b == 0 then divQForLow(0) else isLow.?(divQForLow(b), quotBytes(b - 1).bits(7, 6))
+      quotBytes(b).bits(5, 0) ## low2
     })
 
     // Dedicated 1-cycle sDivFin post-processing (from postAddSum = -divFinRaw)
@@ -1592,7 +1647,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val cLo8 = packBits((0 until 8).map(i => comb128.asBits.bits(i * 16 + 7, i * 16)))
     val cLo16 = packBits((0 until 4).map(i => comb128.asBits.bits(i * 32 + 15, i * 32)))
     val cLo32 = packBits((0 until 2).map(i => comb128.asBits.bits(i * 64 + 31, i * 64)))
-    val combMulLo = selSew3(combineSew, cLo8, cLo16, cLo32, 64)
+    val combMulLo = selSew3(sew, cLo8, cLo16, cLo32, 64)
 
     // Balanced response writeback mux across states
     val wrExecFast = (state === sExec) & !decIsDiv & !decIsMul & !decIsShiftRnd
@@ -1645,14 +1700,36 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       decIsRol := inOp === Rol.U(7)
       decIsRor := inOp === Ror.U(7)
       decIsWsll := inIsWsll
-      decAluIsSubA := (inOp === Sub.U(7)) | (inOp === Sbc.U(7)) | (inOp === Msbc.U(7)) | (inOp === Min.U(7)) | (inOp === Max.U(7))
-      decAluIsSubB := (inOp === Mslt.U(7)) | (inOp === Msle.U(7)) | (inOp === Msgt.U(7)) | (inOp === Ssub.U(7)) | (inOp === Asub.U(7))
-      decAluIsRsub := inOp === Rsub.U(7)
-      decAluUseCarry := (inOp === Adc.U(7)) | (inOp === Madc.U(7)) | (inOp === Sbc.U(7)) | (inOp === Msbc.U(7))
+      val inIsSubA = (inOp === Sub.U(7)) | (inOp === Sbc.U(7)) | (inOp === Msbc.U(7)) | (inOp === Min.U(7)) | (inOp === Max.U(7))
+      val inIsSubB = (inOp === Mslt.U(7)) | (inOp === Msle.U(7)) | (inOp === Msgt.U(7)) | (inOp === Ssub.U(7)) | (inOp === Asub.U(7))
+      val inIsSub = inIsSubA | inIsSubB
+      val inIsRsub = inOp === Rsub.U(7)
+      val inUseCarry = (inOp === Adc.U(7)) | (inOp === Madc.U(7)) | (inOp === Sbc.U(7)) | (inOp === Msbc.U(7))
+      val inIsWadd = (inOp >= Wadd.U(7)) & (inOp <= WsubW.U(7))
+      val inIsWsub = (inOp === Wsub.U(7)) | (inOp === WsubW.U(7))
+      val inIsDiv = isDivOp(inOp)
+      val inSewPlus1 = (io.req.bits.sew + 1.U(2)).asBits.bits(1, 0).asUInt
+      val inAddSew = inIsWadd.?(inSewPlus1, io.req.bits.sew)
+      val inElemCin = (0 until 8).map { i =>
+        val m = inUseCarry & io.req.bits.carryMask & io.req.bits.mask.asBits.bit(i)
+        inIsSub.?(!m, inIsRsub.?(true.B, m))
+      }
+      val inAddCinE = inIsDiv.?(0xff.U(8), inIsWadd.?(inIsWsub.?(0xff.U(8), 0.U(8)), packMask8(inElemCin)))
+      decAluIsSubA := inIsSubA
+      decAluIsSubB := inIsSubB
+      decAluIsRsub := inIsRsub
+      decAluAddSew := inAddSew
+      decSewPlus1 := inSewPlus1
+      decAluByteCin := packMask8(elemToByteCin((0 until 8).map(i => inAddCinE.asBits.bit(i)), inAddSew))
       decRshArith := (inOp === Sra.U(7)) | (inOp === Ssra.U(7)) | (inOp === Nsra.U(7)) | (inIsNclip & inSgn)
       decSgnCond := ((inOp === Mulh.U(7)) | (inOp === Wmul.U(7)) | (inOp === Wmacc.U(7))) & inSgn
       decSgnAFixed := (inOp === Mulhsu.U(7)) | (inOp === Wmulsu.U(7)) | (inOp === Wmaccus.U(7)) | (inOp === Smul.U(7))
       decSgnBFixed := (inOp === Wmaccsu.U(7)) | (inOp === Smul.U(7))
+      decIsSew8 := io.req.bits.sew === 0.U(2)
+      decIsSew16 := io.req.bits.sew === 1.U(2)
+      mulOpA := ((inOp === Madd.U(7)) | (inOp === Nmsub.U(7))).?(io.req.bits.vd, io.req.bits.vs2)
+      mulIsCross := false.B
+      mulT1UseLo := streaming & (io.req.bits.sew === 3.U(2))
       nextState := streaming.?(sIdle, sExec)
     }
 
@@ -1664,58 +1741,99 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
 
     when(((state === sExec) & decIsMul) | (valid.bit(0) & advance)) {
-      mulSLo0 := ntSLo0; mulCLo0 := ntCLo0; mulSHi0 := ntSHi0; mulCHi0 := ntCHi0
-      mulQ01S0 := ntQ01S0; mulQ01C0 := ntQ01C0; mulQ10S0 := ntQ10S0; mulQ10C0 := ntQ10C0
-      mulSLo1 := ntSLo1; mulCLo1 := ntCLo1; mulSHi1 := ntSHi1; mulCHi1 := ntCHi1
-      mulQ01S1 := ntQ01S1; mulQ01C1 := ntQ01C1; mulQ10S1 := ntQ10S1; mulQ10C1 := ntQ10C1
+      for i <- 0 until 8 do
+        mulP0(i) := ntP0(i)
+        mulP1(i) := ntP1(i)
     }
-    val crossProducts = for x <- 0 until 4; y <- 0 until (4 - x) yield
-      val shift = (x + y) * 8
-      val width = math.min(16, 32 - shift)
-      val a = io.req.bits.vs2.asBits.bits(8*x + 7, 8*x).asUInt
-      val b = io.req.bits.vs1.asBits.bits(32 + 8*y + 7, 32 + 8*y).asUInt
-      val product = Reg(Bits(width))
-      when(io.req.valid & io.req.ready & streaming) { product := (a * b).asBits.bits(width - 1, 0) }
-      (shift, width, product)
-    val crossColumns = (0 until 32).map { k =>
-      crossProducts.collect { case (shift, width, product) if k >= shift && k < shift + width =>
-        product.asBits.bit(k - shift)
-      }
-    }
-    val (crossSum, crossCarry) = daddaReduce(crossColumns, 32)
-    val tileCrossSum = Reg(Bits(32))
-    val tileCrossCarry = Reg(Bits(32))
-    val (accSum, accCarry) = csa32(tileCrossSum.asBits ## 0.B(32), tileCrossCarry.asBits ## 0.B(32), tileAcc.asBits, 64)
-    val (lowSum, lowCarry) = csa42(accSum, accCarry, comb1.asBits.bits(31, 0) ## 0.B(32), comb0.asBits, 64)
+    val cA = reqReg.vs2.asBits
+    val cB = reqReg.vs1.asBits
+    val cross00Lo = (cA.bits(15, 0).asUInt * cB.bits(39, 32).asUInt).asBits.bits(23, 0)
+    val cross00Hi = (cA.bits(15, 0).asUInt * cB.bits(47, 40).asUInt).asBits.bits(23, 0)
+    val cross01Lo = (cA.bits(15, 0).asUInt * cB.bits(55, 48).asUInt).asBits.bits(15, 0)
+    val cross01Hi = (cA.bits(7, 0).asUInt * cB.bits(63, 56).asUInt).asBits.bits(7, 0)
+    val cross10Lo = (cA.bits(31, 16).asUInt * cB.bits(39, 32).asUInt).asBits.bits(15, 0)
+    val cross10Hi = (cA.bits(23, 16).asUInt * cB.bits(47, 40).asUInt).asBits.bits(7, 0)
+    val tileCross00Lo = Reg(Bits(24))
+    val tileCross00Hi = Reg(Bits(24))
+    val tileCross01Lo = Reg(Bits(16))
+    val tileCross01Hi = Reg(Bits(8))
+    val tileCross10Lo = Reg(Bits(16))
+    val tileCross10Hi = Reg(Bits(8))
     val tileMask = Reg(UInt(8))
-    val postMask = Reg(UInt(8))
     val tileTag = Reg(UInt(4))
-    val postTag = Reg(UInt(4))
     when(advance & valid.bit(0)) {
-      tileCrossSum := crossSum
-      tileCrossCarry := crossCarry
-      tileAdd := aluAddSum
-      tileIsAdd := op === Add.U(7)
+      tileCross00Lo := cross00Lo
+      tileCross00Hi := cross00Hi
+      tileCross01Lo := cross01Lo
+      tileCross01Hi := cross01Hi
+      tileCross10Lo := cross10Lo
+      tileCross10Hi := cross10Hi
+      tileAdd := fastLo
+      tileCmpMask := cmpMask
+      tileIsAdd := (op =/= Mul.U(7)) & (op =/= Macc.U(7))
       tileAcc := (op === Macc.U(7)).?(reqReg.vd, 0.U(64))
       tileSew := sew
       tileMask := regByteMask
       tileTag := reqReg.tag
     }
-    when(advance & valid.bit(1)) {
-      val mul64 = !tileIsAdd & (tileSew === 3.U(2))
-      postValue := tileIsAdd.?(tileAdd, mul64.?(lowSum.asUInt, combMulLo))
-      postAcc := mul64.?(lowCarry.asUInt, tileAcc)
-      postSew := tileSew
-      postMask := tileMask
-      postTag := tileTag
+    // Single-cycle uniform CSA + segmented Kogge-Stone combine for SEW=8/16/32/64 Mul/Macc
+    val mac8S = tileAcc
+    val mac8C = (mulP1(3).asBits.bits(7, 0) ## mulP1(2).asBits.bits(7, 0) ##
+      mulP1(1).asBits.bits(7, 0) ## mulP1(0).asBits.bits(7, 0) ##
+      mulP0(3).asBits.bits(7, 0) ## mulP0(2).asBits.bits(7, 0) ##
+      mulP0(1).asBits.bits(7, 0) ## mulP0(0).asBits.bits(7, 0)).asUInt
+    val mac16Pairs = (0 until 4).map { i =>
+      val pLo = if i < 2 then mulP0(i * 2) else mulP1((i - 2) * 2)
+      val pHi = if i < 2 then mulP0(i * 2 + 1) else mulP1((i - 2) * 2 + 1)
+      csa32(pLo.asBits.bits(15, 0), pHi.asBits.bits(7, 0) ## 0.B(8), tileAcc.asBits.bits(i * 16 + 15, i * 16), 16)
     }
-    when(advance & valid.bit(2)) {
-      respBuf.result := postAddSum
-      respBuf.tag := postTag
-      respBuf.byteMask := postMask
+    val mac16S = packBits(mac16Pairs.map(_._1))
+    val mac16C = packBits(mac16Pairs.map(_._2))
+    def mac32Csa(ps: Seq[Referable[UInt]], acc32: Referable[Bits]): (Referable[Bits], Referable[Bits]) =
+      val t0 = 0.B(8) ## ps(0).asBits.bits(23, 0)
+      val t1 = ps(1).asBits.bits(23, 0) ## 0.B(8)
+      val t2 = ps(4).asBits.bits(15, 0) ## 0.B(16)
+      val t3 = ps(6).asBits.bits(15, 0) ## 0.B(16)
+      val t4 = ps(5).asBits.bits(7, 0) ## 0.B(24)
+      val t5 = ps(7).asBits.bits(7, 0) ## 0.B(24)
+      val (a0, b0) = csa42(t0, t1, t2, t3, 32)
+      val (a1, b1) = csa32(t4, t5, acc32, 32)
+      csa42(a0, b0, a1, b1, 32)
+    val (mac32SLo, mac32CLo) = mac32Csa(mulP0, tileAcc.asBits.bits(31, 0))
+    val (mac32SHi, mac32CHi) = mac32Csa(mulP1, tileAcc.asBits.bits(63, 32))
+    val mac32S = (mac32SHi ## mac32SLo).asUInt
+    val mac32C = (mac32CHi ## mac32CLo).asUInt
+    // 12-word packed 64-bit balanced CSA tree for SEW=64 Mul/Macc (all streaming sub-products unsigned 24b)
+    val m64W0 = mulP1(5).asBits.bits(7, 0) ## mulP0(2).asBits.bits(23, 0) ## 0.B(8) ## mulP0(0).asBits.bits(23, 0)
+    val m64W1 = mulP1(7).asBits.bits(7, 0) ## mulP1(0).asBits.bits(23, 0) ## mulP0(1).asBits.bits(23, 0) ## 0.B(8)
+    val m64W2 = mulP1(1).asBits.bits(23, 0) ## mulP0(4).asBits.bits(23, 0) ## 0.B(16)
+    val m64W3 = mulP0(3).asBits.bits(23, 0) ## mulP0(6).asBits.bits(23, 0) ## 0.B(16)
+    val m64W4 = mulP1(4).asBits.bits(15, 0) ## mulP0(5).asBits.bits(23, 0) ## 0.B(24)
+    val m64W5 = mulP1(6).asBits.bits(15, 0) ## mulP0(7).asBits.bits(23, 0) ## 0.B(24)
+    val m64W6 = tileCross01Hi ## tileCross00Lo ## 0.B(32)
+    val m64W7 = tileCross00Hi ## 0.B(40)
+    val m64W8 = tileCross01Lo ## 0.B(48)
+    val m64W9 = tileCross10Lo ## 0.B(48)
+    val m64W10 = tileCross10Hi ## 0.B(56)
+    val m64W11 = tileAcc.asBits
+    val (m64P0, m64P1) = csa42(m64W0, m64W1, m64W2, m64W3, 64)
+    val (m64P2, m64P3) = csa42(m64W4, m64W5, m64W6, m64W7, 64)
+    val (m64P4, m64P5) = csa42(m64W8, m64W9, m64W10, m64W11, 64)
+    val (m64Q0, m64Q1) = csa32(m64P0, m64P1, m64P2, 64)
+    val (m64Q2, m64Q3) = csa32(m64P3, m64P4, m64P5, 64)
+    val (mac64SBits, mac64CBits) = csa42(m64Q0, m64Q1, m64Q2, m64Q3, 64)
+    val mac64Res = ksAdd(mac64SBits, mac64CBits, 64).asUInt
+    val stMulS32 = selSew3(tileSew, mac8S, mac16S, mac32S, 64)
+    val stMulC32 = selSew3(tileSew, mac8C, mac16C, mac32C, 64)
+    val stMulRes32 = segKsAdd64(stMulS32, stMulC32, Seq.fill(8)(false.B), tileSew)._1
+    val stMulRes = (tileSew === 3.U(2)).?(mac64Res, stMulRes32)
+    when(advance & valid.bit(1)) {
+      respBuf.result := tileIsAdd.?(tileAdd, stMulRes)
+      respBuf.tag := tileTag
+      respBuf.byteMask := tileMask
       respBuf.byteMaskHi := 0.U(8)
       respBuf.resultHi := 0.U(64)
-      respBuf.maskResult := 0.U(8)
+      respBuf.maskResult := tileIsAdd.?(tileCmpMask, 0.U(8))
       respBuf.vxsat := false.B
     }
 
@@ -1733,11 +1851,13 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         divOvfF := packMask8(divOvfE)
         divNegQF := packMask8(divNegQE)
         divNegRF := packMask8(divNegRE)
-        divCnt := selSew4(sew, 8.U(7), 16.U(7), 32.U(7), 64.U(7), 7)
-        nextState := sDivLoop
+        divCnt := selSew4(sew, 3.U(7), 7.U(7), 15.U(7), 31.U(7), 7)
+        nextState := sDivPrep
       }.otherwise {
         when(decIsMul) {
           nextState := isSew64.?(sMul64Cross, sMulComb)
+          mulIsCross := isSew64
+          mulT1UseLo := isSew64
         }.otherwise {
           when(decIsShiftRnd) {
             val srLo = decIsAvg.?(avgShifted, rshLo)
@@ -1759,18 +1879,17 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 
     when(state === sMul64Cross) {
       mulProd := (comb1.asBits ## comb0.asBits).asUInt
-      mulSLo0 := ntSLo0; mulCLo0 := ntCLo0; mulSHi0 := ntSHi0; mulCHi0 := ntCHi0
-      mulQ01S0 := ntQ01S0; mulQ01C0 := ntQ01C0; mulQ10S0 := ntQ10S0; mulQ10C0 := ntQ10C0
-      mulSLo1 := ntSLo1; mulCLo1 := ntCLo1; mulSHi1 := ntSHi1; mulCHi1 := ntCHi1
-      mulQ01S1 := ntQ01S1; mulQ01C1 := ntQ01C1; mulQ10S1 := ntQ10S1; mulQ10C1 := ntQ10C1
+      for i <- 0 until 8 do
+        mulP0(i) := ntP0(i)
+        mulP1(i) := ntP1(i)
+      mulIsCross := false.B
+      mulT1UseLo := false.B
       nextState := sMul64Fin
     }
 
     when(state === sMul64Fin) {
-      mulSLo0 := comb0.asBits.bits(31, 0).asUInt
-      mulSHi0 := comb0.asBits.bits(63, 32).asUInt
-      mulSLo1 := comb1.asBits.bits(31, 0).asUInt
-      mulSHi1 := comb1.asBits.bits(63, 32).asUInt
+      mulLh64 := comb0
+      mulHl64 := comb1
       nextState := sMulComb
     }
 
@@ -1779,6 +1898,14 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       when(!wrMulCombFast) {
         nextState := sMulPost
       }
+    }
+
+    when(state === sDivPrep) {
+      div3Lo := div3SumLo
+      div3Hi := div3SumHi
+      divRem := prepDivRem
+      divQuot := prepDivQuot
+      nextState := sDivLoop
     }
 
     when(state === sDivLoop) {
@@ -1798,3 +1925,4 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
 
     state := io.flush.?(sIdle, nextState)
+    isRespState := !io.flush & (nextState === sResp)
