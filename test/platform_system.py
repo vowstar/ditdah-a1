@@ -23,51 +23,63 @@ from model import ExclusiveMonitor
 from debug_system import Jtag, openocd_configuration, process_done, remote_bitbang
 from formal import module_ports
 from programs import csr, sw
-from verify import load_software, run
+from verify import load_software, run, verilator_jobs
 
 
 class Axi:
     def __init__(self, dut):
         self.dut = dut
+        self.clock = dut.clock
+        self._handles = {}
+
+    def _sig(self, name):
+        handle = self._handles.get(name)
+        if handle is None:
+            handle = getattr(self.dut, name)
+            self._handles[name] = handle
+        return handle
 
     async def send(self, channel, fields, wait=True):
-        d = self.dut
         if wait:
-            await FallingEdge(d.clock)
+            await FallingEdge(self.clock)
         for name, value in fields.items():
-            getattr(d, 'axi_'+channel+'_bits_'+name).value = value
-        getattr(d, 'axi_'+channel+'_valid').value = 1
+            self._sig('axi_'+channel+'_bits_'+name).value = value
+        valid = self._sig('axi_'+channel+'_valid')
+        ready = self._sig('axi_'+channel+'_ready')
+        valid.value = 1
         for _ in range(100000):
-            await RisingEdge(d.clock)
-            if int(getattr(d, 'axi_'+channel+'_ready').value):
+            await RisingEdge(self.clock)
+            if int(ready.value):
                 break
         else:
             raise AssertionError('AXI request stalled: '+channel)
-        await FallingEdge(d.clock)
-        getattr(d, 'axi_'+channel+'_valid').value = 0
+        await FallingEdge(self.clock)
+        valid.value = 0
 
     async def receive(self, channel, hold=0):
-        d = self.dut
         names = ('data', 'resp', 'id', 'last') if channel == 'r' else ('resp', 'id')
+        field_sigs = tuple(self._sig('axi_'+channel+'_bits_'+name) for name in names)
+        valid = self._sig('axi_'+channel+'_valid')
+        ready = self._sig('axi_'+channel+'_ready')
         def payload():
-            return tuple(int(getattr(d, 'axi_'+channel+'_bits_'+name).value) for name in names)
+            return tuple(int(sig.value) for sig in field_sigs)
         for _ in range(100000):
-            await RisingEdge(d.clock)
+            await RisingEdge(self.clock)
             await Timer(1, unit='ns')
-            if int(getattr(d, 'axi_'+channel+'_valid').value):
+            if int(valid.value):
                 break
         else:
             raise AssertionError('AXI response stalled: '+channel)
         result = payload()
         for _ in range(hold):
-            await RisingEdge(d.clock)
+            await RisingEdge(self.clock)
             await Timer(1, unit='ns')
-            assert int(getattr(d, 'axi_'+channel+'_valid').value) and payload() == result
-        await FallingEdge(d.clock)
-        getattr(d, 'axi_'+channel+'_ready').value = 1
-        await RisingEdge(d.clock)
-        await FallingEdge(d.clock)
-        getattr(d, 'axi_'+channel+'_ready').value = 0
+            assert int(valid.value) and payload() == result
+        await FallingEdge(self.clock)
+        ready.value = 1
+        await RisingEdge(self.clock)
+        await FallingEdge(self.clock)
+        ready.value = 0
         return result
 
     async def read(self, address, size=3, identity=0, lock=0, count=1, hold=0):
@@ -99,6 +111,7 @@ async def serial_output(dut, period, output):
 
 @cocotb.test()
 async def endpoint(dut):
+    started = time.monotonic()
     root = Path(os.environ['A1_PLATFORM_ROOT'])
     dut.reset.value = 1
     for channel in ('ar', 'aw', 'w'):
@@ -221,11 +234,13 @@ async def endpoint(dut):
     assert (await bus.read(ram))[0][0] == 37
     (root / 'endpoint-summary.json').write_text(json.dumps(dict(independentChannels=True,
         readBurst=True, replyStability=True, exclusiveModel=True, concurrentInvalidation=True,
-        resetRetainsRam=True, serial=bytes(output).decode()))+'\n')
+        resetRetainsRam=True, serial=bytes(output).decode(),
+        seconds=round(time.monotonic()-started, 4)))+'\n')
 
 
 @cocotb.test()
 async def system(dut):
+    started = time.monotonic()
     os.chdir(Path(__file__).resolve().parents[1])
     root = Path(os.environ['A1_PLATFORM_ROOT'])
     platform = json.loads((root / 'platform.json').read_text())
@@ -314,41 +329,57 @@ async def system(dut):
             script += ['if $result_failure', 'quit 1', 'end']
         script += ['echo ALL_HART_RESULTS_MATCHED\\n', 'disconnect', 'quit']
         (root / 'gdb.commands').write_text('\n'.join(script)+'\n')
+        tool_started = time.monotonic()
+        pin_seconds = tool_started - started
         bridge = cocotb.start_soon(remote_bitbang(dut, listener))
         debugger = server = None
         try:
-            with (root / 'openocd.log').open('w') as log, (root / 'gdb.log').open('w') as debug_log:
+            openocd_log = root / 'openocd.log'
+            gdb_log = root / 'gdb.log'
+            with openocd_log.open('w') as log, gdb_log.open('w') as debug_log:
                 server = subprocess.Popen([os.environ['A1_PLATFORM_OPENOCD'], '-f', root / 'openocd.cfg'], stdout=log, stderr=subprocess.STDOUT)
                 deadline = time.monotonic()+90+40*harts
-                while 'DEBUG_READY' not in (root / 'openocd.log').read_text():
+                last_size = -1
+                while True:
+                    size = openocd_log.stat().st_size
+                    if size != last_size:
+                        last_size = size
+                        if 'DEBUG_READY' in openocd_log.read_text():
+                            break
                     assert server.poll() is None and time.monotonic() < deadline
-                    time.sleep(0.0001)
-                    await Timer(100, unit='ns')
+                    await Timer(2000, unit='ns')
                 debugger = subprocess.Popen([os.environ['A1_PLATFORM_GDB'], '-q', '-nx', '-batch', '-x', root / 'gdb.commands'], stdout=debug_log, stderr=subprocess.STDOUT)
                 deadline = time.monotonic()+180+60*harts
                 if virtual:
-                    while 'ALL_HART_ENTRY_SET' not in (root / 'gdb.log').read_text().splitlines():
+                    last_gdb_size = -1
+                    while True:
+                        size = gdb_log.stat().st_size
+                        if size != last_gdb_size:
+                            last_gdb_size = size
+                            if 'ALL_HART_ENTRY_SET' in gdb_log.read_text().splitlines():
+                                break
                         assert debugger.poll() is None and time.monotonic() < deadline, 'Software entry preparation did not finish'
-                        time.sleep(0.0001)
-                        await Timer(100, unit='ns')
+                        await Timer(2000, unit='ns')
                     deadline = time.monotonic()+1800
                 expected = ''.join(program.software['expectedConsole']).encode()
                 while len(output) < len(expected):
                     assert debugger.poll() is None and time.monotonic() < deadline, 'Serial software did not finish'
-                    time.sleep(0.0001)
-                    await Timer(100, unit='ns')
+                    await Timer(2000, unit='ns')
                 assert bytes(output) == expected
                 if virtual: await ClockCycles(dut.clock, 8192 * harts)
                 debugger.send_signal(signal.SIGINT)
                 await process_done(debugger, 120+30*harts)
                 assert bytes(output) == expected
-            text = (root / 'gdb.log').read_text()
+            text = gdb_log.read_text()
             assert 'matched.' in text and 'MIS-MATCHED!' not in text and 'ALL_HART_RESULTS_MATCHED' in text
             assert not virtual or 'ALL_HART_ATOMICS_MATCHED' in text
+            now = time.monotonic()
             (root / 'system-summary.json').write_text(json.dumps(dict(harts=harts, bootRom=True,
                 allHartResume=True, serialConsole=True, coherentResults=True, localInterrupts=True,
                 nonzeroBss=True, softwareAtomics=bool(config['enableA']),
-                clockHz=platform['clockHz'], timebaseHz=platform['timebaseHz']))+'\n')
+                clockHz=platform['clockHz'], timebaseHz=platform['timebaseHz'],
+                pinSeconds=round(pin_seconds, 4), toolSeconds=round(now-tool_started, 4),
+                seconds=round(now-started, 4)))+'\n')
         except AssertionError:
             if virtual and debugger is not None and debugger.poll() is None:
                 debugger.send_signal(signal.SIGINT)
@@ -356,21 +387,21 @@ async def system(dut):
                 except AssertionError as diagnostic: dut._log.warning(str(diagnostic))
             raise
         finally:
+            bridge.cancel()
+            await Timer(1, unit='ns')
             for process in (debugger, server):
                 if process is not None and process.poll() is None:
                     process.terminate()
-                    deadline = time.monotonic()+5
-                    while process.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.0001)
-                        await Timer(100, unit='ns')
-                    if process.poll() is None:
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
                         process.kill()
-                    process.wait()
-            bridge.cancel()
+                        process.wait()
             (root / 'console.log').write_bytes(bytes(output))
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rtl', type=Path)
@@ -393,7 +424,9 @@ def main():
     runner = get_runner('verilator')
     sources = [Path('rtl/DitDahA1PlatformMemory.sv').resolve()]
     tools = {}
-    top, parameters, build_args, kind = 'DitDahA1PlatformMemory', dict(ID_BITS=4, HARTS=16), ['--assert', '-j', '2'], 'endpoint'
+    top, parameters, build_args, kind = 'DitDahA1PlatformMemory', dict(ID_BITS=4, HARTS=16), ['--assert', '-j', verilator_jobs()], 'endpoint'
+    rtl_seconds = 0.0
+    software_seconds = 0.0
     if args.virtual_memory:
         assert args.gdb and args.openocd
         config = json.loads(Path('software/platform.json').read_text())
@@ -404,8 +437,10 @@ def main():
         (root / 'input.json').write_text(json.dumps(config)+'\n')
         if args.rtl is None:
             args.rtl = root / 'rtl'
+            rtl_started = time.monotonic()
             run(['python3', 'scripts/build_platform.py', '--config', root / 'input.json', '--harts', '16',
                  '--clock-hz', '10000000', '--jtag-idcode', '0xa126afff', '--output', args.rtl], root / 'rtl-build.log')
+            rtl_seconds = time.monotonic() - rtl_started
     if args.rtl:
         assert args.gdb and args.openocd
         rtl = args.rtl.resolve()
@@ -424,11 +459,13 @@ def main():
         platform['virtualMemoryTest'] = args.virtual_memory
         (root / 'platform.json').write_text(json.dumps(platform, indent=2)+'\n')
         console = platform['parameters']['CONSOLE_BASE']
+        sw_started = time.monotonic()
         run(['python3', 'scripts/build_software.py', '--config', rtl / 'input.json', '--ram-base', str(platform['applicationEntry']),
              '--isa', 'rv64ia' if platform['processor']['parameters']['enableA'] else 'rv64i',
              '--clock-hz', str(platform['clockHz']), '--timebase-hz', str(platform['timebaseHz']),
              '--console-base', str(console), '--program', program, *(['--zero-page-tables'] if args.virtual_memory else []),
              '--output', root / 'software'], root / 'software-build.log')
+        software_seconds = time.monotonic() - sw_started
         dump = (root / 'software/software.dump').read_text()
         assert (all(op in dump for op in ('lr.d', 'sc.d')) if args.virtual_memory else 'amoadd.d' in dump) == platform['processor']['parameters']['enableA']
         sources = [rtl / name for name in (rtl / 'filelist.f').read_text().splitlines()]
@@ -455,12 +492,16 @@ def main():
             tools[name] = dict(path=os.environ[name], sha256=hashlib.sha256(Path(os.environ[name]).read_bytes()).hexdigest(),
                 version=subprocess.check_output([os.environ[name], '--version'], stderr=subprocess.STDOUT, text=True))
         (root / 'tools.json').write_text(json.dumps(tools, indent=2)+'\n')
+    compile_started = time.monotonic()
     runner.build(sources=sources, hdl_toplevel=top, parameters=parameters,
         build_dir=root / 'native', build_args=build_args,
         timescale=('1ns', '1ps'), log_file=root / 'compile.log')
+    compile_seconds = time.monotonic() - compile_started
     os.environ['A1_PLATFORM_ROOT'] = str(root)
+    sim_started = time.monotonic()
     results = runner.test(test_module='platform_system', hdl_toplevel=top, test_filter=kind+'$',
                           test_dir=root, log_file=root / 'run.log')
+    sim_seconds = time.monotonic() - sim_started
     report = ET.parse(results)
     selected = report.findall(f'.//testcase[@name="{kind}"]')
     assert len(selected) == 1
@@ -475,8 +516,12 @@ def main():
     assert all(case.get('name') == kind or case.find('skipped') is not None for case in report.findall('.//testcase'))
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == digest for p, digest in hashes.items())
     assert all(hashlib.sha256(Path(tool['path']).read_bytes()).hexdigest() == tool['sha256'] for tool in tools.values())
+    timing = dict(rtl_gen=round(rtl_seconds, 4), software_build=round(software_seconds, 4),
+                  compile=round(compile_seconds, 4), sim=round(sim_seconds, 4),
+                  total=round(time.monotonic()-started, 4))
     (root / 'summary.json').write_text(json.dumps(dict(sourceHashes=hashes, cocotb=cocotb.__version__, tools=tools,
-        status='counterexample' if args.mutation else 'pass', mutation=args.mutation), indent=2)+'\n')
+        status='counterexample' if args.mutation else 'pass', mutation=args.mutation,
+        seconds=timing['total'], timing=timing), indent=2)+'\n')
 
 
 if __name__ == '__main__':

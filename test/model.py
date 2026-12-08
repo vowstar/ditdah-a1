@@ -36,18 +36,43 @@ def is_mop(instruction):
     return instruction & 0xb3c0707f == 0x81c04073 or instruction & 0xb200707f == 0x82004073
 
 
+_COMPRESSED_HELPERS = None
+_COMPRESSED_CACHE = {}
+
+
 def compressed_instruction(c, double_precision=False, config=None):
-    from programs import add, addi, alu, beq, jal, jalr, ld, load, lw, mul, sd, store, sw
-    config = config or {}
+    global _COMPRESSED_HELPERS
+    if _COMPRESSED_HELPERS is None:
+        from programs import add, addi, alu, beq, jal, jalr, ld, load, lw, mul, sd, store, sw
+        _COMPRESSED_HELPERS = (add, addi, alu, beq, jal, jalr, ld, load, lw, mul, sd, store, sw)
+    if config:
+        key = (c, bool(double_precision), bool(config.get('enableZcmop')), bool(config.get('enableZcb')),
+               bool(config.get('enableM', True)), bool(config.get('enableZbb')), bool(config.get('enableZba')))
+    else:
+        key = (c, bool(double_precision), False, False, True, False, False)
+    cached = _COMPRESSED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    add, addi, alu, beq, jal, jalr, ld, load, lw, mul, sd, store, sw = _COMPRESSED_HELPERS
+    _, _, enable_zcmop, enable_zcb, enable_m, enable_zbb, enable_zba = key
+    result = _decode_compressed(c, double_precision, enable_zcmop, enable_zcb, enable_m, enable_zbb, enable_zba,
+                                add, addi, alu, beq, jal, jalr, ld, load, lw, mul, sd, store, sw)
+    if len(_COMPRESSED_CACHE) < 65536:
+        _COMPRESSED_CACHE[key] = result
+    return result
+
+
+def _decode_compressed(c, double_precision, enable_zcmop, enable_zcb, enable_m, enable_zbb, enable_zba,
+                       add, addi, alu, beq, jal, jalr, ld, load, lw, mul, sd, store, sw):
     quadrant, function = c & 3, c >> 13
     rd, rs2, a, b = (c >> 7) & 31, (c >> 2) & 31, 8 + ((c >> 7) & 7), 8 + ((c >> 2) & 7)
     bit = lambda n: (c >> n) & 1
     field = lambda low, width: (c >> low) & ((1 << width) - 1)
     immediate = signed((bit(12) << 5) | rs2, 6)
     shift = (bit(12) << 5) | rs2
-    if config.get('enableZcmop') and c & 0xf8ff == 0x6081:
+    if enable_zcmop and c & 0xf8ff == 0x6081:
         return addi(0, 0, 0)
-    if config.get('enableZcb'):
+    if enable_zcb:
         if c & 0xfc03 == 0x8000:
             return load(b, a, (bit(5) << 1) | bit(6), 0, True)
         if c & 0xfc03 == 0x8400:
@@ -57,13 +82,13 @@ def compressed_instruction(c, double_precision=False, config=None):
         if c & 0xfc43 == 0x8c00:
             return store(b, a, bit(5) << 1, 1)
         if c & 0xfc63 == 0x9c41:
-            return mul(a, a, b) if config.get('enableM', True) else 0
+            return mul(a, a, b) if enable_m else 0
         unary = c & 0xfc7f
         if unary in (0x9c61, 0x9c75):
             return alu(a, a, 255 if unary == 0x9c61 else -1, 7 if unary == 0x9c61 else 4, immediate=True)
-        if unary in (0x9c65, 0x9c69, 0x9c6d) and config.get('enableZbb'):
+        if unary in (0x9c65, 0x9c69, 0x9c6d) and enable_zbb:
             return {0x9c65: 0x60401013, 0x9c69: 0x0800403b, 0x9c6d: 0x60501013}[unary] | (a << 15) | (a << 7)
-        if unary == 0x9c71 and config.get('enableZba'):
+        if unary == 0x9c71 and enable_zba:
             return 0x0800003b | (a << 15) | (a << 7)
     if double_precision and quadrant in (0, 2) and function in (1, 5):
         if quadrant == 0:
@@ -201,11 +226,19 @@ BITMANIP_ENCODINGS.update({name: (ext, (upper << 26) | (function << 12) | opcode
     ('bclri', 'Zbs', 18, 1, 0x13), ('bexti', 'Zbs', 18, 5, 0x13), ('binvi', 'Zbs', 26, 1, 0x13), ('bseti', 'Zbs', 10, 1, 0x13))})
 
 
+_BITMANIP_INDEX = {}
+for _name, (_ext, _enc, _mask) in BITMANIP_ENCODINGS.items():
+    _BITMANIP_INDEX.setdefault(_enc & 0x707f, []).append((_name, 'enable' + _ext, _enc, _mask))
+
+
 def bitmanip_value(insn, a, b, config):
-    for name, (extension, encoding, mask) in BITMANIP_ENCODINGS.items():
+    entries = _BITMANIP_INDEX.get(insn & 0x707f)
+    if not entries:
+        return None
+    for name, flag, encoding, mask in entries:
         if insn & mask != encoding:
             continue
-        if not config.get('enable' + extension):
+        if not config.get(flag):
             raise Fault(2, insn)
         width = 32 if name.endswith('w') and not name.endswith('.uw') else 64
         x = a & ((1 << width) - 1)
@@ -278,10 +311,14 @@ def fragment_ranges(address, size):
         offset += length
 
 
+_PMP_PERM = {'fetch': 4, 'read': 1, 'execute': 5, 'write': 2, 'atomic': 3, 'management': 3}
+
+
 def pmp_allowed(configs, addresses, address, size, kind, pa, privilege=3):
-    permission = {'fetch': 4, 'read': 1, 'execute': 5, 'write': 2, 'atomic': 3, 'management': 3}[kind]
-    if address < 0 or address + size > 1 << pa:
+    end = address + size
+    if address < 0 or end > (1 << pa):
         return False
+    permission = _PMP_PERM[kind]
     for index, config in enumerate(configs):
         mode = (config >> 3) & 3
         if not mode:
@@ -289,18 +326,13 @@ def pmp_allowed(configs, addresses, address, size, kind, pa, privilege=3):
         if mode == 1:
             low, high = (addresses[index - 1] * 4 if index else 0), addresses[index] * 4
         else:
-            width = 4
-            if mode == 3:
-                width, value = 8, addresses[index]
-                while value & 1:
-                    width *= 2
-                    value >>= 1
-            low = addresses[index] * 4 & -width
+            addr = addresses[index]
+            width = (((~addr) & (addr + 1)) << 3) if mode == 3 else 4
+            low = (addr * 4) & -width
             high = low + width
-        matches = [low <= byte < high for byte in range(address, address + size)]
-        if any(matches):
-            permitted = bool(config & permission) if kind == 'management' else config & permission == permission
-            return all(matches) and (privilege == 3 and not config & 128 or permitted)
+        if low < high and low < end and address < high:
+            permitted = bool(config & permission) if kind == 'management' else (config & permission) == permission
+            return (low <= address and end <= high) and ((privilege == 3 and not (config & 128)) or permitted)
     return privilege == 3 or not configs
 
 
@@ -473,9 +505,45 @@ class LocalInterrupts:
         return 0 if kind == 'write' else value
 
 
+_MODE_SHIFT = (60, 61, 0, 62, 58, 59)
+_V_CSRS = frozenset((0x100, 0x104, 0x105, 0x140, 0x141, 0x142, 0x143, 0x144, 0x14d, 0x180))
+_PERM_INDEX = {'fetch': 4, 'read': 2, 'write': 3, 'atomic': 6, 'management': 2}
+
+
 class Model:
     def __init__(self, config, memory, faults, hart_id=0, access=None):
         self.config = config
+        self._enable_counters = bool(config.get('enableCounters'))
+        self._hpm_count = config.get('hpmCounters', 0)
+        self._enable_sstc = bool(config.get('enableSstc'))
+        self._enable_h = bool(config.get('enableHypervisorMode'))
+        self._enable_s = bool(config.get('enableSupervisorMode'))
+        self._enable_u = bool(config.get('enableUserMode'))
+        self._enable_c = bool(config.get('enableC'))
+        self._enable_m = bool(config.get('enableM', True))
+        self._enable_a = bool(config.get('enableA', True))
+        self._enable_misaligned = bool(config.get('enableMisaligned'))
+        self._enable_svpbmt = bool(config.get('enableSvpbmt'))
+        self._enable_svnapot = bool(config.get('enableSvnapot'))
+        self._enable_ssnpm = bool(config.get('enableSsnpm'))
+        self._enable_zicbom = bool(config.get('enableZicbom'))
+        self._enable_zicboz = bool(config.get('enableZicboz'))
+        self._enable_zawrs = bool(config.get('enableZawrs'))
+        self._enable_zimop = bool(config.get('enableZimop'))
+        self._enable_svinval = bool(config.get('enableSvinval'))
+        self._enable_irq = bool(config.get('enableInterrupts', False))
+        self._fp_bits = config.get('floatingPointBits', 0)
+        self._va_bits = config.get('virtualAddressBits', 0)
+        self._paged_va = self._va_bits in (39, 48)
+        self._pa_bits = config['physicalAddressBits']
+        self._pmp_entries = config['pmpEntries']
+        self._issue_width = config.get('issueWidth', 1)
+        self._regions = tuple(
+            (int(r['base']), int(r['base']) + int(r['size']), bool(r.get('readable', False)),
+             bool(r.get('writable', False)), bool(r.get('executable', False)), bool(r.get('device', False)),
+             bool(r.get('atomic', False)), bool(r.get('dataCacheable', False)))
+            for r in config['memoryRegions'])
+        self._pmp_cache = None
         self.memory = dict(memory)
         self.faults = faults
         self.external_access = access
@@ -489,34 +557,34 @@ class Model:
         self.memory_instruction = 0
         self.trap_metadata = None
         self.registers = [0] * 32
-        self.fp_registers = [0] * 32 if config.get("floatingPointBits", 0) else []
+        self.fp_registers = [0] * 32 if self._fp_bits else []
         self.fp_state = 0
         self.csrs = {address: 0 for address in (0x300, 0x301, 0x304, 0x305, 0x340,
                                                0x341, 0x342, 0x343, 0x344,
                                                0xf11, 0xf12, 0xf13, 0xf14, 0xf15)}
         if config.get('enableJtag'):
-            extensions = dict(I=True, A=config.get('enableA', True), M=config.get('enableM', True),
-                C=config.get('enableC', False), F=bool(self.fp_registers), D=config.get('floatingPointBits') == 64,
-                H=config.get('enableHypervisorMode', False), S=config.get('enableSupervisorMode', False), U=config.get('enableUserMode', False),
+            extensions = dict(I=True, A=self._enable_a, M=self._enable_m,
+                C=self._enable_c, F=bool(self.fp_registers), D=self._fp_bits == 64,
+                H=self._enable_h, S=self._enable_s, U=self._enable_u,
                 B=all(config.get('enable'+name) for name in ('Zba', 'Zbb', 'Zbs')))
             self.csrs[0x301] = (2 << 62) | sum(1 << (ord(letter)-ord('A')) for letter, enabled in extensions.items() if enabled)
         if self.fp_registers:
             self.csrs.update({1: 0, 2: 0, 3: 0})
-        if config.get('enableUserMode'):
+        if self._enable_u:
             self.csrs.update({0x306: 0, 0x30a: 0})
-        if config.get('enableSupervisorMode'):
+        if self._enable_s:
             self.csrs.update({address: 0 for address in (0x100, 0x104, 0x105, 0x106, 0x10a,
                 0x140, 0x141, 0x142, 0x143, 0x144, 0x180, 0x302, 0x303)})
-        if config.get('enableHypervisorMode'):
+        if self._enable_h:
             self.csrs.update({address: 0 for address in (0x200, 0x204, 0x205, 0x240, 0x241, 0x242, 0x243, 0x244,
                 0x280, 0x600, 0x602, 0x603, 0x604, 0x606, 0x607, 0x60a, 0x643, 0x644, 0x645, 0x64a, 0x680, 0xe12, 0x34a, 0x34b,
                 *range(0x10c, 0x110), *range(0x30c, 0x310), *range(0x60c, 0x610))})
             self.csrs[0x303] = 0x444
-        self.csrs[0x300] = 2 << 32 if config.get('enableUserMode') else 0x1800
-        if config.get('enableSupervisorMode'):
+        self.csrs[0x300] = 2 << 32 if self._enable_u else 0x1800
+        if self._enable_s:
             self.csrs[0x300] |= 2 << 34
         self.csrs[0xf14] = hart_id
-        if config['pmpEntries']:
+        if self._pmp_entries:
             self.csrs.update({address: 0 for address in (*range(0x3a0, 0x3b0, 2), *range(0x3b0, 0x3f0))})
         self.local_fetch_faults = set()
         self.bus = []
@@ -525,53 +593,118 @@ class Model:
         self.order = 0
         self.counter_cycle, self.counter_retired, self.counter_request, self.counter_mode = -1, 0, 0, 3
         self.counter_written, self.counter_control, self.time_value = set(), None, 0
-        if config.get('enableCounters'):
+        if self._enable_counters:
             self.csrs.update({address: 0 for address in (0xb00, 0xb02, 0x320, *range(0xb03, 0xb20),
                                                        *range(0x323, 0x340), *range(0xc00, 0xc20))})
-            if config.get('enableHypervisorMode'):
+            if self._enable_h:
                 self.csrs[0x605] = 0
-        if config.get('hpmCounters') and config.get('enableSupervisorMode'):
+        if self._hpm_count and self._enable_s:
             self.csrs[0xda0] = 0
-        if config.get('enableSstc'):
+        if self._enable_sstc:
             self.csrs[0x14d] = MASK
-            if config.get('enableHypervisorMode'):
+            if self._enable_h:
                 self.csrs[0x24d] = MASK
 
+    def pmp_snapshot(self):
+        cache = self._pmp_cache
+        if cache is None:
+            entries = self._pmp_entries
+            if entries:
+                csrs = self.csrs
+                configs = [((csrs[0x3a0 + (i >> 3) * 2] >> ((i & 7) << 3)) & 255) for i in range(entries)]
+                addrs = [csrs[0x3b0 + i] for i in range(entries)]
+                cache = (configs, addrs)
+            else:
+                cache = ([], [])
+            self._pmp_cache = cache
+        return cache
+
     def begin_cycle(self, cycle, time_value):
-        if not self.config.get('enableCounters'):
-            return
+        if not self._enable_counters:
+            return False
         assert cycle == self.counter_cycle + 1, 'Missing or repeated counter cycle'
-        count = self.config.get('hpmCounters', 0)
-        if self.counter_control is not None:
-            inhibit, events, mode = self.counter_control
-            request = False
-            for index, event in ((0, 1), (2, 2), *((n + 3, e) for n, e in enumerate(events))):
-                delta = 1 if event & 3 == 1 else self.counter_retired if event & 3 == 2 else 0
-                if inhibit >> index & 1 or index >= 3 and event >> {3: 62, 1: 61, 0: 60, 5: 59, 4: 58}[mode] & 1:
-                    delta = 0
-                address = 0xb00 + index
-                if address not in self.counter_written:
-                    total = self.csrs[address] + delta
-                    self.csrs[address] = total & MASK
-                    if index >= 3 and total > MASK:
-                        request |= not bool(event >> 63)
-                        if 0x320 + index not in self.counter_written:
-                            self.csrs[0x320 + index] |= 1 << 63
-            self.csrs[0x344] |= self.counter_request << 13
+        count = self._hpm_count
+        csrs = self.csrs
+        overflow_applied = False
+        ctrl = self.counter_control
+        if ctrl is not None:
+            inhibit, events, mode = ctrl
+            written = self.counter_written
+            retired = self.counter_retired
+            if not written:
+                if not (inhibit & 1):
+                    csrs[0xb00] = (csrs[0xb00] + 1) & MASK
+                if retired and not (inhibit & 4):
+                    csrs[0xb02] = (csrs[0xb02] + retired) & MASK
+                request = False
+                if count:
+                    shift = _MODE_SHIFT[mode]
+                    for n in range(count):
+                        event = events[n]
+                        kind = event & 3
+                        if kind == 1:
+                            delta = 1
+                        elif kind == 2:
+                            delta = retired
+                        else:
+                            continue
+                        index = n + 3
+                        if (inhibit >> index) & 1 or (event >> shift) & 1:
+                            continue
+                        address = 0xb00 + index
+                        total = csrs[address] + delta
+                        csrs[address] = total & MASK
+                        if total > MASK:
+                            request |= not (event >> 63)
+                            csrs[0x320 + index] |= 1 << 63
+            else:
+                if 0xb00 not in written and not (inhibit & 1):
+                    csrs[0xb00] = (csrs[0xb00] + 1) & MASK
+                if retired and 0xb02 not in written and not (inhibit & 4):
+                    csrs[0xb02] = (csrs[0xb02] + retired) & MASK
+                request = False
+                if count:
+                    shift = _MODE_SHIFT[mode]
+                    for n in range(count):
+                        event = events[n]
+                        kind = event & 3
+                        delta = 1 if kind == 1 else retired if kind == 2 else 0
+                        index = n + 3
+                        if (inhibit >> index) & 1 or (event >> shift) & 1:
+                            delta = 0
+                        address = 0xb00 + index
+                        if address not in written:
+                            total = csrs[address] + delta
+                            csrs[address] = total & MASK
+                            if total > MASK:
+                                request |= not (event >> 63)
+                                if 0x320 + index not in written:
+                                    csrs[0x320 + index] |= 1 << 63
+                written.clear()
+            if self.counter_request:
+                csrs[0x344] |= self.counter_request << 13
+                overflow_applied = True
             self.counter_request = int(request)
+        elif self.counter_written:
+            self.counter_written.clear()
         self.counter_cycle, self.counter_retired, self.time_value = cycle, 0, time_value & MASK
-        self.counter_written.clear()
-        self.counter_control = self.csrs[0x320], [self.csrs[0x323 + n] for n in range(count)], self.counter_mode
+        if count == 0:
+            self.counter_control = (csrs[0x320], (), self.counter_mode)
+        elif count == 1:
+            self.counter_control = (csrs[0x320], (csrs[0x323],), self.counter_mode)
+        else:
+            self.counter_control = (csrs[0x320], [csrs[0x323 + n] for n in range(count)], self.counter_mode)
+        return overflow_applied
 
     def observe_retirement(self, record):
-        if self.config.get('enableCounters'):
+        if self._enable_counters:
             self.counter_retired += int(not record[7])
-            assert self.counter_retired <= self.config['issueWidth'], 'Too many successful retirements in one cycle'
+            assert self.counter_retired <= self._issue_width, 'Too many successful retirements in one cycle'
             self.counter_mode = self.privilege | (4 if self.virtual_mode else 0)
 
     def translate(self, address, kind, privilege=None):
         self.translation_pbmt = 0
-        if self.config.get('virtualAddressBits') not in (39, 48):
+        if not self._paged_va:
             return address
         privilege = (self.privilege if kind == 'fetch' else self.data_privilege()) if privilege is None else privilege
         if kind != 'fetch' and self.external_translation is not None:
@@ -579,27 +712,30 @@ class Model:
         def read_pte(physical, memory_type=0):
             if memory_type == 2:
                 raise Fault(5, physical)
-            if not pmp_allowed([self.pmp_config(i) for i in range(self.config['pmpEntries'])],
-                    [self.csrs[0x3b0 + i] for i in range(self.config['pmpEntries'])],
-                    physical, 8, 'read', self.config['physicalAddressBits'], 1) or not any(
-                    int(r['base']) <= physical and physical + 8 <= int(r['base']) + int(r['size'])
-                    and r['readable'] and not r['device'] for r in self.config['memoryRegions']):
+            configs, addrs = self.pmp_snapshot()
+            if (not pmp_allowed(configs, addrs, physical, 8, 'read', self._pa_bits, 1) or
+                    not any(base <= physical and physical + 8 <= end and r_read and not r_dev
+                            for base, end, r_read, _, _, r_dev, _, _ in self._regions)):
                 raise Fault(5, physical)
             if physical <= self.faults.get('read', -1) < physical + 8:
                 raise Fault(5, physical)
-            pte = sum(self.memory.get(physical + i, 0) << (8 * i) for i in range(8))
+            mem = self.memory
+            pte = (mem.get(physical, 0) | (mem.get(physical + 1, 0) << 8) |
+                   (mem.get(physical + 2, 0) << 16) | (mem.get(physical + 3, 0) << 24) |
+                   (mem.get(physical + 4, 0) << 32) | (mem.get(physical + 5, 0) << 40) |
+                   (mem.get(physical + 6, 0) << 48) | (mem.get(physical + 7, 0) << 56))
             if pte & 10:
                 self.translation_pbmt = (pte >> 61) & 3
             return pte
         if self.virtual_mode if kind == 'fetch' else self.data_virtual_mode():
             physical, self.translation_pbmt = two_stage_walk(address, kind, privilege, self.csrs[0x280], self.csrs[0x680],
-                self.csrs[0x300], self.csrs[0x200], read_pte, svpbmt=self.config.get('enableSvpbmt', False),
+                self.csrs[0x300], self.csrs[0x200], read_pte, svpbmt=self._enable_svpbmt,
                 pbmte=bool(self.csrs.get(0x30a, 0) >> 62 & 1), vs_pbmte=bool(self.csrs.get(0x60a, 0) >> 62 & 1),
-                svnapot=self.config.get('enableSvnapot', False))
+                svnapot=self._enable_svnapot)
             return physical
         return page_walk(address, kind, privilege, self.csrs[0x180], self.csrs[0x300], read_pte,
-                         svpbmt=self.config.get('enableSvpbmt', False), pbmte=bool(self.csrs.get(0x30a, 0) & (1 << 62)),
-                         svnapot=self.config.get('enableSvnapot', False))
+                         svpbmt=self._enable_svpbmt, pbmte=bool(self.csrs.get(0x30a, 0) & (1 << 62)),
+                         svnapot=self._enable_svnapot)
 
     def access(self, address, size, kind, data=0, fragment=False):
         if kind != 'fetch':
@@ -608,7 +744,7 @@ class Model:
         permission_kind = {2: 'read', 3: 'write'}.get(self.atomic_operation, 'atomic') if kind == 'atomic' else kind
         data &= (1 << (8 * size)) - 1
         if address % size:
-            if self.config.get('enableMisaligned') and kind in ('read', 'write'):
+            if self._enable_misaligned and kind in ('read', 'write'):
                 result = 0
                 for offset, length in fragment_ranges(address, size):
                     result |= self.access((address + offset) & MASK, length, kind,
@@ -630,24 +766,24 @@ class Model:
         permission_kind = {2: 'read', 3: 'write'}.get(self.atomic_operation, 'atomic') if kind == 'atomic' else kind
         cause = {'fetch': 1, 'read': 5, 'write': 7, 'atomic': 7, 'management': 7}[permission_kind]
         execute_read = kind == 'read' and self.guest_memory() and self.guest_memory()[0] == 'execute'
-        if fragment and (getattr(self, 'translation_pbmt', 0) == 2 or not any(not r['device'] and int(r['base']) <= address and
-                                address + size <= int(r['base']) + int(r['size']) for r in self.config['memoryRegions'])):
+        end = address + size
+        if fragment and (getattr(self, 'translation_pbmt', 0) == 2 or not any(
+                not r_dev and base <= address and end <= r_end for base, r_end, _, _, _, r_dev, _, _ in self._regions)):
             raise Fault(cause, virtual)
         self.last_physical_address = address
         if kind == 'atomic' and self.atomic_operation == 3:
             self.sc_eligible = self.reservation_candidate == (address, size)
-        if self.config['pmpEntries'] and not pmp_allowed(
-                [self.pmp_config(i) for i in range(self.config['pmpEntries'])],
-                [self.csrs[0x3b0 + i] for i in range(self.config['pmpEntries'])],
-                address, size, 'execute' if execute_read else permission_kind, self.config['physicalAddressBits'],
-                self.privilege if kind == 'fetch' else self.data_privilege()):
-            if kind == 'fetch':
-                self.local_fetch_faults.add(self.order)
-            raise Fault(cause, virtual)
-        permission = {'fetch': 'executable', 'read': 'readable', 'write': 'writable', 'atomic': 'atomic', 'management': 'readable'}[kind]
-        allowed = any(int(r['base']) <= address and address + size <= int(r['base']) + int(r['size'])
-                      and r.get(permission, False) and (not execute_read or r['executable']) and (kind != 'atomic' or (r['readable'] and r['writable'] and not r['device']))
-                      for r in self.config['memoryRegions'])
+        if self._pmp_entries:
+            configs, addrs = self.pmp_snapshot()
+            if not pmp_allowed(configs, addrs, address, size, 'execute' if execute_read else permission_kind,
+                               self._pa_bits, self.privilege if kind == 'fetch' else self.data_privilege()):
+                if kind == 'fetch':
+                    self.local_fetch_faults.add(self.order)
+                raise Fault(cause, virtual)
+        perm_idx = _PERM_INDEX[kind]
+        allowed = any(base <= address and end <= r_end and r[perm_idx] and (not execute_read or r[4]) and
+                      (kind != 'atomic' or (r[2] and r[3] and not r[5]))
+                      for r in self._regions for base, r_end in ((r[0], r[1]),))
         if execute_read and not allowed:
             raise Fault(cause, virtual)
         self.requests.append((kind, address, size, data if kind in ('write', 'atomic') else 0))
@@ -664,13 +800,24 @@ class Model:
         if kind == 'atomic' and self.atomic_operation == 3 and not self.sc_eligible:
             return 1
         stages = ('read', 'exclusive') if self.atomic_operation == 2 else ('write',) if self.atomic_operation == 3 else ('read', 'write', 'exclusive')
-        failed = address <= self.faults.get(kind, -1) < address + size if kind in ('read', 'fetch') else address == self.faults.get(kind)
+        failed = address <= self.faults.get(kind, -1) < end if kind in ('read', 'fetch') else address == self.faults.get(kind)
         if failed or (kind == 'atomic' and any(
-                address <= self.faults.get(k, -1) < address + size if k == 'read' else address == self.faults.get(k) for k in stages)):
+                address <= self.faults.get(k, -1) < end if k == 'read' else address == self.faults.get(k) for k in stages)):
             raise Fault(cause, virtual)
         if kind == 'management':
             return 0
-        old = sum(self.memory.get(address + i, 0) << (8 * i) for i in range(size))
+        mem = self.memory
+        if size == 4:
+            old = mem.get(address, 0) | (mem.get(address + 1, 0) << 8) | (mem.get(address + 2, 0) << 16) | (mem.get(address + 3, 0) << 24)
+        elif size == 8:
+            old = (mem.get(address, 0) | (mem.get(address + 1, 0) << 8) | (mem.get(address + 2, 0) << 16) | (mem.get(address + 3, 0) << 24) |
+                   (mem.get(address + 4, 0) << 32) | (mem.get(address + 5, 0) << 40) | (mem.get(address + 6, 0) << 48) | (mem.get(address + 7, 0) << 56))
+        elif size == 2:
+            old = mem.get(address, 0) | (mem.get(address + 1, 0) << 8)
+        elif size == 1:
+            old = mem.get(address, 0)
+        else:
+            old = sum(mem.get(address + i, 0) << (8 * i) for i in range(size))
         if kind == 'atomic':
             if self.atomic_operation == 2:
                 self.monitor.reserve(self.csrs[0xf14], address, size)
@@ -685,16 +832,18 @@ class Model:
             if self.local_reservation and self.csrs[0xf14] not in self.monitor.reservations:
                 self.local_reservation = None
             for i in range(size):
-                self.memory[address + i] = (data >> (8 * i)) & 255
+                mem[address + i] = (data >> (8 * i)) & 255
             return old if kind == 'atomic' and self.atomic_operation != 3 else 0
         return old
 
     def set_interrupts(self, levels):
-        self.csrs[0x344] = (self.csrs[0x344] & (0x222 | (0x2000 if self.config.get('hpmCounters') else 0))) | sum(
-            ((levels >> index) & 1) << bit for index, bit in enumerate((3, 7, 11)))
+        self.csrs[0x344] = (self.csrs[0x344] & (0x222 | (0x2000 if self._hpm_count else 0))) | (
+            ((levels & 1) << 3) | ((levels & 2) << 6) | ((levels & 4) << 9))
 
     def interrupt_cause(self):
         pending = self.csrs[0x304] & self.read_csr(0x344)
+        if not pending:
+            return 0
         delegated = self.csrs.get(0x303, 0)
         guest_delegated = self.csrs.get(0x603, 0)
         machine = pending & ~delegated if self.privilege < 3 or self.csrs[0x300] & 8 else 0
@@ -704,34 +853,43 @@ class Model:
                      for bit in (11, 3, 7, 9, 1, 5, 10, 2, 6, 13) if mask & (1 << bit)), 0)
 
     def guest_memory(self, instruction=None):
+        if not self._enable_h:
+            return None
         instruction = self.memory_instruction if instruction is None else instruction
         mask = 0xfe007fff if instruction >> 25 & 1 else 0xfff0707f
-        return HYPERVISOR_MEMORY.get(instruction & mask) if self.config.get('enableHypervisorMode') else None
+        return HYPERVISOR_MEMORY.get(instruction & mask)
 
     def data_privilege(self, instruction=None):
-        if self.guest_memory(instruction):
+        if self._enable_h and self.guest_memory(instruction):
             return int(bool(self.csrs[0x600] & 256))
         return (self.csrs[0x300] >> 11) & 3 if self.privilege == 3 and self.csrs[0x300] & (1 << 17) else self.privilege
 
     def data_virtual_mode(self, instruction=None):
+        if not self._enable_h:
+            return False
         return bool(self.guest_memory(instruction)) or self.virtual_mode or (self.privilege == 3 and self.data_privilege(instruction) != 3 and
                                     self.csrs[0x300] & (1 << 17) and bool(self.csrs[0x300] >> 39 & 1))
 
     def translation_context(self, fetch=False, instruction=None):
         guest = None if fetch else self.guest_memory(instruction)
-        return (int(self.virtual_mode if fetch else bool(self.data_virtual_mode(instruction))), self.csrs.get(0x280, 0), self.csrs.get(0x680, 0),
-                int(bool(self.csrs.get(0x200, 0) & (1 << 18))), int(bool(self.csrs.get(0x200, 0) & (1 << 19))),
-                int(bool(self.csrs.get(0x30a, 0) & self.csrs.get(0x60a, 0) & (1 << 62))), int(bool(guest and guest[0] == 'execute')))
+        csrs = self.csrs
+        return (int(self.virtual_mode if fetch else bool(self.data_virtual_mode(instruction))), csrs.get(0x280, 0), csrs.get(0x680, 0),
+                int(bool(csrs.get(0x200, 0) & (1 << 18))), int(bool(csrs.get(0x200, 0) & (1 << 19))),
+                int(bool(csrs.get(0x30a, 0) & csrs.get(0x60a, 0) & (1 << 62))), int(bool(guest and guest[0] == 'execute')))
 
     def pointer_mask(self, instruction=None):
+        if not self._enable_ssnpm:
+            return False
         guest = self.guest_memory(instruction)
         virtual = self.data_virtual_mode(instruction)
-        if not self.config.get('enableSsnpm') or (guest and guest[0] == 'execute') or (self.csrs[0x300] | (self.csrs.get(0x200, 0) if virtual else 0)) & (1 << 19):
+        if (guest and guest[0] == 'execute') or (self.csrs[0x300] | (self.csrs.get(0x200, 0) if virtual else 0)) & (1 << 19):
             return False
         control = self.csrs.get(0x60a, 0) if self.data_privilege(instruction) == 1 and virtual else self.csrs.get(0x10a, 0) if self.data_privilege(instruction) == 0 else 0
         return (self.csrs[0x600] >> 48 & 3 == 2) if guest and self.privilege == 0 and self.data_privilege(instruction) == 0 else control >> 32 & 3 == 2
 
     def masked_address(self, address):
+        if not self._enable_ssnpm:
+            return address & MASK
         return pointer_address(address, self.pointer_mask(), bool(self.csrs.get(0x280 if self.data_virtual_mode() else 0x180, 0) >> 60))
 
     def trap(self, pc, cause, value, *, guest_value=0, implicit_read=False, gva=False):
@@ -771,10 +929,10 @@ class Model:
         return record
 
     def pmp_config(self, index):
-        return (self.csrs[0x3a0 + (index // 8) * 2] >> ((index % 8) * 8)) & 255
+        return (self.csrs[0x3a0 + (index >> 3) * 2] >> ((index & 7) << 3)) & 255
 
     def csr_address(self, address):
-        return address + 0x100 if self.virtual_mode and address in (0x100, 0x104, 0x105, 0x140, 0x141, 0x142, 0x143, 0x144, 0x14d, 0x180) else address
+        return address + 0x100 if self.virtual_mode and address in _V_CSRS else address
 
     def fp_enabled(self):
         return bool(self.fp_state and (not self.virtual_mode or self.csrs[0x200] & 0x6000))
@@ -826,41 +984,40 @@ class Model:
             self.privilege, self.virtual_mode, self.csrs[0x300] = privilege, True, status
 
     def read_csr(self, address):
-        address = self.csr_address(address)
-        if address in (0x200, 0x600):
-            return self.csrs[address] | (2 << 32) | ((1 << 63) if address == 0x200 and self.csrs[address] & 0x6000 == 0x6000 else 0)
-        if 0x60c <= address < 0x610:
-            return self.csrs[address] & self.csrs[address - 0x300]
-        if address == 0x60a:
-            return self.csrs[address] & (self.csrs[0x30a] | (MASK ^ (3 << 62)))
-        if 0xc00 <= address < 0xc20:
-            return (self.time_value + (self.csrs.get(0x605, 0) if self.virtual_mode else 0)) & MASK if address == 0xc01 else self.csrs[0xb00 + address - 0xc00]
-        if address == 0xda0:
-            return sum((self.csrs[0x320 + n] >> 63) << n for n in range(3, 32)) & (MASK if self.privilege == 3 else self.csrs[0x306]) & (self.csrs[0x606] if self.virtual_mode else MASK)
+        if self.virtual_mode and address in _V_CSRS:
+            address += 0x100
+        csrs = self.csrs
         if address == 0x344:
-            pending = self.csrs[address] | self.csrs.get(0x645, 0)
-            if self.config.get('enableSstc') and self.csrs[0x30a] >> 63:
-                pending = (pending & ~32) | (int(self.time_value >= self.csrs[0x14d]) << 5)
-                if self.config.get('enableHypervisorMode') and self.read_csr(0x60a) >> 63:
-                    pending |= int((self.time_value + self.csrs[0x605]) & MASK >= self.csrs[0x24d]) << 6
+            pending = csrs[0x344] | (csrs[0x645] if self._enable_h else 0)
+            if self._enable_sstc and csrs[0x30a] >> 63:
+                pending = (pending & ~32) | (int(self.time_value >= csrs[0x14d]) << 5)
+                if self._enable_h and ((csrs[0x60a] & (csrs[0x30a] | (MASK ^ (3 << 62)))) >> 63):
+                    pending |= int(((self.time_value + csrs[0x605]) & MASK) >= csrs[0x24d]) << 6
             return pending
+        if address in (0x200, 0x600):
+            return csrs[address] | (2 << 32) | ((1 << 63) if address == 0x200 and csrs[address] & 0x6000 == 0x6000 else 0)
+        if 0x60c <= address < 0x610:
+            return csrs[address] & csrs[address - 0x300]
+        if address == 0x60a:
+            return csrs[address] & (csrs[0x30a] | (MASK ^ (3 << 62)))
+        if 0xc00 <= address < 0xc20:
+            return (self.time_value + (csrs.get(0x605, 0) if self.virtual_mode else 0)) & MASK if address == 0xc01 else csrs[0xb00 + address - 0xc00]
+        if address == 0xda0:
+            return sum((csrs[0x320 + n] >> 63) << n for n in range(3, 32)) & (MASK if self.privilege == 3 else csrs[0x306]) & (csrs[0x606] if self.virtual_mode else MASK)
         if address in (1, 2, 3):
-            return self.csrs[3] & 31 if address == 1 else self.csrs[3] >> 5 if address == 2 else self.csrs[3]
-        fp_status = (self.fp_state << 13) | ((1 << 63) if self.fp_state == 3 else 0)
+            return csrs[3] & 31 if address == 1 else csrs[3] >> 5 if address == 2 else csrs[3]
         if address == 0x300:
-            return self.csrs[address] | fp_status
+            return csrs[address] | (self.fp_state << 13) | ((1 << 63) if self.fp_state == 3 else 0)
         if address == 0x100:
-            mask = (3 << 32) | 0x122 | (0xc0000 if self.config.get('virtualAddressBits') in (39, 48) else 0)
-            if self.config.get('enableSsnpm'):
-                mask |= 1 << 19
-            return (self.csrs[0x300] & mask) | fp_status
+            mask = (3 << 32) | 0x122 | (0xc0000 if self._paged_va else 0) | ((1 << 19) if self._enable_ssnpm else 0)
+            return (csrs[0x300] & mask) | (self.fp_state << 13) | ((1 << 63) if self.fp_state == 3 else 0)
         if address in (0x104, 0x144):
-            return self.read_csr(address + 0x200) & self.csrs[0x303] & (~0x444 if self.config.get('enableHypervisorMode') else MASK)
+            return self.read_csr(address + 0x200) & csrs[0x303] & (~0x444 if self._enable_h else MASK)
         if address in (0x604, 0x644):
             return self.read_csr(address - 0x300) & 0x444
         if address in (0x204, 0x244):
-            return (self.read_csr(address + 0x100) & self.csrs[0x603]) >> 1
-        return self.csrs[address]
+            return (self.read_csr(address + 0x100) & csrs[0x603]) >> 1
+        return csrs[address]
 
     def return_from_trap(self, supervisor=False):
         bank = 0x200 if supervisor and self.virtual_mode else 0x100 if supervisor else 0x300
@@ -996,19 +1153,21 @@ class Model:
         elif 0x3a0 <= address < 0x3b0:
             for slot in range(8):
                 index = (address - 0x3a0) * 4 + slot
-                if index < self.config['pmpEntries'] and not self.pmp_config(index) & 128:
+                if index < self._pmp_entries and not self.pmp_config(index) & 128:
                     field = (value >> (slot * 8)) & 0x9f
                     if not field & 1:
                         field &= ~2
                     self.csrs[address] = (self.csrs[address] & ~(255 << (slot * 8))) | (field << (slot * 8))
+            self._pmp_cache = None
         elif 0x3b0 <= address < 0x3f0:
             index = address - 0x3b0
-            if index < self.config['pmpEntries']:
+            if index < self._pmp_entries:
                 locked = self.pmp_config(index) & 128
-                if index + 1 < self.config['pmpEntries']:
+                if index + 1 < self._pmp_entries:
                     locked |= (self.pmp_config(index + 1) & 0x98) == 0x88
                 if not locked:
-                    self.csrs[address] = value & ((1 << (self.config['physicalAddressBits'] - 2)) - 1)
+                    self.csrs[address] = value & ((1 << (self._pa_bits - 2)) - 1)
+                    self._pmp_cache = None
 
     def step(self, instruction=None):
         pc, insn, raw = self.pc, 0, 0
@@ -1019,13 +1178,13 @@ class Model:
         try:
             if instruction is not None:
                 raw = instruction
-                length = 2 if self.config.get('enableC') and raw & 3 != 3 else 4
-                insn = compressed_instruction(raw, self.config.get('floatingPointBits') == 64, self.config) if length == 2 else raw
-            elif self.config.get('enableC'):
+                length = 2 if self._enable_c and raw & 3 != 3 else 4
+                insn = compressed_instruction(raw, self._fp_bits == 64, self.config) if length == 2 else raw
+            elif self._enable_c:
                 first = self.access(pc, 2, 'fetch')
                 length = 4 if first & 3 == 3 else 2
                 raw = first | (self.access((pc + 2) & MASK, 2, 'fetch') << 16) if length == 4 else first
-                insn = compressed_instruction(raw, self.config.get("floatingPointBits") == 64, self.config) if length == 2 else raw
+                insn = compressed_instruction(raw, self._fp_bits == 64, self.config) if length == 2 else raw
             else:
                 raw = insn = self.access(pc, 4, 'fetch')
             next_pc = (pc + length) & MASK
@@ -1039,11 +1198,11 @@ class Model:
             elif opcode == 0x17:
                 value, write = pc + signed(insn & 0xfffff000, 32), True
             elif opcode in (0x13, 0x1b, 0x33, 0x3b):
-                if opcode in (0x33, 0x3b) and insn >> 25 == 1 and not self.config.get('enableM', True):
+                if opcode in (0x33, 0x3b) and insn >> 25 == 1 and not self._enable_m:
                     raise Fault(2, insn)
                 value, write = integer_value(insn, a, b, self.config), True
             elif opcode in (7, 0x27, 0x43, 0x47, 0x4b, 0x4f, 0x53):
-                decoded = floating_decode(insn, self.config.get('floatingPointBits', 0), self.config)
+                decoded = floating_decode(insn, self._fp_bits, self.config)
                 if decoded is None or not self.fp_enabled():
                     raise Fault(2, insn)
                 fp_write, integer_source = decoded[3:5]

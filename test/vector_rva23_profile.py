@@ -5,19 +5,59 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import copy
-import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from time import perf_counter
+import tempfile
+import threading
+from time import monotonic, perf_counter
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import build_timing, compile_sim, copy_file, measure  # noqa: E402
 import vector_diff as vd  # noqa: E402
+
+
+class _SlotBudget:
+    """Bounded worker-slot pool preventing oversubscription across compile and sim tasks."""
+
+    def __init__(self, total: int) -> None:
+        self._total = max(1, total)
+        self._free = self._total
+        self._cond = threading.Condition()
+
+    @contextmanager
+    def acquire(self, count: int):
+        need = max(1, min(count, self._total))
+        with self._cond:
+            while self._free < need:
+                self._cond.wait()
+            self._free -= need
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._free += need
+                self._cond.notify_all()
+
+
+def _resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
 
 
 RAM_BASE = 0x80000000
@@ -108,22 +148,9 @@ def make_rva23_config(base_config: Path, harts: int, trace: bool) -> dict[str, A
     return cfg
 
 
-def build_rva23_rtl(base_config: Path, rtl_dir: Path, harts: int, trace: bool, *, refresh: bool = False) -> Path:
+def build_rva23_rtl(base_config: Path, rtl_dir: Path, harts: int, trace: bool) -> Path:
     cfg_path = rtl_dir / "input.json"
-    manifest_path = rtl_dir / "ditdah_a1_config.json"
-    filelist = rtl_dir / "filelist.f"
-    cached = filelist.is_file() and manifest_path.is_file()
-    if cached and not refresh:
-        return rtl_dir
     cfg = make_rva23_config(base_config, harts, trace)
-    if cached and cfg_path.is_file() and json.loads(cfg_path.read_text()) == cfg:
-        manifest = json.loads(manifest_path.read_text())
-        sources = manifest.get("sourceHashes", {})
-        if (all(manifest["parameters"].get(key) == value for key, value in cfg.items()) and sources
-                and all(Path(name).is_file() and hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest
-                        for name, digest in sources.items())
-                and all((rtl_dir / name).is_file() for name in filelist.read_text().splitlines() if name)):
-            return rtl_dir
     rtl_dir.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     flag = "--trace" if trace else "--no-trace"
@@ -778,44 +805,74 @@ int main(int argc, char** argv) {{
     out_cpp.write_text(cpp)
 
 
-def compile_1h_diff_sim(rtl_dir: Path, build_dir: Path) -> tuple[Path, dict[str, Any]]:
-    build_dir.mkdir(parents=True, exist_ok=True)
-    wrapper_sv = build_dir / "rva23_diff_top.sv"
-    harness_cpp = build_dir / "rva23_diff_harness.cpp"
-    meta = generate_rva23_diff_sv_wrapper(rtl_dir, wrapper_sv)
-    generate_rva23_diff_cpp_harness(meta, harness_cpp)
-    sim_bin = build_dir / "obj" / "VDitDahA1Rva23DiffTop"
-    sv_files = [
-        str((rtl_dir / name).resolve())
-        for name in (rtl_dir / "filelist.f").read_text().splitlines()
-        if name.strip() and not name.startswith("ref_")
+def compile_vector_sim(
+    rtl: Path,
+    output: Path,
+    bench: Path,
+    top: str,
+    harness: list[Path],
+    hier_blocks: tuple[str, ...] = (),
+    build_jobs: int = 4,
+) -> Path:
+    output.mkdir(parents=True, exist_ok=True)
+    files = [(rtl / name).resolve() for name in (rtl / "filelist.f").read_text().splitlines()
+             if name.strip() and not name.startswith("ref_")]
+    extra_flags: list[str] = []
+    extra_files: list[Path] = []
+    if hier_blocks:
+        vlt = bench / "hier_blocks.sv"
+        vlt.write_text(
+            "`verilator_config\n"
+            + "".join(f'hier_block -module "{mod}"\n' for mod in hier_blocks)
+        )
+        extra_flags.append("--hierarchical")
+        extra_files.append(vlt)
+    command = [
+        "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+        *extra_flags,
+        "--output-split", "20000",
+        "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
+        f"-I{rtl.resolve()}",
+        "--top-module", top, "--Mdir", output / "obj",
+        *extra_files, *files, *harness,
     ]
-    stamp = build_dir / "inputs.sha256"
-    digest = hashlib.sha256()
-    for source in [*map(Path, sv_files), rtl_dir / "ditdah_a1_config.json", wrapper_sv, harness_cpp]:
-        digest.update(hashlib.sha256(source.read_bytes()).digest())
-    fingerprint = digest.hexdigest() + "\n"
-    if sim_bin.is_file() and stamp.is_file() and stamp.read_text() == fingerprint:
-        return sim_bin, meta
-    stamp.unlink(missing_ok=True)
-    vd.run_cmd(
-        [
-            "verilator", "--cc", "--exe", "--build", "-j", "8", "-Wno-fatal",
-            "--output-split", "20000", "-CFLAGS", "-O1",
-            f"-I{rtl_dir.resolve()}",
-            "--top-module", "DitDahA1Rva23DiffTop",
-            "--Mdir", str(build_dir / "obj"),
-            *sv_files, str(wrapper_sv), str(harness_cpp),
-        ],
-        timeout=600,
-    )
-    stamp.write_text(fingerprint)
-    return sim_bin, meta
+    binary = compile_sim(command, rtl, bench, output)
+    for path in harness:
+        copy_file(path, output / path.name)
+    return binary
 
 
-def compile_2h_smp_sim(rtl_dir: Path, build_dir: Path, harts: int = 2) -> Path:
-    build_dir.mkdir(parents=True, exist_ok=True)
-    sim_bin = build_dir / "obj" / "VDitDahA1"
+def compile_1h_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int = 4) -> tuple[Path, dict[str, Any]]:
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        wrapper, harness = bench / "rva23_diff_top.sv", bench / "rva23_diff_harness.cpp"
+        meta = generate_rva23_diff_sv_wrapper(rtl_dir, wrapper)
+        generate_rva23_diff_cpp_harness(meta, harness)
+        hier = ("DitDahA1VectorInt", "DitDahA1VectorFp") if meta["lanes"] > 1 else ()
+        return compile_vector_sim(
+            rtl_dir, build_dir, bench, "DitDahA1Rva23DiffTop", [wrapper, harness],
+            hier_blocks=hier, build_jobs=build_jobs,
+        ), meta
+
+
+def compile_2h_smp_sim(rtl_dir: Path, build_dir: Path, harts: int = 2, build_jobs: int = 4) -> Path:
+    cfg = json.loads((rtl_dir / "ditdah_a1_config.json").read_text())["parameters"]
+    hier_list: list[str] = []
+    if harts > 1:
+        hier_list.append("DitDahA1Core")
+    if cfg.get("vectorDlen", 64) > 64:
+        hier_list.extend(["DitDahA1VectorInt", "DitDahA1VectorFp"])
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        harness = bench / "rva23_smp_harness.cpp"
+        write_smp_harness(harness, harts)
+        return compile_vector_sim(
+            rtl_dir, build_dir, bench, "DitDahA1", [harness],
+            hier_blocks=tuple(hier_list), build_jobs=build_jobs,
+        )
+
+
+def write_smp_harness(cpp_path, harts):
     irq_ties = "\n".join(
         f"    dut->interrupts_{h}_software = 0; dut->interrupts_{h}_timer = 0; dut->interrupts_{h}_external = 0;"
         for h in range(harts)
@@ -1018,25 +1075,7 @@ int main(int argc, char **argv) {{
   return (all_done && !any_fail) ? 0 : 1;
 }}
 """
-    cpp_path = build_dir / "rva23_smp_harness.cpp"
     cpp_path.write_text(cpp_src)
-    sv_files = [
-        str((rtl_dir / line.strip()).resolve())
-        for line in (rtl_dir / "filelist.f").read_text().splitlines()
-        if line.strip() and not line.startswith("ref_")
-    ]
-    vd.run_cmd(
-        [
-            "verilator", "--cc", "--exe", "--build", "-j", "8", "-Wno-fatal",
-            "--output-split", "20000", "-CFLAGS", "-O1",
-            f"-I{rtl_dir.resolve()}",
-            "--top-module", "DitDahA1",
-            "--Mdir", str(build_dir / "obj"),
-            *sv_files, str(cpp_path),
-        ],
-        timeout=600,
-    )
-    return sim_bin
 
 
 def assemble_rva23_elf(asm_source: str, work_dir: Path, name: str) -> tuple[Path, Path]:
@@ -1045,7 +1084,7 @@ def assemble_rva23_elf(asm_source: str, work_dir: Path, name: str) -> tuple[Path
     ld_path = work_dir / f"{name}.ld"
     elf_path = work_dir / f"{name}.elf"
     bin_path = work_dir / f"{name}.bin"
-    asm_path.write_text(asm_source)
+    asm_path.write_text(f'.file "{asm_path.name}"\n' + asm_source)
     ld_path.write_text(vd.LINKER_LD)
     vd.run_cmd([
         "riscv64-unknown-elf-gcc",
@@ -1062,7 +1101,13 @@ def assemble_rva23_elf(asm_source: str, work_dir: Path, name: str) -> tuple[Path
     return elf_path, bin_path
 
 
-def check_split_store_restart(sim: Path, out: Path) -> None:
+def check_split_store_restart(
+    sim: Path,
+    out: Path,
+    timing,
+    jobs: int = 1,
+    budget: _SlotBudget | None = None,
+) -> dict[str, float]:
     # Use a non-cacheable supervisor mapping so every accepted byte is visible at AXI.
     asm = r"""
 .section .text.init,"ax"
@@ -1195,14 +1240,36 @@ done:
   sd a0,0(t0)
   j .
 """
-    for case, nested in (("retry", 0), ("fresh", 0), ("supervisor_handler", 1), ("machine_handler", 2)):
+    cases = (("retry", 0), ("fresh", 0), ("supervisor_handler", 1), ("machine_handler", 2))
+
+    def _run_case(item: tuple[str, int]) -> tuple[str, float, float]:
+        case, nested = item
         work = out / case
         fresh = int(case == "fresh")
         program = f".equ fresh_return, {fresh}\n.equ nested, {nested}\n" + asm.format(level="s" if nested == 1 else "m")
+        t_case = monotonic()
         _, image = assemble_rva23_elf(program, work, "split_store")
-        result = vd.run_cmd([str(sim), str(image), "100000", str(work / "dut.jsonl"), "0", "0x80012340"])
+        t0 = perf_counter()
+        if budget is not None:
+            with budget.acquire(1):
+                result = vd.run_cmd([str(sim), str(image), "100000", str(work / "dut.jsonl"), "0", "0x80012340"])
+        else:
+            result = vd.run_cmd([str(sim), str(image), "100000", str(work / "dut.jsonl"), "0", "0x80012340"])
+        sim_dt = perf_counter() - t0
         assert f"INJECTED=1 FIRST_BYTE_WRITES={1 + fresh}" in result.stdout.splitlines(), result.stdout
         assert "TOHOST=1 WRITTEN=1" in result.stdout.splitlines(), result.stdout
+        return case, round(monotonic() - t_case, 3), sim_dt
+
+    case_secs: dict[str, float] = {}
+    if jobs <= 1:
+        results = [_run_case(c) for c in cases]
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(cases))) as pool:
+            results = list(pool.map(_run_case, cases))
+    for case, sec, sim_dt in results:
+        case_secs[case] = sec
+        timing["sim"] = timing.get("sim", 0.0) + sim_dt
+    return case_secs
 
 
 def run_spike_rva23(elf_path: Path, vlen: int, log_path: Path) -> list[dict[str, Any]]:
@@ -1224,13 +1291,16 @@ def run_spike_rva23(elf_path: Path, vlen: int, log_path: Path) -> list[dict[str,
     return vd.parse_spike_log(log_path, vlen)
 
 
-def run_dut_rva23(sim_bin: Path, bin_path: Path, trace_path: Path, max_cycles: int = 400000, tick_period: int = 0) -> list[dict[str, Any]]:
+def run_dut_rva23(sim_bin: Path, bin_path: Path, trace_path: Path, max_cycles: int = 400000, tick_period: int = 0, timing=None) -> list[dict[str, Any]]:
     cmd = [str(sim_bin), str(bin_path), str(max_cycles), str(trace_path)]
     if tick_period > 0:
         cmd.append(str(tick_period))
-    res = vd.run_cmd(cmd, timeout=180)
-    assert "TOHOST=1 WRITTEN=1" in res.stdout, f"DUT did not pass tohost: {res.stdout}"
-    return [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
+    timing = {} if timing is None else timing
+    with measure(timing, "sim"):
+        res = vd.run_cmd(cmd, timeout=180)
+    with measure(timing, "check"):
+        assert "TOHOST=1 WRITTEN=1" in res.stdout, f"DUT did not pass tohost: {res.stdout}"
+        return [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
 
 
 def vector_elem_bytes(insn: int, vtype: int) -> int:
@@ -2605,7 +2675,13 @@ signature:
 """
 
 
-def run_vector_timer_sweep(sim: Path, work_dir: Path) -> int:
+def run_vector_timer_sweep(
+    sim: Path,
+    work_dir: Path,
+    timing,
+    jobs: int = 1,
+    budget: _SlotBudget | None = None,
+) -> tuple[int, dict[str, float]]:
     elf, binary = assemble_rva23_elf(VECTOR_TIMER_ASM, work_dir, "vector_timer")
     ops = ("vsetvli", "vfmul", "vadd", "vfmacc", "store")
     pcs = {op: elf_symbol(elf, "irq_" + op) for op in ops}
@@ -2623,48 +2699,104 @@ def run_vector_timer_sweep(sim: Path, work_dir: Path) -> int:
         vset, = [e for e in events if e["pc"] == pcs["vsetvli"] and not e["trap"]]
         assert (vset["rd_val"], vset["vl"], vset["vtype"], vset["vstart"], vset["vs"]) == (2, 2, 0x18, 0, 3)
 
-    control = run_dut_rva23(sim, binary, work_dir / "control.jsonl", max_cycles=5000)
+    ctrl_t: dict[str, float] = {"sim": 0.0, "check": 0.0}
+    if budget is not None:
+        with budget.acquire(1):
+            control = run_dut_rva23(sim, binary, work_dir / "control.jsonl", max_cycles=5000, timing=ctrl_t)
+    else:
+        control = run_dut_rva23(sim, binary, work_dir / "control.jsonl", max_cycles=5000, timing=ctrl_t)
+    t_chk = perf_counter()
     assert not any(e["trap"] for e in control)
     check_result(control)
-    failures = []
-    phases = 0
+    ctrl_t["check"] += perf_counter() - t_chk
+
+    sweep_jobs: list[tuple[str, int, int, int]] = []
     for op, pc in pcs.items():
         retired, = [e["cycle"] for e in control if e["pc"] == pc]
         # The first tick is at reset release. The second raises STIP on
         # the following cycle. Sweep both sides of the three drain cycles.
         for offset in range(-4, 2):
-            tick = retired + offset
-            events = run_dut_rva23(sim, binary, work_dir / f"{op}_{offset}.jsonl",
-                                   max_cycles=5000, tick_period=tick)
-            irq, = [e for e in events if e["trap"]]
-            assert (irq["priv"], irq["cause"]) == (1, (1 << 63) | 5), irq
-            sret, = [e for e in events if e["insn"] == 0x10200073]
-            assert sret["next_pc"] == irq["pc"], (irq, sret)
-            phases += 1
-            try:
-                check_result(events)
-                if op == "vsetvli" and offset <= -4 and irq["pc"] == pc:
-                    # Direct vsetvli completes in under four cycles; an earlier tick may
-                    # trap cleanly before issue, leaving pre-vsetvli CSR state intact.
-                    assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (4, 0xd8, 1, 2)
-                else:
-                    # Once in flight, even vsetvli must retire before the trap.
-                    assert irq["pc"] > pc, "interrupted before vector retirement"
-                    assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (2, 0x18, 0, 3)
-            except AssertionError as exc:
-                failures.append(f"{op} tick={tick} offset={offset} sepc={irq['pc']:#x}: {exc}")
+            sweep_jobs.append((op, pc, offset, retired + offset))
+
+    def _run_one(job: tuple[str, int, int, int]) -> tuple[str, float, float, float, str | None]:
+        op, pc, offset, tick = job
+        local_t: dict[str, float] = {"sim": 0.0, "check": 0.0}
+        t_wall = monotonic()
+        if budget is not None:
+            with budget.acquire(1):
+                events = run_dut_rva23(
+                    sim, binary, work_dir / f"{op}_{offset}.jsonl",
+                    max_cycles=5000, tick_period=tick, timing=local_t,
+                )
+        else:
+            events = run_dut_rva23(
+                sim, binary, work_dir / f"{op}_{offset}.jsonl",
+                max_cycles=5000, tick_period=tick, timing=local_t,
+            )
+        t_c0 = perf_counter()
+        irq, = [e for e in events if e["trap"]]
+        assert (irq["priv"], irq["cause"]) == (1, (1 << 63) | 5), irq
+        sret, = [e for e in events if e["insn"] == 0x10200073]
+        assert sret["next_pc"] == irq["pc"], (irq, sret)
+        failure: str | None = None
+        try:
+            check_result(events)
+            if op == "vsetvli" and offset <= -4 and irq["pc"] == pc:
+                # Direct vsetvli completes in under four cycles; an earlier tick may
+                # trap cleanly before issue, leaving pre-vsetvli CSR state intact.
+                assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (4, 0xd8, 1, 2)
+            else:
+                # Once in flight, even vsetvli must retire before the trap.
+                assert irq["pc"] > pc, "interrupted before vector retirement"
+                assert (irq["vl"], irq["vtype"], irq["vstart"], irq["vs"]) == (2, 0x18, 0, 3)
+        except AssertionError as exc:
+            failure = f"{op} tick={tick} offset={offset} sepc={irq['pc']:#x}: {exc}"
+        local_t["check"] += perf_counter() - t_c0
+        return f"{op}_{offset}", round(monotonic() - t_wall, 3), local_t["sim"], local_t["check"], failure
+
+    if jobs <= 1:
+        results = [_run_one(j) for j in sweep_jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(sweep_jobs))) as pool:
+            results = list(pool.map(_run_one, sweep_jobs))
+
+    failures: list[str] = []
+    phase_seconds: dict[str, float] = {}
+    sim_total = ctrl_t["sim"]
+    check_total = ctrl_t["check"]
+    for label, wall_dt, sim_dt, chk_dt, err in results:
+        phase_seconds[label] = wall_dt
+        sim_total += sim_dt
+        check_total += chk_dt
+        if err is not None:
+            failures.append(err)
+    phases = len(results)
     assert not failures, f"{len(failures)}/{phases} timer phases failed\n" + "\n".join(failures)
-    return phases
+    timing["sim"] = timing.get("sim", 0.0) + sim_total
+    timing["check"] = timing.get("check", 0.0) + check_total
+    return phases, phase_seconds
 
 
-def verify_vector_timer(sim: Path, out: Path) -> dict[str, int | float]:
+def verify_vector_timer(
+    sim: Path,
+    out: Path,
+    rtl: Path,
+    jobs: int = 1,
+    budget: _SlotBudget | None = None,
+) -> dict[str, Any]:
     work_dir = out / "suite_b3_vector_timer"
     start = perf_counter()
-    phases = run_vector_timer_sweep(sim, work_dir)
+    timing = build_timing(rtl, sim.parents[1])
+    phases, phase_seconds = run_vector_timer_sweep(sim, work_dir, timing, jobs=jobs, budget=budget)
     seconds = perf_counter() - start
     assert phases == 30, f"Expected 30 timer phases, ran {phases}"
     print(f"[SUITE B3 PASS] Vector timer retirement: {phases}/30 phases ({seconds:.3f} s)")
-    summary = {"timer_phases": phases, "seconds": seconds}
+    summary = {
+        "timer_phases": phases,
+        "seconds": round(seconds, 3),
+        "timing": timing,
+        "phase_seconds": phase_seconds,
+    }
     (work_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
@@ -2945,6 +3077,8 @@ def run_negative_controls(
     vlen: int,
     sim_2h: Path,
     work_dir: Path,
+    timing,
+    neg_smp_result: tuple[subprocess.CompletedProcess[str], float] | None = None,
 ) -> list[str]:
     passed: list[str] = []
 
@@ -2957,7 +3091,8 @@ def run_negative_controls(
     first_w = next(t for t in m1[resumed_idx]["mem"] if t["w"])
     m1[resumed_idx]["mem"].append(dict(first_w))
     try:
-        compare_rva23_traces(m1, mis_ref, vlen, check_zero_dup_store_pcs={xpage_vse32_pc})
+        with measure(timing, "check"):
+            compare_rva23_traces(m1, mis_ref, vlen, check_zero_dup_store_pcs={xpage_vse32_pc})
     except AssertionError:
         passed.append("neg_duplicate_misaligned_store")
     else:
@@ -2968,7 +3103,8 @@ def run_negative_controls(
     vi_idx = next(i for i, e in enumerate(m2) if e["trap"] and e["cause"] == 22)
     m2[vi_idx]["cause"] = 2
     try:
-        compare_rva23_traces(m2, hyp_ref, vlen)
+        with measure(timing, "check"):
+            compare_rva23_traces(m2, hyp_ref, vlen)
     except AssertionError:
         passed.append("neg_hstateen0_cause22_mismatch")
     else:
@@ -2979,18 +3115,24 @@ def run_negative_controls(
     vs_trap_idx = next(i for i, e in enumerate(m3) if e["trap"] and e["cause"] == 2)
     m3[vs_trap_idx]["trap"] = False
     try:
-        compare_rva23_traces(m3, hyp_ref, vlen)
+        with measure(timing, "check"):
+            compare_rva23_traces(m3, hyp_ref, vlen)
     except AssertionError:
         passed.append("neg_missing_vs_gating_trap")
     else:
         raise AssertionError("Negative control failed: dropped VS gating trap was not rejected!")
 
     # Neg 4: Real 2-hart full-on RVA23S64 RTL execution with corrupted Hart-1 shared vector output
-    _, neg_bin, neg_syms = compile_smp_rva23_elf(work_dir / "smp_neg", harts=2, extra_cflags=["-DDITDAH_NEG_CORRUPT_RVA23"])
-    neg_res = subprocess.run(
-        [str(sim_2h), str(neg_bin), f"{neg_syms['__test_results']:x}", "300000"],
-        capture_output=True, text=True, timeout=180,
-    )
+    if neg_smp_result is not None:
+        neg_res, neg_sim_dt = neg_smp_result
+        timing["sim"] = timing.get("sim", 0.0) + neg_sim_dt
+    else:
+        _, neg_bin, neg_syms = compile_smp_rva23_elf(work_dir / "smp_neg", harts=2, extra_cflags=["-DDITDAH_NEG_CORRUPT_RVA23"])
+        with measure(timing, "sim"):
+            neg_res = subprocess.run(
+                [str(sim_2h), str(neg_bin), f"{neg_syms['__test_results']:x}", "300000"],
+                capture_output=True, text=True, timeout=180,
+            )
     if neg_res.returncode == 0 or "FAIL=1" not in neg_res.stdout:
         raise AssertionError(f"Negative control failed: corrupted 2-hart SMP did not fail! rc={neg_res.returncode}\n{neg_res.stdout}")
     passed.append("neg_2h_smp_corrupt_shared_vector")
@@ -2998,93 +3140,261 @@ def run_negative_controls(
 
 
 def main() -> None:
+    t_total = monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("result/rva23-profile"))
     parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
     parser.add_argument("--rtl-1h", type=Path, default=None)
     parser.add_argument("--rtl-2h", type=Path, default=None)
     parser.add_argument("--only-timer-irq", action="store_true", help="run only the one-hart vector timer sweep")
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
+
+    workers = _resolve_jobs(args.jobs)
+    build_jobs = min(4, workers)
+    budget = _SlotBudget(workers)
 
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
 
     rtl_1h = args.rtl_1h or (out / "rtl_1h_trace")
     rtl_2h = args.rtl_2h or (out / "rtl_2h_notrace")
-    build_rva23_rtl(args.base_config, rtl_1h, harts=1, trace=True, refresh=args.rtl_1h is None)
-    m1 = check_rva23_manifest(rtl_1h, expected_harts=1)
+
     if args.only_timer_irq:
-        sim_1h, _ = compile_1h_diff_sim(rtl_1h, out / "sim_1h")
-        verify_vector_timer(sim_1h, out)
+        build_rva23_rtl(args.base_config, rtl_1h, harts=1, trace=True)
+        check_rva23_manifest(rtl_1h, expected_harts=1)
+        sim_1h, _ = compile_1h_diff_sim(rtl_1h, out / "sim_1h", build_jobs=build_jobs)
+        verify_vector_timer(sim_1h, out, rtl_1h, jobs=workers)
         return
 
-    build_rva23_rtl(args.base_config, rtl_2h, harts=2, trace=False, refresh=args.rtl_2h is None)
+    # Build 1-hart and 2-hart RTL in parallel.
+    def _build_rtl(spec: tuple[Path, int, bool]) -> float:
+        t0 = monotonic()
+        build_rva23_rtl(args.base_config, spec[0], harts=spec[1], trace=spec[2])
+        return round(monotonic() - t0, 3)
+
+    with ThreadPoolExecutor(max_workers=min(workers, 2)) as pool:
+        f_rtl1 = pool.submit(_build_rtl, (rtl_1h, 1, True))
+        f_rtl2 = pool.submit(_build_rtl, (rtl_2h, 2, False))
+        rtl_timing = {"1h": f_rtl1.result(), "2h": f_rtl2.result()}
+
+    m1 = check_rva23_manifest(rtl_1h, expected_harts=1)
     check_rva23_manifest(rtl_2h, expected_harts=2)
     print(f"[MANIFEST PASS] 1h & 2h full RVA23S64 configs verified ({len(m1['implementation']['extensions'])} declared extensions)")
 
-    sim_1h, meta_1h = compile_1h_diff_sim(rtl_1h, out / "sim_1h")
+    t0 = monotonic()
+    with budget.acquire(build_jobs):
+        sim_1h, meta_1h = compile_1h_diff_sim(rtl_1h, out / "sim_1h", build_jobs=build_jobs)
+    compile_timing: dict[str, float] = {"1h": round(monotonic() - t0, 3)}
     vlen = meta_1h["vlen"]
 
     # Suite A: V + Misaligned (Zicclsm) + C-ext 2B-aligned PCs
-    mis_dir = out / "suite_a_misaligned"
-    mis_elf, mis_bin = assemble_rva23_elf(MISALIGNED_VECTOR_ASM, mis_dir, "misaligned_vec")
-    xpage_vse32_pc = elf_symbol(mis_elf, "xpage_vse32_pc")
-    xpage_vle32_pc = elf_symbol(mis_elf, "xpage_vle32_pc")
-    assert (xpage_vle32_pc & 3) == 2 and (xpage_vse32_pc & 3) == 2, (
-        f"Expected 2-byte aligned vector PCs, got vle32=0x{xpage_vle32_pc:x} vse32=0x{xpage_vse32_pc:x}"
-    )
-    mis_dut = run_dut_rva23(sim_1h, mis_bin, mis_dir / "dut.jsonl")
-    mis_ref = run_spike_rva23(mis_elf, vlen, mis_dir / "spike.log")
-    mis_stats = compare_rva23_traces(mis_dut, mis_ref, vlen, check_zero_dup_store_pcs={xpage_vse32_pc})
-    print(
-        f"[SUITE A PASS] V+Misaligned(Zicclsm)+C(2B-PC): commits={mis_stats['commits']} "
-        f"vreg_updates={mis_stats['vreg_updates']} vec_mem_txns={mis_stats['vec_mem_txns']} "
-        f"zero_dup_store_bytes={len(mis_stats['store_bytes_by_pc'][xpage_vse32_pc])}"
-    )
+    def _run_suite_a() -> dict[str, Any]:
+        t_s = monotonic()
+        lt: dict[str, float] = {"sim": 0.0, "check": 0.0}
+        mis_dir = out / "suite_a_misaligned"
+        t_a = monotonic()
+        mis_elf, mis_bin = assemble_rva23_elf(MISALIGNED_VECTOR_ASM, mis_dir, "misaligned_vec")
+        asm_dt = round(monotonic() - t_a, 3)
+        xpage_vse32_pc = elf_symbol(mis_elf, "xpage_vse32_pc")
+        xpage_vle32_pc = elf_symbol(mis_elf, "xpage_vle32_pc")
+        assert (xpage_vle32_pc & 3) == 2 and (xpage_vse32_pc & 3) == 2, (
+            f"Expected 2-byte aligned vector PCs, got vle32=0x{xpage_vle32_pc:x} vse32=0x{xpage_vse32_pc:x}"
+        )
+        with budget.acquire(1):
+            mis_dut = run_dut_rva23(sim_1h, mis_bin, mis_dir / "dut.jsonl", timing=lt)
+            t_sp = monotonic()
+            mis_ref = run_spike_rva23(mis_elf, vlen, mis_dir / "spike.log")
+            spike_dt = round(monotonic() - t_sp, 3)
+            with measure(lt, "check"):
+                mis_stats = compare_rva23_traces(mis_dut, mis_ref, vlen, check_zero_dup_store_pcs={xpage_vse32_pc})
+        sec = round(monotonic() - t_s, 3)
+        print(
+            f"[SUITE A PASS] V+Misaligned(Zicclsm)+C(2B-PC): commits={mis_stats['commits']} "
+            f"vreg_updates={mis_stats['vreg_updates']} vec_mem_txns={mis_stats['vec_mem_txns']} "
+            f"zero_dup_store_bytes={len(mis_stats['store_bytes_by_pc'][xpage_vse32_pc])} ({sec:.2f}s)"
+        )
+        return {
+            "stats": mis_stats, "dut": mis_dut, "ref": mis_ref, "xpage_vse32_pc": xpage_vse32_pc,
+            "lt": lt, "seconds": sec,
+            "phase_timing": {"assemble": asm_dt, "sim": round(lt["sim"], 3), "spike": spike_dt, "check": round(lt["check"], 3)},
+        }
 
     # Suite B: V + H(Sv48x4) + Ssstateen + Ssnpm/Supm + Svpbmt + Svnapot + Svinval + full RVA23 scalar/FP/CBO/Counters
-    hyp_dir = out / "suite_b_hypervisor"
-    hyp_elf, hyp_bin = assemble_rva23_elf(HYPERVISOR_FULL_RVA23_ASM, hyp_dir, "hypervisor_rva23")
-    hyp_dut = run_dut_rva23(sim_1h, hyp_bin, hyp_dir / "dut.jsonl")
-    hyp_ref = run_spike_rva23(hyp_elf, vlen, hyp_dir / "spike.log")
-    hyp_stats = compare_rva23_traces(hyp_dut, hyp_ref, vlen)
-    print(
-        f"[SUITE B PASS] V+H(Sv48x4)+Ssstateen+Ssnpm/Supm+Svpbmt+Svnapot+Svinval+RVA23: "
-        f"commits={hyp_stats['commits']} vreg_updates={hyp_stats['vreg_updates']} "
-        f"vec_mem_txns={hyp_stats['vec_mem_txns']}"
-    )
+    def _run_suite_b() -> dict[str, Any]:
+        t_s = monotonic()
+        lt: dict[str, float] = {"sim": 0.0, "check": 0.0}
+        hyp_dir = out / "suite_b_hypervisor"
+        t_a = monotonic()
+        hyp_elf, hyp_bin = assemble_rva23_elf(HYPERVISOR_FULL_RVA23_ASM, hyp_dir, "hypervisor_rva23")
+        asm_dt = round(monotonic() - t_a, 3)
+        with budget.acquire(1):
+            hyp_dut = run_dut_rva23(sim_1h, hyp_bin, hyp_dir / "dut.jsonl", timing=lt)
+            t_sp = monotonic()
+            hyp_ref = run_spike_rva23(hyp_elf, vlen, hyp_dir / "spike.log")
+            spike_dt = round(monotonic() - t_sp, 3)
+            with measure(lt, "check"):
+                hyp_stats = compare_rva23_traces(hyp_dut, hyp_ref, vlen)
+        sec = round(monotonic() - t_s, 3)
+        print(
+            f"[SUITE B PASS] V+H(Sv48x4)+Ssstateen+Ssnpm/Supm+Svpbmt+Svnapot+Svinval+RVA23: "
+            f"commits={hyp_stats['commits']} vreg_updates={hyp_stats['vreg_updates']} "
+            f"vec_mem_txns={hyp_stats['vec_mem_txns']} ({sec:.2f}s)"
+        )
+        return {
+            "stats": hyp_stats, "dut": hyp_dut, "ref": hyp_ref, "lt": lt, "seconds": sec,
+            "phase_timing": {"assemble": asm_dt, "sim": round(lt["sim"], 3), "spike": spike_dt, "check": round(lt["check"], 3)},
+        }
 
     # Suite B2: Live Sstc STIP + VSTIP timer interrupt self-check on 1-hart full-on RTL
-    sstc_dir = out / "suite_b2_sstc"
-    _, sstc_bin = assemble_rva23_elf(SSTC_LIVE_ASM, sstc_dir, "sstc_live")
-    sstc_events = run_dut_rva23(sim_1h, sstc_bin, sstc_dir / "dut.jsonl", max_cycles=100000, tick_period=8)
-    print(f"[SUITE B2 PASS] Live Sstc STIP+VSTIP timer interrupts: commits={len(sstc_events)}")
+    def _run_suite_b2() -> dict[str, Any]:
+        t_s = monotonic()
+        lt: dict[str, float] = {"sim": 0.0, "check": 0.0}
+        sstc_dir = out / "suite_b2_sstc"
+        t_a = monotonic()
+        _, sstc_bin = assemble_rva23_elf(SSTC_LIVE_ASM, sstc_dir, "sstc_live")
+        asm_dt = round(monotonic() - t_a, 3)
+        with budget.acquire(1):
+            sstc_events = run_dut_rva23(sim_1h, sstc_bin, sstc_dir / "dut.jsonl", max_cycles=100000, tick_period=8, timing=lt)
+        sec = round(monotonic() - t_s, 3)
+        print(f"[SUITE B2 PASS] Live Sstc STIP+VSTIP timer interrupts: commits={len(sstc_events)} ({sec:.2f}s)")
+        return {
+            "commits": len(sstc_events), "lt": lt, "seconds": sec,
+            "phase_timing": {"assemble": asm_dt, "sim": round(lt["sim"], 3), "check": round(lt["check"], 3)},
+        }
 
-    check_split_store_restart(sim_1h, out / "split_store")
-    print("Split store passed after retry and after return to a fresh store")
-    timer_summary = verify_vector_timer(sim_1h, out)
+    def _run_split_store() -> dict[str, Any]:
+        t_s = monotonic()
+        lt: dict[str, float] = {"sim": 0.0, "check": 0.0}
+        case_secs = check_split_store_restart(sim_1h, out / "split_store", lt, jobs=workers, budget=budget)
+        sec = round(monotonic() - t_s, 3)
+        print(f"Split store passed after retry and after return to a fresh store ({sec:.2f}s)")
+        return {"cases": case_secs, "lt": lt, "seconds": sec}
 
-    # Suite C: 2-hart coherent SMP software on full-on RVA23S64 2-hart RTL
-    sim_2h = compile_2h_smp_sim(rtl_2h, out / "sim_2h", harts=2)
-    smp_dir = out / "suite_c_smp_2h"
-    _, smp_bin, smp_syms = compile_smp_rva23_elf(smp_dir, harts=2)
-    smp_res = vd.run_cmd([str(sim_2h), str(smp_bin), f"{smp_syms['__test_results']:x}", "400000"], timeout=180)
-    assert "SMP_DONE=1 FAIL=0" in smp_res.stdout, smp_res.stdout
-    assert "H0 RVA23 OK" in smp_res.stdout and "H1 RVA23 OK" in smp_res.stdout and "SMP RVA23S64 OK" in smp_res.stdout, smp_res.stdout
-    print(f"[SUITE C PASS] 2-Hart Full-On RVA23S64 SMP:\n{smp_res.stdout.strip()}")
+    def _run_suite_b3() -> dict[str, Any]:
+        return verify_vector_timer(sim_1h, out, rtl_1h, jobs=workers, budget=budget)
 
-    # Suite D: Negative controls
-    neg_passed = run_negative_controls(mis_dut, mis_ref, xpage_vse32_pc, hyp_dut, hyp_ref, vlen, sim_2h, out / "suite_d_neg")
+    # Compile 2-hart SMP simulator + ELFs, then run positive and negative 2-hart SMP sims in parallel.
+    def _run_2h_stage(sim_pool: ThreadPoolExecutor) -> dict[str, Any]:
+        with budget.acquire(build_jobs):
+            t_c = monotonic()
+            sim_2h = compile_2h_smp_sim(rtl_2h, out / "sim_2h", harts=2, build_jobs=build_jobs)
+            c2_sec = round(monotonic() - t_c, 3)
+
+        smp_dir = out / "suite_c_smp_2h"
+        neg_dir = out / "suite_d_neg" / "smp_neg"
+        t_sw = monotonic()
+        _, smp_bin, smp_syms = compile_smp_rva23_elf(smp_dir, harts=2)
+        _, neg_bin, neg_syms = compile_smp_rva23_elf(neg_dir, harts=2, extra_cflags=["-DDITDAH_NEG_CORRUPT_RVA23"])
+        sw_dt = round(monotonic() - t_sw, 3)
+
+        def _pos_sim() -> tuple[subprocess.CompletedProcess[str], float]:
+            with budget.acquire(1):
+                t_p = perf_counter()
+                res = vd.run_cmd([str(sim_2h), str(smp_bin), f"{smp_syms['__test_results']:x}", "400000"], timeout=180)
+                return res, perf_counter() - t_p
+
+        def _neg_sim() -> tuple[subprocess.CompletedProcess[str], float]:
+            with budget.acquire(1):
+                t_n = perf_counter()
+                res = subprocess.run(
+                    [str(sim_2h), str(neg_bin), f"{neg_syms['__test_results']:x}", "300000"],
+                    capture_output=True, text=True, timeout=180,
+                )
+                return res, perf_counter() - t_n
+
+        if workers > 1:
+            f_neg = sim_pool.submit(_neg_sim)
+            smp_res, pos_dt = _pos_sim()
+            neg_res, neg_dt = f_neg.result()
+        else:
+            smp_res, pos_dt = _pos_sim()
+            neg_res, neg_dt = _neg_sim()
+
+        assert "SMP_DONE=1 FAIL=0" in smp_res.stdout, smp_res.stdout
+        assert "H0 RVA23 OK" in smp_res.stdout and "H1 RVA23 OK" in smp_res.stdout and "SMP RVA23S64 OK" in smp_res.stdout, smp_res.stdout
+        print(f"[SUITE C PASS] 2-Hart Full-On RVA23S64 SMP ({pos_dt:.2f}s):\n{smp_res.stdout.strip()}")
+        return {
+            "sim_2h": sim_2h, "compile_2h": c2_sec, "sw_compile": sw_dt,
+            "smp_res": smp_res, "pos_dt": pos_dt, "neg_res": neg_res, "neg_dt": neg_dt,
+        }
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, 6))) as suite_pool, ThreadPoolExecutor(max_workers=max(1, workers)) as aux_pool:
+        f_2h = suite_pool.submit(_run_2h_stage, aux_pool)
+        f_a = suite_pool.submit(_run_suite_a)
+        f_b = suite_pool.submit(_run_suite_b)
+        f_b2 = suite_pool.submit(_run_suite_b2)
+        f_split = suite_pool.submit(_run_split_store)
+        f_b3 = suite_pool.submit(_run_suite_b3)
+
+        res_a = f_a.result()
+        res_b = f_b.result()
+        res_b2 = f_b2.result()
+        res_split = f_split.result()
+        timer_summary = f_b3.result()
+        res_2h = f_2h.result()
+
+    compile_timing["2h"] = res_2h["compile_2h"]
+    timing: dict[str, float] = {
+        "sim": res_a["lt"]["sim"] + res_b["lt"]["sim"] + res_b2["lt"]["sim"] + res_split["lt"]["sim"] + res_2h["pos_dt"],
+        "check": res_a["lt"]["check"] + res_b["lt"]["check"] + res_b2["lt"]["check"] + res_split["lt"]["check"],
+    }
+
+    # Suite D: Negative controls (trace mutations + pre-run corrupted 2-hart SMP result)
+    t_neg = monotonic()
+    neg_passed = run_negative_controls(
+        res_a["dut"], res_a["ref"], res_a["xpage_vse32_pc"],
+        res_b["dut"], res_b["ref"], vlen,
+        res_2h["sim_2h"], out / "suite_d_neg", timing,
+        neg_smp_result=(res_2h["neg_res"], res_2h["neg_dt"]),
+    )
+    neg_trace_dt = round(monotonic() - t_neg, 3)
     print(f"[SUITE D PASS] Negative controls rejected: {neg_passed}")
 
+    mis_stats = res_a["stats"]
+    hyp_stats = res_b["stats"]
     summary = {
+        "total_seconds": round(monotonic() - t_total, 3),
+        "rtl_timing": rtl_timing,
+        "compile_timing": compile_timing,
+        "timing": {k: seconds + timer_summary["timing"][k] for k, seconds in timing.items()},
+        "buildTiming": [build_timing(rtl_1h, out / "sim_1h"), build_timing(rtl_2h, out / "sim_2h")],
         "manifest_extensions": sorted(m1["implementation"]["extensions"]),
-        "suite_a": {"commits": mis_stats["commits"], "vreg_updates": mis_stats["vreg_updates"], "vec_mem_txns": mis_stats["vec_mem_txns"]},
-        "suite_b": {"commits": hyp_stats["commits"], "vreg_updates": hyp_stats["vreg_updates"], "vec_mem_txns": hyp_stats["vec_mem_txns"]},
-        "suite_b2": {"commits": len(sstc_events)},
+        "suite_a": {
+            "commits": mis_stats["commits"],
+            "vreg_updates": mis_stats["vreg_updates"],
+            "vec_mem_txns": mis_stats["vec_mem_txns"],
+            "seconds": res_a["seconds"],
+            "timing": res_a["phase_timing"],
+        },
+        "suite_b": {
+            "commits": hyp_stats["commits"],
+            "vreg_updates": hyp_stats["vreg_updates"],
+            "vec_mem_txns": hyp_stats["vec_mem_txns"],
+            "seconds": res_b["seconds"],
+            "timing": res_b["phase_timing"],
+        },
+        "suite_b2": {
+            "commits": res_b2["commits"],
+            "seconds": res_b2["seconds"],
+            "timing": res_b2["phase_timing"],
+        },
+        "split_store": {
+            "seconds": res_split["seconds"],
+            "cases": res_split["cases"],
+        },
         "suite_b3": timer_summary,
-        "suite_c": {"harts": 2, "stdout": smp_res.stdout.strip()},
+        "suite_c": {
+            "harts": 2,
+            "stdout": res_2h["smp_res"].stdout.strip(),
+            "seconds": round(res_2h["pos_dt"], 3),
+            "timing": {"sw_compile": res_2h["sw_compile"], "sim": round(res_2h["pos_dt"], 3)},
+        },
         "suite_d_negatives": neg_passed,
+        "suite_d_timing": {
+            "trace_mutations": neg_trace_dt,
+            "neg_smp_sim": round(res_2h["neg_dt"], 3),
+        },
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("ALL_RVA23S64_FULL_PROFILE_PASS")

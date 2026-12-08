@@ -5,14 +5,21 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from time import perf_counter
+import sys
+import tempfile
+from time import monotonic, perf_counter
 from typing import Any
+
+from dag_runner import Task, schedule, worker_limit
+from artifact_cache import artifact, cache_key, digest as file_digest, tool as cache_tool
 
 
 # Complete Zvkt DIEL inventory (165 base opcodes, zero overlap with exempt opcodes):
@@ -47,6 +54,112 @@ FP_SLIDE_DIEL_ARCH_COUNT = 2
 TOTAL_DIEL_ARCH_COUNT = INT_DIEL_ARCH_COUNT + PERM_DIEL_ARCH_COUNT + FP_SLIDE_DIEL_ARCH_COUNT
 
 
+_TOOL_FINGERPRINTS: dict[str, Any] | None = None
+
+DEFAULT_ESTIMATES: dict[str, float] = {
+    "native_lsu_prove": 240.0,
+    "zvkt_perm_gather_bmc": 155.0,
+    "zvkt_perm_slide_bmc": 110.0,
+    "zvkt_fpslide_prove": 90.0,
+    "DitDahA1DataCache_prove": 60.0,
+    "zvkt_perm_fixed_prove": 50.0,
+    "zvkt_perm_cover": 40.0,
+    "native_rtl_build": 35.0,
+    "vector_irq_rtl_build": 30.0,
+    "zvkt_perm_slide_prove": 25.0,
+    "vector_irq_prove": 25.0,
+    "lsu_prove": 20.0,
+    "zvkt_fpslide_cover": 20.0,
+    "csr_prove": 15.0,
+    "vrf_prove": 15.0,
+    "DitDahA1Coherence_prove": 15.0,
+}
+
+
+def tool_fingerprints() -> dict[str, Any]:
+    global _TOOL_FINGERPRINTS
+    if _TOOL_FINGERPRINTS is None:
+        tools: dict[str, Any] = {
+            "yosys": cache_tool("yosys", "-V"),
+            "sby": cache_tool("sby", "--version"),
+            "z3": cache_tool("z3", "--version"),
+        }
+        if shutil.which("bitwuzla"):
+            tools["bitwuzla"] = cache_tool("bitwuzla", "--version")
+        if shutil.which("yosys-abc"):
+            tools["yosys-abc"] = cache_tool("yosys-abc")
+        _TOOL_FINGERPRINTS = tools
+    return _TOOL_FINGERPRINTS
+
+
+def formal_workers(jobs: int | None) -> int:
+    slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if jobs is None:
+        requested = int(slots) if slots else min(os.cpu_count() or 1, 8)
+    elif jobs == 1 and slots and int(slots) > 1:
+        requested = int(slots)
+    else:
+        requested = jobs
+    return worker_limit(requested, 2)
+
+
+def critical_path_estimates(tasks: dict[str, Task]) -> dict[str, Task]:
+    children: dict[str, list[str]] = {name: [] for name in tasks}
+    for name, task in tasks.items():
+        for parent in task.parents:
+            if parent in children:
+                children[parent].append(name)
+    memo: dict[str, float] = {}
+    visiting: set[str] = set()
+
+    def weight(name: str) -> float:
+        if name in memo:
+            return memo[name]
+        if name in visiting:
+            return tasks[name].estimate
+        visiting.add(name)
+        total = tasks[name].estimate + max((weight(child) for child in children[name]), default=0.0)
+        visiting.remove(name)
+        memo[name] = total
+        return total
+
+    return {name: Task(task.run, task.parents, weight(name)) for name, task in tasks.items()}
+
+
+def sby_phase_timing(log_text: str) -> dict[str, int]:
+    events = [
+        (int(h) * 3600 + int(m) * 60 + int(s), msg)
+        for h, m, s, msg in re.findall(r"^SBY\s+(\d+):(\d+):(\d+)\s+\[[^\]]+\]\s+(.*)$", log_text, re.M)
+    ]
+    if not events:
+        return {"base": 0, "prep": 0, "model": 0, "solve": 0}
+    origin = events[0][0]
+    offset = lambda t: t - origin if t >= origin else t + 86400 - origin
+    starts: dict[str, int] = {}
+    ends: dict[str, int] = {}
+    solve_start: int | None = None
+    solve_end: int | None = None
+    for stamp, message in events:
+        mark = offset(stamp)
+        started = re.match(r"^(base|prep|smt2|smt2_syn|aig|btor): starting process", message)
+        if started:
+            starts[started.group(1)] = mark
+        finished = re.match(r"^(base|prep|smt2|smt2_syn|aig|btor): finished", message)
+        if finished:
+            ends[finished.group(1)] = mark
+        if re.match(r"^engine_0(?:\.\w+)?: starting process", message) and solve_start is None:
+            solve_start = mark
+        if re.match(r"^engine_0(?:\.\w+)?: (?:finished|terminating)", message):
+            solve_end = mark
+    span = lambda phase: max(0, ends[phase] - starts[phase]) if phase in starts and phase in ends else 0
+    return {
+        "base": span("base"),
+        "prep": span("prep"),
+        "model": sum(span(phase) for phase in ("smt2", "smt2_syn", "aig", "btor")),
+        "solve": max(0, solve_end - solve_start) if solve_start is not None and solve_end is not None else 0,
+    }
+
+
 def run_sby(
     work_dir: Path,
     task_name: str,
@@ -78,7 +191,7 @@ def run_sby(
         local_svs.append(dst)
 
     read_lines = [f"read -formal -sv {p.name}" for p in local_svs] + [f"read -formal -sv {wrapper_path.name}"]
-    file_lines = [str(p.resolve()) for p in local_svs] + [str(wrapper_path.resolve())]
+    file_lines = [p.name for p in local_svs] + [wrapper_path.name]
     if engine_override is not None:
         engine = engine_override
     elif mode == "prove":
@@ -112,36 +225,109 @@ def run_sby(
     sby_path.write_text(sby_text)
 
     start = perf_counter()
-    res = subprocess.run(
-        ["sby", "-f", "--link", sby_path.name],
-        cwd=task_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+    key = cache_key(
+        "vector-formal",
+        task=task_name,
+        mode=mode,
+        depth=depth,
+        top=top,
+        expect_pass=expect_pass,
+        failed_assertion=failed_assertion,
+        engine=engine,
+        sby=sby_text,
+        files=[[p.name, file_digest(p)] for p in sorted([*local_svs, wrapper_path], key=lambda item: item.name)],
+        tools=tool_fingerprints(),
     )
+    cached_meta: dict[str, Any] = {}
+    out_dir = task_dir / task_name
+
+    def build(payload: Path) -> None:
+        run_start = perf_counter()
+        res = subprocess.run(
+            ["sby", "-f", "--link", sby_path.name],
+            cwd=task_dir,
+            env=dict(os.environ, COLUMNS=str(len(os.environ.get("TMPDIR", "")) + 256)),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        uncached_seconds = perf_counter() - run_start
+        combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+        passed = res.returncode == 0
+        status_path = out_dir / "status"
+        solver_status = status_path.read_text().split()[0] if status_path.is_file() else "ERROR"
+        if solver_status != ("PASS" if expect_pass else "FAIL") or passed != expect_pass:
+            tail = "\n".join(combined.splitlines()[-40:])
+            raise AssertionError(f"Formal task {task_name} ({mode}) returned {solver_status} unexpectedly:\n{tail}")
+        if failed_assertion is not None:
+            assert f"failed assertion {failed_assertion} " in combined, (
+                f"{task_name} did not produce a counterexample for {failed_assertion}"
+            )
+        traces = sorted((out_dir / "engine_0").glob("trace*.vcd")) if not expect_pass else []
+        if not expect_pass:
+            assert traces, f"{task_name} did not produce a counterexample trace"
+        phases = sby_phase_timing(combined)
+        (payload / "logfile.txt").write_text(combined if combined.strip() else f"{solver_status}\n")
+        shutil.copy2(status_path, payload / "status")
+        if traces:
+            shutil.copy2(traces[0], payload / "trace.vcd")
+        (payload / "report.json").write_text(
+            json.dumps(
+                {
+                    "solver_status": solver_status,
+                    "phases": phases,
+                    "uncachedSeconds": uncached_seconds,
+                }
+            )
+            + "\n"
+        )
+
+    def names(payload: Path) -> list[str]:
+        expected = ["logfile.txt", "report.json", "status"]
+        if not expect_pass:
+            expected.append("trace.vcd")
+        return expected
+
+    def install(payload: Path, receipt: dict[str, Any]) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(payload / "logfile.txt", out_dir / "logfile.txt")
+        shutil.copy2(payload / "status", out_dir / "status")
+        if not expect_pass:
+            (out_dir / "engine_0").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(payload / "trace.vcd", out_dir / "engine_0" / "trace.vcd")
+        cached_meta.update(json.loads((payload / "report.json").read_text()))
+
+    state = artifact("vector-formal", key, build, names, install)
     seconds = perf_counter() - start
-    passed = res.returncode == 0
-    status_path = task_dir / task_name / "status"
-    solver_status = status_path.read_text().split()[0] if status_path.is_file() else "ERROR"
-    if solver_status != ("PASS" if expect_pass else "FAIL") or passed != expect_pass:
-        tail = "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-40:])
-        raise AssertionError(f"Formal task {task_name} ({mode}) returned {solver_status} unexpectedly:\n{tail}")
+    solver_status = (out_dir / "status").read_text().split()[0]
+    passed = solver_status == "PASS"
+    if solver_status != ("PASS" if expect_pass else "FAIL"):
+        raise AssertionError(f"Formal task {task_name} ({mode}) cached status {solver_status} mismatch")
     if failed_assertion is not None:
-        assert f"failed assertion {failed_assertion} " in res.stdout, (
+        log_text = (out_dir / "logfile.txt").read_text()
+        assert f"failed assertion {failed_assertion} " in log_text, (
             f"{task_name} did not produce a counterexample for {failed_assertion}"
         )
+    if not expect_pass:
+        assert list((out_dir / "engine_0").glob("trace*.vcd")), f"{task_name} missing counterexample trace"
     status = "PASS" if expect_pass else "REJECTED (NEG PASS)"
     scope = "unbounded" if mode == "prove" else ("cover" if mode == "cover" else f"bounded(depth={depth})")
-    print(f"  [FORMAL {status}] {task_name} (mode={mode}, scope={scope}, {seconds:.3f} s)")
+    cache_tag = ", hit" if state["cache"] == "hit" else ""
+    print(f"  [FORMAL {status}] {task_name} (mode={mode}, scope={scope}, {seconds:.3f} s{cache_tag})", flush=True)
     return {
         "task": task_name,
         "mode": mode,
         "depth": depth,
         "scope": scope,
+        "engine": engine,
+        "solver": engine.split()[-1] if engine.startswith("smtbmc ") else engine,
         "expect_pass": expect_pass,
         "passed": passed,
         "solver_status": solver_status,
         "seconds": seconds,
+        "uncachedSeconds": cached_meta["uncachedSeconds"],
+        "phases": cached_meta["phases"],
+        "cache": state["cache"],
     }
 
 
@@ -1234,14 +1420,6 @@ def build_vector_irq_rtl(output: Path) -> Path:
                   floatingPointBits=64, enableUserMode=True, enableSupervisorMode=True,
                   enableInterrupts=True, enableM=False, enableTrace=False,
                   issueWidth=1, loadQueueEntries=1, pmpEntries=0)
-    manifest_path = rtl_dir / "ditdah_a1_config.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text())
-        if (all(manifest["parameters"].get(key) == value for key, value in config.items())
-                and all(Path(name).is_file() and hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest
-                        for name, digest in manifest["sourceHashes"].items())
-                and (rtl_dir / "DitDahA1Backend.sv").is_file()):
-            return rtl_dir
     rtl_dir.mkdir(parents=True, exist_ok=True)
     config_path = rtl_dir / "input.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")
@@ -1250,7 +1428,7 @@ def build_vector_irq_rtl(output: Path) -> Path:
     return rtl_dir
 
 
-def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, Any]]:
+def prepare_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[tuple[str, Any]]:
     cfg = json.loads((rtl_dir / "ditdah_a1_config.json").read_text())["parameters"]
     assert all(cfg[key] for key in ("enableVector", "enableInterrupts", "enableSupervisorMode"))
     assert not cfg["enableJtag"], "VectorInterruptRetire requires a backend without debug"
@@ -1325,10 +1503,6 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
     ]
     top = "formal_vector_interrupt_retire"
     depth = 20
-    reports = [
-        run_sby(output, "vector_irq_prove", top, "prove", depth, [instrumented, *svs], wrapper),
-        run_sby(output, "vector_irq_cover", top, "cover", depth, [instrumented, *svs], wrapper),
-    ]
     # Firtool can inline vecInPipe and use stage counts directly for single issue.
     guard = re.search(
         r"\s*&\s*~(?:vecInPipe\b|\(result(?:Valid|Count)\s*&\s*resultPackets_0_vector"
@@ -1340,9 +1514,16 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
     assert guard is not None, "Missing vecInPipe interrupt guard in DitDahA1Backend.sv"
     mutated = output / "mut_DitDahA1Backend.sv"
     mutate_file(instrumented, mutated, take_irq[0], take_irq[0].replace(guard[0], "", 1))
-    reports.append(run_sby(output, "vector_irq_neg", top, "bmc", depth, [mutated, *svs], wrapper,
-                           expect_pass=False, failed_assertion=f"{top}.dut.no_vector_flush"))
-    return reports
+    return [
+        ("vector_irq_prove", partial(run_sby, output, "vector_irq_prove", top, "prove", depth, [instrumented, *svs], wrapper)),
+        ("vector_irq_cover", partial(run_sby, output, "vector_irq_cover", top, "cover", depth, [instrumented, *svs], wrapper)),
+        ("vector_irq_neg", partial(run_sby, output, "vector_irq_neg", top, "bmc", depth, [mutated, *svs], wrapper,
+                                   expect_pass=False, failed_assertion=f"{top}.dut.no_vector_flush")),
+    ]
+
+
+def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, Any]]:
+    return [fn() for _, fn in prepare_vector_interrupt_retire(rtl_dir, output)]
 
 
 def main() -> None:
@@ -1350,10 +1531,12 @@ def main() -> None:
     parser.add_argument("--rtl-128", type=Path, help="RTL dir for 128/64 config")
     parser.add_argument("--rtl-h", type=Path, help="RTL dir for H-ext + Vector 512/512 config")
     parser.add_argument("--output", type=Path, default=Path("result/vector-formal"))
+    parser.add_argument("--jobs", type=int, default=None, help="Parallel worker limit (default: DITDAH_PARALLEL_SLOTS or auto)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--groups", nargs="+", type=int, choices=range(1, 8))
     selection.add_argument("--only", choices=["vector-irq"])
     args = parser.parse_args()
+    assert args.jobs is None or args.jobs >= 1
     groups = {7} if args.only == "vector-irq" else set(args.groups or range(1, 8))
     irq_rtl = args.rtl_128 or args.rtl_h
     if groups & {1, 2, 3, 4, 6} and args.rtl_128 is None:
@@ -1363,17 +1546,34 @@ def main() -> None:
 
     assert TOTAL_DIEL_ARCH_COUNT == 165
     args.output.mkdir(parents=True, exist_ok=True)
-    reports: list[dict[str, Any]] = []
+    summary_path = args.output / "summary.json"
+    try:
+        prior_estimates = {
+            r["task"]: float(r.get("uncachedSeconds", r["seconds"]))
+            for r in json.loads(summary_path.read_text()).get("tasks", [])
+        }
+    except (OSError, KeyError, ValueError, TypeError):
+        prior_estimates = {}
+    summary_path.unlink(missing_ok=True)
+
+    wall_start = monotonic()
+    tasks: dict[str, Task] = {}
+
+    def add_task(name: str, fn: Any, parents: tuple[str, ...] = (), fallback: float = 10.0) -> None:
+        if name in tasks:
+            raise ValueError(f"Duplicate vector formal task {name}")
+        estimate = prior_estimates.get(name, DEFAULT_ESTIMATES.get(name, fallback))
+        tasks[name] = Task(fn, parents, estimate)
 
     # ------------------------------------------------------------------
     # 1. VectorZvktInt (139/139 DIEL opcodes): unbounded prove + cover + 1-cycle stall mutation
     # ------------------------------------------------------------------
     if 1 in groups:
-        print(f"[1/7] VectorZvktInt ({INT_DIEL_ARCH_COUNT}/139 DIEL opcodes, {len(INT_DIEL_OP_IDS)} internal op IDs)")
+        print(f"[1/7] VectorZvktInt ({INT_DIEL_ARCH_COUNT}/139 DIEL opcodes, {len(INT_DIEL_OP_IDS)} internal op IDs)", flush=True)
         int_sv = args.rtl_128 / "DitDahA1VectorInt.sv"
         int_wrap = make_int_zvkt_wrapper()
-        reports.append(run_sby(args.output, "zvkt_int_prove", "formal_vector_zvkt_int", "prove", 6, [int_sv], int_wrap))
-        reports.append(run_sby(args.output, "zvkt_int_cover", "formal_vector_zvkt_int", "cover", 6, [int_sv], int_wrap))
+        add_task("zvkt_int_prove", partial(run_sby, args.output, "zvkt_int_prove", "formal_vector_zvkt_int", "prove", 6, [int_sv], int_wrap))
+        add_task("zvkt_int_cover", partial(run_sby, args.output, "zvkt_int_cover", "formal_vector_zvkt_int", "cover", 6, [int_sv], int_wrap))
         mut_int = args.output / "mut_DitDahA1VectorInt.sv"
         int_txt = int_sv.read_text()
         m_irv = re.search(r"assign resp_valid = ([^;]+);", int_txt)
@@ -1384,15 +1584,13 @@ def main() -> None:
             m_irv.group(0),
             f"assign resp_valid = ({m_irv.group(1)}) & ~reqReg_vs1[0];",
         )
-        reports.append(
-            run_sby(args.output, "zvkt_int_neg", "formal_vector_zvkt_int", "bmc", 6, [mut_int], int_wrap, expect_pass=False)
-        )
+        add_task("zvkt_int_neg", partial(run_sby, args.output, "zvkt_int_neg", "formal_vector_zvkt_int", "bmc", 6, [mut_int], int_wrap, expect_pass=False))
 
     # ------------------------------------------------------------------
     # 2. VectorZvktPerm (24/24 DIEL opcodes: 14 fixed unbounded + 6 slide vl<=8 unbounded + full-vl slide/gather BMC + cover + neg)
     # ------------------------------------------------------------------
     if 2 in groups:
-        print(f"[2/7] VectorZvktPerm ({PERM_DIEL_ARCH_COUNT}/24 DIEL opcodes)")
+        print(f"[2/7] VectorZvktPerm ({PERM_DIEL_ARCH_COUNT}/24 DIEL opcodes)", flush=True)
         perm_sv = args.rtl_128 / "DitDahA1VectorPerm.sv"
         perm_fixed_ops = list(range(0, 8)) + list(range(15, 21))
         perm_slide_ops = list(range(21, 27))
@@ -1402,11 +1600,11 @@ def main() -> None:
         perm_slide_b_wrap = make_perm_zvkt_wrapper(perm_slide_ops)
         perm_gather_wrap = make_perm_zvkt_wrapper(perm_gather_ops)
         perm_all_wrap = make_perm_zvkt_wrapper(PERM_DIEL_OP_IDS)
-        reports.append(run_sby(args.output, "zvkt_perm_fixed_prove", "formal_vector_zvkt_perm", "prove", 10, [perm_sv], perm_fixed_wrap))
-        reports.append(run_sby(args.output, "zvkt_perm_slide_prove", "formal_vector_zvkt_perm", "prove", 10, [perm_sv], perm_slide_u_wrap))
-        reports.append(run_sby(args.output, "zvkt_perm_slide_bmc", "formal_vector_zvkt_perm", "bmc", 20, [perm_sv], perm_slide_b_wrap))
-        reports.append(run_sby(args.output, "zvkt_perm_gather_bmc", "formal_vector_zvkt_perm", "bmc", 20, [perm_sv], perm_gather_wrap))
-        reports.append(run_sby(args.output, "zvkt_perm_cover", "formal_vector_zvkt_perm", "cover", 14, [perm_sv], perm_all_wrap))
+        add_task("zvkt_perm_fixed_prove", partial(run_sby, args.output, "zvkt_perm_fixed_prove", "formal_vector_zvkt_perm", "prove", 10, [perm_sv], perm_fixed_wrap))
+        add_task("zvkt_perm_slide_prove", partial(run_sby, args.output, "zvkt_perm_slide_prove", "formal_vector_zvkt_perm", "prove", 10, [perm_sv], perm_slide_u_wrap))
+        add_task("zvkt_perm_slide_bmc", partial(run_sby, args.output, "zvkt_perm_slide_bmc", "formal_vector_zvkt_perm", "bmc", 20, [perm_sv], perm_slide_b_wrap))
+        add_task("zvkt_perm_gather_bmc", partial(run_sby, args.output, "zvkt_perm_gather_bmc", "formal_vector_zvkt_perm", "bmc", 20, [perm_sv], perm_gather_wrap))
+        add_task("zvkt_perm_cover", partial(run_sby, args.output, "zvkt_perm_cover", "formal_vector_zvkt_perm", "cover", 14, [perm_sv], perm_all_wrap))
         mut_perm = args.output / "mut_DitDahA1VectorPerm.sv"
         perm_txt = perm_sv.read_text()
         m_rv = re.search(r"assign resp_valid = ([^;]+);", perm_txt)
@@ -1417,15 +1615,13 @@ def main() -> None:
             m_rv.group(0),
             f"assign resp_valid = ({m_rv.group(1)}) & ~reqBuf_scalar[0];",
         )
-        reports.append(
-            run_sby(args.output, "zvkt_perm_neg", "formal_vector_zvkt_perm", "bmc", 10, [mut_perm], perm_all_wrap, expect_pass=False)
-        )
+        add_task("zvkt_perm_neg", partial(run_sby, args.output, "zvkt_perm_neg", "formal_vector_zvkt_perm", "bmc", 10, [mut_perm], perm_all_wrap, expect_pass=False))
 
     # ------------------------------------------------------------------
     # 3. VectorZvktFpSlide (2/2 DIEL vfslide1{up,down}.vf opcodes): prove + cover + mutation
     # ------------------------------------------------------------------
     if 3 in groups:
-        print(f"[3/7] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)")
+        print(f"[3/7] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)", flush=True)
         # Sound idle stubs for units unused by vfslide1{up,down}.vf (each asserts !req_valid)
         fpu_stub = args.output / "DitDahA1VectorFpu_stub.sv"
         fpu_stub.write_text("""module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
@@ -1606,8 +1802,10 @@ endmodule
         fpslide_prove_wrap = make_fp_slide1_zvkt_wrapper(inductive_width=ind_w)
         fpslide_wrap = make_fp_slide1_zvkt_wrapper()
         prove_engine = "smtbmc bitwuzla" if shutil.which("bitwuzla") else None
-        reports.append(
-            run_sby(
+        add_task(
+            "zvkt_fpslide_prove",
+            partial(
+                run_sby,
                 args.output,
                 "zvkt_fpslide_prove",
                 "formal_vector_zvkt_fpslide",
@@ -1616,9 +1814,9 @@ endmodule
                 prove_svs,
                 fpslide_prove_wrap,
                 engine_override=prove_engine,
-            )
+            ),
         )
-        reports.append(run_sby(args.output, "zvkt_fpslide_cover", "formal_vector_zvkt_fpslide", "cover", 16, top_svs, fpslide_wrap))
+        add_task("zvkt_fpslide_cover", partial(run_sby, args.output, "zvkt_fpslide_cover", "formal_vector_zvkt_fpslide", "cover", 16, top_svs, fpslide_wrap))
         mut_top = args.output / "mut_DitDahA1VectorTop.sv"
         top_txt = (args.rtl_128 / "DitDahA1VectorTop.sv").read_text()
         m_cv = re.search(r"assign commit_valid = ([^;]+);", top_txt)
@@ -1629,19 +1827,20 @@ endmodule
             m_cv.group(0),
             f"assign commit_valid = ({m_cv.group(1)}) & ~disp_scalar1[0];",
         )
-        reports.append(
-            run_sby(args.output, "zvkt_fpslide_neg", "formal_vector_zvkt_fpslide", "bmc", 16, [mut_top, *top_svs[1:]], fpslide_wrap, expect_pass=False)
+        add_task(
+            "zvkt_fpslide_neg",
+            partial(run_sby, args.output, "zvkt_fpslide_neg", "formal_vector_zvkt_fpslide", "bmc", 16, [mut_top, *top_svs[1:]], fpslide_wrap, expect_pass=False),
         )
 
     # ------------------------------------------------------------------
     # 4. VectorVrf (byte-mask isolation, v0Full shadow consistency, conflict safety)
     # ------------------------------------------------------------------
     if 4 in groups:
-        print("[4/7] VectorVrf (byte-mask isolation, v0 shadow, RW conflict)")
+        print("[4/7] VectorVrf (byte-mask isolation, v0 shadow, RW conflict)", flush=True)
         vrf_svs = [args.rtl_128 / "DitDahA1VectorVrf.sv", *sorted(args.rtl_128.glob("vrf_l*.sv"))]
         vrf_wrap = make_vrf_wrapper()
-        reports.append(run_sby(args.output, "vrf_prove", "formal_vector_vrf", "prove", 6, vrf_svs, vrf_wrap))
-        reports.append(run_sby(args.output, "vrf_cover", "formal_vector_vrf", "cover", 6, vrf_svs, vrf_wrap))
+        add_task("vrf_prove", partial(run_sby, args.output, "vrf_prove", "formal_vector_vrf", "prove", 6, vrf_svs, vrf_wrap))
+        add_task("vrf_cover", partial(run_sby, args.output, "vrf_cover", "formal_vector_vrf", "cover", 6, vrf_svs, vrf_wrap))
         mut_vrf = args.output / "mut_DitDahA1VectorVrf.sv"
         vrf_txt = (args.rtl_128 / "DitDahA1VectorVrf.sv").read_text()
         m_v0 = re.search(r"assign v0Full\s*=\s*([^;]+);", vrf_txt, re.S)
@@ -1652,19 +1851,17 @@ endmodule
             m_v0.group(0),
             f"assign v0Full = ({m_v0.group(1)}) ^ 128'h1;",
         )
-        reports.append(
-            run_sby(args.output, "vrf_neg", "formal_vector_vrf", "bmc", 4, [mut_vrf, *vrf_svs[1:]], vrf_wrap, expect_pass=False)
-        )
+        add_task("vrf_neg", partial(run_sby, args.output, "vrf_neg", "formal_vector_vrf", "bmc", 4, [mut_vrf, *vrf_svs[1:]], vrf_wrap, expect_pass=False))
 
     # ------------------------------------------------------------------
     # 5. VectorCsr (mstatus/vsstatus SD, dual VS gating, RO CSR rejection, misa.V)
     # ------------------------------------------------------------------
     if 5 in groups:
-        print("[5/7] VectorCsr (SD, H-ext dual VS gating, RO CSR rejection, misa.V)")
+        print("[5/7] VectorCsr (SD, H-ext dual VS gating, RO CSR rejection, misa.V)", flush=True)
         csr_sv = args.rtl_h / "DitDahA1Csr.sv"
         csr_wrap = make_csr_wrapper(csr_sv)
-        reports.append(run_sby(args.output, "csr_prove", "formal_vector_csr", "prove", 6, [csr_sv], csr_wrap))
-        reports.append(run_sby(args.output, "csr_cover", "formal_vector_csr", "cover", 6, [csr_sv], csr_wrap))
+        add_task("csr_prove", partial(run_sby, args.output, "csr_prove", "formal_vector_csr", "prove", 6, [csr_sv], csr_wrap))
+        add_task("csr_cover", partial(run_sby, args.output, "csr_cover", "formal_vector_csr", "cover", 6, [csr_sv], csr_wrap))
         mut_csr = args.output / "mut_DitDahA1Csr.sv"
         csr_txt = csr_sv.read_text()
         m_ve = re.search(r"assign vector_view_vectorEnabled = ([^;]+);", csr_txt)
@@ -1675,19 +1872,17 @@ endmodule
             m_ve.group(0),
             "assign vector_view_vectorEnabled = 1'b1;",
         )
-        reports.append(
-            run_sby(args.output, "csr_neg", "formal_vector_csr", "bmc", 4, [mut_csr], csr_wrap, expect_pass=False)
-        )
+        add_task("csr_neg", partial(run_sby, args.output, "csr_neg", "formal_vector_csr", "bmc", 4, [mut_csr], csr_wrap, expect_pass=False))
 
     # ------------------------------------------------------------------
     # 6. VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)
     # ------------------------------------------------------------------
     if 6 in groups:
-        print("[6/7] VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)")
+        print("[6/7] VectorLsu (storeAllowed gating, flush suppression, zero-mask zero-bus)", flush=True)
         lsu_svs = [args.rtl_128 / "DitDahA1VectorLsu.sv", args.rtl_128 / "DitDahA1Pmp.sv"]
         lsu_wrap = make_lsu_wrapper()
-        reports.append(run_sby(args.output, "lsu_prove", "formal_vector_lsu", "prove", 8, lsu_svs, lsu_wrap))
-        reports.append(run_sby(args.output, "lsu_cover", "formal_vector_lsu", "cover", 15, lsu_svs, lsu_wrap))
+        add_task("lsu_prove", partial(run_sby, args.output, "lsu_prove", "formal_vector_lsu", "prove", 8, lsu_svs, lsu_wrap))
+        add_task("lsu_cover", partial(run_sby, args.output, "lsu_cover", "formal_vector_lsu", "cover", 15, lsu_svs, lsu_wrap))
         cfg = json.loads((args.rtl_128 / "ditdah_a1_config.json").read_text())["parameters"]
         cfg.update(vectorVlen=512, vectorDlen=512, vectorMemBits=512, axiDataBits=512,
                    hartCount=1, issueWidth=3, dCacheBytes=8192, dCacheWays=2, dCacheWriteback=True,
@@ -1695,10 +1890,21 @@ endmodule
         cfg_path = args.output / "native_config.json"
         cfg_path.write_text(json.dumps(cfg))
         wide_rtl = args.output / "native_rtl"
-        subprocess.run(["build-ditdah-a1", "--no-trace", "--config", str(cfg_path),
-                        "--output", str(wide_rtl)], check=True)
-        reports.append(run_sby(args.output, "native_lsu_prove", "formal_vector_lsu", "prove", 12,
-                               [wide_rtl / src.name for src in lsu_svs], make_lsu_wrapper(native=True), timeout=900))
+
+        def build_native_rtl() -> dict[str, Any]:
+            build_start = perf_counter()
+            subprocess.run(["build-ditdah-a1", "--no-trace", "--config", str(cfg_path),
+                            "--output", str(wide_rtl)], check=True)
+            return {"build": "native_rtl", "seconds": perf_counter() - build_start}
+
+        add_task("native_rtl_build", build_native_rtl)
+        native_lsu_wrap = make_lsu_wrapper(native=True)
+
+        def run_native_lsu() -> dict[str, Any]:
+            return run_sby(args.output, "native_lsu_prove", "formal_vector_lsu", "prove", 12,
+                           [wide_rtl / src.name for src in lsu_svs], native_lsu_wrap, timeout=900)
+
+        add_task("native_lsu_prove", run_native_lsu, parents=("native_rtl_build",))
         cache_checks = """
   always @(posedge clock) begin
     if (!reset && probe_clean)
@@ -1727,15 +1933,20 @@ endmodule
     cover(!$initstate && !$past(reset) && $past(state) == 0 && state == 4);
   end
 """
-        for unit, checks, leaves, modes in [
-            ("DitDahA1DataCache", cache_checks, sorted(wide_rtl.glob("data*.sv")), ["prove"]),
-            ("DitDahA1Coherence", coherence_checks, [], ["prove", "cover"]),
-        ]:
+
+        def run_native_unit(unit: str, checks: str, leaf_glob: str | None, mode: str) -> dict[str, Any]:
+            leaves = sorted(wide_rtl.glob(leaf_glob)) if leaf_glob else []
             design = (wide_rtl / f"{unit}.sv").read_text()
             assert design.count("endmodule") == 1
+            return run_sby(args.output, f"{unit}_{mode}", unit, mode, 10,
+                           leaves, design.replace("endmodule", checks + "endmodule"))
+
+        for unit, checks, leaf_glob, modes in [
+            ("DitDahA1DataCache", cache_checks, "data*.sv", ["prove"]),
+            ("DitDahA1Coherence", coherence_checks, None, ["prove", "cover"]),
+        ]:
             for mode in modes:
-                reports.append(run_sby(args.output, f"{unit}_{mode}", unit, mode, 10,
-                                       leaves, design.replace("endmodule", checks + "endmodule")))
+                add_task(f"{unit}_{mode}", partial(run_native_unit, unit, checks, leaf_glob, mode), parents=("native_rtl_build",))
         mut_lsu = args.output / "mut_DitDahA1VectorLsu.sv"
         lsu_txt = (args.rtl_128 / "DitDahA1VectorLsu.sv").read_text()
         m_sw = re.search(r"assign slowMem_request_valid = ([^;]+);", lsu_txt)
@@ -1746,13 +1957,32 @@ endmodule
             m_sw.group(0),
             f"assign slowMem_request_valid = ({m_sw.group(1)}) | (req_valid & req_bits_isStore);",
         )
-        reports.append(
-            run_sby(args.output, "lsu_neg", "formal_vector_lsu", "bmc", 6, [mut_lsu, lsu_svs[1]], lsu_wrap, expect_pass=False)
-        )
+        add_task("lsu_neg", partial(run_sby, args.output, "lsu_neg", "formal_vector_lsu", "bmc", 6, [mut_lsu, lsu_svs[1]], lsu_wrap, expect_pass=False))
 
     if 7 in groups:
-        print("[7/7] VectorInterruptRetire (vector retirement before interrupt acceptance)")
-        reports.extend(run_vector_interrupt_retire(irq_rtl or build_vector_irq_rtl(args.output), args.output))
+        print("[7/7] VectorInterruptRetire (vector retirement before interrupt acceptance)", flush=True)
+        if irq_rtl is not None:
+            for name, fn in prepare_vector_interrupt_retire(irq_rtl, args.output):
+                add_task(name, fn)
+        else:
+            irq_actions: dict[str, Any] = {}
+
+            def build_and_prepare_irq() -> dict[str, Any]:
+                build_start = perf_counter()
+                built = build_vector_irq_rtl(args.output)
+                for task_name, fn in prepare_vector_interrupt_retire(built, args.output):
+                    irq_actions[task_name] = fn
+                return {"build": "vector_irq_rtl", "seconds": perf_counter() - build_start}
+
+            add_task("vector_irq_rtl_build", build_and_prepare_irq)
+            for name in ("vector_irq_prove", "vector_irq_cover", "vector_irq_neg"):
+                add_task(name, lambda task_name=name: irq_actions[task_name](), parents=("vector_irq_rtl_build",))
+
+    workers = formal_workers(args.jobs)
+    receipts = Path(tempfile.mkdtemp(prefix="run-", dir=args.output)) / "receipts"
+    raw_results = schedule(critical_path_estimates(tasks), workers, receipts)
+    reports = [item for item in raw_results if isinstance(item, dict) and "task" in item]
+    wall_seconds = monotonic() - wall_start
 
     diel = {
         "vector_int": INT_DIEL_ARCH_COUNT if 1 in groups else 0,
@@ -1760,14 +1990,49 @@ endmodule
         "vector_fp_slide1": FP_SLIDE_DIEL_ARCH_COUNT if 3 in groups else 0,
     }
     diel_count = sum(diel.values())
+    timing_summary = {
+        "wallSeconds": wall_seconds,
+        "totalCpuSeconds": sum(r["seconds"] for r in reports),
+        "uncachedCpuSeconds": sum(r.get("uncachedSeconds", r["seconds"]) for r in reports),
+        "baseSeconds": sum(r.get("phases", {}).get("base", 0) for r in reports),
+        "prepSeconds": sum(r.get("phases", {}).get("prep", 0) for r in reports),
+        "modelSeconds": sum(r.get("phases", {}).get("model", 0) for r in reports),
+        "solveSeconds": sum(r.get("phases", {}).get("solve", 0) for r in reports),
+        "cacheHits": sum(r.get("cache") == "hit" for r in reports),
+        "cacheMisses": sum(r.get("cache") != "hit" for r in reports),
+        "workers": workers,
+        "taskCount": len(reports),
+    }
+    slowest_tasks = [
+        {
+            "task": r["task"],
+            "mode": r["mode"],
+            "engine": r["engine"],
+            "solver": r["solver"],
+            "seconds": round(r["seconds"], 3),
+            "uncachedSeconds": round(r.get("uncachedSeconds", r["seconds"]), 3),
+            "phases": r.get("phases", {}),
+            "solver_status": r["solver_status"],
+            "cache": r.get("cache", "disabled"),
+        }
+        for r in sorted(reports, key=lambda item: item["seconds"], reverse=True)[:10]
+    ]
     summary = {
         "diel_opcodes_proved": {**diel, "total": diel_count},
+        "timingSummary": timing_summary,
+        "slowestTasks": slowest_tasks,
         "tasks": reports,
     }
-    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    top_summary = ", ".join(
+        f"{r['task']}={r['seconds']:.1f}s"
+        f"(prep={r['phases']['base']+r['phases']['prep']}s,mod={r['phases']['model']}s,solve={r['phases']['solve']}s,{r['solver']})"
+        for r in sorted(reports, key=lambda item: item["seconds"], reverse=True)[:5]
+    )
+    print(f"Vector formal timing ({len(reports)} tasks, {workers} workers, wall={wall_seconds:.1f}s): {top_summary}", flush=True)
     mutations = sum(not report["expect_pass"] for report in reports)
     diel_status = f", {diel_count}/165 DIEL opcodes" if diel_count else ""
-    print(f"ALL_VECTOR_FORMAL_PASS ({len(reports)} tasks, {mutations} negative controls{diel_status})")
+    print(f"ALL_VECTOR_FORMAL_PASS ({len(reports)} tasks, {mutations} negative controls{diel_status})", flush=True)
 
 
 if __name__ == "__main__":

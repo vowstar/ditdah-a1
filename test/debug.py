@@ -3,6 +3,7 @@
 """Exercise precise core debugging through the native memory harness."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -11,11 +12,12 @@ import resource
 import shutil
 import struct
 import subprocess
+import time
 
 from formal import instance_ports
 from contracts import verify as verify_contracts
 from programs import Program, addi, alu, amo, beq, csr, ld, muldiv, sd
-from verify import compile_tb, compare, configuration, run
+from verify import compile_tb, compare, configuration, parallel_workers, run, slowest_cases
 
 
 def program(name):
@@ -169,47 +171,81 @@ def check(name, log, steps, trigger):
     return dict(name=name, entries=len(events), retirements=len(traces), trigger=trigger)
 
 
-def negative_controls(output, config):
-    reports = []
-    for kind, case in [('early', 'store'), ('step', 'step_multiply')]:
-        work = output / 'mutations' / kind
-        shutil.copytree(output / 'rtl', work / 'rtl', dirs_exist_ok=True)
-        shutil.copytree(output / 'memory', work / 'memory', dirs_exist_ok=True)
-        path = work / 'rtl/DitDahA1Backend.sv'
-        body = path.read_text()
-        pins = instance_ports(body, 'DitDahA1Csr')[0][1]
-        if kind == 'early':
-            body, count = re.subn(r'\.debug_enter\s*\([^()]*\)',
-                                  '.debug_enter(debug_haltReq & ~debug_mode)', body)
-            assert count == 1
-        else:
-            assignment = next(m for m in re.finditer(r'stepIssued <=\s*[^;]+;', body)
-                              if pins['debug_step'] in m[0])
-            retire = instance_ports(body, 'DitDahA1Commit')[0][1]
-            body = body[:assignment.start()] + f"stepIssued <= ({retire['output_valid']}) & ({pins['debug_step']}) | ~({pins['debug_mode']}) & stepIssued;" + body[assignment.end():]
-        path.write_text(body)
-        binary = compile_tb(work / 'rtl', work, config['axiDataBits'], config['physicalAddressBits'],
-                            'memory_tb', Path('test/memory_tb.sv').resolve(), [(work / 'memory/DitDahA1Memory.sv').resolve()])
-        p, _, trigger = program(case)
-        image = work / 'image.hex'
-        image.write_text('@0\n' + '\n'.join(f'{p.memory.get(i, 0):02x}' for i in range(0x4000)) + '\n')
-        log = work / 'run.log'
-        with log.open('w') as stream:
-            result = subprocess.run([binary, f'+IMAGE={image.resolve()}', '+BASE=0', f'+STOP={p.stop:x}',
-                                     '+SEED=17', f'+DEBUG_TRIGGER={trigger}'], stdout=stream, stderr=subprocess.STDOUT,
-                                    timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
-        text = log.read_text()
-        if kind == 'early':
-            assert result.returncode != 0 and 'Debug entry before accepted data drain' in text
-        else:
-            events = [int(n) for n in re.findall(r'^DEBUG_ENTER \d+ (\d+)', text, re.M)]
-            assert result.returncode == 0 and 'PASS\n' in text and len(events) >= 2
-            assert any(b - a > 1 for a, b in zip(events, events[1:])), events
-        reports.append(dict(mutation=kind, case=case, expectedFailure=True))
-    return reports
+def _run_negative_control(output, config, kind, case, compile_jobs):
+    started = time.monotonic()
+    work = output / 'mutations' / kind
+    shutil.copytree(output / 'rtl', work / 'rtl', dirs_exist_ok=True)
+    shutil.copytree(output / 'memory', work / 'memory', dirs_exist_ok=True)
+    path = work / 'rtl/DitDahA1Backend.sv'
+    body = path.read_text()
+    pins = instance_ports(body, 'DitDahA1Csr')[0][1]
+    if kind == 'early':
+        body, count = re.subn(r'\.debug_enter\s*\([^()]*\)',
+                              '.debug_enter(debug_haltReq & ~debug_mode)', body)
+        assert count == 1
+    else:
+        assignment = next(m for m in re.finditer(r'stepIssued <=\s*[^;]+;', body)
+                          if pins['debug_step'] in m[0])
+        retire = instance_ports(body, 'DitDahA1Commit')[0][1]
+        body = body[:assignment.start()] + f"stepIssued <= ({retire['output_valid']}) & ({pins['debug_step']}) | ~({pins['debug_mode']}) & stepIssued;" + body[assignment.end():]
+    path.write_text(body)
+    compile_started = time.monotonic()
+    binary = compile_tb(work / 'rtl', work, config['axiDataBits'], config['physicalAddressBits'],
+                        'memory_tb', Path('test/memory_tb.sv').resolve(), [(work / 'memory/DitDahA1Memory.sv').resolve()],
+                        jobs=compile_jobs)
+    compile_seconds = time.monotonic() - compile_started
+    p, _, trigger = program(case)
+    image = work / 'image.hex'
+    image.write_text('@0\n' + '\n'.join(f'{p.memory.get(i, 0):02x}' for i in range(0x4000)) + '\n')
+    log = work / 'run.log'
+    sim_started = time.monotonic()
+    with log.open('w') as stream:
+        result = subprocess.run([binary, f'+IMAGE={image.resolve()}', '+BASE=0', f'+STOP={p.stop:x}',
+                                 '+SEED=17', f'+DEBUG_TRIGGER={trigger}'], stdout=stream, stderr=subprocess.STDOUT,
+                                timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+    sim_seconds = time.monotonic() - sim_started
+    text = log.read_text()
+    if kind == 'early':
+        assert result.returncode != 0 and 'Debug entry before accepted data drain' in text
+    else:
+        events = [int(n) for n in re.findall(r'^DEBUG_ENTER \d+ (\d+)', text, re.M)]
+        assert result.returncode == 0 and 'PASS\n' in text and len(events) >= 2
+        assert any(b - a > 1 for a, b in zip(events, events[1:])), events
+    total = time.monotonic() - started
+    return dict(mutation=kind, case=case, expectedFailure=True, seconds=round(total, 4),
+                timing=dict(compile=round(compile_seconds, 4), sim=round(sim_seconds, 4), total=round(total, 4)))
+
+
+def negative_controls(output, config, jobs=None):
+    tasks = [('early', 'store'), ('step', 'step_multiply')]
+    workers = min(len(tasks), parallel_workers(jobs))
+    compile_jobs = max(1, parallel_workers(jobs) // workers)
+    if workers == 1:
+        return [_run_negative_control(output, config, kind, case, compile_jobs) for kind, case in tasks]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_negative_control, output, config, kind, case, compile_jobs) for kind, case in tasks]
+        return [future.result() for future in futures]
+
+
+def _run_debug_schedule(binary, output, name, image, stop, steps, trigger, seed):
+    started = time.monotonic()
+    log = output / f'{name}-{seed}.log'
+    command = [binary, f'+IMAGE={image.resolve()}', '+BASE=0', f'+STOP={stop:x}',
+               f'+SEED={seed}', f'+DEBUG_TRIGGER={trigger}', f'+DEBUG_PRIORITY={int(name == "priority")}']
+    if name == 'step_interrupt':
+        command += ['+IRQ_MASK=2', '+IRQ_MODE=4', f'+IRQ_WAIT_LIMIT={(steps+1)*1000}']
+    run(command, log)
+    sim_seconds = time.monotonic() - started
+    check_started = time.monotonic()
+    result = check(name, log, steps, trigger)
+    check_seconds = time.monotonic() - check_started
+    total = time.monotonic() - started
+    return dict(seed=seed, **result, seconds=round(total, 4),
+                timing=dict(sim=round(sim_seconds, 4), check=round(check_seconds, 4), total=round(total, 4)))
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--config', type=Path)
@@ -220,7 +256,9 @@ def main():
     parser.add_argument('--mutations', action='store_true')
     parser.add_argument('--quiet-only', action='store_true')
     parser.add_argument('--zawrs', action='store_true')
+    parser.add_argument('--jobs', type=int)
     args = parser.parse_args()
+    workers = parallel_workers(args.jobs)
     inputs = [Path(__file__), Path('test/debug_driver.svh'), Path('test/memory_tb.sv'), Path('test/memory_port.svh'), Path('test/verify.py'),
               Path('test/programs.py'), Path('test/formal.py'), Path('test/contracts.py'), Path('test/core_tb.sv'), Path('test/model.py')]
     test_hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
@@ -238,11 +276,22 @@ def main():
         args.config = output / 'input.json'
         args.config.write_text(json.dumps(config, indent=2) + '\n')
     rtl = output / 'rtl'
+    rtl_started = time.monotonic()
     if not args.use_generated:
-        run(['build-ditdah-a1', '--top', 'DitDahA1Core', '--trace', '--config', args.config,
-             '--output', rtl], output / 'build.log')
-        run(['build-ditdah-a1', '--top', 'DitDahA1MemoryFabric', '--config', args.config,
-             '--output', output / 'memory'], output / 'memory-build.log')
+        commands = [
+            (['build-ditdah-a1', '--top', 'DitDahA1Core', '--trace', '--config', args.config,
+              '--output', rtl], output / 'build.log'),
+            (['build-ditdah-a1', '--top', 'DitDahA1MemoryFabric', '--config', args.config,
+              '--output', output / 'memory'], output / 'memory-build.log'),
+        ]
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for future in [pool.submit(run, cmd, log) for cmd, log in commands]:
+                    future.result()
+        else:
+            for cmd, log in commands:
+                run(cmd, log)
+    rtl_seconds = time.monotonic() - rtl_started
     manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
     config = manifest['parameters']
     assert not args.zawrs or config.get('enableZawrs'), 'Reservation waits are disabled in the selected configuration'
@@ -255,10 +304,30 @@ def main():
             assert config[key] == value, ('Stale configuration', key)
     assert manifest['top'] == 'DitDahA1Core' and config['enableJtag'] and int(config['resetVector']) == 0
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in manifest['sourceHashes'].items()), 'Stale RTL'
-    if config.get('enableZawrs'):
-        verify_contracts(rtl, output / 'contracts', ['DitDahA1Backend'])
-    binary = compile_tb(rtl, output, config['axiDataBits'], config['physicalAddressBits'], 'memory_tb',
-                        Path('test/memory_tb.sv').resolve(), [(output / 'memory/DitDahA1Memory.sv').resolve()])
+    contracts_seconds = 0.0
+    compile_started = time.monotonic()
+    if config.get('enableZawrs') and workers > 1:
+        def _run_contracts():
+            t0 = time.monotonic()
+            verify_contracts(rtl, output / 'contracts', ['DitDahA1Backend'])
+            return time.monotonic() - t0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            contract_future = pool.submit(_run_contracts)
+            binary = compile_tb(rtl, output, config['axiDataBits'], config['physicalAddressBits'], 'memory_tb',
+                                Path('test/memory_tb.sv').resolve(), [(output / 'memory/DitDahA1Memory.sv').resolve()],
+                                jobs=max(1, workers - 1))
+            compile_seconds = time.monotonic() - compile_started
+            contracts_seconds = contract_future.result()
+    else:
+        if config.get('enableZawrs'):
+            t0 = time.monotonic()
+            verify_contracts(rtl, output / 'contracts', ['DitDahA1Backend'])
+            contracts_seconds = time.monotonic() - t0
+        compile_started = time.monotonic()
+        binary = compile_tb(rtl, output, config['axiDataBits'], config['physicalAddressBits'], 'memory_tb',
+                            Path('test/memory_tb.sv').resolve(), [(output / 'memory/DitDahA1Memory.sv').resolve()],
+                            jobs=args.jobs)
+        compile_seconds = time.monotonic() - compile_started
     names = ['step', 'step_multiply', 'step_fault', 'step_wfi', 'breakpoint', 'priority', 'store', 'atomic', 'load', 'divide', 'exception', 'illegal_dret', 'illegal_dpc']
     if config['enableC']:
         names.append('step_compressed')
@@ -272,20 +341,25 @@ def main():
         names.append('floating')
     if config.get('enableZawrs'):
         names.extend(('wrs_nto', 'wrs_sto', 'step_wrs_nto', 'step_wrs_sto'))
-    reports = []
+    debug_started = time.monotonic()
+    schedules = []
     for name in [] if args.quiet_only else args.selected or names:
         p, steps, trigger = program(name)
         image = output / (name + '.hex')
         image.write_text('@0\n' + '\n'.join(f'{p.memory.get(i, 0):02x}' for i in range(0x4000)) + '\n')
         for seed in (1, 17, 2026):
-            log = output / f'{name}-{seed}.log'
-            command = [binary, f'+IMAGE={image.resolve()}', '+BASE=0', f'+STOP={p.stop:x}',
-                       f'+SEED={seed}', f'+DEBUG_TRIGGER={trigger}', f'+DEBUG_PRIORITY={int(name == "priority")}']
-            if name == 'step_interrupt':
-                command += ['+IRQ_MASK=2', '+IRQ_MODE=4', f'+IRQ_WAIT_LIMIT={(steps+1)*1000}']
-            run(command, log)
-            reports.append(dict(seed=seed, **check(name, log, steps, trigger)))
-    negative = negative_controls(output, config) if args.mutations else []
+            schedules.append((name, image, p.stop, steps, trigger, seed))
+    if workers > 1 and len(schedules) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(schedules))) as pool:
+            futures = [pool.submit(_run_debug_schedule, binary, output, *item) for item in schedules]
+            reports = [future.result() for future in futures]
+    else:
+        reports = [_run_debug_schedule(binary, output, *item) for item in schedules]
+    debug_seconds = time.monotonic() - debug_started
+    mutations_started = time.monotonic()
+    negative = negative_controls(output, config, jobs=args.jobs) if args.mutations else []
+    mutations_seconds = time.monotonic() - mutations_started
+    ordinary_started = time.monotonic()
     quiet = None
     if args.quiet_only or not args.selected:
         directory = output / 'ordinary'
@@ -295,12 +369,21 @@ def main():
             selected.append('compressed_integer')
         if config['floatingPointBits']:
             selected.append('floating_64')
-        quiet = compare(binary, directory, config, 'memory', selected)
+        quiet = compare(binary, directory, config, 'memory', selected, jobs=args.jobs)
         assert {case['test'] for case in quiet['cases']} == set(selected), 'Missing ordinary case'
+    ordinary_seconds = time.monotonic() - ordinary_started
     assert test_hashes == {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}, 'Checker inputs changed'
+    all_cases = reports + (quiet['cases'] if quiet else [])
+    timing = dict(rtl_gen=round(rtl_seconds, 4), contracts=round(contracts_seconds, 4),
+                  compile=round(compile_seconds, 4), debug_runs=round(debug_seconds, 4),
+                  sim=round(sum(r['timing']['sim'] for r in reports), 4),
+                  check=round(sum(r['timing']['check'] for r in reports), 4),
+                  mutations=round(mutations_seconds, 4), ordinary=round(ordinary_seconds, 4),
+                  total=round(time.monotonic() - started, 4))
     (output / ('quiet-summary.json' if args.quiet_only else 'summary.json')).write_text(json.dumps(dict(sourceHashes=manifest['sourceHashes'],
         testSourceHashes=test_hashes,
-        configurations=config, runs=reports, negativeControls=negative, ordinary=quiet), indent=2) + '\n')
+        configurations=config, runs=reports, negativeControls=negative, ordinary=quiet,
+        seconds=timing['total'], timing=timing, slowestCases=slowest_cases(all_cases)), indent=2) + '\n')
     print(f"Core checks passed: {len(reports)} debug and {len(quiet['cases']) if quiet else 0} ordinary schedules")
 
 

@@ -5,14 +5,72 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
+from time import monotonic
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import compile_sim  # noqa: E402
 import vector_diff as vd  # noqa: E402
+
+
+def _resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
+
+
+def _compile_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int) -> tuple[Path, dict[str, Any]]:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    sv_files = [
+        (rtl_dir / name).resolve()
+        for name in (rtl_dir / "filelist.f").read_text().splitlines()
+        if name.strip() and not name.startswith("ref_")
+    ]
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        wrapper_sv = bench / "dut_diff_top.sv"
+        harness_cpp = bench / "diff_harness.cpp"
+        meta = vd.generate_sv_wrapper(rtl_dir, wrapper_sv)
+        vd.generate_cpp_harness(meta, harness_cpp)
+        extra_flags: list[str] = []
+        extra_files: list[Path] = []
+        if meta["lanes"] > 1:
+            vlt = bench / "hier_lanes.sv"
+            vlt.write_text(
+                '`verilator_config\n'
+                'hier_block -module "DitDahA1VectorInt"\n'
+                'hier_block -module "DitDahA1VectorFp"\n'
+            )
+            extra_flags.append("--hierarchical")
+            extra_files.append(vlt)
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            *extra_flags,
+            "--output-split", "20000",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
+            f"-I{rtl_dir.resolve()}",
+            "--top-module", "DitDahA1DiffTop",
+            "--Mdir", build_dir / "obj",
+            *extra_files,
+            *sv_files,
+            wrapper_sv,
+            harness_cpp,
+        ]
+        binary = compile_sim(command, rtl_dir, bench, build_dir)
+    return binary, meta
 
 ALL_42_OPCODES: tuple[str, ...] = (
     # Mask-register logical (8, DIEL)
@@ -707,17 +765,8 @@ def lint_2048_2048(rtl_root: Path, base_config: Path) -> None:
     print("[LINT PASS] VLEN=2048/DLEN=2048 (32 lanes) DitDahA1 Verilator lint clean")
 
 
-def run_profile(
-    profile_name: str,
-    rtl_dir: Path,
-    work_dir: Path,
-    run_sail: bool = True,
-    run_negatives: bool = False,
-) -> dict[str, Any]:
-    sim_bin, meta = vd.compile_dut_sim(rtl_dir, work_dir / "sim")
-    vlen = meta["vlen"]
-    dlen = meta["dlen"]
-    cases = [
+def _build_perm_cases(vlen: int) -> list[tuple[str, str]]:
+    return [
         ("perm_mask_logic", build_mask_logic_pop_first_asm(vlen)),
         ("perm_mask_scan", build_mask_scan_iota_id_asm(vlen)),
         ("perm_moves", build_moves_asm(vlen)),
@@ -726,29 +775,104 @@ def run_profile(
         ("perm_gather_compress", build_gather_compress_asm(vlen)),
         ("perm_red_traps", build_reductions_and_traps_asm(vlen)),
     ]
-    summary: dict[str, Any] = {"vlen": vlen, "dlen": dlen, "cases": {}}
+
+
+def _run_perm_case(
+    profile_name: str,
+    cname: str,
+    asm_src: str,
+    sim_bin: Path,
+    meta: dict[str, Any],
+    work_dir: Path,
+    run_sail: bool,
+    keep_traces: bool,
+) -> tuple[dict[str, Any], tuple[list[dict[str, Any]], list[dict[str, Any]]] | None]:
+    t_case = monotonic()
+    vlen = meta["vlen"]
+    dlen = meta["dlen"]
+    cdir = work_dir / cname
+    timing: dict[str, float] = {}
+
+    t0 = monotonic()
+    elf_path, bin_path = vd.assemble_elf(asm_src, cdir / "elf", name=cname)
+    timing["assemble"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    dut_ev = vd.run_dut_trace(sim_bin, bin_path, cdir / f"{cname}_dut.jsonl", max_cycles=1500000)
+    timing["sim"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    ref_ev = vd.run_spike_trace(elf_path, vlen, cdir / f"{cname}_spike.log")
+    timing["spike"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    stats = vd.compare_traces(dut_ev, ref_ev, vlen)
+    timing["diff_check"] = round(monotonic() - t0, 3)
+
+    if run_sail:
+        t0 = monotonic()
+        vd.run_sail_check(elf_path, vlen, cdir / "sail", expected_final_vrf=stats["final_vrf"])
+        timing["sail"] = round(monotonic() - t0, 3)
+
+    sec = round(monotonic() - t_case, 3)
+    print(
+        f"[PERM DIFF PASS] {profile_name}/{cname} VLEN={vlen}/DLEN={dlen}: "
+        f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
+        f"(Spike+{'Sail' if run_sail else 'no-Sail'}, {sec:.2f}s)"
+    )
+    rec = {
+        "commits": stats["commits"],
+        "vreg_updates": stats["vreg_updates"],
+        "seconds": sec,
+        "timing": timing,
+    }
+    return rec, ((dut_ev, ref_ev) if keep_traces else None)
+
+
+def run_profile(
+    profile_name: str,
+    rtl_dir: Path,
+    work_dir: Path,
+    run_sail: bool = True,
+    run_negatives: bool = False,
+    jobs: int = 1,
+) -> dict[str, Any]:
+    t_prof = monotonic()
+    t0 = monotonic()
+    sim_bin, meta = _compile_diff_sim(rtl_dir, work_dir / "sim", min(4, max(1, jobs)))
+    compile_sec = round(monotonic() - t0, 3)
+    vlen = meta["vlen"]
+    dlen = meta["dlen"]
+    cases = _build_perm_cases(vlen)
+    priority = {
+        "perm_mask_scan": 0, "perm_slides_8_16": 1, "perm_gather_compress": 2,
+        "perm_red_traps": 3, "perm_moves": 4,
+    }
+    ordered = sorted(cases, key=lambda item: priority.get(item[0], 10))
     saved_traces: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
-
-    for cname, asm_src in cases:
-        cdir = work_dir / cname
-        elf_path, bin_path = vd.assemble_elf(asm_src, cdir / "elf", name=cname)
-        dut_ev = vd.run_dut_trace(sim_bin, bin_path, cdir / f"{cname}_dut.jsonl", max_cycles=1500000)
-        ref_ev = vd.run_spike_trace(elf_path, vlen, cdir / f"{cname}_spike.log")
-        stats = vd.compare_traces(dut_ev, ref_ev, vlen)
-        if run_sail:
-            vd.run_sail_check(elf_path, vlen, cdir / "sail", expected_final_vrf=stats["final_vrf"])
-        summary["cases"][cname] = {
-            "commits": stats["commits"],
-            "vreg_updates": stats["vreg_updates"],
+    case_out: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(ordered)))) as pool:
+        futs = {
+            pool.submit(
+                _run_perm_case, profile_name, cname, asm_src, sim_bin, meta, work_dir,
+                run_sail, run_negatives and cname in ("perm_mask_logic", "perm_red_traps"),
+            ): cname
+            for cname, asm_src in ordered
         }
-        saved_traces[cname] = (dut_ev, ref_ev)
-        print(
-            f"[PERM DIFF PASS] {profile_name}/{cname} VLEN={vlen}/DLEN={dlen}: "
-            f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
-            f"(Spike+{'Sail' if run_sail else 'no-Sail'})"
-        )
+        for fut, cname in futs.items():
+            rec, traces = fut.result()
+            case_out[cname] = rec
+            if traces is not None:
+                saved_traces[cname] = traces
 
+    summary: dict[str, Any] = {
+        "vlen": vlen,
+        "dlen": dlen,
+        "compile_seconds": compile_sec,
+        "cases": {cname: case_out[cname] for cname, _ in cases},
+    }
     if run_negatives:
+        t0 = monotonic()
         summary["negatives"] = run_perm_negative_controls(
             saved_traces["perm_mask_logic"][0],
             saved_traces["perm_mask_logic"][1],
@@ -756,6 +880,8 @@ def run_profile(
             saved_traces["perm_red_traps"][1],
             vlen,
         )
+        summary["negatives_seconds"] = round(monotonic() - t0, 3)
+    summary["seconds"] = round(monotonic() - t_prof, 3)
     return summary
 
 
@@ -772,7 +898,11 @@ def main() -> None:
     )
     parser.add_argument("--lint-2048", action="store_true")
     parser.add_argument("--skip-sail", action="store_true")
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
+
+    workers = _resolve_jobs(args.jobs)
+    build_jobs = min(4, workers)
 
     profile_map = {
         "128_64": ("128_64", 128, 64, 64),
@@ -788,20 +918,73 @@ def main() -> None:
     rtl_root = args.rtl_root
     if rtl_root is None:
         rtl_root = args.output / "rtl"
-        vd.build_trace_rtl(rtl_root, args.base_config, selected)
+        with ThreadPoolExecutor(max_workers=min(workers, len(selected))) as pool:
+            list(pool.map(lambda p: vd.build_trace_rtl(rtl_root, args.base_config, [p]), selected))
+
+    compiled: dict[str, tuple[Path, dict[str, Any], float, list[tuple[str, str]]]] = {}
+    for pname, _, _, _ in selected:
+        t0 = monotonic()
+        sim_bin, meta = _compile_diff_sim(rtl_root / f"rtl_{pname}", args.output / f"run_{pname}" / "sim", build_jobs)
+        compiled[pname] = (sim_bin, meta, round(monotonic() - t0, 3), _build_perm_cases(meta["vlen"]))
+
+    priority = {
+        "perm_mask_scan": 0, "perm_slides_8_16": 1, "perm_gather_compress": 2,
+        "perm_red_traps": 3, "perm_moves": 4,
+    }
+    tasks: list[tuple[int, str, str, str, bool]] = []
+    for pname, _, _, _ in selected:
+        _, meta, _, cases = compiled[pname]
+        prof_w = 0 if meta["vlen"] >= 512 else 100
+        for cname, asm_src in cases:
+            keep = (pname == "512_512") and cname in ("perm_mask_logic", "perm_red_traps")
+            tasks.append((prof_w + priority.get(cname, 10), pname, cname, asm_src, keep))
+    tasks.sort(key=lambda item: item[0])
+
+    case_out: dict[tuple[str, str], dict[str, Any]] = {}
+    saved_traces: dict[tuple[str, str], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    t_exec = monotonic()
+    with ThreadPoolExecutor(max_workers=min(workers, len(tasks) + (1 if args.lint_2048 else 0))) as pool:
+        lint_fut = pool.submit(lint_2048_2048, args.output / "rtl_lint", args.base_config) if args.lint_2048 else None
+        futs = {
+            pool.submit(
+                _run_perm_case,
+                pname, cname, asm_src, compiled[pname][0], compiled[pname][1],
+                args.output / f"run_{pname}", not args.skip_sail, keep,
+            ): (pname, cname)
+            for _, pname, cname, asm_src, keep in tasks
+        }
+        for fut, key in futs.items():
+            rec, traces = fut.result()
+            case_out[key] = rec
+            if traces is not None:
+                saved_traces[key] = traces
+        if lint_fut is not None:
+            lint_fut.result()
+    exec_sec = round(monotonic() - t_exec, 3)
 
     results: dict[str, Any] = {}
     for pname, _, _, _ in selected:
-        results[pname] = run_profile(
-            profile_name=pname,
-            rtl_dir=rtl_root / f"rtl_{pname}",
-            work_dir=args.output / f"run_{pname}",
-            run_sail=not args.skip_sail,
-            run_negatives=(pname == "512_512"),
-        )
-
-    if args.lint_2048:
-        lint_2048_2048(args.output / "rtl_lint", args.base_config)
+        _, meta, compile_sec, cases = compiled[pname]
+        ordered_cases = {cname: case_out[(pname, cname)] for cname, _ in cases}
+        prof_summary: dict[str, Any] = {
+            "vlen": meta["vlen"],
+            "dlen": meta["dlen"],
+            "compile_seconds": compile_sec,
+            "wall_exec_seconds": exec_sec,
+            "cases": ordered_cases,
+        }
+        if pname == "512_512":
+            t0 = monotonic()
+            prof_summary["negatives"] = run_perm_negative_controls(
+                saved_traces[("512_512", "perm_mask_logic")][0],
+                saved_traces[("512_512", "perm_mask_logic")][1],
+                saved_traces[("512_512", "perm_red_traps")][0],
+                saved_traces[("512_512", "perm_red_traps")][1],
+                meta["vlen"],
+            )
+            prof_summary["negatives_seconds"] = round(monotonic() - t0, 3)
+        prof_summary["seconds"] = round(compile_sec + sum(c["seconds"] for c in ordered_cases.values()), 3)
+        results[pname] = prof_summary
 
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "summary.json").write_text(json.dumps(results, indent=2) + "\n")

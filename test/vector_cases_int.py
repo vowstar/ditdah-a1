@@ -5,12 +5,72 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
+import sys
+import tempfile
+from time import monotonic
 from typing import Any
 
-import vector_diff as vd
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import compile_sim  # noqa: E402
+import vector_diff as vd  # noqa: E402
+
+
+def _resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
+
+
+def _compile_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int) -> tuple[Path, dict[str, Any]]:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    sv_files = [
+        (rtl_dir / name).resolve()
+        for name in (rtl_dir / "filelist.f").read_text().splitlines()
+        if name.strip() and not name.startswith("ref_")
+    ]
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        wrapper_sv = bench / "dut_diff_top.sv"
+        harness_cpp = bench / "diff_harness.cpp"
+        meta = vd.generate_sv_wrapper(rtl_dir, wrapper_sv)
+        vd.generate_cpp_harness(meta, harness_cpp)
+        extra_flags: list[str] = []
+        extra_files: list[Path] = []
+        if meta["lanes"] > 1:
+            vlt = bench / "hier_lanes.sv"
+            vlt.write_text(
+                '`verilator_config\n'
+                'hier_block -module "DitDahA1VectorInt"\n'
+                'hier_block -module "DitDahA1VectorFp"\n'
+            )
+            extra_flags.append("--hierarchical")
+            extra_files.append(vlt)
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            *extra_flags,
+            "--output-split", "20000",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
+            f"-I{rtl_dir.resolve()}",
+            "--top-module", "DitDahA1DiffTop",
+            "--Mdir", build_dir / "obj",
+            *extra_files,
+            *sv_files,
+            wrapper_sv,
+            harness_cpp,
+        ]
+        binary = compile_sim(command, rtl_dir, bench, build_dir)
+    return binary, meta
 
 # Complete 187-opcode VectorInt inventory (171 RVV 1.0 + 16 Zvbb; 139 DIEL / 48 exempt).
 # Each entry: (mnemonic, form, legal_sews, diel, group)
@@ -748,16 +808,7 @@ def run_verilator_lint(rtl_dir: Path) -> None:
     print(f"[LINT PASS] {rtl_dir.name}: Verilator --lint-only clean")
 
 
-def verify_profile(
-    profile_name: str,
-    rtl_dir: Path,
-    work_dir: Path,
-    run_sail: bool,
-    compact: bool = False,
-    run_negatives: bool = False,
-) -> dict[str, Any]:
-    sim_bin, meta = vd.compile_dut_sim(rtl_dir, work_dir / "sim")
-    vlen = meta["vlen"]
+def _build_profile_suites(vlen: int, compact: bool) -> tuple[list[tuple[str, str]], set[str]]:
     emitted: set[str] = set()
     suite_specs: list[tuple[str, str]] = [
         ("alu_shifts", build_group_suite(("alu",), vlen, emitted, compact=compact)),
@@ -773,37 +824,106 @@ def verify_profile(
     ]
     if not compact:
         suite_specs.append(("lmul_vl_illegal", build_lmul_vl_illegal_suite(vlen)))
-
     assert len(emitted) == 187, f"Expected 187 opcodes emitted, got {len(emitted)}"
+    return suite_specs, emitted
 
-    total_commits = 0
-    total_vreg_updates = 0
-    for suite_name, asm_src in suite_specs:
-        case_dir = work_dir / suite_name
-        elf_path, bin_path = vd.assemble_elf(asm_src, case_dir / "elf", name=suite_name)
-        dut_events = vd.run_dut_trace(sim_bin, bin_path, case_dir / f"{suite_name}_dut.jsonl", max_cycles=1200000)
-        ref_events = vd.run_spike_trace(elf_path, vlen, case_dir / f"{suite_name}_spike.log")
-        stats = vd.compare_traces(dut_events, ref_events, vlen)
-        if run_sail:
-            vd.run_sail_check(elf_path, vlen, case_dir / "sail", expected_final_vrf=stats["final_vrf"])
-        total_commits += stats["commits"]
-        total_vreg_updates += stats["vreg_updates"]
-        print(
-            f"[INT DIFF PASS] {profile_name}/{suite_name} (VLEN={vlen}/DLEN={meta['dlen']}): "
-            f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
-            f"(Spike+{'Sail' if run_sail else 'no-Sail'})"
-        )
-        if run_negatives and suite_name == "fixed_e32":
-            run_int_negative_controls(dut_events, ref_events, vlen)
 
+def _run_int_case(
+    profile_name: str,
+    suite_name: str,
+    asm_src: str,
+    sim_bin: Path,
+    meta: dict[str, Any],
+    work_dir: Path,
+    run_sail: bool,
+    run_negatives: bool,
+) -> dict[str, Any]:
+    t_case = monotonic()
+    vlen = meta["vlen"]
+    case_dir = work_dir / suite_name
+    timing: dict[str, float] = {}
+
+    t0 = monotonic()
+    elf_path, bin_path = vd.assemble_elf(asm_src, case_dir / "elf", name=suite_name)
+    timing["assemble"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    dut_events = vd.run_dut_trace(sim_bin, bin_path, case_dir / f"{suite_name}_dut.jsonl", max_cycles=1200000)
+    timing["sim"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    ref_events = vd.run_spike_trace(elf_path, vlen, case_dir / f"{suite_name}_spike.log")
+    timing["spike"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    stats = vd.compare_traces(dut_events, ref_events, vlen)
+    timing["diff_check"] = round(monotonic() - t0, 3)
+
+    if run_sail:
+        t0 = monotonic()
+        vd.run_sail_check(elf_path, vlen, case_dir / "sail", expected_final_vrf=stats["final_vrf"])
+        timing["sail"] = round(monotonic() - t0, 3)
+
+    if run_negatives and suite_name == "fixed_e32":
+        t0 = monotonic()
+        run_int_negative_controls(dut_events, ref_events, vlen)
+        timing["negatives"] = round(monotonic() - t0, 3)
+
+    sec = round(monotonic() - t_case, 3)
+    print(
+        f"[INT DIFF PASS] {profile_name}/{suite_name} (VLEN={vlen}/DLEN={meta['dlen']}): "
+        f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
+        f"(Spike+{'Sail' if run_sail else 'no-Sail'}, {sec:.2f}s)"
+    )
+    return {
+        "commits": stats["commits"],
+        "vreg_updates": stats["vreg_updates"],
+        "seconds": sec,
+        "timing": timing,
+    }
+
+
+def verify_profile(
+    profile_name: str,
+    rtl_dir: Path,
+    work_dir: Path,
+    run_sail: bool,
+    compact: bool = False,
+    run_negatives: bool = False,
+    jobs: int = 1,
+) -> dict[str, Any]:
+    t_prof = monotonic()
+    t0 = monotonic()
+    sim_bin, meta = _compile_diff_sim(rtl_dir, work_dir / "sim", min(4, max(1, jobs)))
+    compile_sec = round(monotonic() - t0, 3)
+    vlen = meta["vlen"]
+    suite_specs, emitted = _build_profile_suites(vlen, compact)
+    priority = {"lmul_vl_illegal": 0, "mul_mac_e8_e16": 1, "zvbb_bitmanip": 2, "ext_widen_narrow": 3}
+    ordered = sorted(suite_specs, key=lambda item: priority.get(item[0], 10))
+
+    cases_out: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(ordered)))) as pool:
+        futs = {
+            pool.submit(
+                _run_int_case, profile_name, sname, asm_src, sim_bin, meta, work_dir, run_sail, run_negatives,
+            ): sname
+            for sname, asm_src in ordered
+        }
+        for fut, sname in futs.items():
+            cases_out[sname] = fut.result()
+
+    ordered_cases = {sname: cases_out[sname] for sname, _ in suite_specs}
     return {
         "profile": profile_name,
         "vlen": vlen,
         "dlen": meta["dlen"],
         "opcodes": len(emitted),
         "suites": len(suite_specs),
-        "commits": total_commits,
-        "vreg_updates": total_vreg_updates,
+        "commits": sum(c["commits"] for c in ordered_cases.values()),
+        "vreg_updates": sum(c["vreg_updates"] for c in ordered_cases.values()),
+        "compile_seconds": compile_sec,
+        "seconds": round(monotonic() - t_prof, 3),
+        "cases": ordered_cases,
     }
 
 
@@ -814,7 +934,11 @@ def main() -> None:
     parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
     parser.add_argument("--skip-sail", action="store_true")
     parser.add_argument("--skip-2048", action="store_true")
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
+
+    workers = _resolve_jobs(args.jobs)
+    build_jobs = min(4, workers)
 
     profiles = [
         ("128_64", 128, 64, 64),
@@ -829,24 +953,73 @@ def main() -> None:
     rtl_root = args.rtl_root
     if rtl_root is None:
         rtl_root = args.output / "rtl"
-        vd.build_trace_rtl(rtl_root, args.base_config, profiles)
+        with ThreadPoolExecutor(max_workers=min(workers, len(profiles))) as pool:
+            list(pool.map(lambda p: vd.build_trace_rtl(rtl_root, args.base_config, [p]), profiles))
+
+    run_profiles: list[tuple[str, bool, bool]] = [
+        ("128_64", False, False),
+        ("512_512", False, True),
+    ]
+    if not args.skip_2048:
+        run_profiles.append(("2048_512", True, False))
+
+    # Compile simulators first (cached across suites), then fan out all cases across one worker pool.
+    compiled: dict[str, tuple[Path, dict[str, Any], float, list[tuple[str, str]], int]] = {}
+    for pname, compact, _ in run_profiles:
+        t0 = monotonic()
+        sim_bin, meta = _compile_diff_sim(rtl_root / f"rtl_{pname}", args.output / f"run_{pname}" / "sim", build_jobs)
+        compile_sec = round(monotonic() - t0, 3)
+        suite_specs, emitted = _build_profile_suites(meta["vlen"], compact)
+        compiled[pname] = (sim_bin, meta, compile_sec, suite_specs, len(emitted))
+
+    priority = {"lmul_vl_illegal": 0, "mul_mac_e8_e16": 1, "zvbb_bitmanip": 2, "ext_widen_narrow": 3}
+    case_tasks: list[tuple[int, str, str, str, bool]] = []
+    for pname, _, run_neg in run_profiles:
+        _, meta, _, suite_specs, _ = compiled[pname]
+        prof_weight = 0 if meta["vlen"] >= 512 else 100
+        for sname, asm_src in suite_specs:
+            case_tasks.append((prof_weight + priority.get(sname, 10), pname, sname, asm_src, run_neg))
+    case_tasks.sort(key=lambda item: item[0])
+
+    case_results: dict[tuple[str, str], dict[str, Any]] = {}
+    t_exec = monotonic()
+    with ThreadPoolExecutor(max_workers=min(workers, len(case_tasks) + (0 if args.skip_2048 else 1))) as pool:
+        lint_fut = None
+        if not args.skip_2048:
+            lint_fut = pool.submit(run_verilator_lint, rtl_root / "rtl_2048_2048")
+        futs = {
+            pool.submit(
+                _run_int_case,
+                pname, sname, asm_src, compiled[pname][0], compiled[pname][1],
+                args.output / f"run_{pname}", not args.skip_sail, run_neg,
+            ): (pname, sname)
+            for _, pname, sname, asm_src, run_neg in case_tasks
+        }
+        for fut, key in futs.items():
+            case_results[key] = fut.result()
+        if lint_fut is not None:
+            lint_fut.result()
+    exec_sec = round(monotonic() - t_exec, 3)
 
     summaries = []
-    summaries.append(
-        verify_profile("128_64", rtl_root / "rtl_128_64", args.output / "run_128_64",
-                       run_sail=not args.skip_sail, compact=False, run_negatives=False)
-    )
-    summaries.append(
-        verify_profile("512_512", rtl_root / "rtl_512_512", args.output / "run_512_512",
-                       run_sail=not args.skip_sail, compact=False, run_negatives=True)
-    )
-    if not args.skip_2048:
-        summaries.append(
-            verify_profile("2048_512", rtl_root / "rtl_2048_512", args.output / "run_2048_512",
-                           run_sail=not args.skip_sail, compact=True, run_negatives=False)
-        )
-        run_verilator_lint(rtl_root / "rtl_2048_2048")
+    for pname, _, _ in run_profiles:
+        _, meta, compile_sec, suite_specs, op_count = compiled[pname]
+        ordered_cases = {sname: case_results[(pname, sname)] for sname, _ in suite_specs}
+        summaries.append({
+            "profile": pname,
+            "vlen": meta["vlen"],
+            "dlen": meta["dlen"],
+            "opcodes": op_count,
+            "suites": len(suite_specs),
+            "commits": sum(c["commits"] for c in ordered_cases.values()),
+            "vreg_updates": sum(c["vreg_updates"] for c in ordered_cases.values()),
+            "compile_seconds": compile_sec,
+            "seconds": round(compile_sec + sum(c["seconds"] for c in ordered_cases.values()), 3),
+            "wall_exec_seconds": exec_sec,
+            "cases": ordered_cases,
+        })
 
+    args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n")
     print("ALL_VECTOR_INT_187_OPCODES_PASS")
 

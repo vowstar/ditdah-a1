@@ -2,12 +2,21 @@
 # SPDX-License-Identifier: MIT
 """Exercise cancellation, authorization and backpressure on unit interfaces."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import json
+import os
 import re
 import random
 import subprocess
+
+
+def _contract_workers(cap=6):
+    env = os.environ.get('DITDAH_PARALLEL_SLOTS')
+    if env is not None:
+        return max(1, int(env))
+    return max(1, min(cap, os.cpu_count() or 1))
 
 from floating import FLOATING_ENCODINGS, FLOATING_FEATURES, floating_decode, floating_value
 from programs import addi, alu, amo, beq, jal, csr, sd, mul, muldiv, ld, lw, sw, load, store, fence
@@ -102,9 +111,9 @@ def verify_storage(rtl, directory):
     expected_caches = manifest['parameters']['hartCount'] if manifest['top'] == 'DitDahA1' else 1
     assert instances.get('DitDahA1DataCache', 0) == (expected_caches if data_size else 0), 'Physical cache instance count'
     assert instances.get('DitDahA1SharedCache', 0) == int(bool(shared_size)), 'Physical shared cache instance count'
-    report = []
     directory.mkdir(parents=True, exist_ok=True)
-    for module, (depth, width) in arrays.items():
+    def check_array(item):
+        module, (depth, width) = item
         name = module.rsplit('_', 1)[0]
         netlist = directory / (module + '.json')
         command = f'read_verilog "{(rtl / (module + ".sv")).resolve()}"; hierarchy -top {module}; proc; memory_collect; write_json "{netlist.resolve()}"'
@@ -117,8 +126,16 @@ def verify_storage(rtl, directory):
                                         for key, value in (('SIZE', depth), ('WIDTH', width), ('RD_PORTS', 1), ('WR_PORTS', 1))), 'Storage geometry mismatch'
         state = sum(len(cell['connections']['Q']) for cell in cells if cell['type'].startswith('$dff'))
         assert state <= 3 * width + 4 * depth.bit_length(), 'Storage expanded into word registers'
-        report.append(dict(array=name, depth=depth, width=width, registerBits=state,
-                           instances=instances[module], storageBits=instances[module] * depth * width))
+        return dict(array=name, depth=depth, width=width, registerBits=state,
+                    instances=instances[module], storageBits=instances[module] * depth * width)
+
+    items = list(arrays.items())
+    workers = min(_contract_workers(), len(items)) if items else 1
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            report = list(pool.map(check_array, items))
+    else:
+        report = [check_array(item) for item in items]
     (directory / 'summary.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -5029,10 +5046,12 @@ def verify_cache_coherence(cache_rtl, fabric_rtl, directory, mutations=False):
         original = modules['DitDahA1DataCache'].read_text()
         mask = re.search(r'assign probe_response_bits_mask\s*=[^;]+;', original).group()
         word = re.search(r'assign probe_response_bits_word\s*=[^;]+;', original).group()
-        for name, before, after in (
-                ('mask-accumulation', 'storedDirty | accessMask[7:0]', 'accessMask[7:0]'),
-                ('probe-mask', mask, 'assign probe_response_bits_mask = 0;'),
-                ('probe-word', word, 'assign probe_response_bits_word = 0;')):
+        specs = (
+            ('mask-accumulation', 'storedDirty | accessMask[7:0]', 'accessMask[7:0]'),
+            ('probe-mask', mask, 'assign probe_response_bits_mask = 0;'),
+            ('probe-word', word, 'assign probe_response_bits_word = 0;'))
+        def run_mutation(spec):
+            name, before, after = spec
             assert original.count(before) == (parameters.get('dCacheWays', 1) if name == 'mask-accumulation' else 1)
             work = directory / ('mutation-' + name)
             work.mkdir(exist_ok=True)
@@ -5044,7 +5063,13 @@ def verify_cache_coherence(cache_rtl, fabric_rtl, directory, mutations=False):
             result = subprocess.run(['vvp', str(binary)], capture_output=True, text=True, timeout=30)
             (work / 'simulation.log').write_text(result.stdout + result.stderr)
             assert result.returncode != 0 and 'Architectural value from actual coherent arrays' in result.stdout, result.stdout + result.stderr
-            negative.append(dict(name=name, status='FAIL_FUNCTIONAL_VALUE', log=str(work / 'simulation.log')))
+            return dict(name=name, status='FAIL_FUNCTIONAL_VALUE', log=str(work / 'simulation.log'))
+        workers = min(_contract_workers(), len(specs))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                negative = list(pool.map(run_mutation, specs))
+        else:
+            negative = [run_mutation(spec) for spec in specs]
     (directory / 'summary.json').write_text(json.dumps(dict(scope='two real caches, shared arbiter, coherence and physical protection',
         checkerHash=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         inputHashes={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
@@ -7244,89 +7269,96 @@ def verify(rtl, directory, modules=None):
     if not parameters.get('floatingPointBits'):
         assert not (rtl / 'DitDahA1Fpu.sv').exists() and not (rtl / 'DitDahA1FloatLibrary.sv').exists(), 'Disabled floating resource was emitted'
         assert 'fpWrite' not in emitted_source('DitDahA1Backend') and 'fcsr' not in emitted_source('DitDahA1Csr'), 'Disabled floating state was emitted'
-    suites = (('DitDahA1Fetch', (burst_fetch_contract(parameters) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters)) if cached else FETCH + (protection_contract(True) if enabled else '')),
-                       ('DitDahA1Lsu', lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
-                        LSU.replace('SPLIT_ENABLED', str(int(parameters.get('enableMisaligned', False)))) + (lsu_reservation_contract(parameters) if parameters.get('enableA', True) else '') + (protection_contract(False) if enabled else '') + lsu_refill_contract(parameters)),
-                       ('DitDahA1MulDiv', muldiv_contract(parameters)),
-                       ('DitDahA1Frontend', (burst_fetch_contract(parameters, True) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters, True)) if cached else frontend_contract(parameters)),
-                       ('DitDahA1Decode', decode_contract(parameters, directory)),
-                       ('DitDahA1Execute', execute_contract(parameters) + (hypervisor_execute_contract(parameters) if parameters.get('enableHypervisorMode') else '')),
-                       ('DitDahA1Backend', backend_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
+    want = (lambda n: n in modules) if modules else (lambda _n: True)
+    suites = (('DitDahA1Fetch', (burst_fetch_contract(parameters) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters)) if cached else FETCH + (protection_contract(True) if enabled else '') if want('DitDahA1Fetch') and parameters.get('virtualAddressBits') not in (39, 48) and not parameters.get('enableC') else ''),
+                       ('DitDahA1Lsu', (lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
+                        LSU.replace('SPLIT_ENABLED', str(int(parameters.get('enableMisaligned', False)))) + (lsu_reservation_contract(parameters) if parameters.get('enableA', True) else '') + (protection_contract(False) if enabled else '') + lsu_refill_contract(parameters)) if want('DitDahA1Lsu') and parameters.get('virtualAddressBits') not in (39, 48) else ''),
+                       ('DitDahA1MulDiv', muldiv_contract(parameters) if want('DitDahA1MulDiv') and parameters.get('enableM', True) else ''),
+                       ('DitDahA1Frontend', ((burst_fetch_contract(parameters, True) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters, True)) if cached else frontend_contract(parameters)) if want('DitDahA1Frontend') and parameters.get('virtualAddressBits') not in (39, 48) and not parameters.get('enableC') and parameters['issueWidth'] == 1 else ''),
+                       ('DitDahA1Decode', decode_contract(parameters, directory) if want('DitDahA1Decode') else ''),
+                       ('DitDahA1Execute', (execute_contract(parameters) + (hypervisor_execute_contract(parameters) if parameters.get('enableHypervisorMode') else '')) if want('DitDahA1Execute') else ''),
+                       ('DitDahA1Backend', (backend_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
                         backend_contract(parameters) + backend_fence_contract() + (backend_protection_contract() if enabled else '') +
-                        (backend_interrupt_contract() if parameters['enableInterrupts'] else '')),
-                       ('DitDahA1MemoryArbiter', arbiter_contract(parameters)),
-                       ('DitDahA1Memory', memory_contract(parameters)),
-                       ('DitDahA1Axi', axi_contract(parameters['axiDataBits'], parameters['hartCount'], parameters.get('enableA', True), parameters.get('enableSvpbmt', False)) +
+                        (backend_interrupt_contract() if parameters['enableInterrupts'] else '')) if want('DitDahA1Backend') and parameters.get('virtualAddressBits') not in (39, 48) else ''),
+                       ('DitDahA1MemoryArbiter', arbiter_contract(parameters) if want('DitDahA1MemoryArbiter') else ''),
+                       ('DitDahA1Memory', memory_contract(parameters) if want('DitDahA1Memory') else ''),
+                       ('DitDahA1Axi', (axi_contract(parameters['axiDataBits'], parameters['hartCount'], parameters.get('enableA', True), parameters.get('enableSvpbmt', False)) +
                         (cache_management_axi_contract() if parameters.get('enableZicbom') else '') +
                         (burst_axi_contract(parameters) if parameters.get('enableBurstRefill') else '') +
-                        (burst_axi_contract(parameters, False) if parameters.get('dCacheRefillBytes') == 64 else '')),
+                        (burst_axi_contract(parameters, False) if parameters.get('dCacheRefillBytes') == 64 else '')) if want('DitDahA1Axi') else ''),
                        ('DitDahA1MemoryFabric', fabric_contract(parameters) + cache_management_fabric_contract(parameters)
-                        if not modules or 'DitDahA1MemoryFabric' in modules else ''))
+                        if want('DitDahA1MemoryFabric') else ''))
     if parameters.get('floatingPointBits'):
-        suites += (('DitDahA1Fpu', floating_contract(parameters, directory)),)
+        suites += (('DitDahA1Fpu', floating_contract(parameters, directory) if want('DitDahA1Fpu') else ''),)
     if parameters.get('fabricReadSlots') or parameters['hartCount'] > 1:
-        suites += (('DitDahA1ReadQueue', read_queue_contract(parameters)),)
+        suites += (('DitDahA1ReadQueue', read_queue_contract(parameters) if want('DitDahA1ReadQueue') else ''),)
     if cached:
-        suites += (('DitDahA1InstructionCache', instruction_cache_contract(parameters)),)
+        suites += (('DitDahA1InstructionCache', instruction_cache_contract(parameters) if want('DitDahA1InstructionCache') else ''),)
     if parameters.get('localInterruptBase'):
-        suites += (('DitDahA1LocalInterrupts', local_interrupt_contract(parameters)),)
+        suites += (('DitDahA1LocalInterrupts', local_interrupt_contract(parameters) if want('DitDahA1LocalInterrupts') else ''),)
     if parameters.get('dCacheBytes'):
-        suites += (('DitDahA1DataCache', data_cache_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else data_cache_contract(parameters)),
-                   ('DitDahA1Coherence', coherence_contract(parameters)))
+        suites += (('DitDahA1DataCache', (data_cache_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else data_cache_contract(parameters)) if want('DitDahA1DataCache') else ''),
+                   ('DitDahA1Coherence', coherence_contract(parameters) if want('DitDahA1Coherence') else ''))
     if manifest['implementation'].get('l2CacheBytes'):
-        suites += (('DitDahA1SharedCache', shared_cache_contract(parameters)),)
+        suites += (('DitDahA1SharedCache', shared_cache_contract(parameters) if want('DitDahA1SharedCache') else ''),)
     if enabled:
-        suites += (('DitDahA1Pmp', pmp_contract(parameters)),)
-    identity = ''.join(f'''    hartId = {hart}; readAddress = 'hf14;
+        suites += (('DitDahA1Pmp', pmp_contract(parameters) if want('DitDahA1Pmp') else ''),)
+    if want('DitDahA1Csr'):
+        identity = ''.join(f'''    hartId = {hart}; readAddress = 'hf14;
     check(legal && readData == {hart}, "Hart identity");
     writeAddress = 'hf14; writeData = '1; write = 1; tick(); write = 0;
     check(readData == {hart}, "Hart identity is read-only");
 ''' for hart in range(16)) + '    hartId = 0;\n'
-    identity += "    readAddress = 'hf15; check(legal && readData == 0, \"Configuration pointer zero\");\n"
-    suites += (('DitDahA1Csr', identity + (csr_contract(parameters) if enabled else '') +
-                (hypervisor_csr_contract(parameters) if parameters.get('enableHypervisorMode') else
-                 supervisor_csr_contract(parameters) if parameters.get('enableSupervisorMode') else
-                 (interrupt_csr_contract(parameters) if parameters['enableInterrupts'] else '') +
-                 (user_csr_contract(parameters) if parameters.get('enableUserMode') else '')) + counter_csr_contract(parameters)),)
+        identity += "    readAddress = 'hf15; check(legal && readData == 0, \"Configuration pointer zero\");\n"
+        csr_body = (identity + (csr_contract(parameters) if enabled else '') +
+                    (hypervisor_csr_contract(parameters) if parameters.get('enableHypervisorMode') else
+                     supervisor_csr_contract(parameters) if parameters.get('enableSupervisorMode') else
+                     (interrupt_csr_contract(parameters) if parameters['enableInterrupts'] else '') +
+                     (user_csr_contract(parameters) if parameters.get('enableUserMode') else '')) + counter_csr_contract(parameters))
+    else:
+        csr_body = ''
+    suites += (('DitDahA1Csr', csr_body),)
     if parameters.get('floatingPointBits'):
-        suites = tuple((name, body + (floating_csr_contract(parameters) if name == 'DitDahA1Csr' else
-                       backend_floating_contract(parameters) if name == 'DitDahA1Backend' else
-                       floating_execute_contract(parameters) if name == 'DitDahA1Execute' else '')) for name, body in suites)
+        suites = tuple((name, body + (floating_csr_contract(parameters) if name == 'DitDahA1Csr' and want(name) else
+                       backend_floating_contract(parameters) if name == 'DitDahA1Backend' and want(name) else
+                       floating_execute_contract(parameters) if name == 'DitDahA1Execute' and want(name) else '')) for name, body in suites)
     if parameters.get('enableUserMode'):
         suites = tuple((name, body + (privilege_memory_contract(parameters, name != 'DitDahA1Lsu', name == 'DitDahA1Frontend')
-                       if name in ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1Lsu') and
+                       if want(name) and name in ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1Lsu') and
                        (name != 'DitDahA1Lsu' or parameters.get('loadQueueEntries', 1) == 1) else '')) for name, body in suites)
     if parameters.get('virtualAddressBits') in (39, 48):
         suites = tuple((name, body) for name, body in suites if name not in
                        ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1Lsu', 'DitDahA1Backend'))
-        suites += (('DitDahA1Translation', translation_contract(parameters) + translation_context_contract(parameters) +
+        suites += (('DitDahA1Translation', (translation_contract(parameters) + translation_context_contract(parameters) +
                     (hypervisor_translation_contract(parameters) + hypervisor_translation_context_contract(parameters)
-                     if parameters.get('enableHypervisorMode') else '')),)
-        suites += (('DitDahA1Fetch', translated_consumer_contract(parameters, True)),
-                   ('DitDahA1Lsu', lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
+                     if parameters.get('enableHypervisorMode') else '')) if want('DitDahA1Translation') else ''),)
+        suites += (('DitDahA1Fetch', translated_consumer_contract(parameters, True) if want('DitDahA1Fetch') and not parameters.get('enableC') else ''),
+                   ('DitDahA1Lsu', (lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
                     translated_consumer_contract(parameters, False) + lsu_refill_contract(parameters) +
-                    (lsu_reservation_contract(parameters) if parameters.get('enableA', True) else '')))
-        suites += (('DitDahA1Frontend', frontend_group_contract(parameters)),)
+                    (lsu_reservation_contract(parameters) if parameters.get('enableA', True) else '')) if want('DitDahA1Lsu') else ''))
+        suites += (('DitDahA1Frontend', frontend_group_contract(parameters) if want('DitDahA1Frontend') and not parameters.get('enableC') else ''),)
     if cached and parameters['issueWidth'] > 1:
-        suites = tuple((name, body + (wide_fetch_contract(parameters) if name == 'DitDahA1Fetch' else '')) for name, body in suites)
-    suites = tuple((name, (body if parameters['issueWidth'] == 1 and parameters.get('virtualAddressBits') not in (39, 48) else '') + frontend_group_contract(parameters) + prediction_contract(parameters)
+        suites = tuple((name, body + (wide_fetch_contract(parameters) if name == 'DitDahA1Fetch' and want(name) and not parameters.get('enableC') else '')) for name, body in suites)
+    suites = tuple((name, (body if parameters['issueWidth'] == 1 and parameters.get('virtualAddressBits') not in (39, 48) else '') + (frontend_group_contract(parameters) + prediction_contract(parameters) if want(name) and not parameters.get('enableC') else '')
                     if name == 'DitDahA1Frontend' else body) for name, body in suites)
     if parameters.get('enableC'):
-        suites = tuple((name, compressed_fetch_contract(parameters, name == 'DitDahA1Frontend')
+        suites = tuple((name, (compressed_fetch_contract(parameters, name == 'DitDahA1Frontend') if want(name) else '')
                         if name in ('DitDahA1Fetch', 'DitDahA1Frontend') else body) for name, body in suites)
     if parameters.get('enableMisaligned'):
-        suites = tuple((name, body + (misaligned_lsu_contract(parameters) if name == 'DitDahA1Lsu' else '')) for name, body in suites)
+        suites = tuple((name, body + (misaligned_lsu_contract(parameters) if name == 'DitDahA1Lsu' and want(name) else '')) for name, body in suites)
     if parameters.get('enableZicboz'):
-        suites = tuple((name, body + (cache_zero_lsu_contract(parameters) if name == 'DitDahA1Lsu' else '')) for name, body in suites)
+        suites = tuple((name, body + (cache_zero_lsu_contract(parameters) if name == 'DitDahA1Lsu' and want(name) else '')) for name, body in suites)
     if parameters.get('enableZicboz') or parameters.get('enableZicbom'):
-        suites = tuple((name, body + (cache_environment_csr_contract(parameters) if name == 'DitDahA1Csr' else '')) for name, body in suites)
+        suites = tuple((name, body + (cache_environment_csr_contract(parameters) if name == 'DitDahA1Csr' and want(name) else '')) for name, body in suites)
     if parameters.get('enableZicbom'):
-        suites = tuple((name, body + (cache_management_lsu_contract(parameters) if name == 'DitDahA1Lsu' else '')) for name, body in suites)
+        suites = tuple((name, body + (cache_management_lsu_contract(parameters) if name == 'DitDahA1Lsu' and want(name) else '')) for name, body in suites)
     if parameters.get('enableHypervisorMode'):
-        suites = tuple((name, body + (hypervisor_lsu_contract(parameters) if name == 'DitDahA1Lsu' else '')) for name, body in suites)
+        suites = tuple((name, body + (hypervisor_lsu_contract(parameters) if name == 'DitDahA1Lsu' and want(name) else '')) for name, body in suites)
     if parameters.get('enableJtag'):
-        suites = tuple((name, body + (debug_csr_contract(parameters) if name == 'DitDahA1Csr' else '')) for name, body in suites)
+        suites = tuple((name, body + (debug_csr_contract(parameters) if name == 'DitDahA1Csr' and want(name) else '')) for name, body in suites)
     assert not modules or set(modules) <= {name for name, _ in suites}, 'Unsupported contract selection'
+    filelist = (rtl / 'filelist.f').read_text().splitlines()
+    selected = []
     for name, body in suites:
         if name == 'DitDahA1MulDiv' and not parameters.get('enableM', True):
             assert not (rtl / (name + '.sv')).exists(), 'Disabled arithmetic resource was emitted'
@@ -7334,6 +7366,10 @@ def verify(rtl, directory, modules=None):
             continue
         if modules and name not in modules:
             continue
+        selected.append((name, body))
+
+    def run_contract(item):
+        name, body = item
         module = rtl / (name + '.sv')
         test = directory / (name + '_tb.sv')
         if name in ('DitDahA1Frontend', 'DitDahA1Backend'):
@@ -7422,7 +7458,7 @@ def verify(rtl, directory, modules=None):
         if cached and name in ('DitDahA1Fetch', 'DitDahA1Frontend'):
             dependencies.append(rtl / 'DitDahA1InstructionCache.sv')
         if cached and name in ('DitDahA1Fetch', 'DitDahA1Frontend', 'DitDahA1InstructionCache'):
-            dependencies += [rtl / file for file in (rtl / 'filelist.f').read_text().splitlines()
+            dependencies += [rtl / file for file in filelist
                              if file.startswith(('instructions_', 'tags_', 'mem_'))]
         if name == 'DitDahA1MemoryFabric':
             dependencies = [rtl / (child + '.sv') for child in ('DitDahA1MemoryArbiter', 'DitDahA1Memory', 'DitDahA1Axi')]
@@ -7433,15 +7469,15 @@ def verify(rtl, directory, modules=None):
             if parameters.get('fabricReadSlots') or parameters['hartCount'] > 1:
                 dependencies.append(rtl / 'DitDahA1ReadQueue.sv')
         if name == 'DitDahA1DataCache':
-            dependencies = [rtl / file for file in (rtl / 'filelist.f').read_text().splitlines()
+            dependencies = [rtl / file for file in filelist
                             if file.startswith(('data_', 'dataTags_', 'dataDirty_', 'mem_'))]
         if name == 'DitDahA1SharedCache':
-            dependencies = [rtl / file for file in (rtl / 'filelist.f').read_text().splitlines()
+            dependencies = [rtl / file for file in filelist
                             if file.startswith(('sharedData_', 'sharedTags_', 'mem_'))]
         if name == 'DitDahA1Backend':
             dependencies = [rtl / ('DitDahA1' + child + '.sv') for child in ('Decode', 'Issue', 'Execute', 'Commit', 'Gpr', 'Csr', 'Lsu', *(('MulDiv',) if parameters.get('enableM', True) else ())) ]
         if name in ('DitDahA1Backend', 'DitDahA1Fpu') and parameters.get('floatingPointBits'):
-            dependencies += [rtl / (name + '.sv') for name in (('DitDahA1Fpu', 'DitDahA1FloatLibrary') if name == 'DitDahA1Backend' else ('DitDahA1FloatLibrary',))]
+            dependencies += [rtl / (dep + '.sv') for dep in (('DitDahA1Fpu', 'DitDahA1FloatLibrary') if name == 'DitDahA1Backend' else ('DitDahA1FloatLibrary',))]
         if enabled and name in ('DitDahA1Fetch', 'DitDahA1Lsu', 'DitDahA1Frontend', 'DitDahA1Backend'):
             dependencies.append(rtl / 'DitDahA1Pmp.sv')
         if enabled and name == 'DitDahA1Translation':
@@ -7456,29 +7492,42 @@ def verify(rtl, directory, modules=None):
             update = re.search(r'reserved <=\s*\n[^;]+;', original).group()
             replay = '(memory_response_valid && memory_response_ready && !memory_response_bits_fault && output_bits_atomic && output_bits_instruction_instruction[31:27] == 2)'
             mask = re.search(r'assign reservation_mask\s*=[^;]+;', original).group()
-            negatives = []
             mutations = [('loss', update, update.replace('reservation_invalidate', "1'h0")),
                          ('reply', update, update[:-1] + ' | ' + replay + ';'),
                          ('mask', mask, "assign reservation_mask = 8'h0;")]
             if parameters.get('loadQueueEntries', 1) == 1:
                 mutations.append(('neighbor', mask, "assign reservation_mask = 8'hff;"))
-            for defect, before, replacement in mutations:
+            def run_lsu_mut(spec):
+                defect, before, replacement = spec
                 work = directory / ('reservation-' + defect)
                 work.mkdir(exist_ok=True)
                 changed = work / module.name
                 changed.write_text(original.replace(before, replacement))
-                binary = work / name
-                subprocess.run(['iverilog', '-g2012', '-s', 'contract_tb', '-o', str(binary),
+                mut_bin = work / name
+                subprocess.run(['iverilog', '-g2012', '-s', 'contract_tb', '-o', str(mut_bin),
                                 str(changed), *map(str, dependencies), str(test)], check=True)
-                negative = subprocess.run(['vvp', str(binary)], capture_output=True, text=True, timeout=30)
+                negative = subprocess.run(['vvp', str(mut_bin)], capture_output=True, text=True, timeout=30)
                 (work / 'simulation.log').write_text(negative.stdout + negative.stderr)
                 assert negative.returncode != 0 and any(message in negative.stdout for message in
                     ('Reservation request capture', 'Endpoint write prevents delayed LR resurrection', 'Reservation byte range')), negative.stdout + negative.stderr
-                negatives.append(dict(defect=defect, actualExit=negative.returncode,
-                    sourceHash=hashlib.sha256(changed.read_bytes()).hexdigest()))
+                return dict(defect=defect, actualExit=negative.returncode,
+                            sourceHash=hashlib.sha256(changed.read_bytes()).hexdigest())
+            mut_workers = min(_contract_workers(), len(mutations))
+            if mut_workers > 1:
+                with ThreadPoolExecutor(max_workers=mut_workers) as pool:
+                    negatives = list(pool.map(run_lsu_mut, mutations))
+            else:
+                negatives = [run_lsu_mut(spec) for spec in mutations]
             (directory / 'reservation-negatives.json').write_text(json.dumps(negatives, indent=2)+'\n')
         print(f'  {name} interface contracts passed', flush=True)
-        verified.append(name)
+        return name
+
+    workers = min(_contract_workers(), len(selected)) if selected else 1
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            verified = list(pool.map(run_contract, selected))
+    else:
+        verified = [run_contract(item) for item in selected]
     if (parameters.get('dCacheWriteback') and parameters['hartCount'] == 2 and
             parameters['dCacheRefillBytes'] == 8 and
             (not modules or {'DitDahA1DataCache', 'DitDahA1Coherence'} <= set(modules))):

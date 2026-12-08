@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
@@ -12,12 +13,69 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+from time import monotonic
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import vector_diff as vd
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import compile_sim  # noqa: E402
+import vector_diff as vd  # noqa: E402
+
+
+def _resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
+
+
+def _compile_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int) -> tuple[Path, dict[str, Any]]:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    sv_files = [
+        (rtl_dir / name).resolve()
+        for name in (rtl_dir / "filelist.f").read_text().splitlines()
+        if name.strip() and not name.startswith("ref_")
+    ]
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        wrapper_sv = bench / "dut_diff_top.sv"
+        harness_cpp = bench / "diff_harness.cpp"
+        meta = vd.generate_sv_wrapper(rtl_dir, wrapper_sv)
+        vd.generate_cpp_harness(meta, harness_cpp)
+        extra_flags: list[str] = []
+        extra_files: list[Path] = []
+        if meta["lanes"] > 1:
+            vlt = bench / "hier_lanes.sv"
+            vlt.write_text(
+                '`verilator_config\n'
+                'hier_block -module "DitDahA1VectorInt"\n'
+                'hier_block -module "DitDahA1VectorFp"\n'
+            )
+            extra_flags.append("--hierarchical")
+            extra_files.append(vlt)
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            *extra_flags,
+            "--output-split", "20000",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
+            f"-I{rtl_dir.resolve()}",
+            "--top-module", "DitDahA1DiffTop",
+            "--Mdir", build_dir / "obj",
+            *extra_files,
+            *sv_files,
+            wrapper_sv,
+            harness_cpp,
+        ]
+        binary = compile_sim(command, rtl_dir, bench, build_dir)
+    return binary, meta
 
 EEWS = (8, 16, 32, 64)
 SEG_NFS = (2, 3, 4, 5, 6, 7, 8)
@@ -1235,8 +1293,9 @@ int main(int argc, char** argv) {
 """
 
 
-def run_standalone_wide_equiv(rtl_dir: Path, work_dir: Path) -> None:
+def run_standalone_wide_equiv(rtl_dir: Path, work_dir: Path, build_jobs: int = 4) -> dict[str, Any]:
     """Verify the 256-bit wide fast path is 100% equivalent to the slow path on VLEN=512/DLEN=512."""
+    t_start = monotonic()
     work_dir.mkdir(parents=True, exist_ok=True)
     sv_wrap = work_dir / "DitDahA1VectorLsuHarness.sv"
     tb_cpp = work_dir / "wide_equiv_tb.cpp"
@@ -1487,29 +1546,96 @@ endmodule
     tb_cpp.write_text(WIDE_EQUIV_TB_CPP)
 
     sv_files = [
-        str((rtl_dir / name).resolve())
+        (rtl_dir / name).resolve()
         for name in (rtl_dir / "filelist.f").read_text().splitlines()
-        if name.strip() and not name.startswith("ref_") and name in (
-            "DitDahA1VectorLsu.sv", "DitDahA1VectorVrf.sv", "DitDahA1Pmp.sv", "StorageArray.sv"
-        ) or name.startswith("vrf_")
+        if name.strip() and not name.startswith("ref_") and (
+            name in ("DitDahA1VectorLsu.sv", "DitDahA1VectorVrf.sv", "DitDahA1Pmp.sv", "StorageArray.sv")
+            or name.startswith("vrf_")
+        )
     ]
-    obj_dir = work_dir / "obj"
-    vd.run_cmd(
-        [
-            "verilator", "--cc", "--exe", "--build", "-j", "4", "-Wno-fatal",
+    t0 = monotonic()
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        b_sv = bench / "DitDahA1VectorLsuHarness.sv"
+        b_cpp = bench / "wide_equiv_tb.cpp"
+        b_sv.write_text(sv)
+        b_cpp.write_text(WIDE_EQUIV_TB_CPP)
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            "--output-split", "20000",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
             f"-I{rtl_dir.resolve()}",
             "--top-module", "DitDahA1VectorLsuHarness",
-            "--Mdir", str(obj_dir),
-            *sv_files, str(sv_wrap), str(tb_cpp),
-        ],
-        timeout=240,
-    )
-    res = vd.run_cmd([str(obj_dir / "VDitDahA1VectorLsuHarness")], timeout=120)
+            "--Mdir", work_dir / "obj",
+            *sv_files, b_sv, b_cpp,
+        ]
+        sim_bin = compile_sim(command, rtl_dir, bench, work_dir)
+    compile_sec = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    res = vd.run_cmd([str(sim_bin)], timeout=120)
+    sim_sec = round(monotonic() - t0, 3)
     print(res.stdout.strip())
     assert "WIDE_FASTPATH_EQUIV_PASS" in res.stdout
+    return {
+        "passed": True,
+        "seconds": round(monotonic() - t_start, 3),
+        "timing": {"compile": compile_sec, "sim": sim_sec},
+    }
 
 
-def lint_rtl_dir(rtl_dir: Path, top: str = "DitDahA1") -> None:
+def _run_lsu_case(
+    prof_name: str,
+    vlen: int,
+    dlen: int,
+    cname: str,
+    asm_src: str,
+    sim_bin: Path,
+    cdir: Path,
+    run_sail: bool,
+) -> dict[str, Any]:
+    t_case = monotonic()
+    timing: dict[str, float] = {}
+    asm_exp = asm_src.replace("EXPECTED_VLENB", str(vlen // 8))
+
+    t0 = monotonic()
+    elf_path, bin_path = vd.assemble_elf(asm_exp, cdir / "elf", name=cname)
+    timing["assemble"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    dut_events = vd.run_dut_trace(sim_bin, bin_path, cdir / f"{cname}_dut.jsonl", max_cycles=500000)
+    timing["sim"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    ref_events = vd.run_spike_trace(elf_path, vlen, cdir / f"{cname}_spike.log")
+    timing["spike"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    stats = vd.compare_traces(dut_events, ref_events, vlen)
+    timing["diff_check"] = round(monotonic() - t0, 3)
+
+    if run_sail:
+        t0 = monotonic()
+        vd.run_sail_check(elf_path, vlen, cdir / "sail", expected_final_vrf=stats["final_vrf"])
+        timing["sail"] = round(monotonic() - t0, 3)
+
+    sec = round(monotonic() - t_case, 3)
+    print(
+        f"[LSU DIFF PASS] {cname} {vlen}/{dlen}: "
+        f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
+        f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if run_sail else 'no-Sail'}, {sec:.2f}s)"
+    )
+    return {
+        "commits": stats["commits"],
+        "vreg_updates": stats["vreg_updates"],
+        "vec_mem_txns": stats["vec_mem_txns"],
+        "seconds": sec,
+        "timing": timing,
+    }
+
+
+def lint_rtl_dir(rtl_dir: Path, top: str = "DitDahA1") -> float:
+    t0 = monotonic()
     sv_files = [
         str((rtl_dir / name).resolve())
         for name in (rtl_dir / "filelist.f").read_text().splitlines()
@@ -1519,10 +1645,13 @@ def lint_rtl_dir(rtl_dir: Path, top: str = "DitDahA1") -> None:
         ["verilator", "--lint-only", "-Wno-fatal", f"-I{rtl_dir.resolve()}", "--top-module", top, *sv_files],
         timeout=180,
     )
-    print(f"[LINT PASS] {rtl_dir.name} ({top}, {len(sv_files)} SV files)")
+    sec = round(monotonic() - t0, 3)
+    print(f"[LINT PASS] {rtl_dir.name} ({top}, {len(sv_files)} SV files, {sec:.2f}s)")
+    return sec
 
 
 def main() -> None:
+    t_total = monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("result/vector-lsu"))
     parser.add_argument("--rtl-root", type=Path, default=None)
@@ -1530,7 +1659,11 @@ def main() -> None:
     parser.add_argument("--skip-sail", action="store_true")
     parser.add_argument("--skip-2048", action="store_true")
     parser.add_argument("--skip-wide", action="store_true")
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
+
+    workers = _resolve_jobs(args.jobs)
+    build_jobs = min(4, workers)
 
     # 1. Verify exact 58 base / 310 mnemonic coverage in generated assembly before running
     asm_unit_strided = build_unit_strided_mask_whole_asm()
@@ -1547,91 +1680,132 @@ def main() -> None:
     print(f"[INVENTORY PASS] Verified {len(covered_base)}/58 base opcodes and {len(covered & exp_all)}/310 mnemonics")
 
     rtl_root = args.rtl_root or (args.output / "rtl")
+    rtl_root.mkdir(parents=True, exist_ok=True)
     profiles_main = [
         ("128_64", 128, 64, 64),
         ("512_512", 512, 512, 256),
     ]
-    needed_build = [p for p in profiles_main if not (rtl_root / f"rtl_{p[0]}" / "filelist.f").is_file()]
-    if needed_build:
-        vd.build_trace_rtl(rtl_root, args.base_config, needed_build)
+    profiles_extra = [] if args.skip_2048 else [
+        ("2048_512", 2048, 512, 256),
+        ("2048_2048", 2048, 2048, 512),
+    ]
+    needed_build = [p for p in [*profiles_main, *profiles_extra] if not (rtl_root / f"rtl_{p[0]}" / "filelist.f").is_file()]
+    bare_dir = rtl_root / "rtl_wide_512"
+    need_wide_rtl = (not args.skip_wide) and not (bare_dir / "filelist.f").is_file()
+
+    def _build_wide_rtl() -> float:
+        t0 = monotonic()
+        base = json.loads(args.base_config.read_text())
+        base = base.get("parameters", base)
+        cfg = copy.deepcopy(base)
+        cfg.update(
+            hartCount=1, axiDataBits=64, pmpEntries=16,
+            enableUserMode=True, enableSupervisorMode=False, enableInterrupts=True,
+            virtualAddressBits=0, floatingPointBits=64,
+            enableVector=True, vectorVlen=512, vectorDlen=512, vectorMemBits=256,
+            vectorQueueEntries=8, enableZvfhmin=True, enableZvbb=True,
+            iCacheBytes=0, dCacheBytes=0, l2CacheBytes=0,
+        )
+        cfg_path = rtl_root / "cfg_wide_512.json"
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+        vd.run_cmd(
+            ["build-ditdah-a1", "--no-trace", "--top", "DitDahA1VectorTop",
+             "--config", str(cfg_path), "--output", str(bare_dir)],
+            timeout=300,
+        )
+        return round(monotonic() - t0, 3)
+
+    wide_rtl_sec = 0.0
+    rtl_jobs = len(needed_build) + (1 if need_wide_rtl else 0)
+    if rtl_jobs:
+        with ThreadPoolExecutor(max_workers=min(workers, rtl_jobs)) as pool:
+            futs = [pool.submit(vd.build_trace_rtl, rtl_root, args.base_config, [p]) for p in needed_build]
+            wide_fut = pool.submit(_build_wide_rtl) if need_wide_rtl else None
+            for fut in futs:
+                fut.result()
+            if wide_fut is not None:
+                wide_rtl_sec = wide_fut.result()
+
+    sim_profiles = list(profiles_main) + ([] if args.skip_2048 else [("2048_512", 2048, 512, 256)])
+    compiled: dict[str, tuple[Path, dict[str, Any], float]] = {}
+    for prof_name, _, _, _ in sim_profiles:
+        t0 = monotonic()
+        sim_bin, meta = _compile_diff_sim(rtl_root / f"rtl_{prof_name}", args.output / f"sim_{prof_name}", build_jobs)
+        compiled[prof_name] = (sim_bin, meta, round(monotonic() - t0, 3))
 
     cases = [
         ("lsu_unit_strided_mask_whole", asm_unit_strided),
         ("lsu_indexed_ord_unord", asm_indexed),
         ("lsu_fof_sv39_pmp_faults", asm_fof_sv39),
     ]
-
+    priority = {"lsu_unit_strided_mask_whole": 0, "lsu_fof_sv39_pmp_faults": 1, "lsu_indexed_ord_unord": 2}
+    tasks: list[tuple[int, str, int, int, str, str, Path]] = []
     for prof_name, vlen, dlen, _ in profiles_main:
-        rtl_dir = rtl_root / f"rtl_{prof_name}"
-        sim_work = args.output / f"sim_{prof_name}"
-        sim_bin, meta = vd.compile_dut_sim(rtl_dir, sim_work)
+        pw = 0 if vlen >= 512 else 100
         for cname, asm_src in cases:
-            cdir = args.output / f"{cname}_{prof_name}"
-            asm_exp = asm_src.replace("EXPECTED_VLENB", str(vlen // 8))
-            elf_path, bin_path = vd.assemble_elf(asm_exp, cdir / "elf", name=cname)
-            dut_events = vd.run_dut_trace(sim_bin, bin_path, cdir / f"{cname}_dut.jsonl", max_cycles=500000)
-            ref_events = vd.run_spike_trace(elf_path, vlen, cdir / f"{cname}_spike.log")
-            stats = vd.compare_traces(dut_events, ref_events, vlen)
-            if not args.skip_sail:
-                vd.run_sail_check(elf_path, vlen, cdir / "sail", expected_final_vrf=stats["final_vrf"])
-            print(
-                f"[LSU DIFF PASS] {cname} {vlen}/{dlen}: "
-                f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
-                f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if not args.skip_sail else 'no-Sail'})"
-            )
-
+            tasks.append((pw + priority.get(cname, 10), prof_name, vlen, dlen, cname, asm_src, args.output / f"{cname}_{prof_name}"))
     if not args.skip_2048:
-        extra = [
-            ("2048_512", 2048, 512, 256),
-            ("2048_2048", 2048, 2048, 512),
-        ]
-        needed_extra = [p for p in extra if not (rtl_root / f"rtl_{p[0]}" / "filelist.f").is_file()]
-        if needed_extra:
-            vd.build_trace_rtl(rtl_root, args.base_config, needed_extra)
+        tasks.append((5, "2048_512", 2048, 512, "smoke_2048", asm_2048, args.output / "lsu_smoke_2048_512"))
+    tasks.sort(key=lambda item: item[0])
 
-        # Run 2048/512 smoke against Spike + Sail
-        rtl_2048_512 = rtl_root / "rtl_2048_512"
-        sim_bin, _ = vd.compile_dut_sim(rtl_2048_512, args.output / "sim_2048_512")
-        cdir = args.output / "lsu_smoke_2048_512"
-        elf_path, bin_path = vd.assemble_elf(asm_2048.replace("EXPECTED_VLENB", "256"), cdir / "elf", name="smoke_2048")
-        dut_events = vd.run_dut_trace(sim_bin, bin_path, cdir / "smoke_2048_dut.jsonl", max_cycles=500000)
-        ref_events = vd.run_spike_trace(elf_path, 2048, cdir / "smoke_2048_spike.log")
-        stats = vd.compare_traces(dut_events, ref_events, 2048)
-        if not args.skip_sail:
-            vd.run_sail_check(elf_path, 2048, cdir / "sail", expected_final_vrf=stats["final_vrf"])
-        print(
-            f"[LSU DIFF PASS] smoke_2048 2048/512: "
-            f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
-            f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if not args.skip_sail else 'no-Sail'})"
+    case_results: dict[tuple[str, str], dict[str, Any]] = {}
+    wide_summary: dict[str, Any] | None = None
+    lint_sec: float | None = None
+    extra_tasks = (0 if args.skip_wide else 1) + (0 if args.skip_2048 else 1)
+    with ThreadPoolExecutor(max_workers=min(workers, len(tasks) + extra_tasks)) as pool:
+        wide_fut = (
+            pool.submit(run_standalone_wide_equiv, bare_dir, args.output / "wide_equiv", build_jobs)
+            if not args.skip_wide else None
         )
+        lint_fut = (
+            pool.submit(lint_rtl_dir, rtl_root / "rtl_2048_2048", "DitDahA1")
+            if not args.skip_2048 else None
+        )
+        futs = {
+            pool.submit(
+                _run_lsu_case,
+                prof_name, vlen, dlen, cname, asm_src, compiled[prof_name][0], cdir, not args.skip_sail,
+            ): (prof_name, cname)
+            for _, prof_name, vlen, dlen, cname, asm_src, cdir in tasks
+        }
+        for fut, key in futs.items():
+            case_results[key] = fut.result()
+        if wide_fut is not None:
+            wide_summary = wide_fut.result()
+            wide_summary["timing"]["rtl_gen"] = wide_rtl_sec
+        if lint_fut is not None:
+            lint_sec = lint_fut.result()
 
-        # Verilator lint on 2048/2048 (32 lanes, 512-bit wide port)
-        lint_rtl_dir(rtl_root / "rtl_2048_2048", top="DitDahA1")
+    summary: dict[str, Any] = {
+        "base_opcodes": len(covered_base),
+        "mnemonics": len(covered & exp_all),
+        "total_seconds": round(monotonic() - t_total, 3),
+        "profiles": {},
+    }
+    for prof_name, vlen, dlen, _ in profiles_main:
+        ordered_cases = {cname: case_results[(prof_name, cname)] for cname, _ in cases}
+        summary["profiles"][prof_name] = {
+            "vlen": vlen,
+            "dlen": dlen,
+            "compile_seconds": compiled[prof_name][2],
+            "commits": sum(c["commits"] for c in ordered_cases.values()),
+            "vreg_updates": sum(c["vreg_updates"] for c in ordered_cases.values()),
+            "vec_mem_txns": sum(c["vec_mem_txns"] for c in ordered_cases.values()),
+            "cases": ordered_cases,
+        }
+    if not args.skip_2048:
+        summary["profiles"]["2048_512"] = {
+            "vlen": 2048,
+            "dlen": 512,
+            "compile_seconds": compiled["2048_512"][2],
+            "cases": {"smoke_2048": case_results[("2048_512", "smoke_2048")]},
+        }
+        summary["lint_2048_seconds"] = lint_sec
+    if wide_summary is not None:
+        summary["wide_equiv"] = wide_summary
 
-    if not args.skip_wide:
-        # Build bare (no Sv39) 512/512 RTL with PMP=16 for standalone VectorLsu wide fast-path check
-        bare_dir = rtl_root / "rtl_wide_512"
-        if not (bare_dir / "filelist.f").is_file():
-            base = json.loads(args.base_config.read_text())
-            base = base.get("parameters", base)
-            cfg = copy.deepcopy(base)
-            cfg.update(
-                hartCount=1, axiDataBits=64, pmpEntries=16,
-                enableUserMode=True, enableSupervisorMode=False, enableInterrupts=True,
-                virtualAddressBits=0, floatingPointBits=64,
-                enableVector=True, vectorVlen=512, vectorDlen=512, vectorMemBits=256,
-                vectorQueueEntries=8, enableZvfhmin=True, enableZvbb=True,
-                iCacheBytes=0, dCacheBytes=0, l2CacheBytes=0,
-            )
-            cfg_path = rtl_root / "cfg_wide_512.json"
-            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
-            vd.run_cmd(
-                ["build-ditdah-a1", "--no-trace", "--top", "DitDahA1VectorTop",
-                 "--config", str(cfg_path), "--output", str(bare_dir)],
-                timeout=300,
-            )
-        run_standalone_wide_equiv(bare_dir, args.output / "wide_equiv")
-
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("ALL_VECTOR_LSU_TESTS_PASS")
 
 

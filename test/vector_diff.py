@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import glob
 import json
@@ -15,9 +16,26 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from time import monotonic
 from typing import Any
 
 from elftools.elf.elffile import ELFFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import compile_sim  # noqa: E402
+
+
+def resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
 
 RAM_BASE = 0x80000000
 RAM_SIZE = 0x00100000  # 1 MiB
@@ -963,39 +981,49 @@ int main(int argc, char** argv) {{
     out_cpp.write_text(cpp)
 
 
-def compile_dut_sim(rtl_dir: Path, build_dir: Path) -> tuple[Path, dict[str, Any]]:
+def compile_dut_sim(
+    rtl_dir: Path,
+    build_dir: Path,
+    build_jobs: int = 4,
+) -> tuple[Path, dict[str, Any]]:
     build_dir.mkdir(parents=True, exist_ok=True)
-    wrapper_sv = build_dir / "dut_diff_top.sv"
-    harness_cpp = build_dir / "diff_harness.cpp"
-    meta = generate_sv_wrapper(rtl_dir, wrapper_sv)
-    generate_cpp_harness(meta, harness_cpp)
     sv_files = [
-        str((rtl_dir / name).resolve())
+        (rtl_dir / name).resolve()
         for name in (rtl_dir / "filelist.f").read_text().splitlines()
         if name.strip() and not name.startswith("ref_")
     ]
-    obj_dir = build_dir / "obj"
-    run_cmd(
-        [
-            "verilator",
-            "--cc",
-            "--exe",
-            "--build",
-            "-j",
-            "4",
-            "-Wno-fatal",
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        wrapper_sv = bench / "dut_diff_top.sv"
+        harness_cpp = bench / "diff_harness.cpp"
+        meta = generate_sv_wrapper(rtl_dir, wrapper_sv)
+        generate_cpp_harness(meta, harness_cpp)
+        extra_flags: list[str] = []
+        extra_files: list[Path] = []
+        if meta["lanes"] > 1:
+            vlt = bench / "hier_lanes.sv"
+            vlt.write_text(
+                '`verilator_config\n'
+                'hier_block -module "DitDahA1VectorInt"\n'
+                'hier_block -module "DitDahA1VectorFp"\n'
+            )
+            extra_flags.append("--hierarchical")
+            extra_files.append(vlt)
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            *extra_flags,
+            "--output-split", "20000",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
             f"-I{rtl_dir.resolve()}",
-            "--top-module",
-            "DitDahA1DiffTop",
-            "--Mdir",
-            str(obj_dir),
+            "--top-module", "DitDahA1DiffTop",
+            "--Mdir", build_dir / "obj",
+            *extra_files,
             *sv_files,
-            str(wrapper_sv),
-            str(harness_cpp),
-        ],
-        timeout=900,
-    )
-    return obj_dir / "VDitDahA1DiffTop", meta
+            wrapper_sv,
+            harness_cpp,
+        ]
+        binary = compile_sim(command, rtl_dir, bench, build_dir)
+    return binary, meta
 
 
 def run_dut_trace(sim_bin: Path, bin_path: Path, trace_path: Path, max_cycles: int = 300000) -> list[dict[str, Any]]:
@@ -1423,11 +1451,19 @@ def run_negative_controls(dut_events: list[dict[str, Any]], ref_events: list[dic
             raise RuntimeError(f"Negative control {name} was NOT rejected by compare_traces!")
 
 
-def build_trace_rtl(rtl_root: Path, base_config: Path, profiles: list[tuple[str, int, int, int]]) -> None:
+def build_trace_rtl(
+    rtl_root: Path,
+    base_config: Path,
+    profiles: list[tuple[str, int, int, int]],
+    jobs: int | None = None,
+) -> dict[str, float]:
     rtl_root.mkdir(parents=True, exist_ok=True)
     base = json.loads(base_config.read_text())
     base = base.get("parameters", base)
-    for name, vlen, dlen, mem_bits in profiles:
+
+    def _build_one(spec: tuple[str, int, int, int]) -> tuple[str, float]:
+        name, vlen, dlen, mem_bits = spec
+        t0 = monotonic()
         cfg = copy.deepcopy(base)
         cfg.update(
             hartCount=1,
@@ -1456,6 +1492,13 @@ def build_trace_rtl(rtl_root: Path, base_config: Path, profiles: list[tuple[str,
             ["build-ditdah-a1", "--trace", "--config", str(cfg_path), "--output", str(out_dir)],
             timeout=300,
         )
+        return name, round(monotonic() - t0, 3)
+
+    if len(profiles) <= 1:
+        return dict(_build_one(p) for p in profiles)
+    workers = min(resolve_jobs(jobs), len(profiles))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(pool.map(_build_one, profiles))
 
 
 def verify_asm_case(
@@ -1465,52 +1508,148 @@ def verify_asm_case(
     work_dir: Path,
     run_sail: bool = True,
     run_negatives: bool = False,
+    build_jobs: int = 4,
 ) -> dict[str, Any]:
-    sim_bin, meta = compile_dut_sim(rtl_dir, work_dir / "sim")
+    t_case = monotonic()
+    timing: dict[str, float] = {}
+
+    t0 = monotonic()
+    sim_bin, meta = compile_dut_sim(rtl_dir, work_dir / "sim", build_jobs=build_jobs)
+    timing["compile"] = round(monotonic() - t0, 3)
+
     vlen = meta["vlen"]
     asm_expanded = asm_source.replace("EXPECTED_VLENB", str(vlen // 8))
+
+    t0 = monotonic()
     elf_path, bin_path = assemble_elf(asm_expanded, work_dir / "elf", name=name)
+    timing["assemble"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
     dut_events = run_dut_trace(sim_bin, bin_path, work_dir / f"{name}_dut.jsonl")
+    timing["sim"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
     ref_events = run_spike_trace(elf_path, vlen, work_dir / f"{name}_spike.log")
+    timing["spike"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
     stats = compare_traces(dut_events, ref_events, vlen)
+    timing["diff_check"] = round(monotonic() - t0, 3)
+
     if run_sail:
+        t0 = monotonic()
         run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=stats["final_vrf"])
+        timing["sail"] = round(monotonic() - t0, 3)
+
+    if run_negatives:
+        t0 = monotonic()
+        run_negative_controls(dut_events, ref_events, vlen)
+        timing["negatives"] = round(monotonic() - t0, 3)
+
+    sec = round(monotonic() - t_case, 3)
+    stats["seconds"] = sec
+    stats["timing"] = timing
     print(
         f"[DIFF PASS] {name} VLEN={vlen}/DLEN={meta['dlen']}: "
         f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
-        f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if run_sail else 'no-Sail'})"
+        f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if run_sail else 'no-Sail'}, {sec:.2f}s)"
     )
-    if run_negatives:
-        run_negative_controls(dut_events, ref_events, vlen)
     return stats
 
 
 def main() -> None:
+    t_total = monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("result/vector-diff"))
     parser.add_argument("--rtl-root", type=Path, default=None)
     parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
     parser.add_argument("--skip-sail", action="store_true")
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
+
+    workers = resolve_jobs(args.jobs)
+    build_jobs = min(4, workers)
 
     profiles = [
         ("128_64", 128, 64, 64),
         ("512_512", 512, 512, 256),
     ]
     rtl_root = args.rtl_root
+    rtl_timing: dict[str, float] = {}
     if rtl_root is None:
         rtl_root = args.output / "rtl"
-        build_trace_rtl(rtl_root, args.base_config, profiles)
+        rtl_timing = build_trace_rtl(rtl_root, args.base_config, profiles, jobs=workers)
 
-    for idx, (name, vlen, dlen, _) in enumerate(profiles):
-        verify_asm_case(
-            name=f"skeleton_{name}",
-            asm_source=SKELETON_DIFF_ASM,
-            rtl_dir=rtl_root / f"rtl_{name}",
-            work_dir=args.output / f"run_{name}",
-            run_sail=not args.skip_sail,
-            run_negatives=(idx == 1),
+    # Compile simulators sequentially with canonical build_jobs to populate shared cache,
+    # then run skeleton simulations + Spike/Sail + negatives in parallel.
+    compiled: dict[str, tuple[Path, dict[str, Any], float]] = {}
+    for name, _, _, _ in profiles:
+        t0 = monotonic()
+        sim_bin, meta = compile_dut_sim(rtl_root / f"rtl_{name}", args.output / f"run_{name}" / "sim", build_jobs=build_jobs)
+        compiled[name] = (sim_bin, meta, round(monotonic() - t0, 3))
+
+    def _run_skeleton(idx: int, name: str) -> dict[str, Any]:
+        sim_bin, meta, compile_sec = compiled[name]
+        vlen = meta["vlen"]
+        work_dir = args.output / f"run_{name}"
+        case_name = f"skeleton_{name}"
+        timing: dict[str, float] = {"rtl_gen": rtl_timing.get(name, 0.0), "compile": compile_sec}
+        t_exec = monotonic()
+
+        t0 = monotonic()
+        asm_expanded = SKELETON_DIFF_ASM.replace("EXPECTED_VLENB", str(vlen // 8))
+        elf_path, bin_path = assemble_elf(asm_expanded, work_dir / "elf", name=case_name)
+        timing["assemble"] = round(monotonic() - t0, 3)
+
+        t0 = monotonic()
+        dut_events = run_dut_trace(sim_bin, bin_path, work_dir / f"{case_name}_dut.jsonl")
+        timing["sim"] = round(monotonic() - t0, 3)
+
+        t0 = monotonic()
+        ref_events = run_spike_trace(elf_path, vlen, work_dir / f"{case_name}_spike.log")
+        timing["spike"] = round(monotonic() - t0, 3)
+
+        t0 = monotonic()
+        stats = compare_traces(dut_events, ref_events, vlen)
+        timing["diff_check"] = round(monotonic() - t0, 3)
+
+        if not args.skip_sail:
+            t0 = monotonic()
+            run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=stats["final_vrf"])
+            timing["sail"] = round(monotonic() - t0, 3)
+
+        if idx == 1:
+            t0 = monotonic()
+            run_negative_controls(dut_events, ref_events, vlen)
+            timing["negatives"] = round(monotonic() - t0, 3)
+
+        exec_sec = round(monotonic() - t_exec, 3)
+        print(
+            f"[DIFF PASS] {case_name} VLEN={vlen}/DLEN={meta['dlen']}: "
+            f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
+            f"vec_mem_txns={stats['vec_mem_txns']} (Spike+{'Sail' if not args.skip_sail else 'no-Sail'}, {exec_sec:.2f}s)"
         )
+        return {
+            "profile": name,
+            "vlen": vlen,
+            "dlen": meta["dlen"],
+            "commits": stats["commits"],
+            "vreg_updates": stats["vreg_updates"],
+            "vec_mem_txns": stats["vec_mem_txns"],
+            "seconds": round(rtl_timing.get(name, 0.0) + compile_sec + exec_sec, 3),
+            "timing": timing,
+        }
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(profiles))) as pool:
+        futs = [pool.submit(_run_skeleton, idx, name) for idx, (name, _, _, _) in enumerate(profiles)]
+        profile_summaries = [f.result() for f in futs]
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "total_seconds": round(monotonic() - t_total, 3),
+        "profiles": profile_summaries,
+    }
+    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("ALL_VECTOR_DIFF_TESTS_PASS")
 
 

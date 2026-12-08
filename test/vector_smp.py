@@ -5,15 +5,57 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import threading
+from time import monotonic
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import compile_sim  # noqa: E402
 import vector_diff as vd  # noqa: E402
+
+
+class _SlotBudget:
+    """Bounded worker-slot pool preventing oversubscription across compile and sim tasks."""
+
+    def __init__(self, total: int) -> None:
+        self._total = max(1, total)
+        self._free = self._total
+        self._cond = threading.Condition()
+
+    @contextmanager
+    def acquire(self, count: int):
+        need = max(1, min(count, self._total))
+        with self._cond:
+            while self._free < need:
+                self._cond.wait()
+            self._free -= need
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._free += need
+                self._cond.notify_all()
+
+
+def _resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
 
 
 RAM_BASE = 0x80000000
@@ -145,10 +187,15 @@ def build_smp_rtl(
     return rtl_dir
 
 
-def compile_smp_sim(rtl_dir: Path, build_dir: Path, harts: int) -> Path:
+def compile_smp_sim(
+    rtl_dir: Path,
+    build_dir: Path,
+    harts: int,
+    dlen: int = 64,
+    build_jobs: int = 4,
+    sim_threads: int = 1,
+) -> Path:
     build_dir.mkdir(parents=True, exist_ok=True)
-    # Inspect DitDahA1.sv to see whether axi_aw_bits_id is 1-bit or multi-bit and interrupt pins
-    top_sv = (rtl_dir / "DitDahA1.sv").read_text()
     irq_ties = "\n".join(
         f"    dut->interrupts_{h}_software = 0; dut->interrupts_{h}_timer = 0; dut->interrupts_{h}_external = 0;"
         for h in range(harts)
@@ -385,35 +432,146 @@ int main(int argc, char **argv) {{
   return (all_done && !any_fail) ? 0 : 1;
 }}
 """
-    cpp_path = build_dir / "smp_harness.cpp"
-    cpp_path.write_text(cpp_src)
-    obj_dir = build_dir / "obj"
-    sv_files = [str((rtl_dir / line.strip()).resolve()) for line in (rtl_dir / "filelist.f").read_text().splitlines() if line.strip()]
-    vd.run_cmd(
-        [
-            "verilator", "--cc", "--exe", "--build", "-j", "8", "-Wno-fatal",
+    sv_files = [
+        (rtl_dir / line.strip()).resolve()
+        for line in (rtl_dir / "filelist.f").read_text().splitlines()
+        if line.strip() and not line.strip().startswith("ref_")
+    ]
+    hier_blocks: list[str] = []
+    if harts > 1:
+        hier_blocks.append("DitDahA1Core")
+    if dlen > 64:
+        hier_blocks.extend(["DitDahA1VectorInt", "DitDahA1VectorFp"])
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        cpp_path = bench / "smp_harness.cpp"
+        cpp_path.write_text(cpp_src)
+        extra_flags: list[str] = []
+        extra_files: list[Path] = []
+        if hier_blocks:
+            vlt_path = bench / "hier_blocks.sv"
+            vlt_path.write_text(
+                "`verilator_config\n"
+                + "".join(f'hier_block -module "{mod}"\n' for mod in hier_blocks)
+            )
+            extra_flags.append("--hierarchical")
+            extra_files.append(vlt_path)
+        if sim_threads > 1:
+            extra_flags.extend(["--threads", str(sim_threads)])
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            *extra_flags,
             "--output-split", "20000",
-            "-CFLAGS", "-O1",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
             f"-I{rtl_dir.resolve()}",
             "--top-module", "DitDahA1",
-            "--Mdir", str(obj_dir),
+            "--Mdir", build_dir / "obj",
+            *extra_files,
             *sv_files,
-            str(cpp_path),
-        ],
-        timeout=900,
-    )
-    return obj_dir / "VDitDahA1"
+            cpp_path,
+        ]
+        binary = compile_sim(command, rtl_dir, bench, build_dir)
+    (build_dir / "smp_harness.cpp").write_text(cpp_src)
+    return binary
 
 
-def run_smp_config(harts: int, vlen: int, dlen: int, base_config: Path, output: Path, max_cycles: int) -> dict[str, Any]:
+def run_smp_config(
+    harts: int,
+    vlen: int,
+    dlen: int,
+    base_config: Path,
+    output: Path,
+    max_cycles: int,
+    budget: _SlotBudget | None = None,
+    build_jobs: int = 4,
+    sim_threads: int = 1,
+    sim_pool: ThreadPoolExecutor | None = None,
+) -> dict[str, Any]:
+    t_start = monotonic()
     tag = f"harts{harts}_v{vlen}_d{dlen}"
     work = output / tag
-    rtl_dir = build_smp_rtl(harts, vlen, dlen, base_config, work / "rtl")
-    elf, bin_p, symbols = compile_smp_elf(harts, work / "sw")
-    sim_bin = compile_smp_sim(rtl_dir, work / "sim", harts)
+    timing: dict[str, float] = {}
+
+    def _with_slots(n: int):
+        return budget.acquire(n) if budget is not None else _SlotBudget(n).acquire(n)
+
+    with _with_slots(1):
+        t0 = monotonic()
+        rtl_dir = build_smp_rtl(harts, vlen, dlen, base_config, work / "rtl")
+        timing["rtl_gen"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
+    _, bin_p, symbols = compile_smp_elf(harts, work / "sw")
+    neg_bin = None
+    neg_syms: dict[str, int] = {}
+    if harts == 2:
+        _, neg_bin, neg_syms = compile_smp_elf(
+            harts, work / "sw_neg", extra_cflags=["-DDITDAH_NEG_CORRUPT_SHARED=1"],
+        )
+    timing["sw_compile"] = round(monotonic() - t0, 3)
+
+    with _with_slots(build_jobs):
+        t0 = monotonic()
+        sim_bin = compile_smp_sim(
+            rtl_dir, work / "sim", harts, dlen=dlen, build_jobs=build_jobs, sim_threads=sim_threads,
+        )
+        timing["compile"] = round(monotonic() - t0, 3)
+
+    return _execute_smp_sim(
+        harts, vlen, dlen, tag, sim_bin, bin_p, symbols, neg_bin, neg_syms,
+        max_cycles, timing, t_start, budget, sim_threads, sim_pool,
+    )
+
+
+def _execute_smp_sim(
+    harts: int,
+    vlen: int,
+    dlen: int,
+    tag: str,
+    sim_bin: Path,
+    bin_p: Path,
+    symbols: dict[str, int],
+    neg_bin: Path | None,
+    neg_syms: dict[str, int],
+    max_cycles: int,
+    timing: dict[str, float],
+    t_start: float,
+    budget: _SlotBudget | None,
+    sim_threads: int,
+    sim_pool: ThreadPoolExecutor | None,
+) -> dict[str, Any]:
+    def _with_slots(n: int):
+        return budget.acquire(n) if budget is not None else _SlotBudget(n).acquire(n)
+
     results_addr = symbols["__test_results"]
-    res = vd.run_cmd([str(sim_bin), str(bin_p), f"{results_addr:x}", str(max_cycles)], timeout=900)
-    out_txt = res.stdout
+
+    def _run_pos() -> tuple[str, float]:
+        with _with_slots(sim_threads):
+            ts = monotonic()
+            res = vd.run_cmd([str(sim_bin), str(bin_p), f"{results_addr:x}", str(max_cycles)], timeout=900)
+            return res.stdout, round(monotonic() - ts, 3)
+
+    def _run_neg() -> tuple[subprocess.CompletedProcess[str], float]:
+        with _with_slots(sim_threads):
+            ts = monotonic()
+            res = subprocess.run(
+                [str(sim_bin), str(neg_bin), f"{neg_syms['__test_results']:x}", str(max_cycles)],
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            return res, round(monotonic() - ts, 3)
+
+    if harts == 2 and sim_pool is not None:
+        neg_fut = sim_pool.submit(_run_neg)
+        out_txt, timing["sim"] = _run_pos()
+        neg_res, timing["neg_sim"] = neg_fut.result()
+    else:
+        out_txt, timing["sim"] = _run_pos()
+        neg_res = None
+        if harts == 2:
+            neg_res, timing["neg_sim"] = _run_neg()
+
     assert "SMP_DONE=1 FAIL=0" in out_txt, f"SMP {tag} failed:\n{out_txt}"
     for h in range(harts):
         expected_tag = f"H{h:x}V"
@@ -421,22 +579,31 @@ def run_smp_config(harts: int, vlen: int, dlen: int, base_config: Path, output: 
     assert "SMP VECTOR OK" in out_txt, f"Missing SMP VECTOR OK banner:\n{out_txt}"
     m = re.search(r"CYCLES=(\d+)", out_txt)
     cycles = int(m.group(1)) if m else -1
-    print(f"[SMP VECTOR PASS] {tag}: {harts}/{harts} harts RESULT=1, WB D$+L2+Sv39+3-issue coherent, cycles={cycles}")
+    print(
+        f"[SMP VECTOR PASS] {tag}: {harts}/{harts} harts RESULT=1, WB D$+L2+Sv39+3-issue coherent, "
+        f"cycles={cycles} ({timing['sim']:.2f}s sim)"
+    )
     neg_ok = None
     if harts == 2:
-        _, neg_bin, neg_syms = compile_smp_elf(harts, work / "sw_neg", extra_cflags=["-DDITDAH_NEG_CORRUPT_SHARED=1"])
-        neg_res = subprocess.run(
-            [str(sim_bin), str(neg_bin), f"{neg_syms['__test_results']:x}", str(max_cycles)],
-            capture_output=True,
-            text=True,
-            timeout=900,
-        )
+        assert neg_res is not None
         assert neg_res.returncode != 0 and "HART 0 RESULT=5" in neg_res.stdout, (
             f"SMP coherence negative control was NOT rejected as expected:\n{neg_res.stdout}"
         )
         neg_ok = True
-        print(f"[SMP VECTOR NEG REJECTED] {tag}: missing hart 1 publish caught by hart 0 (RESULT=5)")
-    return {"harts": harts, "vlen": vlen, "dlen": dlen, "cycles": cycles, "console_ok": True, "neg_rejected": neg_ok}
+        print(
+            f"[SMP VECTOR NEG REJECTED] {tag}: missing hart 1 publish caught by hart 0 "
+            f"(RESULT=5, {timing['neg_sim']:.2f}s)"
+        )
+    return {
+        "harts": harts,
+        "vlen": vlen,
+        "dlen": dlen,
+        "cycles": cycles,
+        "console_ok": True,
+        "neg_rejected": neg_ok,
+        "seconds": round(monotonic() - t_start, 3),
+        "timing": timing,
+    }
 
 
 def main() -> None:
@@ -444,16 +611,87 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("result/vector-smp"))
     parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
     parser.add_argument("--harts", nargs="+", type=int, default=[1, 2, 16])
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
 
-    results = []
+    jobs = _resolve_jobs(args.jobs)
+    build_jobs = min(4, jobs)
+    budget = _SlotBudget(jobs)
+
+    specs: list[tuple[int, int, int, int, int]] = []
     for h in args.harts:
         if h == 16:
             # 16 harts x 1 lane (VLEN=128/DLEN=64) = 16 parallel vector lanes + WB D$ + L2 + Sv39 + 3-issue
-            results.append(run_smp_config(16, 128, 64, args.base_config, args.output, max_cycles=1500000))
+            specs.append((16, 128, 64, 1500000, min(4, jobs)))
         else:
-            results.append(run_smp_config(h, 512, 512, args.base_config, args.output, max_cycles=800000))
+            specs.append((h, 512, 512, 800000, 1))
 
+    # Build RTL and software for all hart counts in parallel.
+    def _prep(idx: int) -> dict[str, Any]:
+        t_start = monotonic()
+        h, vlen, dlen, max_cyc, sim_thr = specs[idx]
+        tag = f"harts{h}_v{vlen}_d{dlen}"
+        work = args.output / tag
+        timing: dict[str, float] = {}
+        t0 = monotonic()
+        rtl_dir = build_smp_rtl(h, vlen, dlen, args.base_config, work / "rtl")
+        timing["rtl_gen"] = round(monotonic() - t0, 3)
+        t0 = monotonic()
+        _, bin_p, symbols = compile_smp_elf(h, work / "sw")
+        neg_bin = None
+        neg_syms: dict[str, int] = {}
+        if h == 2:
+            _, neg_bin, neg_syms = compile_smp_elf(
+                h, work / "sw_neg", extra_cflags=["-DDITDAH_NEG_CORRUPT_SHARED=1"],
+            )
+        timing["sw_compile"] = round(monotonic() - t0, 3)
+        return {
+            "idx": idx, "harts": h, "vlen": vlen, "dlen": dlen, "max_cyc": max_cyc,
+            "sim_thr": sim_thr, "tag": tag, "work": work, "rtl_dir": rtl_dir,
+            "bin_p": bin_p, "symbols": symbols, "neg_bin": neg_bin, "neg_syms": neg_syms,
+            "timing": timing, "t_start": t_start,
+        }
+
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(specs)))) as prep_pool:
+        prepped = {p["idx"]: p for p in prep_pool.map(_prep, range(len(specs)))}
+
+    # Compile harts=2 first so its 1-slot pos+neg sims overlap with harts=16 and harts=1 compiles.
+    compile_order = sorted(range(len(specs)), key=lambda i: (specs[i][0] != 2, -specs[i][0]))
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    deferred_heavy: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as sim_pool:
+        sim_futs: dict[Any, int] = {}
+        for idx in compile_order:
+            p = prepped[idx]
+            with budget.acquire(build_jobs):
+                t0 = monotonic()
+                p["sim_bin"] = compile_smp_sim(
+                    p["rtl_dir"], p["work"] / "sim", p["harts"],
+                    dlen=p["dlen"], build_jobs=build_jobs, sim_threads=p["sim_thr"],
+                )
+                p["timing"]["compile"] = round(monotonic() - t0, 3)
+            if p["sim_thr"] == 1:
+                sim_futs[sim_pool.submit(
+                    _execute_smp_sim,
+                    p["harts"], p["vlen"], p["dlen"], p["tag"], p["sim_bin"],
+                    p["bin_p"], p["symbols"], p["neg_bin"], p["neg_syms"],
+                    p["max_cyc"], p["timing"], p["t_start"], budget, p["sim_thr"],
+                    sim_pool if jobs > 1 else None,
+                )] = idx
+            else:
+                deferred_heavy.append(p)
+        for p in deferred_heavy:
+            sim_futs[sim_pool.submit(
+                _execute_smp_sim,
+                p["harts"], p["vlen"], p["dlen"], p["tag"], p["sim_bin"],
+                p["bin_p"], p["symbols"], p["neg_bin"], p["neg_syms"],
+                p["max_cyc"], p["timing"], p["t_start"], budget, p["sim_thr"],
+                sim_pool if jobs > 1 else None,
+            )] = p["idx"]
+        for fut, idx in sim_futs.items():
+            results_by_idx[idx] = fut.result()
+
+    results = [results_by_idx[i] for i in range(len(specs))]
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
     print("ALL_VECTOR_SMP_TESTS_PASS")

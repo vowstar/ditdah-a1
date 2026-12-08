@@ -91,8 +91,8 @@
             mkdir -p "$cacheBase"
             srcHash=$(
               {
-                printf '%s\n' "${jar}" "${pkgs.jdk25}"
-                (cd "$srcDir" && ${pkgs.findutils}/bin/find . -maxdepth 4 -type f -name '*.scala' -print0 \
+                printf '%s\n' "${pkgs.scala-cli}" ${scalaCompileArgs}
+                (cd "$srcDir" && ${pkgs.findutils}/bin/find . -type f -name '*.scala' -print0 \
                   | ${pkgs.coreutils}/bin/sort -z \
                   | ${pkgs.findutils}/bin/xargs -0 ${pkgs.coreutils}/bin/sha256sum)
               } | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -c1-24
@@ -168,12 +168,13 @@
         devShells.default = pkgs.mkShell {
           buildInputs = [
             configure elaborate build pkgs.scala-cli pkgs.circt-install pkgs.mlir-install
-            pkgs.jextract pkgs.verilator pkgs.iverilog pkgs.yosys pkgs.sby pkgs.z3
+            pkgs.jextract pkgs.verilator pkgs.iverilog pkgs.yosys pkgs.sby pkgs.z3 pkgs.bitwuzla
             pkgs.pkgsCross.riscv64-embedded.buildPackages.gdb
             (pkgs.python313.withPackages (ps: [ ps.pytest ps.click ps.pyelftools ps.cocotb ]))
           ];
           env = {
             RISCV_FORMAL_DIR = self.inputs.riscv-formal.outPath;
+            DITDAH_JAVA = "${pkgs.jdk25}/bin/java";
             ZAOZI_JAR = jar;
             CIRCT_INSTALL_PATH = pkgs.circt-install;
             MLIR_INSTALL_PATH = pkgs.mlir-install;

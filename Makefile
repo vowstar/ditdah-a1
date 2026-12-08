@@ -6,6 +6,11 @@
 .PHONY: verify-data-line verify-data-line-software verify-read-capacity verify-read-software
 .PHONY: verify-writeback verify-writeback-software verify-scalar-isa verify-compressed-isa verify-bitmanip-isa verify-floating-isa verify-vector-diff verify-vector-system verify-vector-formal verify-vector-irq verify-vector-smp verify-vector-matrix verify-vector-rva23 verify-vector-all
 
+VERIFY_JOBS ?= $(or $(DITDAH_DAG_JOBS),auto)
+MAKEOVERRIDES := $(filter-out VERIFY_JOBS=% DITDAH_DAG_JOBS=% DITDAH_PARALLEL_SLOTS=%,$(MAKEOVERRIDES))
+SIGNOFF_OUTPUT ?= result/signoff
+run_dag = DITDAH_REPLAY_ROOT="$(CURDIR)" python3 test/dag_runner.py $(1) "$(2)" "$(MAKE)" "$(VERIFY_JOBS)" "$(VECTOR_DIFF_OUTPUT)" "$(VECTOR_RVA23_OUTPUT)"
+
 HART_COUNTS ?= 2 3 15 16
 SCALAR_OUTPUT ?= result/scalar-isa/gate
 BITMANIP_OUTPUT ?= result/bitmanip-isa
@@ -28,6 +33,7 @@ SOFTWARE_HARTS ?= 2
 SOFTWARE_CONFIG ?= software/platform.json
 SOFTWARE_OUTPUT ?= result/software
 SOFTWARE_JOBS ?= 1
+FORMAL_JOBS ?= 1
 COUNTER_OUTPUT ?= result/counters
 HYPERVISOR_OUTPUT ?= result/hypervisor
 HYPERVISOR_SEEDS ?= 1 17
@@ -46,6 +52,10 @@ config:
 
 check:
 	configure-ditdah-a1 --check
+	python3 test/test_artifact_cache.py
+	python3 test/test_formal_solver.py
+	cd "$(or $(DITDAH_REPLAY_ROOT),.)" && python3 test/test_trace_replay.py
+	python3 test/test_dag_runner.py
 
 rtl:
 	build-ditdah-a1
@@ -95,24 +105,9 @@ verify-zephyr: zephyr
 verify-zephyr-long:
 	for count in 1 2 16; do $(MAKE) verify-zephyr SOFTWARE_HARTS=$$count || exit $$?; done
 
-verify-signoff: verify-debug-core verify-jtag verify-debug-module verify-debug-system verify-platform-system verify-writeback verify-formal
-	$(MAKE) verify-misaligned
-	$(MAKE) verify-memory-contracts
-	$(MAKE) verify-scalar-isa
-	$(MAKE) verify-compressed-isa
-	$(MAKE) verify-bitmanip-isa
-	$(MAKE) verify-floating-isa
-	$(MAKE) verify-counters
-	$(MAKE) verify-widths
-	$(MAKE) verify-data-line
-	$(MAKE) verify-read-capacity
-	$(MAKE) verify-memory-concurrency
-	$(MAKE) verify-prediction
-	$(MAKE) verify-cache-configuration
-	$(MAKE) verify-shared-cache
-	$(MAKE) verify-translation-context SOFTWARE_CONFIG=$(SHARED_OUTPUT)/software/w3-h16/input.json
-	$(MAKE) verify-supervisor-memory
-	$(MAKE) verify-hypervisor
+verify-signoff verify-vector-all verify-sv48 verify-sv48-formal: private export DITDAH_MAKE_VARS = $(foreach var,$(.VARIABLES),$(if $(filter command,$(origin $(var))),$(var)))
+verify-signoff: config check
+	$(call run_dag,signoff,$(SIGNOFF_OUTPUT))
 
 .PHONY: verify-hypervisor verify-hypervisor-software verify-hypervisor-formal
 verify-hypervisor: verify-hypervisor-formal
@@ -183,7 +178,7 @@ JTAG_OUTPUT ?= result/jtag-signoff
 .PHONY: verify-jtag
 verify-jtag:
 	python3 test/jtag.py --output $(JTAG_OUTPUT)
-	python3 test/formal.py --rtl $(JTAG_OUTPUT)/bridge --output $(JTAG_OUTPUT)/formal --modules DmiBridge
+	python3 test/formal.py --rtl $(JTAG_OUTPUT)/bridge --output $(JTAG_OUTPUT)/formal --modules DmiBridge --jobs $(FORMAL_JOBS)
 
 DEBUG_MODULE_OUTPUT ?= result/debug-module-signoff
 DEBUG_SYSTEM_OUTPUT ?= result/debug-system-signoff
@@ -197,7 +192,7 @@ verify-platform-system:
 	for count in 1 16; do \
 		python3 scripts/build_platform.py --config $(SOFTWARE_CONFIG) --harts $$count --clock-hz 10000000 --jtag-idcode 0xa126afff --output $(PLATFORM_OUTPUT)/h$$count/rtl || exit $$?; \
 		python3 test/platform_system.py --rtl $(PLATFORM_OUTPUT)/h$$count/rtl --output $(PLATFORM_OUTPUT)/h$$count/run --openocd $(OPENOCD) --gdb $(RISCV_GDB) || exit $$?; \
-		python3 test/formal.py --rtl $(PLATFORM_OUTPUT)/h$$count/rtl --output $(PLATFORM_OUTPUT)/h$$count/formal --modules PlatformMemory || exit $$?; \
+		python3 test/formal.py --rtl $(PLATFORM_OUTPUT)/h$$count/rtl --output $(PLATFORM_OUTPUT)/h$$count/formal --modules PlatformMemory --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 	python3 test/platform_system.py --rtl $(PLATFORM_OUTPUT)/h1/rtl --output $(PLATFORM_OUTPUT)/atomic-negative --mutation exclusive-read --openocd $(OPENOCD) --gdb $(RISCV_GDB)
 	python3 test/platform_system.py --virtual-memory --output $(PLATFORM_OUTPUT)/virtual --openocd $(OPENOCD) --gdb $(RISCV_GDB)
@@ -205,15 +200,15 @@ verify-platform-system:
 verify-debug-system:
 	for profile in $(DEBUG_SYSTEM_PROFILES); do \
 		python3 test/debug_system.py --profile $$profile --output $(DEBUG_SYSTEM_OUTPUT)/$$profile --openocd $(OPENOCD) --gdb $(RISCV_GDB) || exit $$?; \
-		python3 test/formal.py --rtl $(DEBUG_SYSTEM_OUTPUT)/$$profile/rtl --output $(DEBUG_SYSTEM_OUTPUT)/$$profile/formal --modules DebugModule DmiBridge DebugCsr || exit $$?; \
+		python3 test/formal.py --rtl $(DEBUG_SYSTEM_OUTPUT)/$$profile/rtl --output $(DEBUG_SYSTEM_OUTPUT)/$$profile/formal --modules DebugModule DmiBridge DebugCsr --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
-	python3 test/formal.py --rtl $(DEBUG_SYSTEM_OUTPUT)/single/rtl --output $(DEBUG_SYSTEM_OUTPUT)/origin --modules Fetch Lsu MemoryArbiter
+	python3 test/formal.py --rtl $(DEBUG_SYSTEM_OUTPUT)/single/rtl --output $(DEBUG_SYSTEM_OUTPUT)/origin --modules Fetch Lsu MemoryArbiter --jobs $(FORMAL_JOBS)
 
 .PHONY: verify-debug-module
 verify-debug-module:
 	for count in 1 3 16; do \
 		python3 test/debug_module.py --harts $$count --output $(DEBUG_MODULE_OUTPUT)/h$$count || exit $$?; \
-		python3 test/formal.py --rtl $(DEBUG_MODULE_OUTPUT)/h$$count/module --output $(DEBUG_MODULE_OUTPUT)/h$$count/formal --modules DebugModule || exit $$?; \
+		python3 test/formal.py --rtl $(DEBUG_MODULE_OUTPUT)/h$$count/module --output $(DEBUG_MODULE_OUTPUT)/h$$count/formal --modules DebugModule --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 
 DEBUG_OUTPUT ?= result/debug-core-signoff
@@ -221,7 +216,7 @@ DEBUG_PROFILES ?= single wide floating supervisor
 verify-debug-core:
 	for profile in $(DEBUG_PROFILES); do \
 		python3 test/debug.py --profile $$profile --output $(DEBUG_OUTPUT)/$$profile $$(test $$profile != wide || echo --mutations) || exit $$?; \
-		python3 test/formal.py --rtl $(DEBUG_OUTPUT)/$$profile/rtl --output $(DEBUG_OUTPUT)/$$profile/formal --modules DebugCsr --jobs 2 || exit $$?; \
+		python3 test/formal.py --rtl $(DEBUG_OUTPUT)/$$profile/rtl --output $(DEBUG_OUTPUT)/$$profile/formal --modules DebugCsr --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 
 .PHONY: verify-shared-cache
@@ -229,7 +224,7 @@ SHARED_OUTPUT ?= result/shared-cache-signoff
 SHARED_ARGS = --load-queue-entries 2 --fabric-read-slots 4 --pmp-entries 16 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-ways 2 --dcache-refill-bytes 64 --dcache-writeback
 verify-shared-cache:
 	python3 test/verify.py --shared-cache-arrays --output $(SHARED_OUTPUT)/arrays
-	for bus in 256 512; do python3 test/formal.py --rtl $(SHARED_OUTPUT)/arrays/axi$$bus/rtl --output $(SHARED_OUTPUT)/formal$$bus --modules SharedCache || exit $$?; done
+	for bus in 256 512; do python3 test/formal.py --rtl $(SHARED_OUTPUT)/arrays/axi$$bus/rtl --output $(SHARED_OUTPUT)/formal$$bus --modules SharedCache --jobs $(FORMAL_JOBS) || exit $$?; done
 	for profile in 2:128:2 16:512:3; do \
 		count=$${profile%%:*}; rest=$${profile#*:}; bus=$${rest%%:*}; width=$${rest#*:}; \
 		python3 test/verify.py $(SHARED_ARGS) --l2-cache-bytes 131072 --multicore-only --harts $$count --width $$bus --issue-width $$width --output $(SHARED_OUTPUT)/harts$$count --case data_coherence --case writeback_retry --case synchronization --case cache_reservation --case atomic_lrsc_shared --case atomic_interrupt || exit $$?; \
@@ -248,7 +243,7 @@ verify-cache-configuration:
 	done
 	for profile in 8192:8:0 8192:8:1 65536:64:1; do \
 		bytes=$${profile%%:*}; rest=$${profile#*:}; refill=$${rest%%:*}; writeback=$${rest#*:}; \
-		python3 test/formal.py --rtl $(CACHE_OUTPUT)/ways2/c$$bytes-r$$refill-w$$writeback/rtl --output $(CACHE_OUTPUT)/formal-c$$bytes-r$$refill-w$$writeback --modules DataCacheAssociativity || exit $$?; \
+		python3 test/formal.py --rtl $(CACHE_OUTPUT)/ways2/c$$bytes-r$$refill-w$$writeback/rtl --output $(CACHE_OUTPUT)/formal-c$$bytes-r$$refill-w$$writeback --modules DataCacheAssociativity --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 	for bytes in 8192 65536; do \
 		python3 test/verify.py --cache-matrix --dcache-bytes $$bytes --dcache-ways 2 --load-queue-entries 2 --output $(CACHE_OUTPUT)/dual$$bytes || exit $$?; \
@@ -272,7 +267,6 @@ verify-cache-configuration:
 
 .PHONY: verify-prediction
 PREDICTION_OUTPUT ?= result/prediction
-FORMAL_JOBS ?= 1
 verify-prediction:
 	for mode in disabled 0 8 16; do \
 		prediction=""; comparison=""; \
@@ -293,7 +287,7 @@ verify-memory-concurrency:
 		count=$${profile%:*}; slots=$${profile#*:}; \
 		python3 test/verify.py --multicore-only --harts $$count --width 128 --pmp-entries 0 --load-queue-entries 2 --fabric-read-slots $$slots --dcache-bytes 8192 --output result/dual-load --case load_window --case load_cancel || exit $$?; \
 	done
-	python3 test/formal.py --rtl result/dual-load/harts1-axi128/rtl --output result/formal/dual-load --modules LsuReads ReadQueue PipelineBackend
+	python3 test/formal.py --rtl result/dual-load/harts1-axi128/rtl --output result/formal/dual-load --modules LsuReads ReadQueue PipelineBackend --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --sv39 --width 64 --pmp-entries 0 --load-queue-entries 2 --fabric-read-slots 2 --case sv39_atomic --output result/dual-load-atomic
 	python3 test/formal.py --rtl result/dual-load-atomic/irq-axi64/rtl --output result/formal/dual-load-atomic --modules PipelineBackend --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --multicore-only --harts 1 --width 256 --issue-width 2 --pmp-entries 0 --load-queue-entries 2 --fabric-read-slots 2 --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/dual-load-line --case load_window --case load_cancel
@@ -308,7 +302,7 @@ verify-writeback:
 	for profile in 2:64:1:8 2:128:2:64 16:512:3:64; do \
 		count=$${profile%%:*}; rest=$${profile#*:}; bus=$${rest%%:*}; rest=$${rest#*:}; width=$${rest%%:*}; span=$${rest#*:}; \
 		python3 test/verify.py --multicore-only --harts $$count --width $$bus --issue-width $$width --pmp-entries 16 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes $$span --dcache-writeback --output result/writeback-harts$$count-axi$$bus --case data_coherence --case synchronization --case cache_reservation --case atomic_lrsc_shared --case atomic_interrupt || exit $$?; \
-		python3 test/formal.py --rtl result/writeback-harts$$count-axi$$bus/harts$$count-axi$$bus/rtl --output result/formal/writeback-harts$$count-axi$$bus --modules DataCacheWriteback Coherence MemoryArbiter MemoryFabric || exit $$?; \
+		python3 test/formal.py --rtl result/writeback-harts$$count-axi$$bus/harts$$count-axi$$bus/rtl --output result/formal/writeback-harts$$count-axi$$bus --modules DataCacheWriteback Coherence MemoryArbiter MemoryFabric --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 	python3 test/verify.py --sv39 --tlb-entries 4 --width 256 --issue-width 2 --pmp-entries 16 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --dcache-writeback --output result/writeback-translation --case sv39_context --case sv39_reuse --case sv39_protection --case sv39_sum --case sv39_mxr
 	python3 test/verify.py --user-mode --interrupts --width 512 --pmp-entries 16 --dcache-bytes 8192 --dcache-writeback --output result/writeback-protection --case user_mprv --case pmp_update --case pmp_permissions --case interrupt_read_pending --case synchronization
@@ -324,7 +318,7 @@ verify-read-capacity:
 		cases="--case data_coherence --case synchronization"; \
 		if test $$count -gt 1; then cases="$$cases --case atomic_lrsc_shared --case atomic_interrupt"; fi; \
 		python3 test/verify.py --multicore-only --harts $$count --fabric-read-slots $$slots --width $$bus --issue-width $$width --pmp-entries 16 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/read-slots-harts$$count-$$slots-$$bus $$cases || exit $$?; \
-		python3 test/formal.py --rtl result/read-slots-harts$$count-$$slots-$$bus/harts$$count-axi$$bus/rtl --output result/formal/read-slots-harts$$count-$$slots-$$bus --modules ReadQueue MemoryFabric || exit $$?; \
+		python3 test/formal.py --rtl result/read-slots-harts$$count-$$slots-$$bus/harts$$count-axi$$bus/rtl --output result/formal/read-slots-harts$$count-$$slots-$$bus --modules ReadQueue MemoryFabric --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 	$(MAKE) verify-read-software
 
@@ -345,12 +339,12 @@ verify-data-line:
 		count=$${profile%%:*}; rest=$${profile#*:}; bus=$${rest%%:*}; width=$${rest#*:}; \
 		python3 test/verify.py --multicore-only --harts $$count --width $$bus --pmp-entries 16 --issue-width $$width --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-refill-bytes 64 --output result/data-line-harts$$count-axi$$bus --case data_coherence --case synchronization --case atomic_lrsc_shared --case atomic_lrsc_private --case atomic_interrupt || exit $$?; \
 	done
-	python3 test/formal.py --rtl result/data-line-work-64/irq-axi64/rtl --output result/formal/data-line --modules DataCache Memory Axi
-	python3 test/formal.py --rtl result/data-line-protected/irq-pmp16-axi512/rtl --output result/formal/data-line-protected --modules Pmp Lsu DataCache Memory Axi
-	python3 test/formal.py --rtl result/data-line-translation-4/irq-pmp16-axi512/rtl --output result/formal/data-line-translation --modules Translation Lsu Coherence WfiFrontend
+	python3 test/formal.py --rtl result/data-line-work-64/irq-axi64/rtl --output result/formal/data-line --modules DataCache Memory Axi --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/data-line-protected/irq-pmp16-axi512/rtl --output result/formal/data-line-protected --modules Pmp Lsu DataCache Memory Axi --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/data-line-translation-4/irq-pmp16-axi512/rtl --output result/formal/data-line-translation --modules Translation Lsu Coherence WfiFrontend --jobs $(FORMAL_JOBS)
 	for profile in 2:64 2:512 16:512; do \
 		count=$${profile%:*}; bus=$${profile#*:}; \
-		python3 test/formal.py --rtl result/data-line-harts$$count-axi$$bus/harts$$count-axi$$bus/rtl --output result/formal/data-line-fabric-$$count-$$bus --modules ReadQueue MemoryFabric || exit $$?; \
+		python3 test/formal.py --rtl result/data-line-harts$$count-axi$$bus/harts$$count-axi$$bus/rtl --output result/formal/data-line-fabric-$$count-$$bus --modules ReadQueue MemoryFabric --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 	build-ditdah-a1 --no-trace --config result/data-line-protected/irq-pmp16-axi512/input.json --output result/production-data-line
 	build-ditdah-a1 --no-trace --config result/data-line-harts16-axi512/harts16-axi512/input.json --output result/production-data-line-burst
@@ -373,8 +367,8 @@ verify-widths:
 		python3 test/verify.py --issue-width $$width --sv39 --tlb-entries $$entries --width $$bus --pmp-entries 16 --icache-bytes 8192 --dcache-bytes 8192 --output result/widths/translation-w$$width \
 			--case sv39_integer_stream --case sv39_reuse --case sv39_protection --case sv39_sum --case sv39_mxr --case sv39_context --case data_cache_boundary --case memory_group_pmp --case memory_group_page --case memory_group_interrupt || exit $$?; \
 	done
-	python3 test/formal.py --rtl result/widths/translation-w2/irq-pmp16-axi64/rtl --output result/formal/pipeline-w2 --modules PipelineBackend WfiFrontend
-	python3 test/formal.py --rtl result/widths/prediction/irq-axi64/rtl --output result/formal/pipeline-prediction --modules PipelineBackend WfiFrontend
+	python3 test/formal.py --rtl result/widths/translation-w2/irq-pmp16-axi64/rtl --output result/formal/pipeline-w2 --modules PipelineBackend WfiFrontend --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/widths/prediction/irq-axi64/rtl --output result/formal/pipeline-prediction --modules PipelineBackend WfiFrontend --jobs $(FORMAL_JOBS)
 	build-ditdah-a1 --no-trace --config result/widths/w2/irq-axi64/input.json --output result/production-width2
 	build-ditdah-a1 --no-trace --config result/widths/prediction/irq-axi64/input.json --output result/production-prediction
 	python3 test/check_production.py --pipeline
@@ -438,8 +432,8 @@ verify-data-cache: verify-user
 	$(MAKE) verify-data-software
 
 verify-formal: verify-burst-formal
-	python3 test/formal.py --rtl result/multicore/harts2-axi64/rtl --output result/formal/read-fabric --modules ReadQueue MemoryFabric
-	python3 test/formal.py --rtl result/multicore/harts16-axi512/rtl --output result/formal/read-queue-wide --modules ReadQueue
+	python3 test/formal.py --rtl result/multicore/harts2-axi64/rtl --output result/formal/read-fabric --modules ReadQueue MemoryFabric --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/multicore/harts16-axi512/rtl --output result/formal/read-queue-wide --modules ReadQueue --jobs $(FORMAL_JOBS)
 
 verify-burst: verify-translation-cache-formal
 	python3 test/verify.py --burst-refill --icache-bytes 8192 --user-mode --width 64 --pmp-entries 16 --output result/burst
@@ -452,8 +446,8 @@ verify-burst: verify-translation-cache-formal
 	python3 test/check_production.py --sv39 --tlb-entries 4 --burst-refill
 
 verify-burst-formal: verify-burst
-	python3 test/formal.py --rtl result/burst/pmp16-axi64/rtl --output result/formal/burst --modules Pmp Fetch InstructionCache Memory MemoryArbiter Axi WfiFrontend
-	python3 test/formal.py --rtl result/burst-translation/irq-pmp16-axi512/rtl --output result/formal/burst-wide --modules Pmp SupervisorFetch InstructionCache Memory MemoryArbiter Axi Coherence WfiFrontend
+	python3 test/formal.py --rtl result/burst/pmp16-axi64/rtl --output result/formal/burst --modules Pmp Fetch InstructionCache Memory MemoryArbiter Axi WfiFrontend --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/burst-translation/irq-pmp16-axi512/rtl --output result/formal/burst-wide --modules Pmp SupervisorFetch InstructionCache Memory MemoryArbiter Axi Coherence WfiFrontend --jobs $(FORMAL_JOBS)
 
 .PHONY: verify-translation-context
 TRANSLATION_OUTPUT ?= result/translation-context-signoff
@@ -482,9 +476,9 @@ verify-translation-cache: verify-translation-formal
 	python3 test/check_production.py --sv39 --tlb-entries 4
 
 verify-translation-cache-formal: verify-translation-cache
-	python3 test/formal.py --rtl result/translation-cache-small/irq-pmp16-axi64/rtl --output result/formal/translation-cache-small --modules Translation
-	python3 test/formal.py --rtl result/translation-cache-pmp0/irq-axi64/rtl --output result/formal/translation-cache-pmp0 --modules Translation
-	python3 test/formal.py --rtl result/translation-tlb/irq-pmp16-axi512/rtl --output result/formal/translation-tlb --modules Translation
+	python3 test/formal.py --rtl result/translation-cache-small/irq-pmp16-axi64/rtl --output result/formal/translation-cache-small --modules Translation --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/translation-cache-pmp0/irq-axi64/rtl --output result/formal/translation-cache-pmp0 --modules Translation --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/translation-tlb/irq-pmp16-axi512/rtl --output result/formal/translation-tlb --modules Translation --jobs $(FORMAL_JOBS)
 
 verify-translation-cache-software:
 	$(MAKE) verify-translation-software SOFTWARE_TLB_ENTRIES=4 TRANSLATION_SOFTWARE_DIR=translation-cache
@@ -513,8 +507,8 @@ verify-translation: verify-supervisor-formal
 	python3 test/check_production.py --sv39
 
 verify-translation-formal: verify-translation
-	python3 test/formal.py --rtl result/translation/irq-pmp16-axi64/rtl --output result/formal/translation --modules Translation SupervisorCsr SupervisorExecute IntegerDecode
-	python3 test/formal.py --rtl result/translation-cache/irq-pmp16-axi512/rtl --output result/formal/translation-cache --modules Translation SupervisorCsr SupervisorExecute Lsu
+	python3 test/formal.py --rtl result/translation/irq-pmp16-axi64/rtl --output result/formal/translation --modules Translation SupervisorCsr SupervisorExecute IntegerDecode --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/translation-cache/irq-pmp16-axi512/rtl --output result/formal/translation-cache --modules Translation SupervisorCsr SupervisorExecute Lsu --jobs $(FORMAL_JOBS)
 
 verify-supervisor: verify-data-formal
 	python3 test/verify.py --supervisor-mode --width 64 --pmp-entries 16 --output result/supervisor $(foreach name,$(SUPERVISOR_CASES),--case $(name))
@@ -524,31 +518,31 @@ verify-supervisor: verify-data-formal
 	python3 test/check_production.py --supervisor
 
 verify-supervisor-formal: verify-supervisor
-	python3 test/formal.py --rtl result/supervisor/irq-pmp16-axi64/rtl --output result/formal/supervisor --modules SupervisorCsr SupervisorExecute SupervisorFetch Pmp Fetch Lsu Axi IntegerDecode
-	python3 test/formal.py --rtl result/supervisor-cache/irq-pmp16-axi512/rtl --output result/formal/supervisor-cache --modules SupervisorCsr SupervisorExecute SupervisorFetch InstructionCache DataCache
+	python3 test/formal.py --rtl result/supervisor/irq-pmp16-axi64/rtl --output result/formal/supervisor --modules SupervisorCsr SupervisorExecute SupervisorFetch Pmp Fetch Lsu Axi IntegerDecode --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/supervisor-cache/irq-pmp16-axi512/rtl --output result/formal/supervisor-cache --modules SupervisorCsr SupervisorExecute SupervisorFetch InstructionCache DataCache --jobs $(FORMAL_JOBS)
 
 verify-scalar-formal: verify-data-cache
-	python3 test/formal.py
-	python3 test/formal.py --rtl result/production-pmp16 --output result/formal/pmp16
-	python3 test/formal.py --rtl result/verify/pmp16-axi64/rtl --output result/formal/pmp16-pa32 --modules Pmp Axi
-	python3 test/formal.py --rtl result/production-irq --output result/formal/irq --modules InterruptCsr InterruptBackend WfiBackend
-	python3 test/formal.py --rtl result/verify/irq-axi64/rtl --output result/formal/irq-pa32 --modules InterruptCsr InterruptBackend WfiBackend
-	python3 test/formal.py --rtl result/icache/axi64/rtl --output result/formal/icache-pa32 --modules InstructionCache SynchronizationBackend WfiFrontend WfiBackend
-	python3 test/formal.py --rtl result/icache/irq-pmp16-axi512/rtl --output result/formal/icache --modules InstructionCache SynchronizationBackend WfiFrontend WfiBackend
-	python3 test/formal.py --rtl result/platform/harts2-axi64/rtl --output result/formal/platform --modules LocalInterrupts
-	python3 test/formal.py --rtl result/platform/harts16-axi512/rtl --output result/formal/platform-harts16 --modules LocalInterrupts Lsu WfiBackend
-	for count in $(HART_COUNTS); do python3 test/formal.py --rtl result/production-harts$$count --output result/formal/harts$$count --modules MemoryArbiter || exit $$?; done
+	python3 test/formal.py --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/production-pmp16 --output result/formal/pmp16 --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/verify/pmp16-axi64/rtl --output result/formal/pmp16-pa32 --modules Pmp Axi --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/production-irq --output result/formal/irq --modules InterruptCsr InterruptBackend WfiBackend --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/verify/irq-axi64/rtl --output result/formal/irq-pa32 --modules InterruptCsr InterruptBackend WfiBackend --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/icache/axi64/rtl --output result/formal/icache-pa32 --modules InstructionCache SynchronizationBackend WfiFrontend WfiBackend --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/icache/irq-pmp16-axi512/rtl --output result/formal/icache --modules InstructionCache SynchronizationBackend WfiFrontend WfiBackend --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/platform/harts2-axi64/rtl --output result/formal/platform --modules LocalInterrupts --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/platform/harts16-axi512/rtl --output result/formal/platform-harts16 --modules LocalInterrupts Lsu WfiBackend --jobs $(FORMAL_JOBS)
+	for count in $(HART_COUNTS); do python3 test/formal.py --rtl result/production-harts$$count --output result/formal/harts$$count --modules MemoryArbiter --jobs $(FORMAL_JOBS) || exit $$?; done
 
 verify-user-formal: verify-scalar-formal
-	python3 test/formal.py --rtl result/user/pmp16-axi64/rtl --output result/formal/user --modules UserCsr UserExecute Csr Pmp Fetch Lsu Axi
-	python3 test/formal.py --rtl result/user-cache/irq-pmp16-axi512/rtl --output result/formal/user-cache --modules UserCsr UserExecute Pmp InstructionCache Axi InterruptCsr
+	python3 test/formal.py --rtl result/user/pmp16-axi64/rtl --output result/formal/user --modules UserCsr UserExecute Csr Pmp Fetch Lsu Axi --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/user-cache/irq-pmp16-axi512/rtl --output result/formal/user-cache --modules UserCsr UserExecute Pmp InstructionCache Axi InterruptCsr --jobs $(FORMAL_JOBS)
 
 verify-data-formal: verify-user-formal
-	python3 test/formal.py --rtl result/data-cache/axi64/rtl --output result/formal/data-cache --modules DataCache Coherence
-	python3 test/formal.py --rtl result/data-cache-user/irq-pmp16-axi512/rtl --output result/formal/data-cache-user --modules DataCache Lsu
+	python3 test/formal.py --rtl result/data-cache/axi64/rtl --output result/formal/data-cache --modules DataCache Coherence --jobs $(FORMAL_JOBS)
+	python3 test/formal.py --rtl result/data-cache-user/irq-pmp16-axi512/rtl --output result/formal/data-cache-user --modules DataCache Lsu --jobs $(FORMAL_JOBS)
 	for profile in 2:64 3:64 16:512; do \
 		count=$${profile%:*}; width=$${profile#*:}; \
-		python3 test/formal.py --rtl result/data-coherence/harts$$count-axi$$width/rtl --output result/formal/coherence-harts$$count --modules Coherence || exit $$?; \
+		python3 test/formal.py --rtl result/data-coherence/harts$$count-axi$$width/rtl --output result/formal/coherence-harts$$count --modules Coherence --jobs $(FORMAL_JOBS) || exit $$?; \
 	done
 
 clean:
@@ -556,9 +550,9 @@ clean:
 
 verify-scalar-isa:
 	python3 test/verify.py --scalar Zicond Zimop --interrupts --issue-width 3 --width 64 --pmp-entries 0 $(foreach name,$(SCALAR_CASES) $(SCALAR_EXTENSION_CASES) interrupt_divide,--case $(name)) --output $(SCALAR_OUTPUT)/enabled
-	python3 test/formal.py --rtl $(SCALAR_OUTPUT)/enabled/irq-axi64/rtl --output $(SCALAR_OUTPUT)/formal --modules MulDiv IntegerDecode WordExecute RvfiExecute ZktControl Lsu Memory Axi InterruptBackend --jobs 2
+	python3 test/formal.py --rtl $(SCALAR_OUTPUT)/enabled/irq-axi64/rtl --output $(SCALAR_OUTPUT)/formal --modules MulDiv IntegerDecode WordExecute RvfiExecute ZktControl Lsu Memory Axi InterruptBackend --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --no-m --no-a --issue-width 2 --width 64 --pmp-entries 0 $(foreach name,$(SCALAR_CASES) scalar_zicond_disabled scalar_zimop_disabled scalar_zcb_disabled scalar_zcmop_disabled scalar_zihintpause scalar_zihintntl,--case $(name)) --output $(SCALAR_OUTPUT)/disabled
-	python3 test/formal.py --rtl $(SCALAR_OUTPUT)/disabled/axi64/rtl --output $(SCALAR_OUTPUT)/disabled-formal --modules IntegerDecode RvfiExecute Memory --jobs 2
+	python3 test/formal.py --rtl $(SCALAR_OUTPUT)/disabled/axi64/rtl --output $(SCALAR_OUTPUT)/disabled-formal --modules IntegerDecode RvfiExecute Memory --jobs $(FORMAL_JOBS)
 	python3 test/verify.py $(SCALAR_CACHE) --issue-width 3 --load-queue-entries 2 --fabric-read-slots 4 --multicore-only --harts 2 --width 64 --pmp-entries 0 --case atomic_lrsc_shared_word --case atomic_lrsc_private_word --case atomic_lrsc_shared --case atomic_lrsc_private --case atomic --output $(SCALAR_OUTPUT)/coherent
 	python3 test/verify.py $(SCALAR_CACHE) --issue-width 3 --load-queue-entries 2 --fabric-read-slots 2 --multicore-only --harts 2 --width 64 --pmp-entries 0 --burst-refill --dcache-ways 2 --dcache-refill-bytes 64 --case atomic_lrsc_collision --output $(SCALAR_OUTPUT)/reservation-collision
 	python3 test/verify.py $(SCALAR_CACHE) --sv39 --issue-width 2 --load-queue-entries 2 --width 512 --pmp-entries 16 --tlb-entries 4 --i-tlb-entries 4 --d-tlb-entries 4 --asid-bits 4 --case sv39_atomic --case sv39_protection --output $(SCALAR_OUTPUT)/translated
@@ -569,12 +563,12 @@ verify-scalar-isa:
 
 verify-compressed-isa:
 	python3 test/verify.py --compressed --scalar Zcb Zcmop --width 64 --pmp-entries 0 $(COMPRESSED_ARGS) --case scalar_zcb --case scalar_zcmop --output $(COMPRESSED_OUTPUT)/bare
-	python3 test/formal.py --rtl $(COMPRESSED_OUTPUT)/bare/axi64/rtl --output $(COMPRESSED_OUTPUT)/formal --modules CompressedFetch ZktControl MulDiv
+	python3 test/formal.py --rtl $(COMPRESSED_OUTPUT)/bare/axi64/rtl --output $(COMPRESSED_OUTPUT)/formal --modules CompressedFetch ZktControl MulDiv --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --compressed --scalar Zicond Zimop Zcb Zcmop --bitmanip Zba Zbb Zbs --width 128 --pmp-entries 0 --issue-width 3 --icache-bytes 8192 --branch-prediction --branch-predictor-entries 8 $(COMPRESSED_ARGS) --case scalar_zcb --case scalar_zcmop --output $(COMPRESSED_OUTPUT)/cached
 	python3 test/formal.py --rtl $(COMPRESSED_OUTPUT)/cached/axi128/rtl --output $(COMPRESSED_OUTPUT)/cache-formal --modules InstructionCache ZktControl PipelineBackend --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --compressed --scalar Zcb --no-m --no-a --width 256 --pmp-entries 0 --issue-width 2 $(foreach name,scalar_zcb scalar_zcmop_disabled scalar_zcb_requires_m scalar_zcb_requires_zba scalar_zcb_requires_zbb,--case $(name)) --output $(COMPRESSED_OUTPUT)/conditional
 	python3 test/verify.py --compressed --scalar Zcb Zcmop $(SCALAR_CACHE) --burst-refill --sv39 --tlb-entries 4 --i-tlb-entries 4 --d-tlb-entries 2 --width 512 --pmp-entries 16 --issue-width 2 $(foreach kind,page success pma pmp,--case compressed_page_$(kind) --case zcb_page_$(kind)) --output $(COMPRESSED_OUTPUT)/translated
-	python3 test/formal.py --rtl $(COMPRESSED_OUTPUT)/translated/irq-pmp16-axi512/rtl --output $(COMPRESSED_OUTPUT)/burst-formal --modules InstructionCache
+	python3 test/formal.py --rtl $(COMPRESSED_OUTPUT)/translated/irq-pmp16-axi512/rtl --output $(COMPRESSED_OUTPUT)/burst-formal --modules InstructionCache --jobs $(FORMAL_JOBS)
 	python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("parameters",d); d["enableC"]=True; json.dump(d,open(sys.argv[2],"w"))' "$(SOFTWARE_CONFIG)" "$(COMPRESSED_OUTPUT)/software.json"
 	for count in 1 2 16; do \
 		image=$(COMPRESSED_OUTPUT)/software/harts$$count; \
@@ -584,9 +578,9 @@ verify-compressed-isa:
 
 verify-floating-isa:
 	python3 test/verify.py --floating-point-bits 64 --scalar Zfa Zfhmin --compressed --interrupts --width 64 --pmp-entries 0 --issue-width 3 $(foreach name,floating_32 floating_64 floating_state floating_rounding_32 floating_rounding_64 floating_read_fault_32 floating_read_fault_64 floating_write_fault_32 floating_write_fault_64 floating_zfa_0 floating_zfa_1 floating_zfhmin_0 floating_zfhmin_1 floating_zfhmin_2 $(FLOATING_HALF_CASES),--case $(name)) --output $(FLOATING_OUTPUT)/double
-	python3 test/formal.py --rtl $(FLOATING_OUTPUT)/double/irq-axi64/rtl --output $(FLOATING_OUTPUT)/formal --modules FloatingCsr FloatingFpu FloatingBackend
+	python3 test/formal.py --rtl $(FLOATING_OUTPUT)/double/irq-axi64/rtl --output $(FLOATING_OUTPUT)/formal --modules FloatingCsr FloatingFpu FloatingBackend --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --floating-point-bits 32 --scalar Zfa Zfhmin --no-m --compressed --width 256 --pmp-entries 0 --issue-width 1 $(foreach name,floating_32 floating_state floating_rounding_32 floating_read_fault_32 floating_write_fault_32 floating_zfa_0 floating_zfhmin_0 floating_zfhmin_2 $(FLOATING_HALF_CASES),--case $(name)) --output $(FLOATING_OUTPUT)/single
-	python3 test/formal.py --rtl $(FLOATING_OUTPUT)/single/axi256/rtl --output $(FLOATING_OUTPUT)/single-formal --modules FloatingCsr FloatingFpu
+	python3 test/formal.py --rtl $(FLOATING_OUTPUT)/single/axi256/rtl --output $(FLOATING_OUTPUT)/single-formal --modules FloatingCsr FloatingFpu --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --floating-point-bits 32 --scalar Zfa Zfhmin --no-m --compressed --width 256 --pmp-entries 0 --issue-width 1 --icache-bytes 8192 --case floating_half_cancel --output $(FLOATING_OUTPUT)/single-cancel
 	for bits in 32 64; do \
 		python3 test/verify.py --floating-point-bits $$bits --scalar Zfhmin --compressed --interrupts --width 64 --pmp-entries 0 --issue-width 2 --load-queue-entries 2 $(foreach name,$(FLOATING_HALF_CASES),--case $(name)) --output $(FLOATING_OUTPUT)/queued$$bits && \
@@ -608,9 +602,9 @@ verify-floating-isa:
 
 verify-bitmanip-isa:
 	python3 test/verify.py --bitmanip Zba Zbb Zbs --width 64 --pmp-entries 0 --issue-width 3 $(foreach name,zba zbb zbs,--case bitmanip_$(name)) --output $(BITMANIP_OUTPUT)/enabled
-	python3 test/formal.py --rtl $(BITMANIP_OUTPUT)/enabled/axi64/rtl --output $(BITMANIP_OUTPUT)/formal --modules BitManipDecode BitManipExecute RvfiExecute ZktControl --jobs 2
+	python3 test/formal.py --rtl $(BITMANIP_OUTPUT)/enabled/axi64/rtl --output $(BITMANIP_OUTPUT)/formal --modules BitManipDecode BitManipExecute RvfiExecute ZktControl --jobs $(FORMAL_JOBS)
 	python3 test/verify.py --width 512 --pmp-entries 0 --issue-width 2 $(foreach name,zba zbb zbs,--case bitmanip_$(name)) --output $(BITMANIP_OUTPUT)/disabled
-	python3 test/formal.py --rtl $(BITMANIP_OUTPUT)/disabled/axi512/rtl --output $(BITMANIP_OUTPUT)/disabled-formal --modules BitManipDecode
+	python3 test/formal.py --rtl $(BITMANIP_OUTPUT)/disabled/axi512/rtl --output $(BITMANIP_OUTPUT)/disabled-formal --modules BitManipDecode --jobs $(FORMAL_JOBS)
 	python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("parameters",d); d.update({"enable"+n:True for n in ("Zba","Zbb","Zbs")}); json.dump(d,open(sys.argv[2],"w"))' "$(SOFTWARE_CONFIG)" "$(BITMANIP_OUTPUT)/software.json"
 	for count in 1 2 16; do \
 		image=$(BITMANIP_OUTPUT)/software/harts$$count; \
@@ -642,8 +636,10 @@ verify-vector-matrix: config check
 	python3 test/vector_profile_matrix.py --output $(VECTOR_MATRIX_OUTPUT)
 
 VECTOR_RVA23_OUTPUT ?= result/vector-rva23
+ifeq ($(filter verify-sv48,$(MAKECMDGOALS)),)
 verify-vector-rva23: config check
 	python3 test/vector_rva23_profile.py --output $(VECTOR_RVA23_OUTPUT)
+endif
 
 VECTOR_IRQ_OUTPUT ?= result/vector-irq
 verify-vector-irq:
@@ -652,23 +648,45 @@ verify-vector-irq:
 
 VECTOR_ALL_OUTPUT ?= result/vector-all
 verify-vector-all: verify-vector-diff
-	python3 test/vector_cases_int.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/int --skip-2048
-	python3 test/vector_cases_fp.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/fp --skip-2048
-	python3 test/vector_cases_perm.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/perm --profiles 128_64 512_512
-	python3 test/vector_cases_lsu.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/lsu --skip-2048
-	python3 test/vector_system.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/system
-	python3 test/vector_formal.py --rtl-128 $(VECTOR_DIFF_OUTPUT)/rtl/rtl_128_64 --rtl-h $(VECTOR_ALL_OUTPUT)/system/rtl_h/rtl_512_512_h --output $(VECTOR_ALL_OUTPUT)/formal
+	$(call run_dag,vector,$(VECTOR_ALL_OUTPUT))
+
+VECTOR_RTL ?= $(VECTOR_DIFF_OUTPUT)/rtl
+.PHONY: vector-all-int vector-all-fp vector-all-perm vector-all-lsu vector-all-system vector-all-formal vector-all-smp vector-all-matrix vector-all-rva23
+vector-all-int:
+	python3 test/vector_cases_int.py --rtl-root $(VECTOR_RTL) --output $(VECTOR_ALL_OUTPUT)/int --skip-2048
+vector-all-fp:
+	python3 test/vector_cases_fp.py --rtl-root $(VECTOR_RTL) --output $(VECTOR_ALL_OUTPUT)/fp --skip-2048
+vector-all-perm:
+	python3 test/vector_cases_perm.py --rtl-root $(VECTOR_RTL) --output $(VECTOR_ALL_OUTPUT)/perm --profiles 128_64 512_512
+vector-all-lsu:
+	python3 test/vector_cases_lsu.py --rtl-root $(VECTOR_RTL) --output $(VECTOR_ALL_OUTPUT)/lsu --skip-2048
+vector-all-system:
+	python3 test/vector_system.py --rtl-root $(VECTOR_RTL) --output $(VECTOR_ALL_OUTPUT)/system
+vector-all-formal:
+	python3 test/vector_formal.py --rtl-128 $(VECTOR_RTL)/rtl_128_64 --rtl-h $(VECTOR_ALL_OUTPUT)/system/rtl_h/rtl_512_512_h --output $(VECTOR_ALL_OUTPUT)/formal
+vector-all-smp:
 	python3 test/vector_smp.py --output $(VECTOR_ALL_OUTPUT)/smp
-	python3 test/vector_profile_matrix.py --rtl-root $(VECTOR_DIFF_OUTPUT)/rtl --output $(VECTOR_ALL_OUTPUT)/matrix
+vector-all-matrix:
+	python3 test/vector_profile_matrix.py --rtl-root $(VECTOR_RTL) --output $(VECTOR_ALL_OUTPUT)/matrix
+vector-all-rva23:
 	python3 test/vector_rva23_profile.py --output $(VECTOR_ALL_OUTPUT)/rva23
 
 SV48_OUTPUT ?= result/sv48
 .PHONY: verify-sv48 verify-sv48-directed verify-sv48-formal
-verify-sv48: verify-sv48-directed verify-sv48-formal verify-vector-rva23
+verify-sv48:
+	$(call run_dag,sv48,$(SV48_OUTPUT))
 
+ifneq ($(filter verify-sv48,$(MAKECMDGOALS)),)
+verify-sv48-directed verify-sv48-formal verify-vector-rva23: verify-sv48
+else
 verify-sv48-directed:
 	python3 test/verify.py --sv48 --width 64 --pmp-entries 16 --asid-bits 4 --tlb-entries 4 --i-tlb-entries 2 --d-tlb-entries 2 --case sv48_context --output $(SV48_OUTPUT)/context
 	python3 test/sv48.py --output $(SV48_OUTPUT)/directed
 
 verify-sv48-formal:
-	python3 test/sv48.py --formal --output $(SV48_OUTPUT) --jobs $(FORMAL_JOBS)
+	$(call run_dag,sv48-formal,$(SV48_OUTPUT))
+endif
+
+.PHONY: sv48-profile
+sv48-profile:
+	python3 test/sv48.py --formal --profile $(SV48_PROFILE) --output $(SV48_OUTPUT) --jobs $(FORMAL_JOBS)

@@ -4,7 +4,7 @@
 
 import argparse
 from collections import Counter, deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import hashlib
 import importlib.util
 from itertools import chain
@@ -13,12 +13,39 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import tempfile
+from time import monotonic
 from types import SimpleNamespace
+
+from trace_replay import Consumer, Replay, journal
+from simulator_cache import build_timing, compile_sim, copy_file
 
 from contracts import verify as verify_contracts, verify_storage, backend_control_signals, axi_cache_attributes, atomic_translation_entries
 from floating import FLOATING_FEATURES, FLOATING_ENCODINGS, floating_decode
 from model import SCALAR_ENCODINGS, is_mop, BITMANIP_ENCODINGS, ATOMIC_OPERATIONS, HYPERVISOR_MEMORY, ExclusiveMonitor, Fault, LocalInterrupts, Model, MASK, atomic_value, cache_block_allowed, compressed_instruction, integer_value, pmp_allowed, pointer_address, page_walk, two_stage_walk, fragment_ranges, signed
 from programs import cases, multicore_cases, platform_program, load_fault_program, store_buffering_program
+
+
+def parallel_workers(requested=None, cap=6):
+    env = os.environ.get('DITDAH_PARALLEL_SLOTS')
+    if env is not None:
+        limit = max(1, int(env))
+        return max(1, min(requested, limit)) if requested is not None else limit
+    if requested is not None:
+        return max(1, requested)
+    return max(1, min(cap, os.cpu_count() or 1))
+
+
+def verilator_jobs(requested=None):
+    return str(max(1, min(4, parallel_workers(requested, cap=4))))
+
+
+def slowest_cases(records, limit=10):
+    ranked = sorted(records, key=lambda item: item.get('seconds', 0.0), reverse=True)
+    return [dict(test=item.get('test', item.get('name', 'software')), seed=item.get('seed'),
+                 seconds=round(item.get('seconds', 0.0), 4),
+                 timing={k: round(v, 4) for k, v in item.get('timing', {}).items()})
+            for item in ranked[:limit]]
 
 
 def run(command, log, cwd=None, timeout=600):
@@ -58,7 +85,12 @@ def local_interrupt_base(config):
     return int(value) if value is not None else None
 
 
-def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_files=(), software=None):
+def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_files=(), software=None, jobs=None):
+    with tempfile.TemporaryDirectory() as temp:
+        return build_tb(rtl, Path(temp), directory, width, pa, top, source, extra_files, software, jobs)
+
+
+def build_tb(rtl, directory, output, width, pa, top, source, extra_files, software, jobs=None):
     source = source or Path('test/core_tb.sv').resolve()
     original_source = source
     files = [(rtl / name).resolve() for name in (rtl / 'filelist.f').read_text().splitlines()]
@@ -586,7 +618,7 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
         assert body, 'Missing shared interrupt driver'
         driver.write_text('\n'.join(driver_source.read_text().splitlines()[:2]) + '\n' + body.group() + '\n')
         extra_files = [*extra_files, driver]
-    command = ['verilator', '--binary', '--timing', '--assert', '-j', '2', '--top-module', top,
+    command = ['verilator', '--binary', '--timing', '--assert', '-j', verilator_jobs(jobs), '--top-module', top,
          '-Wno-TIMESCALEMOD', '-Wno-WIDTHTRUNC', '-Wno-WIDTHEXPAND',
          f'-DAXI_BITS={width}', f'-DPA_BITS={pa}', f'-DHARTS={harts}',
          f'-DFABRIC_READ_SLOTS={parameters.get("fabricReadSlots") or (2 if harts > 1 else 0)}',
@@ -600,36 +632,19 @@ def compile_tb(rtl, directory, width, pa, top='core_tb', source=None, extra_file
          *(['-DPBMT'] if parameters.get('enableSvpbmt') else []),
          *([f'-DMEMORY_BYTES={software["memoryBytes"]}', f'-DTIME_TICK_CYCLES={software["timeTickCycles"]}'] if software else []),
          '--Mdir', str((directory / 'obj').resolve()), *files, *extra_files, source]
-    binary, stamp = (directory / 'obj' / ('V' + top)).resolve(), directory / 'compile-inputs.json'
-    inputs = [*files, *extra_files, source, rtl / 'filelist.f', rtl / 'ditdah_a1_config.json', *directory.glob('*.svh')]
-    if source != original_source:
-        inputs.append(original_source)
-    if driver_source is not None:
-        inputs.append(driver_source)
-    if source.name == 'memory_tb.sv':
-        inputs.append(Path('test/memory_port.svh').resolve())
-    if parameters.get('enableJtag'):
-        inputs.append(Path('test/debug_driver.svh').resolve())
-    hashes = {str(path): hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in inputs}
-    tools = {name: subprocess.check_output([name, '--version'], text=True).splitlines()[0]
-             for name in ('verilator', os.environ.get('CXX', 'g++'), 'make')}
-    identity = dict(command=list(map(str, command)), inputs=hashes, tools=tools,
-                    environment=hashlib.sha256(json.dumps(dict(os.environ), sort_keys=True).encode()).hexdigest())
-    if stamp.exists() and binary.exists():
-        previous = json.loads(stamp.read_text())
-        if previous.get('inputs') == identity and previous.get('binaryHash') == hashlib.sha256(binary.read_bytes()).hexdigest():
-            return binary
-    stamp.unlink(missing_ok=True)
-    run(command, directory / 'compile.log')
-    assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest for path, digest in hashes.items()), 'Inputs changed during compilation'
-    stamp.write_text(json.dumps(dict(inputs=identity, binaryHash=hashlib.sha256(binary.read_bytes()).hexdigest()), indent=2) + '\n')
+    observers = sorted(directory.iterdir())
+    inputs = [*observers, original_source, *([driver_source] if driver_source else [])]
+    binary = compile_sim(command, rtl, directory, output, inputs)
+    for path in observers:
+        copy_file(path, output / path.name)
     return binary
 
 
 def log_lines(source):
     if isinstance(source, Path):
         with source.open() as stream:
-            yield from (line.rstrip('\n') for line in stream)
+            for line in stream:
+                yield line[:-1] if line.endswith('\n') else line
     else:
         yield from source
 
@@ -666,41 +681,62 @@ def reservation_lines(source, enabled):
     yield from epoch(records)
 
 
+def hart_record(line):
+    fields = line.split()
+    return (int(fields[1]), fields[2:]) if fields[:1] == ['HART'] else (0, fields)
+
+
+def consume(records, source):
+    next(records)
+    for record in source:
+        records.send(record)
+    try:
+        records.send(None)
+    except StopIteration as done:
+        return done.value
+    raise RuntimeError('Trace consumer did not finish')
+
+
 def performance_metrics(lines, config):
+    return consume(metric_records(config), map(hart_record, log_lines(lines)))
+
+
+def metric_records(config):
     harts, width = config.get('hartCount', 1), config.get('issueWidth', 1)
     samples, histograms, retired, traps = {}, {}, Counter(), Counter()
     elapsed, refill_wait, refill_stall = None, {}, {}
     read_occupancy, read_stalls = {}, None
-    for line in log_lines(lines):
-        fields, hart = line.split(), 0
-        if fields[:1] == ['HART']:
-            hart, fields = int(fields[1]), fields[2:]
-        if fields[:1] == ['TRACE']:
+    while (record := (yield)) is not None:
+        hart, fields = record
+        if not fields:
+            continue
+        kind = fields[0]
+        if kind == 'TRACE':
             (traps if int(fields[8], 16) else retired)[hart] += 1
-        elif fields[:1] == ['CYCLES']:
+        elif kind == 'CYCLES':
             assert elapsed is None, 'Duplicate hardware cycle count'
             elapsed = int(fields[1])
-        elif fields[:1] == ['METRICS']:
+        elif kind == 'METRICS':
             hart, *values = map(int, fields[1:])
             assert hart not in samples and len(values) == 4, 'Duplicate or malformed pipeline metrics'
             samples[hart] = values
-        elif fields[:1] == ['METRIC_WIDTH']:
+        elif kind == 'METRIC_WIDTH':
             hart, lanes, issued, completed = map(int, fields[1:])
             assert (hart, lanes) not in histograms, 'Duplicate pipeline histogram'
             histograms[hart, lanes] = issued, completed
-        elif fields[:1] == ['REFILL_WAIT']:
+        elif kind == 'REFILL_WAIT':
             hart, cycles = map(int, fields[1:])
             assert hart not in refill_wait and cycles >= 0, 'Invalid refill wait sample'
             refill_wait[hart] = cycles
-        elif fields[:1] == ['REFILL_STALL']:
+        elif kind == 'REFILL_STALL':
             hart, *counts = map(int, fields[1:])
             assert hart not in refill_stall and len(counts) == 4 and min(counts) >= 0, 'Invalid refill stall classification'
             refill_stall[hart] = counts
-        elif fields[:1] == ['READ_OCCUPANCY']:
+        elif kind == 'READ_OCCUPANCY':
             occupied, count = map(int, fields[1:])
             assert occupied not in read_occupancy and count >= 0, 'Invalid read occupancy sample'
             read_occupancy[occupied] = count
-        elif fields[:1] == ['READ_STALL']:
+        elif kind == 'READ_STALL':
             assert read_stalls is None and len(fields) == 3, 'Invalid read stall sample'
             read_stalls = list(map(int, fields[1:]))
     assert set(samples) == set(range(harts)), 'Missing per-hart pipeline metrics'
@@ -787,26 +823,48 @@ def defer_interrupt(record, group, previous, owned, maximum=1, in_flight=False):
     return previous
 
 
+FETCH_CHECKER_EVENTS = frozenset((
+    'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY', 'LSU_REQUEST',
+    'ARCH_REQUEST', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'ARCH_CANCEL_YOUNGER',
+    'ARCH_CANCEL', 'ARCH_FETCH', 'BUS', 'FETCH', 'FETCH_RETIRE', 'TRACE'))
+
+
 def fetch_checker(config, faults, local_faults, architectural=None, buffered=()):
     if architectural is None:
         entries = []
         while entry := (yield):
             entries.append(entry)
-            if entry[1][0] == 'ARCH_REQUEST':
+            if entry[1] and entry[1][0] == 'ARCH_REQUEST':
                 break
         if entry is None:
             entries.append(None)
-        return (yield from fetch_checker(config, faults, local_faults, entry is not None, iter(entries)))
+        architectural = entry is not None
+        buffered = entries
+    pa_limit = 1 << config['physicalAddressBits']
+    exec_regions = tuple((int(r['base']), int(r['base']) + int(r['size']), bool(r['device']))
+                         for r in config['memoryRegions'] if r['executable'])
     def allowed(address, size=4):
-        return address % size == 0 and address + size <= 1 << config['physicalAddressBits'] and any(
-            int(region['base']) <= address and address + size <= int(region['base']) + int(region['size'])
-            and region['executable'] and (size != 64 or not region['device']) for region in config['memoryRegions'])
+        end = address + size
+        return address % size == 0 and end <= pa_limit and any(
+            base <= address and end <= r_end and (size != 64 or not dev) for base, r_end, dev in exec_regions)
 
     compressed = config.get('enableC', False)
+    icache = config['iCacheBytes']
+    issue_width = config.get('issueWidth', 1)
+    banks_const = (4 if issue_width >= 2 else 1) if icache and not compressed else 1
+    paged_va = config.get('virtualAddressBits') in (39, 48)
+    burst_refill = config.get('enableBurstRefill')
+    branch_pred = config.get('enableBranchPrediction')
+    require_fetch_id = config.get('requireFetchIdentity', True)
+    track_lsu_parent = fragmented_accesses(config) or atomic_translation_entries(config)
+    fp64 = config.get('floatingPointBits') == 64
+    fetch_beat_bytes = config.get('fetchBeatBytes', config['axiDataBits'] // 8)
+    fetch_fault_addr = faults.get('fetch', -1)
+    bus_sizes = (2, 4, 64) if compressed and burst_refill else (2, 4) if compressed else (4, 64) if burst_refill else (4,)
     align = 2 if compressed else 4
     shift = 1 if compressed else 2
     length = lambda word: 2 if compressed and word & 3 != 3 else 4
-    expand = lambda word: compressed_instruction(word, config.get("floatingPointBits") == 64, config) if compressed and word & 3 != 3 else word
+    expand = lambda word: compressed_instruction(word, fp64, config) if compressed and word & 3 != 3 else word
     lengths = {}
     pending, requests, demand, physical_demand, parcel_va = None, {}, None, None, None
     physical_demands = deque(maxlen=2)
@@ -824,6 +882,8 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
 
     def live_parent(identity, fault):
         pc, word, tag = identity
+        if not epochs:
+            return bool(fetched.get(identity, 0) or (fault and word == 0 and failed.get((pc, tag), 0)))
         return any(counters[0].get(identity, 0) or fault and word == 0 and counters[1].get((pc, tag), 0)
                    for counters in [*(epoch[1] for epoch in epochs), (fetched, failed, bus_failed)])
 
@@ -835,6 +895,23 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
         epochs.clear()
 
     def consume(column, identity, tag):
+        if not epochs:
+            counter = (fetched, failed, bus_failed)[column]
+            if tag is not None:
+                key = (*identity, tag)
+                if counter.get(key):
+                    counter[key] -= 1
+                    if not counter[key]:
+                        del counter[key]
+                    return tag
+            candidates = [key for key, count in counter.items() if count and key[:-1] == identity]
+            if candidates:
+                assert tag == candidates[0][-1] if tag is not None else len(candidates) == 1, 'Retirement reordered instruction fetch occurrences'
+                counter[candidates[0]] -= 1
+                if not counter[candidates[0]]:
+                    del counter[candidates[0]]
+                return candidates[0][-1]
+            raise AssertionError('Retirement lacks an uncancelled instruction fetch occurrence')
         for counters in [*(epoch[1] for epoch in epochs), (fetched, failed, bus_failed)]:
             candidates = [key for key, count in counters[column].items() if count and key[:-1] == identity]
             if candidates:
@@ -847,49 +924,49 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
 
     reachable = {int(config['resetVector'])}
     accepted, completed = 0, 0
-    buffered, missing = iter(buffered), object()
+    buffered_iter, missing = iter(buffered), object()
     while True:
-        entry = next(buffered, missing)
+        entry = next(buffered_iter, missing)
         if entry is missing:
             entry = yield
         if entry is None:
             break
         line, fields = entry
-        if fields[:1] == ['PREDICT_CLEAR']:
-            assert dynamic, 'Prediction clear without a dynamic predictor'
-            prediction_table.clear()
-            prediction_clears += 1
-        elif fields[:1] == ['PREDICT_UPDATE']:
-            assert dynamic and len(fields) == 5, 'Unexpected prediction feedback'
-            pc, target, conditional, taken = (int(value, 16) for value in fields[1:])
-            assert pc % align == target % align == 0 and conditional in (0, 1) and taken == (target != (pc + lengths.get(pc, 4)) & MASK), 'Invalid prediction feedback'
-            index = (pc >> shift) % dynamic
-            row = prediction_table.get(index)
-            count = max(0, min(3, row[3] + (1 if taken else -1))) if row and row[:2] == (pc >> shift, conditional) else 1 + taken
-            prediction_table[index] = (pc >> shift, conditional, target, count)
-            prediction_updates += 1
-        elif fields[:1] == ['BRANCH_RESOLVE']:
-            assert dynamic and len(fields) == 7, 'Unexpected branch resolution'
-            pc, tag, instruction, taken, target, actual = (int(value, 16) for value in fields[1:])
-            word, predicted = prediction_packets.pop((pc, tag), (None, None))
-            assert word == instruction and predicted == (target if taken else (pc + length(instruction)) & MASK), 'Resolved branch lost its predicted PC or instruction owner'
-            resolved_predictions[pc, tag, instruction, actual] += 1
-            if actual != predicted:
-                expected_recoveries[pc, tag, actual] += 1
-            prediction_resolutions += 1
-        elif fields[:1] == ['RECOVERY'] and dynamic:
-            _, _, pc, tag, target = (int(value, 16 if i >= 2 else 10) for i, value in enumerate(fields[1:]))
-            observed_recoveries[pc, tag, target] += 1
-        elif fields[:1] == ['LSU_REQUEST'] and (fragmented_accesses(config) or atomic_translation_entries(config)):
-            pc, tag, word, fault = int(fields[2], 16), int(fields[3], 16), int(fields[4], 16), int(fields[6], 16)
-            identity = pc, word, tag
-            assert identity not in lsu_parents and live_parent(identity, fault), 'LSU parent lacks a unique live fetch occurrence'
-            lsu_parents[identity] = fault
-        elif fields[:1] == ['ARCH_REQUEST']:
-            address, tag = (int(value, 16) for value in fields[1:])
-            width = config.get('issueWidth', 1)
-            banks = (4 if width >= 2 else 1) if config['iCacheBytes'] and not compressed else 1
-            if banks > 1:
+        if not fields:
+            continue
+        kind = fields[0]
+        if kind == 'TRACE':
+            trace = (int(fields[1], 16), int(fields[2], 16), int(fields[3], 16), int(fields[4], 16),
+                     int(fields[5], 16), int(fields[6], 16), int(fields[7], 16), int(fields[8], 16),
+                     int(fields[9], 16), int(fields[10], 16))
+            pc, instruction, trap, cause = trace[1], trace[2], trace[7], trace[8]
+            reachable.add(trace[3])
+            assert not require_fetch_id or trace[0] in retirement_tags, 'Missing accepted fetch identity at retirement'
+            tag, group = retirement_tags.pop(trace[0], (None, None))
+            assert not trap or group is None or group[1] - group[0] == 1 and group[2] == 0, 'Fault retirement included younger lanes'
+            if trap and cause >> 63:
+                pass
+            elif trap and cause in (1, 12, 20):
+                if architectural or (trace[0] not in local_faults and allowed(pc, align)):
+                    tag = consume(1, (pc,), tag)
+                if cause == 1 and architectural and not icache and trace[0] not in local_faults and allowed(pc, align):
+                    consume(2, (pc,), tag)
+            else:
+                tag = consume(0, (pc, instruction), tag)
+            if dynamic and not trap and expand(instruction) & 127 in (0x63, 0x67, 0x6f):
+                assert resolved_predictions[pc, tag, instruction, trace[3]], 'Retired control lacks its matching resolution'
+                resolved_predictions[pc, tag, instruction, trace[3]] -= 1
+            if epochs and epochs[0][0] == (pc, tag):
+                epochs.popleft()
+            if lsu_parents:
+                lsu_parents = {identity: fault for identity, fault in lsu_parents.items() if live_parent(identity, fault)}
+            retired_order = trace[0]
+            if cancel_order == retired_order:
+                discard_outputs()
+                cancel_order = None
+        elif kind == 'ARCH_REQUEST':
+            address, tag = int(fields[1], 16), int(fields[2], 16)
+            if banks_const > 1:
                 assert len(requests) < 2 and tag not in requests and address in reachable, 'Unexpected architectural fetch identity or control flow'
             else:
                 assert not requests and pending is None and address in reachable, 'Unexpected architectural fetch identity or control flow'
@@ -902,27 +979,110 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             arch_accepted += 1
             if not compressed:
                 reachable.add(address + 4)
-                if banks > 1:
-                    reachable.add(address + 4 * (banks - (address // 4) % banks))
-        elif fields[:2] == ['TRANSLATE_REQUEST', '0']:
+                if banks_const > 1:
+                    reachable.add(address + 4 * (banks_const - (address // 4) % banks_const))
+        elif kind == 'ARCH_FETCH':
+            if compressed:
+                assert fields[-2] == 'LEN' and int(fields[-1], 16) in (2, 4), 'Missing actual instruction length'
+                actual_length, fields = int(fields[-1], 16), fields[:-2]
+            address, fault, instruction, tag = int(fields[1], 16), int(fields[2], 16), int(fields[3], 16), int(fields[4], 16)
+            if compressed and not fault:
+                assert actual_length == length(instruction) and (actual_length == 4 or instruction < 65536), 'Instruction length or raw encoding mismatch'
+            lengths[address] = length(instruction)
+            count = int(fields[5], 16) if len(fields) > 5 else 1
+            words = [instruction, *(int(value, 16) for value in fields[6:])] if len(fields) > 6 else [instruction]
+            assert len(words) == banks_const and 1 <= count <= banks_const - (address // 4) % banks_const, 'Invalid architectural fetch suffix'
+            assert not fault or count == 1, 'Fetch fault returned younger instructions'
+            assert requests.pop(tag, None) == address, 'Unrequested, repeated or cancelled architectural fetch'
+            if not icache:
+                if not fault:
+                    granule = 4 if compressed and address % 4 == 0 else align
+                    for offset in range(0, length(instruction), granule):
+                        key = (address + offset, (instruction >> (8 * offset)) & ((1 << (8 * granule)) - 1))
+                        assert physical_fetched[key], 'Architectural fetch without matching physical response'
+                        physical_fetched[key] -= 1
+                elif physical_failed[address]:
+                    physical_failed[address] -= 1
+                    bus_failed[address, tag] += 1
+                if compressed and fault: physical_fetched.clear()
+            arch_completed += 1
+            if fault:
+                failed[address, tag] += 1
+            else:
+                if branch_pred:
+                    for lane in range(count):
+                        target = prediction_target(config, prediction_table, address + 4 * lane, words[lane])
+                        if target is not None:
+                            count = lane + 1
+                            reachable.add(target)
+                            break
+                for lane in range(count):
+                    fetched[address + 4 * lane, words[lane], (tag + lane) & 255] += 1
+                    if dynamic:
+                        pc = address + 4 * lane
+                        target = prediction_target(config, prediction_table, pc, words[lane])
+                        prediction_packets[pc, (tag + lane) & 255] = (words[lane], (pc + length(words[lane])) & MASK if target is None else target)
+            if count == 1:
+                reachable.add(address + (length(instruction) if compressed else 4))
+            else:
+                reachable.update(address + (length(instruction) if compressed else 4 * lane) for lane in range(1, count + 1))
+        elif kind == 'FETCH_RETIRE':
+            order, tag = int(fields[1], 16), int(fields[2], 16)
+            assert len(fields) == 5 or not require_fetch_id or issue_width == 1, 'Missing retirement group identity'
+            begin, end, lane = retirement_group(fields, issue_width)
+            assert retirement_lanes == (begin, end, lane) if lane else retirement_lanes is None, 'Noncontiguous retirement group'
+            retirement_lanes = (begin, end, lane + 1) if begin + lane + 1 < end else None
+            assert order not in retirement_tags, 'Repeated fetch retirement identity'
+            retirement_tags[order] = tag, (begin, end, lane)
+        elif kind == 'FETCH':
+            address, response, instruction = int(fields[1], 16), int(fields[2], 16), int(fields[3], 16)
+            assert pending is not None and pending[0] == address, f'Unrequested fetch response: {line}'
+            beat_bytes = fetch_beat_bytes if pending[4] == 64 else min(4, pending[4])
+            beat_base = address & -beat_bytes
+            expected_fault = beat_base <= fetch_fault_addr < beat_base + beat_bytes
+            assert response == (2 if expected_fault else 0), f'Fetch response: {line}'
+            if not architectural:
+                (failed if response else fetched)[(address, None) if response else (address, instruction, None)] += 1
+            elif not pending[1]:
+                virtual = pending[2] if paged_va else address
+                if compressed and response:
+                    physical_failed[demand] += 1
+                else:
+                    if compressed and not icache and length(instruction) == 2: instruction &= 65535
+                    (physical_failed if response else physical_fetched)[virtual if response else (virtual, instruction & 65535 if pending[4] == 2 else instruction)] += 1
+            pending[3] -= 1
+            pending[0] += 4
+            if not pending[3]:
+                pending = None
+                completed += 1
+        elif kind == 'BUS' and len(fields) > 1 and fields[1] == 'fetch':
+            address, size, data = int(fields[2], 16), int(fields[3]), int(fields[4], 16)
+            assert pending is None, 'Overlapping instruction transactions'
+            assert size in bus_sizes and data == 0 and allowed(address, size), f'Forbidden fetch: {line}'
+            parcels = (physical_demand, physical_demand + 2) if compressed and not paged_va else (physical_demand, *(physical_demands if icache and not compressed else ()), *(requests.values() if icache and not compressed and not paged_va else ()))
+            expected = demand is not None and any(address & ~63 == parcel & ~63 if icache else address == parcel for parcel in parcels)
+            assert (expected if architectural else address in reachable), f'Fetch outside current instruction demand: {line}'
+            if architectural and compressed and not icache:
+                assert size == (4 if demand % 4 == 0 else 2), 'Instruction snapshot width differs from parent alignment'
+                if demand % 4 == 0:
+                    assert not any(physical_fetched.values()) and not any(physical_failed.values()), 'Repeated instruction word snapshot'
+            reachable.add(address + 4)
+            virtual = parcel_va if paged_va else address
+            pending = [address, architectural and not requests, virtual if compressed else demand, max(1, size // 4), size]
+            accepted += 1
+        elif kind == 'TRANSLATE_REQUEST' and len(fields) > 1 and fields[1] == '0':
             parcel_va = int(fields[2], 16)
-        elif fields[:2] == ['TRANSLATE_RESPONSE', '0']:
+        elif kind == 'TRANSLATE_RESPONSE' and len(fields) > 1 and fields[1] == '0':
             physical_demand = int(fields[2], 16)
             physical_demands.append(physical_demand)
-        elif fields[:1] == ['ARCH_CANCEL_YOUNGER']:
-            requests.clear()
-            physical_fetched.clear()
-            physical_failed.clear()
-            if pending is not None:
-                pending[1] = True
-        elif fields[:1] == ['ARCH_CANCEL']:
+        elif kind == 'ARCH_CANCEL':
             requests.clear()
             physical_fetched.clear()
             physical_failed.clear()
             if pending is not None:
                 pending[1] = True
             if len(fields) > 2 and int(fields[2], 16):
-                pc, tag, target = (int(value, 16) for value in fields[3:])
+                pc, tag, target = int(fields[3], 16), int(fields[4], 16), int(fields[5], 16)
                 candidates = [key for key, count in fetched.items() if count and key[0] == pc and key[-1] == tag]
                 assert len(candidates) == 1, 'Early recovery lacks its accepted instruction occurrence'
                 raw = candidates[0][1]
@@ -939,121 +1099,42 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                 if cancel_order <= retired_order:
                     discard_outputs()
                     cancel_order = None
-        elif fields[:1] == ['ARCH_FETCH']:
-            if compressed:
-                assert fields[-2] == 'LEN' and int(fields[-1], 16) in (2, 4), 'Missing actual instruction length'
-                actual_length, fields = int(fields[-1], 16), fields[:-2]
-            address, fault, instruction, tag = (int(value, 16) for value in fields[1:5])
-            if compressed and not fault:
-                assert actual_length == length(instruction) and (actual_length == 4 or instruction < 65536), 'Instruction length or raw encoding mismatch'
-            lengths[address] = length(instruction)
-            count = int(fields[5], 16) if len(fields) > 5 else 1
-            words = [instruction, *(int(value, 16) for value in fields[6:])]
-            width = config.get('issueWidth', 1)
-            banks = (4 if width >= 2 else 1) if config['iCacheBytes'] and not compressed else 1
-            assert len(words) == banks and 1 <= count <= banks - (address // 4) % banks, 'Invalid architectural fetch suffix'
-            assert not fault or count == 1, 'Fetch fault returned younger instructions'
-            assert requests.pop(tag, None) == address, 'Unrequested, repeated or cancelled architectural fetch'
-            if not config['iCacheBytes']:
-                if not fault:
-                    granule = 4 if compressed and address % 4 == 0 else align
-                    for offset in range(0, length(instruction), granule):
-                        key = (address + offset, (instruction >> (8 * offset)) & ((1 << (8 * granule)) - 1))
-                        assert physical_fetched[key], 'Architectural fetch without matching physical response'
-                        physical_fetched[key] -= 1
-                elif physical_failed[address]:
-                    physical_failed[address] -= 1
-                    bus_failed[address, tag] += 1
-                if compressed and fault: physical_fetched.clear()
-            arch_completed += 1
-            if fault:
-                failed[address, tag] += 1
-            else:
-                if config.get('enableBranchPrediction'):
-                    for lane in range(count):
-                        target = prediction_target(config, prediction_table, address + 4 * lane, words[lane])
-                        if target is not None:
-                            count = lane + 1
-                            reachable.add(target)
-                            break
-                for lane in range(count):
-                    fetched[address + 4 * lane, words[lane], (tag + lane) & 255] += 1
-                    if dynamic:
-                        pc = address + 4 * lane
-                        target = prediction_target(config, prediction_table, pc, words[lane])
-                        prediction_packets[pc, (tag + lane) & 255] = (words[lane], (pc + length(words[lane])) & MASK if target is None else target)
-            reachable.update(address + (length(instruction) if compressed else 4 * lane) for lane in range(1, count + 1))
-        elif fields[:2] == ['BUS', 'fetch']:
-            address, size, data = int(fields[2], 16), int(fields[3]), int(fields[4], 16)
-            assert pending is None, 'Overlapping instruction transactions'
-            sizes = (2, 4, 64) if compressed and config.get('enableBurstRefill') else (2, 4) if compressed else (4, 64) if config.get('enableBurstRefill') else (4,)
-            assert size in sizes and data == 0 and allowed(address, size), f'Forbidden fetch: {line}'
-            parcels = (physical_demand, physical_demand + 2) if compressed and config.get('virtualAddressBits') not in (39, 48) else (physical_demand, *(physical_demands if config['iCacheBytes'] and not compressed else ()), *(requests.values() if config['iCacheBytes'] and not compressed and config.get('virtualAddressBits') not in (39, 48) else ()))
-            expected = demand is not None and any(address & ~63 == parcel & ~63 if config['iCacheBytes'] else address == parcel for parcel in parcels)
-            assert (expected if architectural else address in reachable), f'Fetch outside current instruction demand: {line}'
-            if architectural and compressed and not config['iCacheBytes']:
-                assert size == (4 if demand % 4 == 0 else 2), 'Instruction snapshot width differs from parent alignment'
-                if demand % 4 == 0:
-                    assert not any(physical_fetched.values()) and not any(physical_failed.values()), 'Repeated instruction word snapshot'
-            reachable.add(address + 4)
-            virtual = parcel_va if config.get('virtualAddressBits') in (39, 48) else address
-            pending = [address, architectural and not requests, virtual if compressed else demand, max(1, size // 4), size]
-            accepted += 1
-        elif fields[:1] == ['FETCH']:
-            address, response, instruction = (int(value, 16) for value in fields[1:])
-            assert pending is not None and pending[0] == address, f'Unrequested fetch response: {line}'
-            beat_bytes = (config.get('fetchBeatBytes', config['axiDataBits'] // 8) if pending[4] == 64 else min(4, pending[4]))
-            beat_base = address & -beat_bytes
-            expected_fault = beat_base <= faults.get('fetch', -1) < beat_base + beat_bytes
-            assert response == (2 if expected_fault else 0), f'Fetch response: {line}'
-            if not architectural:
-                (failed if response else fetched)[(address, None) if response else (address, instruction, None)] += 1
-            elif not pending[1]:
-                virtual = pending[2] if config.get('virtualAddressBits') in (39, 48) else address
-                if compressed and response:
-                    physical_failed[demand] += 1
-                else:
-                    if compressed and not config['iCacheBytes'] and length(instruction) == 2: instruction &= 65535
-                    (physical_failed if response else physical_fetched)[virtual if response else (virtual, instruction & 65535 if pending[4] == 2 else instruction)] += 1
-            pending[3] -= 1
-            pending[0] += 4
-            if not pending[3]:
-                pending = None
-                completed += 1
-        elif fields[:1] == ['FETCH_RETIRE']:
-            order, tag = (int(value, 16) for value in fields[1:3])
-            assert len(fields) == 5 or not config.get('requireFetchIdentity', True) or config.get('issueWidth', 1) == 1, 'Missing retirement group identity'
-            begin, end, lane = retirement_group(fields, config.get('issueWidth', 1))
-            assert retirement_lanes == (begin, end, lane) if lane else retirement_lanes is None, 'Noncontiguous retirement group'
-            retirement_lanes = (begin, end, lane + 1) if begin + lane + 1 < end else None
-            assert order not in retirement_tags, 'Repeated fetch retirement identity'
-            retirement_tags[order] = tag, (begin, end, lane)
-        elif fields[:1] == ['TRACE']:
-            trace = tuple(int(value, 16) for value in fields[1:])
-            pc, instruction, trap, cause = trace[1], trace[2], trace[7], trace[8]
-            reachable.add(trace[3])
-            assert not config.get('requireFetchIdentity', True) or trace[0] in retirement_tags, 'Missing accepted fetch identity at retirement'
-            tag, group = retirement_tags.pop(trace[0], (None, None))
-            assert not trap or group is None or group[1] - group[0] == 1 and group[2] == 0, 'Fault retirement included younger lanes'
-            if trap and cause >> 63:
-                pass
-            elif trap and cause in (1, 12, 20):
-                if architectural or (trace[0] not in local_faults and allowed(pc, align)):
-                    tag = consume(1, (pc,), tag)
-                if cause == 1 and architectural and not config['iCacheBytes'] and trace[0] not in local_faults and allowed(pc, align):
-                    consume(2, (pc,), tag)
-            else:
-                tag = consume(0, (pc, instruction), tag)
-            if dynamic and not trap and expand(instruction) & 127 in (0x63, 0x67, 0x6f):
-                assert resolved_predictions[pc, tag, instruction, trace[3]], 'Retired control lacks its matching resolution'
-                resolved_predictions[pc, tag, instruction, trace[3]] -= 1
-            if epochs and epochs[0][0] == (pc, tag):
-                epochs.popleft()
-            lsu_parents = {identity: fault for identity, fault in lsu_parents.items() if live_parent(identity, fault)}
-            retired_order = trace[0]
-            if cancel_order == retired_order:
-                discard_outputs()
-                cancel_order = None
+        elif kind == 'ARCH_CANCEL_YOUNGER':
+            requests.clear()
+            physical_fetched.clear()
+            physical_failed.clear()
+            if pending is not None:
+                pending[1] = True
+        elif kind == 'LSU_REQUEST' and track_lsu_parent:
+            pc, tag, word, fault = int(fields[2], 16), int(fields[3], 16), int(fields[4], 16), int(fields[6], 16)
+            identity = pc, word, tag
+            assert identity not in lsu_parents and live_parent(identity, fault), 'LSU parent lacks a unique live fetch occurrence'
+            lsu_parents[identity] = fault
+        elif kind == 'PREDICT_CLEAR':
+            assert dynamic, 'Prediction clear without a dynamic predictor'
+            prediction_table.clear()
+            prediction_clears += 1
+        elif kind == 'PREDICT_UPDATE':
+            assert dynamic and len(fields) == 5, 'Unexpected prediction feedback'
+            pc, target, conditional, taken = int(fields[1], 16), int(fields[2], 16), int(fields[3], 16), int(fields[4], 16)
+            assert pc % align == target % align == 0 and conditional in (0, 1) and taken == (target != (pc + lengths.get(pc, 4)) & MASK), 'Invalid prediction feedback'
+            index = (pc >> shift) % dynamic
+            row = prediction_table.get(index)
+            count = max(0, min(3, row[3] + (1 if taken else -1))) if row and row[:2] == (pc >> shift, conditional) else 1 + taken
+            prediction_table[index] = (pc >> shift, conditional, target, count)
+            prediction_updates += 1
+        elif kind == 'BRANCH_RESOLVE':
+            assert dynamic and len(fields) == 7, 'Unexpected branch resolution'
+            pc, tag, instruction, taken, target, actual = (int(value, 16) for value in fields[1:])
+            word, predicted = prediction_packets.pop((pc, tag), (None, None))
+            assert word == instruction and predicted == (target if taken else (pc + length(instruction)) & MASK), 'Resolved branch lost its predicted PC or instruction owner'
+            resolved_predictions[pc, tag, instruction, actual] += 1
+            if actual != predicted:
+                expected_recoveries[pc, tag, actual] += 1
+            prediction_resolutions += 1
+        elif kind == 'RECOVERY' and dynamic:
+            _, _, pc, tag, target = (int(value, 16 if i >= 2 else 10) for i, value in enumerate(fields[1:]))
+            observed_recoveries[pc, tag, target] += 1
     assert not retirement_tags and retirement_lanes is None, 'Fetch retirement identity lacks its architectural trace'
     assert not dynamic or observed_recoveries == expected_recoveries, 'Recovery differs from the accepted predicted PCs'
     return dict(accepted=accepted, completed=completed, architecturalAccepted=arch_accepted,
@@ -1205,33 +1286,48 @@ def check_burst_guards(lines, config, program, name):
     return check_event_guards(lines, config, program, name, mutations)
 
 
-def check_event_guards(lines, config, program, name, mutations):
-    software = hasattr(program, 'software')
-    check_multicore(lines, config, program, name, atomic_metadata=True, software_output=software)
-    guards = []
-    for label, index, field, mask, *expected_error in mutations:
-        changed = list(lines)
+def check_event_guards(lines, config, program, name, mutations, family='Event', verify_clean=False):
+    def replace(line, edit):
+        label, _, field, mask, *_ = edit
         if field is None:
-            changed[index:index + 1] = [changed[index]] * mask
-        else:
-            fields = changed[index].split()
-            offset = len(fields) - len(event_fields(changed[index]))
-            decimal = label == 'invalidationRecipient'
-            value = int(fields[offset + field], 10 if decimal else 16) ^ mask
-            fields[offset + field] = str(value) if decimal else f'{value:x}'
-            changed[index] = ' '.join(fields)
-        try:
-            check_multicore(changed, config, program, name, atomic_metadata=True, software_output=software)
-        except AssertionError as error:
-            if expected_error: assert str(error) == expected_error[0], (label, str(error))
-            guards.append(label)
-            continue
-        raise AssertionError(f'Event oracle accepted {label}')
-    return guards
+            return [line] * mask
+        fields = line.split()
+        offset = len(fields) - len(event_fields(line))
+        if family == 'Translation':
+            offset = 2 if fields[0] == 'HART' else 0
+        decimal = label == 'invalidationRecipient'
+        value = int(fields[offset + field], 10 if decimal else 16) ^ mask
+        fields[offset + field] = str(value) if decimal else f'{value:x}'
+        return [' '.join(fields)]
+
+    def check(stream):
+        return check_multicore(stream, config, program, name, atomic_metadata=True, software_output=hasattr(program, 'software'))
+
+    _, errors = Replay(lines, mutations, replace, limit=min(6, max(4, parallel_workers(cap=6))), verify_clean=verify_clean).run(check, family)
+    for label, _, _, _, *expected in mutations:
+        if expected:
+            assert errors[label] == expected[0], (label, errors[label])
+    return [edit[0] for edit in mutations]
 
 
 def check_writeback_guards(lines, config, program, name):
-    events = [' '.join(event_fields(line)) for line in lines]
+    first = {}
+    release = release_error = None
+    for index, line in enumerate(journal(lines)):
+        fields = event_fields(line)
+        if len(fields) < 2:
+            continue
+        event = 'BUS writeback' if fields[:2] == ['BUS', 'writeback'] and len(fields) > 2 else fields[0]
+        if event in ('CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'RESULT', 'PHYSICAL_RESULT', 'BUS writeback'):
+            first.setdefault(event, (index, fields))
+        elif event == 'REQUEST' and release is None and release_error is None:
+            try:
+                if fields[6] == '2':
+                    release = index
+            except IndexError as error:
+                release_error = error
+        elif event == 'ACCESS_PRIVILEGE' and release is not None:
+            first.setdefault('releasePrivilege', (index, fields))
     mutations = []
     for event, label, field, mask in (
             ('CACHE_STORE', 'cachedStoreData', 2, 1), ('CACHE_STORE', 'cachedStoreTag', 3, 1),
@@ -1242,16 +1338,19 @@ def check_writeback_guards(lines, config, program, name):
             ('WRITEBACK_RESPONSE', 'missingWritebackReply', None, 0),
             ('RESULT', 'coherentResult', 2, 1), ('PHYSICAL_RESULT', 'physicalResult', 2, 1),
             ('BUS writeback', 'writebackStrobes', 5, 1)):
-        index = next((i for i, line in enumerate(events) if line.startswith(event + ' ')), None)
-        if index is None:
+        if event not in first:
             continue
+        index, fields = first[event]
         if mask is None:
-            dirty = int(events[index].split()[3], 16)
+            dirty = int(fields[3], 16)
             mask = 1 << (8 * ((dirty & -dirty).bit_length() - 1))
         mutations.append((label, index, field, mask))
-    release = next((i for i, line in enumerate(events) if line.startswith('REQUEST ') and line.split()[6] == '2'), None)
+    if release_error is not None:
+        raise release_error
     if release is not None:
-        privilege = next(i for i in range(release + 1, len(events)) if events[i].startswith('ACCESS_PRIVILEGE '))
+        if 'releasePrivilege' not in first:
+            raise StopIteration
+        privilege = first['releasePrivilege'][0]
         mutations.append(('releasePrivilege', privilege, 1, 1, 'Accepted access privilege differs from architectural context'))
     return check_event_guards(lines, config, program, name, mutations)
 
@@ -1313,11 +1412,13 @@ def maintain_translation_history(trace, config, model, history):
 
 
 def permitted_table_read(config, model, address):
-    return address % 8 == 0 and 0 <= address <= (1 << config['physicalAddressBits']) - 8 and any(
-        int(region['base']) <= address and address + 8 <= int(region['base']) + int(region['size']) and
-        region['readable'] and not region['device'] for region in config['memoryRegions']) and pmp_allowed(
-        [model.pmp_config(i) for i in range(config['pmpEntries'])],
-        [model.csrs[0x3b0+i] for i in range(config['pmpEntries'])], address, 8, 'read', config['physicalAddressBits'], 1)
+    if address & 7 or address < 0 or address + 8 > (1 << model._pa_bits):
+        return False
+    if not any(base <= address and address + 8 <= end and r_read and not r_dev
+               for base, end, r_read, _, _, r_dev, _, _ in model._regions):
+        return False
+    configs, addrs = model.pmp_snapshot()
+    return pmp_allowed(configs, addrs, address, 8, 'read', model._pa_bits, 1)
 
 
 def hypervisor_context(fields, config):
@@ -1336,9 +1437,16 @@ def check_guest_translation_result(walk, result, config, model, history):
     guest, vsatp, hgatp, vs_sum, vs_mxr, vs_pbmte, execute_read = walk['hcontext']
     paged = walk['privilege'] != 3 and (vsatp if guest else walk['satp']) >> 60 in (8, 9) or guest and hgatp >> 60 in (8, 9)
     key = (walk['satp'], guest, vsatp, hgatp)
-    cached = [entry for entry in walk.get('acceptedHistory', history) if entry['key'] == key and
-              walk['address'] >> entry['bits'] == entry['vpn'] and (config.get('tlbEntries') or entry['port'] == walk['port'])]
-    candidates = [None] if walk['reads'] or not paged else cached or [None]
+    if walk['reads'] or not paged:
+        cached = ()
+        candidates = (None,)
+    else:
+        has_tlb = config.get('tlbEntries')
+        addr = walk['address']
+        port = walk['port']
+        cached = [entry for entry in walk.get('acceptedHistory', history) if entry['key'] == key and
+                  addr >> entry['bits'] == entry['vpn'] and (has_tlb or entry['port'] == port)]
+        candidates = cached or (None,)
     matches = bool(walk.get('cancelled'))
     for candidate in candidates:
         reads, leaves = iter(walk['reads']), {}
@@ -1418,12 +1526,20 @@ def check_translation_result(walk, result, config, model, history):
             raise Fault(5, address)
         return entry[1]
     paged = walk['privilege'] != 3 and walk['satp'] >> 60 in (8, 9)
-    asid_mask = (1 << config.get('asidBits', 0)) - 1
-    cached = [(satp, reads) for satp, vpn, bits, reads, port in walk.get('acceptedHistory', history)
-              if satp >> 60 == walk['satp'] >> 60 and walk['address'] >> bits == vpn and (config.get('tlbEntries') or port == walk['port']) and
-              ((satp >> 44 & asid_mask == walk['satp'] >> 44 & asid_mask or any(data & 32 for _, data, _ in reads))
-               if asid_mask else satp == walk['satp'])]
-    candidates = [(walk['satp'], walk['reads'])] if walk['reads'] or not paged else cached or [(walk['satp'], [])]
+    if walk['reads'] or not paged:
+        cached = ()
+        candidates = ((walk['satp'], walk['reads']),)
+    else:
+        asid_mask = (1 << config.get('asidBits', 0)) - 1
+        has_tlb = config.get('tlbEntries')
+        addr = walk['address']
+        port = walk['port']
+        walk_satp = walk['satp']
+        cached = [(satp, reads) for satp, vpn, bits, reads, entry_port in walk.get('acceptedHistory', history)
+                  if satp >> 60 == walk_satp >> 60 and addr >> bits == vpn and (has_tlb or entry_port == port) and
+                  ((satp >> 44 & asid_mask == walk_satp >> 44 & asid_mask or any(data & 32 for _, data, _ in reads))
+                   if asid_mask else satp == walk_satp)]
+        candidates = cached or ((walk_satp, ()),)
     matches = bool(walk.get('cancelled'))
     for origin_satp, candidate in candidates:
         reads = iter(candidate)
@@ -1564,21 +1680,45 @@ def check_pipeline_events(lines, config, program):
                 earlyRecoveries=len(recoveries), **window)
 
 
-def compare(binary, directory, config, transport='axi', selected=()):
+def _strip_source_prefix(line):
+    if not line.startswith('SOURCE '):
+        return line
+    parts = line.split(None, 4)
+    if len(parts) >= 4 and parts[2] == 'TAG':
+        return parts[4] if len(parts) > 4 else ''
+    return ' '.join(parts[2:])
+
+
+def _compare_schedule(task):
+    binary, directory, config, transport, name, program, seed, image_path, image_hash, ref = task
     base = int(config['resetVector'])
-    coverage = [0] * 6
-    coverage_names = (('awBeforeW', 'wBeforeAw', 'awWithW', 'arStall', 'awStall', 'wStall') if transport == 'axi'
-                      else ('overlap', 'instructionStall', 'dataStall', 'responseDelay', 'permissionReject', 'architecturalTagWrap' if config['iCacheBytes'] else 'tagWrap'))
-    count = 0
-    reports, burst_guards = [], []
-    pipeline_max, dependency_stalls = 0, 0
-    for name, program in cases(base, config['pmpEntries'] != 0, config['enableInterrupts'], config.get('enableUserMode', False), local_interrupt_base(config), config.get('enableSupervisorMode', False), config.get('virtualAddressBits') in (39, 48), config.get('dCacheWriteback', False), config.get('enableC', False), config.get('floatingPointBits', 0) if config.get('floatingPointBits') or any(name.startswith('floating_') for name in selected) else None, scalar=config):
-        if selected and name not in selected:
-            continue
-        image = directory / (name + '.hex')
-        image.write_text('\n'.join(f'{program.memory.get(base + i, 0):02x}' for i in range(65536)) + '\n')
+    log = directory / f'{name}-{seed}.log'
+    command = [binary, f'+IMAGE={image_path}', f'+BASE={base:x}',
+               f'+STOP={program.stop:x}', f'+SEED={seed}']
+    command.extend(f'+FAULT_{kind.upper()}={address:x}' for kind, address in program.faults.items())
+    command += [f'+{key.upper()}={getattr(program, key, 0)}' for key in ('exclusive_failures', 'interference')]
+    if hasattr(program, 'data_cache') and 'work' in program.data_cache:
+        command += [f'+WORK_{key.upper()}={program.data_cache["work"][key]:x}' for key in ('begin', 'end')]
+    if hasattr(program, 'branch_window'):
+        command += [f'+WORK_{key.upper()}={program.branch_window[key]:x}' for key in ('begin', 'end')]
+    if getattr(program, 'load_window', False):
+        command.append('+REORDER_READS=1')
+    if name == 'load_cancel':
+        command.append('+FIXED_READ_DELAY=128')
+    if hasattr(program, 'pipeline_groups') or hasattr(program, 'pipeline_recovery'):
+        command.append('+PIPELINE_EVENTS')
+    if hasattr(program, 'interrupts'):
+        command.extend(f'+IRQ_{key.upper()}={value:x}' if key == 'target' else f'+IRQ_{key.upper()}={value}'
+                       for key, value in program.interrupts.items())
+    sim_started = monotonic()
+    run(command, log)
+    sim_finished = monotonic()
+    raw_lines = log.read_text().splitlines()
+    lines = [_strip_source_prefix(line) for line in raw_lines]
+    assert 'PASS' in lines, f'{name}: simulation did not complete'
+    if hasattr(program, 'interrupts') or config.get('enableCounters'):
         model = Model(config, program.memory, program.faults)
-        expected, expected_atomics, expected_modes = [], [], [3]
+        expected, expected_atomics, causes, deferred, expected_modes = [], [], [], None, [3]
         def advance():
             first = len(model.requests)
             record = model.step()
@@ -1586,241 +1726,306 @@ def compare(binary, directory, config, transport='axi', selected=()):
             if any(event[0] == 'atomic' for event in model.requests[first:]):
                 expected_atomics.append((model.atomic_operation, int(model.sc_eligible)))
             return record
-        for _ in range(2000):
-            if hasattr(program, 'interrupts') or config.get('enableCounters'):
-                break
-            record = advance()
-            expected.append(record)
-            if not record[7] and record[1] == program.stop:
-                break
-        else:
-            raise AssertionError(f'{name}: reference program did not finish')
-        if hasattr(program, 'translation'):
-            assert all(model.registers[index] == value for index, value in program.translation.items()), 'Translation context did not select distinct physical data'
-        for seed in (1, 17, 2026):
-            log = directory / f'{name}-{seed}.log'
-            command = [binary, f'+IMAGE={image.resolve()}', f'+BASE={base:x}',
-                       f'+STOP={program.stop:x}', f'+SEED={seed}']
-            command.extend(f'+FAULT_{kind.upper()}={address:x}' for kind, address in program.faults.items())
-            command += [f'+{key.upper()}={getattr(program, key, 0)}' for key in ('exclusive_failures', 'interference')]
-            if hasattr(program, 'data_cache') and 'work' in program.data_cache:
-                command += [f'+WORK_{key.upper()}={program.data_cache["work"][key]:x}' for key in ('begin', 'end')]
-            if hasattr(program, 'branch_window'):
-                command += [f'+WORK_{key.upper()}={program.branch_window[key]:x}' for key in ('begin', 'end')]
-            if getattr(program, 'load_window', False):
-                command.append('+REORDER_READS=1')
-            if name == 'load_cancel':
-                command.append('+FIXED_READ_DELAY=128')
-            if hasattr(program, 'pipeline_groups') or hasattr(program, 'pipeline_recovery'):
-                command.append('+PIPELINE_EVENTS')
-            if hasattr(program, 'interrupts'):
-                command.extend(f'+IRQ_{key.upper()}={value:x}' if key == 'target' else f'+IRQ_{key.upper()}={value}'
-                               for key, value in program.interrupts.items())
-            run(command, log)
-            raw_lines = log.read_text().splitlines()
-            lines = [re.sub(r'^SOURCE \d+ (?:TAG [0-9a-f]+ )?', '', line) for line in raw_lines]
-            assert 'PASS' in lines, f'{name}: simulation did not complete'
-            if hasattr(program, 'interrupts') or config.get('enableCounters'):
-                model = Model(config, program.memory, program.faults)
-                expected, expected_atomics, causes, deferred, expected_modes = [], [], [], None, [3]
-                group, accepted_memory, time_value, previous_tick = None, [], 0, False
-                request_event = 'ARCH_DATA_REQUEST' if fragmented_accesses(config) or config.get('virtualAddressBits') in (39, 48) or transport == 'axi' and config.get('dCacheBytes') else 'REQUEST'
-                for line in lines:
-                    fields = line.split()
-                    if fields[:1] == ['CYCLE'] and config.get('enableCounters'):
-                        cycle, tick = int(fields[1]), int(fields[2], 16)
-                        assert tick == 1, 'Directed counter timebase must tick every cycle'
-                        time_value = (time_value + int(previous_tick)) & MASK
-                        previous_tick = bool(tick)
-                        model.begin_cycle(cycle, time_value)
-                    elif fields[:1] == ['IRQ']:
-                        model.set_interrupts(int(fields[1], 16))
-                    elif fields[:1] == [request_event] and fields[1] != 'fetch':
-                        assert config.get('enableCounters') or len(accepted_memory) < config.get('loadQueueEntries', 1), 'Second accepted memory operation before retirement'
-                        accepted_memory.append((fields[1], int(fields[2], 16), int(fields[3]), int(fields[4], 16)))
-                    elif fields[:1] == ['FETCH_RETIRE']:
-                        group = retirement_group(fields, config['issueWidth'])
-                    elif fields[:1] == ['TRACE']:
-                        observed = tuple(int(v, 16) for v in fields[1:])
-                        pending = model.interrupt_cause()
-                        first = len(model.requests)
-                        record = model.interrupt() if observed[8] >> 63 else advance()
-                        owned_events = [event for event in model.requests[first:] if event[0] != 'fetch']
-                        owned = bool(owned_events) and owned_events == accepted_memory[:len(owned_events)]
-                        if owned:
-                            del accepted_memory[:len(owned_events)]
-                        model.observe_retirement(record)
-                        if observed[8] >> 63:
-                            expected_modes.append(getattr(model, 'privilege', 3))
-                        if pending and not record[8] >> 63 and not record[7]:
-                            deferred = defer_interrupt(record, group, deferred, owned, config.get('loadQueueEntries', 1), bool(accepted_memory))
-                        else:
-                            deferred = None
-                        if record[8] >> 63:
-                            causes.append(record[8] & 63)
-                        expected.append(record)
-                assert not accepted_memory, 'Accepted memory operation lacks retirement'
-                assert not config.get('enableCounters') or model.counter_cycle >= 0, 'Missing counter cycle observations'
-                if hasattr(program, 'interrupts'):
-                    wanted_causes = [bit for index, bit in ((2, 11), (0, 3), (1, 7)) if program.interrupts['mask'] & (1 << index)]
-                    assert causes == wanted_causes, f'{name}: interrupt delivery or priority {causes} != {wanted_causes}'
-                    start = next((i for i, line in enumerate(lines) if line.startswith('IRQ_START ')), None)
-                    assert start is not None, f'{name}: stimulus never activated'
-                    if program.interrupts['mode'] == 7:
-                        assert any(line.startswith('TRACE ') and int(line.split()[2], 16) == program.interrupts['target']
-                                   and int(line.split()[8], 16) == 0 for line in lines[:start]), f'{name}: target did not retire before interrupt assertion'
-            actual = [tuple(int(v, 16) for v in line.split()[1:]) for line in lines if line.startswith('TRACE ')]
-            bus = [(v[1], int(v[2], 16), int(v[3]), int(v[4], 16))
-                   for line in lines if line.startswith('BUS ') for v in [line.split()]]
-            assert len(actual) == len(expected), f'{name}: trace length {len(actual)} != {len(expected)}'
-            if hasattr(program, 'floating_memory'):
-                accesses = [record for record in actual if record[2] & 127 in (7, 0x27)]
-                assert tuple(sum(record[7] == fault for record in accesses) for fault in (0, 1)) == program.floating_memory, 'Floating translation did not exercise its memory and fault contracts'
-            for index, (observed, wanted) in enumerate(zip(actual, expected)):
-                assert observed == wanted, f'{name} trace {index}:\nactual {observed}\nexpected {wanted}'
-            assert all(any(record[1:3] == (pc, instruction) and bool(record[7]) == fault for record in actual)
-                       for pc, instruction, fault in getattr(program, 'required_memory', [])), 'Required memory target did not execute'
-            assert all(model.registers[register] == value for register, value in getattr(program, 'expected_registers', {}).items()), 'Directed program register result'
-            for pc, raw in getattr(program, 'required_traps', []):
-                assert any(record[1:3] == (pc, raw) and record[7:] == (1, 2, raw) for record in actual), 'Required precise illegal instruction trap missing'
-            if hasattr(program, 'cancelled_value'):
-                pc, raw, target = program.cancelled_value
-                assert any(line.startswith(f'ARCH_FETCH {pc:016x} 0 {raw:08x} ') for line in lines), 'Wrong-path half value was not fetched'
-                assert any(line.startswith('ARCH_CANCEL ') and int(line.split()[-1], 16) == target for line in lines) and not any(record[1] == pc for record in actual), 'Wrong-path half value was not cancelled'
-            pipeline_events = check_pipeline_events(lines, config, program) if hasattr(program, 'pipeline_groups') or hasattr(program, 'pipeline_recovery') else None
-            data_bus = [event for event in bus if event[0] != 'fetch']
-            expected_bus = [event for event in model.bus if event[0] != 'fetch']
-            cache_report = None
-            translation_report = None
-            shared_report = None
-            fragment_guards = []
-            reservation_guards = []
-            if config.get('virtualAddressBits') in (39, 48) and transport == 'memory':
-                check_core_translations(lines, config, program, model.requests)
-            elif transport == 'axi' and (fragmented_accesses(config) or config.get('virtualAddressBits') in (39, 48) or config.get('dCacheBytes') or any(event[0] == 'atomic' for event in model.requests) or config.get('enableBurstRefill') or name in ('fence_ordering', 'synchronization')):
-                checked = check_multicore(raw_lines, config, program, name, atomic_metadata=True)
-                if seed == 1 and any('ATOMIC_ACCEPT ' in line for line in raw_lines):
-                    reservation_guards = check_event_guards(raw_lines, config, program, name, [('atomicParentFault', next(i for i, line in enumerate(raw_lines) if event_fields(line)[:1] == ['ATOMIC_ACCEPT']), 5, 1, 'Invalid accepted atomic instruction')])
-                if name in ('exceptions', 'narrow_memory', 'atomic_denied') and atomic_translation_entries(config):
-                    access_kind = {'exceptions': 'write', 'narrow_memory': 'read', 'atomic_denied': 'atomic'}[name]
-                    accesses = {}
-                    for index, line in enumerate(raw_lines):
-                        fields = event_fields(line)
-                        if fields[:1] == ['LSU_REQUEST']:
-                            accesses[tuple(int(v, 16) for v in fields[1:4])] = {3: 'read', 7: 'read', 35: 'write', 39: 'write', 47: 'atomic'}.get(int(fields[4], 16) & 127)
-                        elif fields[:1] == ['LSU_RESPONSE'] and int(fields[4], 16) and int(fields[5], 16) in (5, 7) and accesses.get(tuple(int(v, 16) for v in fields[1:4])) == access_kind:
-                            break
-                    else:
-                        raise AssertionError('Missing locally rejected access class')
-                    checked['translation']['rejectionGuards'] = check_event_guards(raw_lines, config, program, name, [('missing' + access_kind.capitalize() + 'Response', index, None, 0, 'Retirement preceded its LSU completion')])
-                if name == 'sv39_atomic' and atomic_translation_entries(config):
-                    assert checked['translation'].get('hits'), 'Atomic translation context was not exercised'
-                    index = next(i for i, line in enumerate(raw_lines) if (fields := event_fields(line))[:2] == ['TRANSLATE_REQUEST', '1'] and int(fields[9], 16) and int(fields[3], 16) != 3)
-                    parent_index = next(i for i, line in enumerate(raw_lines) if (fields := line.split())[:1] == ['LSU_REQUEST'] and int(fields[4], 16) & 127 == 47)
-                    checked['translation']['atomicClassGuards'] = check_event_guards(raw_lines, config, program, name, [('translationAtomic', index, 9, 1, 'Translation atomic class differs from live parent'), ('translationParent', parent_index, 4, 16, 'LSU parent lacks a unique live fetch occurrence')])
-                if getattr(program, 'fragmented_floating', False):
-                    mutations, records = [], list(map(event_fields, raw_lines))
-                    controls = [('floatingPayload', 7, config['floatingPointBits'] - 1), ('floatingStatus', 8, 0), ('floatingFlags', 9, 0)]
-                    if 14 in program.expected_registers: controls += [('floatingLoadStatus', 14, 0), ('floatingLoadFlags', 15, 0)]
-                    for label, register, bit in controls:
-                        index = next(i for i, record in reversed(list(enumerate(records))) if record and record[0] == 'TRACE' and int(record[5], 16) == register)
-                        wanted = tuple(int(value, 16) for value in records[index][1:])
-                        wrong = (*wanted[:6], wanted[6] ^ (1 << bit), *wanted[7:])
-                        mutations.append((label, index, 7, 1 << bit, f'{name} hart 0:\nactual {wrong}\nexpected {wanted}'))
-                    for event, label, field, error in (('ARCH_DATA_REQUEST', 'splitRefill', 7, 'Split child enlarged refill'), ('CACHE_SAMPLE', 'splitSample', 2, 'Cache sample differs from independent shared memory'), ('CACHE_STORE', 'splitStore', 2, 'Physical data service lacks unique LSU or page-table owner')):
-                        target = getattr(program, 'data_cache', {}).get('addresses', (base + 0x103f,))[0]
-                        index = next((i for i, record in enumerate(records) if record and record[0] == event and int(record[2 if event == 'ARCH_DATA_REQUEST' else 1], 16) == target), None)
-                        if index is not None: mutations.append((label, index, field, 3 if event == 'ARCH_DATA_REQUEST' else 1, error))
-                    fragment_guards = check_event_guards(raw_lines, config, program, name, mutations)
-                if not burst_guards and any('LINE_BEAT ' in line for line in lines):
-                    burst_guards = check_burst_guards(raw_lines, config, program, name)
-                if config.get('enableBurstRefill') and name == 'pmp_fetch':
-                    fault_trace = next(tuple(int(value, 16) for value in line.split()[1:]) for line in lines
-                                       if line.startswith('TRACE ') and int(line.split()[9], 16) == 1)
-                    index = next(index for index, line in enumerate(lines) if line.startswith('ARCH_REQUEST ') and int(line.split()[1], 16) == fault_trace[1])
-                    tag = int(lines[index].split()[2], 16)
-                    forged = [*lines[:index + 1], f'REQUEST fetch {fault_trace[1] & ~63:x} 64 0 {tag:x}', *lines[index + 1:]]
-                    try:
-                        check_multicore(forged, config, program, name, atomic_metadata=True)
-                    except AssertionError as error:
-                        assert str(error) == 'Line escaped whole-range PMP authorization', 'Protection control failed for a different reason'
-                        if 'lineProtection' not in burst_guards:
-                            burst_guards.append('lineProtection')
-                    else:
-                        raise AssertionError('Line oracle accepted an unauthorized range')
-                cache_report = checked.get('dataCache')
-                translation_report = checked.get('translation')
-                if name == 'pbmt_io_integer_stream':
-                    assert translation_report.get('ioBusyWaits', 0), 'IO translation never waited for older backend work'
-                if name in ('pbmt_io_fetch_success', 'pbmt_io_fetch_fault'):
-                    assert translation_report.get('ioLoadWaits', 0), 'IO translation never waited for its older load'
-                shared_report = checked.get('sharedCache')
-                if name == 'sv39_reuse':
-                    assert translation_report['pteReads'] == (3 if config.get('tlbEntries') else 99), 'Repeated page walk count'
-                if hasattr(program, 'translation_accesses') and (not config.get('asidBits') or config.get('tlbEntries', 0) in (0, 4)):
-                    expected_reads = 15 if config.get('asidBits') and config.get('tlbEntries') == 4 else 3 * program.translation_accesses
-                    assert translation_report['pteReads'] == expected_reads, 'ASID retention, zero-register selectors and ignored high bits'
+        group, accepted_memory, time_value, previous_tick = None, [], 0, False
+        request_event = 'ARCH_DATA_REQUEST' if fragmented_accesses(config) or config.get('virtualAddressBits') in (39, 48) or transport == 'axi' and config.get('dCacheBytes') else 'REQUEST'
+        for line in lines:
+            fields = line.split()
+            if not fields:
+                continue
+            k0 = fields[0]
+            if k0 == 'CYCLE' and config.get('enableCounters'):
+                cycle, tick = int(fields[1]), int(fields[2], 16)
+                assert tick == 1, 'Directed counter timebase must tick every cycle'
+                time_value = (time_value + int(previous_tick)) & MASK
+                previous_tick = bool(tick)
+                model.begin_cycle(cycle, time_value)
+            elif k0 == 'IRQ':
+                model.set_interrupts(int(fields[1], 16))
+            elif k0 == request_event and fields[1] != 'fetch':
+                assert config.get('enableCounters') or len(accepted_memory) < config.get('loadQueueEntries', 1), 'Second accepted memory operation before retirement'
+                accepted_memory.append((fields[1], int(fields[2], 16), int(fields[3]), int(fields[4], 16)))
+            elif k0 == 'FETCH_RETIRE':
+                group = retirement_group(fields, config['issueWidth'])
+            elif k0 == 'TRACE':
+                observed = tuple(int(v, 16) for v in fields[1:])
+                pending = model.interrupt_cause()
+                first = len(model.requests)
+                record = model.interrupt() if observed[8] >> 63 else advance()
+                owned_events = [event for event in model.requests[first:] if event[0] != 'fetch']
+                owned = bool(owned_events) and owned_events == accepted_memory[:len(owned_events)]
+                if owned:
+                    del accepted_memory[:len(owned_events)]
+                model.observe_retirement(record)
+                if observed[8] >> 63:
+                    expected_modes.append(getattr(model, 'privilege', 3))
+                if pending and not record[8] >> 63 and not record[7]:
+                    deferred = defer_interrupt(record, group, deferred, owned, config.get('loadQueueEntries', 1), bool(accepted_memory))
+                else:
+                    deferred = None
+                if record[8] >> 63:
+                    causes.append(record[8] & 63)
+                expected.append(record)
+        assert not accepted_memory, 'Accepted memory operation lacks retirement'
+        assert not config.get('enableCounters') or model.counter_cycle >= 0, 'Missing counter cycle observations'
+        if hasattr(program, 'interrupts'):
+            wanted_causes = [bit for index, bit in ((2, 11), (0, 3), (1, 7)) if program.interrupts['mask'] & (1 << index)]
+            assert causes == wanted_causes, f'{name}: interrupt delivery or priority {causes} != {wanted_causes}'
+            start = next((i for i, line in enumerate(lines) if line.startswith('IRQ_START ')), None)
+            assert start is not None, f'{name}: stimulus never activated'
+            if program.interrupts['mode'] == 7:
+                assert any(line.startswith('TRACE ') and int(line.split()[2], 16) == program.interrupts['target']
+                           and int(line.split()[8], 16) == 0 for line in lines[:start]), f'{name}: target did not retire before interrupt assertion'
+        model_registers = model.registers
+        model_bus = model.bus
+        model_requests = model.requests
+        model_request_privileges = model.request_privileges
+        model_local_fetch_faults = model.local_fetch_faults
+    else:
+        expected, expected_atomics, expected_modes, model_registers, model_bus, model_requests, model_request_privileges, model_local_fetch_faults = ref
+    actual = [tuple(int(v, 16) for v in line.split()[1:]) for line in lines if line.startswith('TRACE ')]
+    bus = [(v[1], int(v[2], 16), int(v[3]), int(v[4], 16))
+           for line in lines if line.startswith('BUS ') for v in [line.split()]]
+    assert len(actual) == len(expected), f'{name}: trace length {len(actual)} != {len(expected)}'
+    if hasattr(program, 'floating_memory'):
+        accesses = [record for record in actual if record[2] & 127 in (7, 0x27)]
+        assert tuple(sum(record[7] == fault for record in accesses) for fault in (0, 1)) == program.floating_memory, 'Floating translation did not exercise its memory and fault contracts'
+    for index, (observed, wanted) in enumerate(zip(actual, expected)):
+        assert observed == wanted, f'{name} trace {index}:\nactual {observed}\nexpected {wanted}'
+    assert all(any(record[1:3] == (pc, instruction) and bool(record[7]) == fault for record in actual)
+               for pc, instruction, fault in getattr(program, 'required_memory', [])), 'Required memory target did not execute'
+    assert all(model_registers[register] == value for register, value in getattr(program, 'expected_registers', {}).items()), 'Directed program register result'
+    for pc, raw in getattr(program, 'required_traps', []):
+        assert any(record[1:3] == (pc, raw) and record[7:] == (1, 2, raw) for record in actual), 'Required precise illegal instruction trap missing'
+    if hasattr(program, 'cancelled_value'):
+        pc, raw, target = program.cancelled_value
+        assert any(line.startswith(f'ARCH_FETCH {pc:016x} 0 {raw:08x} ') for line in lines), 'Wrong-path half value was not fetched'
+        assert any(line.startswith('ARCH_CANCEL ') and int(line.split()[-1], 16) == target for line in lines) and not any(record[1] == pc for record in actual), 'Wrong-path half value was not cancelled'
+    pipeline_events = check_pipeline_events(lines, config, program) if hasattr(program, 'pipeline_groups') or hasattr(program, 'pipeline_recovery') else None
+    data_bus = [event for event in bus if event[0] != 'fetch']
+    expected_bus = [event for event in model_bus if event[0] != 'fetch']
+    cache_report = None
+    translation_report = None
+    shared_report = None
+    fragment_guards = []
+    reservation_guards = []
+    has_line_beat = False
+    line_protection = False
+    if config.get('virtualAddressBits') in (39, 48) and transport == 'memory':
+        check_core_translations(lines, config, program, model_requests)
+    elif transport == 'axi' and (fragmented_accesses(config) or config.get('virtualAddressBits') in (39, 48) or config.get('dCacheBytes') or any(event[0] == 'atomic' for event in model_requests) or config.get('enableBurstRefill') or name in ('fence_ordering', 'synchronization')):
+        checked = check_multicore(raw_lines, config, program, name, atomic_metadata=True)
+        if seed == 1 and any('ATOMIC_ACCEPT ' in line for line in raw_lines):
+            reservation_guards = check_event_guards(raw_lines, config, program, name, [('atomicParentFault', next(i for i, line in enumerate(raw_lines) if event_fields(line)[:1] == ['ATOMIC_ACCEPT']), 5, 1, 'Invalid accepted atomic instruction')])
+        if name in ('exceptions', 'narrow_memory', 'atomic_denied') and atomic_translation_entries(config):
+            access_kind = {'exceptions': 'write', 'narrow_memory': 'read', 'atomic_denied': 'atomic'}[name]
+            accesses = {}
+            for index, line in enumerate(raw_lines):
+                fields = event_fields(line)
+                if fields[:1] == ['LSU_REQUEST']:
+                    accesses[tuple(int(v, 16) for v in fields[1:4])] = {3: 'read', 7: 'read', 35: 'write', 39: 'write', 47: 'atomic'}.get(int(fields[4], 16) & 127)
+                elif fields[:1] == ['LSU_RESPONSE'] and int(fields[4], 16) and int(fields[5], 16) in (5, 7) and accesses.get(tuple(int(v, 16) for v in fields[1:4])) == access_kind:
+                    break
             else:
-                assert data_bus == expected_bus, f'{name}: unexpected data accesses\nactual {data_bus}\nexpected {expected_bus}'
-            if hasattr(program, 'required_atomics'):
-                assert sum(line.split()[:2] == ['REQUEST', 'atomic'] for line in lines) == program.required_atomics, 'Required translated atomic requests were not exercised'
-            if hasattr(program, 'required_fetch'):
-                pc, instruction = program.required_fetch
-                assert any(line.startswith(f'ARCH_FETCH {pc:016x} 0 {instruction:08x} ') for line in lines), 'Required translated compressed instruction was not fetched'
-            if transport == 'memory':
-                assert [tuple(int(value, 16) for value in line.split()[1:]) for line in lines if line.startswith('ATOMIC ')] == expected_atomics, 'Memory atomic metadata differs from independent instructions'
-                requests = [(v[1], int(v[2], 16), int(v[3]), int(v[4], 16)) for line in lines
-                            if line.startswith('REQUEST ') for v in [line.split()] if v[1] != 'fetch']
-                if config.get('virtualAddressBits') not in (39, 48):
-                    assert requests == [r for r in model.requests if r[0] != 'fetch'], f'{name}: unexpected Core requests'
-            if not config.get('dCacheBytes') and config.get('virtualAddressBits') not in (39, 48) and (config.get('enableUserMode') or any(line.startswith('ACCESS_PRIVILEGE ') for line in lines)):
-                check_access_privileges(lines, expected_modes, model.requests, model.request_privileges, config.get('enableUserMode', False))
-            fetches = check_fetches(lines, dict(config, fetchBeatBytes=8) if transport == 'memory' else config, program.faults, model.local_fetch_faults)
-            if name == 'pipeline_redirect':
-                fault = program.faults['fetch']
-                assert any(line.startswith(f'FETCH {fault:016x} 2 ') for line in lines), 'Wrong-path fetch fault was not exercised'
-            if name == 'pipeline_reuse':
-                assert fetches['architecturalTagWraps'] > 0, 'Instruction identity wraparound was not exercised'
-            for line in lines:
-                if line.startswith('COVER '):
-                    observed_coverage = list(map(int, line.split()[1:]))
-                    if transport == 'memory' and config['iCacheBytes']:
-                        observed_coverage[5] = fetches['architecturalTagWraps']
-                    coverage = [a + b for a, b in zip(coverage, observed_coverage)]
-                elif line.startswith('PIPELINE '):
-                    occupancy, stalls = map(int, line.split()[1:])
-                    pipeline_max = max(pipeline_max, occupancy)
-                    dependency_stalls += stalls
-            count += len(actual)
-            elapsed = next(int(line.split()[1]) for line in lines if line.startswith('CYCLES '))
-            issue_streak, retire_streak = next(tuple(map(int, line.split()[1:])) for line in lines if line.startswith('THROUGHPUT '))
-            full_width = name in ('pipeline_integer_stream', 'pipeline_dependency_stream', *(['pipeline_dependency_chain'] if config.get('issueWidth', 1) == 1 else [])) and config.get('virtualAddressBits') not in (39, 48)
-            full_width |= name == 'sv39_integer_stream' and bool(config.get('tlbEntries'))
-            if full_width and config['iCacheBytes']:
-                assert min(issue_streak, retire_streak) >= 64, f'{name}: native cached pipeline did not sustain the configured issue and retirement width'
-            metric_config = config if transport == 'axi' else dict(config, fabricReadSlots=0)
-            if transport == 'axi' and config.get('l2CacheBytes') and shared_report is None:
-                shared_report = check_shared_cache(raw_lines, config)
-            reports.append(dict(test=name, seed=seed, events=len(actual), cycles=elapsed, performance=performance_metrics(lines, metric_config),
-                                loadedMemoryHash=hashlib.sha256(image.read_bytes()).hexdigest(), retirementHash=hashlib.sha256(json.dumps(actual).encode()).hexdigest(),
-                                busTransactions=len(bus), axiReadBeats=sum(line.startswith(('READ ', 'LINE_BEAT ')) for line in lines), fetches=fetches,
-                                issueStreak=issue_streak, retireStreak=retire_streak,
-                                **(dict(fragmentGuards=fragment_guards) if getattr(program, 'fragmented_floating', False) else {}),
-                                reservationGuards=reservation_guards,
-                                **(dict(pipeline=pipeline_events) if pipeline_events is not None else {}),
-                                **(dict(translation=translation_report) if translation_report is not None else {}),
-                                **(dict(sharedCache=shared_report) if shared_report is not None else {}),
-                                **(dict(dataCache=cache_report) if cache_report is not None else {})))
-        print(f'  {name}: {len(expected)} events, three bus schedules', flush=True)
-    assert reports, 'No selected scalar program'
+                raise AssertionError('Missing locally rejected access class')
+            checked['translation']['rejectionGuards'] = check_event_guards(raw_lines, config, program, name, [('missing' + access_kind.capitalize() + 'Response', index, None, 0, 'Retirement preceded its LSU completion')])
+        if name == 'sv39_atomic' and atomic_translation_entries(config):
+            assert checked['translation'].get('hits'), 'Atomic translation context was not exercised'
+            index = next(i for i, line in enumerate(raw_lines) if (fields := event_fields(line))[:2] == ['TRANSLATE_REQUEST', '1'] and int(fields[9], 16) and int(fields[3], 16) != 3)
+            parent_index = next(i for i, line in enumerate(raw_lines) if (fields := line.split())[:1] == ['LSU_REQUEST'] and int(fields[4], 16) & 127 == 47)
+            checked['translation']['atomicClassGuards'] = check_event_guards(raw_lines, config, program, name, [('translationAtomic', index, 9, 1, 'Translation atomic class differs from live parent'), ('translationParent', parent_index, 4, 16, 'LSU parent lacks a unique live fetch occurrence')])
+        if getattr(program, 'fragmented_floating', False):
+            mutations, records = [], list(map(event_fields, raw_lines))
+            controls = [('floatingPayload', 7, config['floatingPointBits'] - 1), ('floatingStatus', 8, 0), ('floatingFlags', 9, 0)]
+            if 14 in program.expected_registers: controls += [('floatingLoadStatus', 14, 0), ('floatingLoadFlags', 15, 0)]
+            for label, register, bit in controls:
+                index = next(i for i, record in reversed(list(enumerate(records))) if record and record[0] == 'TRACE' and int(record[5], 16) == register)
+                wanted = tuple(int(value, 16) for value in records[index][1:])
+                wrong = (*wanted[:6], wanted[6] ^ (1 << bit), *wanted[7:])
+                mutations.append((label, index, 7, 1 << bit, f'{name} hart 0:\nactual {wrong}\nexpected {wanted}'))
+            for event, label, field, error in (('ARCH_DATA_REQUEST', 'splitRefill', 7, 'Split child enlarged refill'), ('CACHE_SAMPLE', 'splitSample', 2, 'Cache sample differs from independent shared memory'), ('CACHE_STORE', 'splitStore', 2, 'Physical data service lacks unique LSU or page-table owner')):
+                target = getattr(program, 'data_cache', {}).get('addresses', (base + 0x103f,))[0]
+                index = next((i for i, record in enumerate(records) if record and record[0] == event and int(record[2 if event == 'ARCH_DATA_REQUEST' else 1], 16) == target), None)
+                if index is not None: mutations.append((label, index, field, 3 if event == 'ARCH_DATA_REQUEST' else 1, error))
+            fragment_guards = check_event_guards(raw_lines, config, program, name, mutations)
+        has_line_beat = any('LINE_BEAT ' in line for line in lines)
+        if config.get('enableBurstRefill') and name == 'pmp_fetch':
+            fault_trace = next(tuple(int(value, 16) for value in line.split()[1:]) for line in lines
+                               if line.startswith('TRACE ') and int(line.split()[9], 16) == 1)
+            index = next(index for index, line in enumerate(lines) if line.startswith('ARCH_REQUEST ') and int(line.split()[1], 16) == fault_trace[1])
+            tag = int(lines[index].split()[2], 16)
+            forged = [*lines[:index + 1], f'REQUEST fetch {fault_trace[1] & ~63:x} 64 0 {tag:x}', *lines[index + 1:]]
+            try:
+                check_multicore(forged, config, program, name, atomic_metadata=True)
+            except AssertionError as error:
+                assert str(error) == 'Line escaped whole-range PMP authorization', 'Protection control failed for a different reason'
+                line_protection = True
+            else:
+                raise AssertionError('Line oracle accepted an unauthorized range')
+        cache_report = checked.get('dataCache')
+        translation_report = checked.get('translation')
+        if name == 'pbmt_io_integer_stream':
+            assert translation_report.get('ioBusyWaits', 0), 'IO translation never waited for older backend work'
+        if name in ('pbmt_io_fetch_success', 'pbmt_io_fetch_fault'):
+            assert translation_report.get('ioLoadWaits', 0), 'IO translation never waited for its older load'
+        shared_report = checked.get('sharedCache')
+        if name == 'sv39_reuse':
+            assert translation_report['pteReads'] == (3 if config.get('tlbEntries') else 99), 'Repeated page walk count'
+        if hasattr(program, 'translation_accesses') and (not config.get('asidBits') or config.get('tlbEntries', 0) in (0, 4)):
+            expected_reads = 15 if config.get('asidBits') and config.get('tlbEntries') == 4 else 3 * program.translation_accesses
+            assert translation_report['pteReads'] == expected_reads, 'ASID retention, zero-register selectors and ignored high bits'
+    else:
+        assert data_bus == expected_bus, f'{name}: unexpected data accesses\nactual {data_bus}\nexpected {expected_bus}'
+    if hasattr(program, 'required_atomics'):
+        assert sum(line.split()[:2] == ['REQUEST', 'atomic'] for line in lines) == program.required_atomics, 'Required translated atomic requests were not exercised'
+    if hasattr(program, 'required_fetch'):
+        pc, instruction = program.required_fetch
+        assert any(line.startswith(f'ARCH_FETCH {pc:016x} 0 {instruction:08x} ') for line in lines), 'Required translated compressed instruction was not fetched'
+    if transport == 'memory':
+        assert [tuple(int(value, 16) for value in line.split()[1:]) for line in lines if line.startswith('ATOMIC ')] == expected_atomics, 'Memory atomic metadata differs from independent instructions'
+        requests = [(v[1], int(v[2], 16), int(v[3]), int(v[4], 16)) for line in lines
+                    if line.startswith('REQUEST ') for v in [line.split()] if v[1] != 'fetch']
+        if config.get('virtualAddressBits') not in (39, 48):
+            assert requests == [r for r in model_requests if r[0] != 'fetch'], f'{name}: unexpected Core requests'
+    if not config.get('dCacheBytes') and config.get('virtualAddressBits') not in (39, 48) and (config.get('enableUserMode') or any(line.startswith('ACCESS_PRIVILEGE ') for line in lines)):
+        check_access_privileges(lines, expected_modes, model_requests, model_request_privileges, config.get('enableUserMode', False))
+    fetches = check_fetches(lines, dict(config, fetchBeatBytes=8) if transport == 'memory' else config, program.faults, model_local_fetch_faults)
+    if name == 'pipeline_redirect':
+        fault = program.faults['fetch']
+        assert any(line.startswith(f'FETCH {fault:016x} 2 ') for line in lines), 'Wrong-path fetch fault was not exercised'
+    if name == 'pipeline_reuse':
+        assert fetches['architecturalTagWraps'] > 0, 'Instruction identity wraparound was not exercised'
+    local_coverage = [0] * 6
+    local_pipeline_max, local_stalls = 0, 0
+    for line in lines:
+        if line.startswith('COVER '):
+            observed_coverage = list(map(int, line.split()[1:]))
+            if transport == 'memory' and config['iCacheBytes']:
+                observed_coverage[5] = fetches['architecturalTagWraps']
+            local_coverage = [a + b for a, b in zip(local_coverage, observed_coverage)]
+        elif line.startswith('PIPELINE '):
+            occupancy, stalls = map(int, line.split()[1:])
+            local_pipeline_max = max(local_pipeline_max, occupancy)
+            local_stalls += stalls
+    elapsed = next(int(line.split()[1]) for line in lines if line.startswith('CYCLES '))
+    issue_streak, retire_streak = next(tuple(map(int, line.split()[1:])) for line in lines if line.startswith('THROUGHPUT '))
+    full_width = name in ('pipeline_integer_stream', 'pipeline_dependency_stream', *(['pipeline_dependency_chain'] if config.get('issueWidth', 1) == 1 else [])) and config.get('virtualAddressBits') not in (39, 48)
+    full_width |= name == 'sv39_integer_stream' and bool(config.get('tlbEntries'))
+    if full_width and config['iCacheBytes']:
+        assert min(issue_streak, retire_streak) >= 64, f'{name}: native cached pipeline did not sustain the configured issue and retirement width'
+    metric_config = config if transport == 'axi' else dict(config, fabricReadSlots=0)
+    if transport == 'axi' and config.get('l2CacheBytes') and shared_report is None:
+        shared_report = check_shared_cache(raw_lines, config)
+    check_finished = monotonic()
+    sim_s, check_s = sim_finished - sim_started, check_finished - sim_finished
+    report = dict(test=name, seed=seed, events=len(actual), cycles=elapsed, performance=performance_metrics(lines, metric_config),
+                  loadedMemoryHash=image_hash, retirementHash=hashlib.sha256(json.dumps(actual).encode()).hexdigest(),
+                  busTransactions=len(bus), axiReadBeats=sum(line.startswith(('READ ', 'LINE_BEAT ')) for line in lines), fetches=fetches,
+                  issueStreak=issue_streak, retireStreak=retire_streak,
+                  **(dict(fragmentGuards=fragment_guards) if getattr(program, 'fragmented_floating', False) else {}),
+                  reservationGuards=reservation_guards,
+                  **(dict(pipeline=pipeline_events) if pipeline_events is not None else {}),
+                  **(dict(translation=translation_report) if translation_report is not None else {}),
+                  **(dict(sharedCache=shared_report) if shared_report is not None else {}),
+                  **(dict(dataCache=cache_report) if cache_report is not None else {}),
+                  seconds=sim_s + check_s, timing=dict(sim=sim_s, check=check_s, total=sim_s + check_s))
+    return report, local_coverage, local_pipeline_max, local_stalls, has_line_beat, line_protection, str(log), len(expected)
+
+
+def compare(binary, directory, config, transport='axi', selected=(), jobs=None):
+    base = int(config['resetVector'])
+    coverage = [0] * 6
+    coverage_names = (('awBeforeW', 'wBeforeAw', 'awWithW', 'arStall', 'awStall', 'wStall') if transport == 'axi'
+                      else ('overlap', 'instructionStall', 'dataStall', 'responseDelay', 'permissionReject', 'architecturalTagWrap' if config['iCacheBytes'] else 'tagWrap'))
+    count = 0
+    reports, burst_guards = [], []
+    pipeline_max, dependency_stalls = 0, 0
+    tasks, case_programs = [], {}
+    for name, program in cases(base, config['pmpEntries'] != 0, config['enableInterrupts'], config.get('enableUserMode', False), local_interrupt_base(config), config.get('enableSupervisorMode', False), config.get('virtualAddressBits') in (39, 48), config.get('dCacheWriteback', False), config.get('enableC', False), config.get('floatingPointBits', 0) if config.get('floatingPointBits') or any(name.startswith('floating_') for name in selected) else None, scalar=config):
+        if selected and name not in selected:
+            continue
+        image = directory / (name + '.hex')
+        image_bytes = ('\n'.join(f'{program.memory.get(base + i, 0):02x}' for i in range(65536)) + '\n').encode()
+        image.write_bytes(image_bytes)
+        image_hash = hashlib.sha256(image_bytes).hexdigest()
+        ref = None
+        if not (hasattr(program, 'interrupts') or config.get('enableCounters')):
+            model = Model(config, program.memory, program.faults)
+            expected, expected_atomics, expected_modes = [], [], [3]
+            for _ in range(2000):
+                first = len(model.requests)
+                record = model.step()
+                expected_modes.append(getattr(model, 'privilege', 3))
+                if any(event[0] == 'atomic' for event in model.requests[first:]):
+                    expected_atomics.append((model.atomic_operation, int(model.sc_eligible)))
+                expected.append(record)
+                if not record[7] and record[1] == program.stop:
+                    break
+            else:
+                raise AssertionError(f'{name}: reference program did not finish')
+            if hasattr(program, 'translation'):
+                assert all(model.registers[index] == value for index, value in program.translation.items()), 'Translation context did not select distinct physical data'
+            ref = (expected, expected_atomics, expected_modes, model.registers, model.bus, model.requests, model.request_privileges, model.local_fetch_faults)
+        case_programs[name] = program
+        for seed in (1, 17, 2026):
+            tasks.append((binary, directory, config, transport, name, program, seed, image.resolve(), image_hash, ref))
+    assert tasks, 'No selected scalar program'
+    workers = min(parallel_workers(jobs), len(tasks))
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            outcomes = list(executor.map(_compare_schedule, tasks))
+    else:
+        outcomes = [_compare_schedule(task) for task in tasks]
+    line_beat_source = None
+    line_protection_seen = False
+    case_events = {}
+    for report, local_coverage, local_max, local_stalls, has_line_beat, line_protection, log_path, expected_len in outcomes:
+        reports.append(report)
+        coverage = [a + b for a, b in zip(coverage, local_coverage)]
+        pipeline_max = max(pipeline_max, local_max)
+        dependency_stalls += local_stalls
+        count += report['events']
+        case_events[report['test']] = expected_len
+        if has_line_beat and line_beat_source is None:
+            line_beat_source = (report['test'], log_path)
+        line_protection_seen |= line_protection
+    for name in case_events:
+        print(f'  {name}: {case_events[name]} events, three bus schedules', flush=True)
+    if line_beat_source is not None:
+        beat_name, beat_log = line_beat_source
+        burst_guards = check_burst_guards(Path(beat_log).read_text().splitlines(), config, case_programs[beat_name], beat_name)
+    if line_protection_seen and 'lineProtection' not in burst_guards:
+        burst_guards.append('lineProtection')
     if not selected:
         assert all(coverage), f'{transport} coverage missing: {dict(zip(coverage_names, coverage))}'
         assert pipeline_max >= 2 and dependency_stalls, f'Pipeline coverage missing: {pipeline_max}, {dependency_stalls}'
-    return dict(events=count, cases=reports, lineOracleGuards=burst_guards, pipelineCoverage=dict(maxOccupancy=pipeline_max, dependencyStalls=dependency_stalls),
+    return dict(buildTiming=build_timing(directory / 'rtl', directory), events=count, cases=reports, lineOracleGuards=burst_guards,
+                pipelineCoverage=dict(maxOccupancy=pipeline_max, dependencyStalls=dependency_stalls),
+                slowestCases=slowest_cases(reports),
                 **{('busCoverage' if transport == 'axi' else 'portCoverage'): dict(zip(coverage_names, coverage))})
 
 
+SHARED_RECORDS = frozenset(('SHARED_AR', 'EXTERNAL_AR', 'SHARED_R', 'EXTERNAL_R', 'EXTERNAL_READS'))
+SINGLE_HART_EVENTS = frozenset((
+    'ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE',
+    'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE',
+    'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER',
+    'EARLY_LOAD', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE',
+    'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST',
+    'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE',
+    'BRANCH_RESOLVE', 'RECOVERY'))
+VALID_HART_EVENTS = frozenset((
+    'ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC',
+    'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT',
+    'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE',
+    'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST',
+    'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE'))
+
+
 def check_shared_cache(lines, config):
+    return consume(shared_records(config), (line.split() for line in log_lines(lines)))
+
+
+def shared_records(config):
     active, observed, counts = None, None, Counter()
 
     def finish(final=False):
@@ -1842,8 +2047,7 @@ def check_shared_cache(lines, config):
             counts['hits'] += 1
             counts['instructionHits' if privilege & 4 else 'dataHits'] += 1
 
-    for line in log_lines(lines):
-        fields = line.split()
+    while (fields := (yield)) is not None:
         if fields[:1] == ['EXTERNAL_READS']:
             assert observed is None, 'Duplicate external memory counters'
             observed = tuple(map(int, fields[1:]))
@@ -1878,7 +2082,7 @@ def check_shared_cache(lines, config):
 
 
 def check_shared_guards(lines, config):
-    source = list(log_lines(lines))
+    source = [line for line in log_lines(lines) if (fields := line.split(maxsplit=1)) and fields[0] in SHARED_RECORDS]
     def changed(prefix, field, value):
         index = next(i for i, line in enumerate(source) if line.startswith(prefix + ' '))
         fields = source[index].split()
@@ -2163,8 +2367,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         return response
 
     def protection(hart):
-        return ([models[hart].pmp_config(i) for i in range(config['pmpEntries'])],
-                [models[hart].csrs[0x3b0 + i] for i in range(config['pmpEntries'])])
+        return models[hart].pmp_snapshot()
 
     def retire_parts(hart, parent):
         parts = parent.get('parts', [])
@@ -2245,16 +2448,33 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         check_translation_result(walk, None, config, models[hart], translation_history[hart])
         implicit[hart] = None
 
+    regions = models[0]._regions
+    pa_bits = config['physicalAddressBits']
+    pa_limit = 1 << pa_bits
+    enable_counters = bool(config.get('enableCounters'))
+    enable_sstc = bool(config.get('enableSstc'))
+    enable_h = bool(config.get('enableHypervisorMode'))
+    enable_a = bool(config.get('enableA', True))
+    enable_zawrs = bool(config.get('enableZawrs'))
+    enable_c = bool(config.get('enableC'))
+    enable_svpbmt = bool(config.get('enableSvpbmt'))
+    enable_zicbom = bool(config.get('enableZicbom'))
+    issue_width = config.get('issueWidth', 1)
+    time_tick_cycles = software.get('timeTickCycles', 1) if software else 1
+    next_sstc = MASK + 1
+
     def cacheable(address, size=8):
-        return any(region.get('dataCacheable', False) and not region['device'] and region['readable']
-                   and int(region['base']) <= address and address + size <= int(region['base']) + int(region['size'])
-                   for region in config['memoryRegions'])
+        end = address + size
+        return any(r_cache and not r_dev and r_read and r_base <= address and end <= r_end
+                   for r_base, r_end, r_read, _, _, r_dev, _, r_cache in regions)
 
     def protected_read(hart, address, size, owner=None):
-        return address % size == 0 and 0 <= address <= (1 << config['physicalAddressBits']) - size and pmp_allowed(
-            [models[hart].pmp_config(i) for i in range(config['pmpEntries'])],
-            [models[hart].csrs[0x3b0+i] for i in range(config['pmpEntries'])], address, size, 'execute' if owner and owner.get('executeRead') else 'read',
-            config['physicalAddressBits'], owner['privilege'] if owner and 'privilege' in owner else models[hart].data_privilege())
+        if address % size != 0 or address < 0 or address > pa_limit - size:
+            return False
+        configs, addrs = models[hart].pmp_snapshot()
+        return pmp_allowed(
+            configs, addrs, address, size, 'execute' if owner and owner.get('executeRead') else 'read',
+            pa_bits, owner['privilege'] if owner and 'privilege' in owner else models[hart].data_privilege())
 
     def invalidating_write(owner):
         return owner and (owner['event'][0] == 'management' or cacheable(owner['event'][1], 1) and
@@ -2270,20 +2490,96 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         assert len(candidates) == 1, 'Physical data service lacks unique LSU or page-table owner'
         return candidates[0]
 
-    for line, epoch_writes in reservation_lines(lines, config.get('enableZawrs')):
+    shared = Consumer(shared_records(config)) if config.get('l2CacheBytes') and not legacy_scan() else None
+    source_iter = reservation_lines(lines, True) if enable_zawrs else log_lines(lines)
+    epoch_writes = ()
+    for item in source_iter:
+        if enable_zawrs:
+            line, epoch_writes = item
+        else:
+            line = item
+        if line.startswith('RESERVATION_STEP '):
+            assert enable_a, 'Reservation event with A disabled'
+            cycle = int(line[17:])
+            if not reservation_changes:
+                assert cycle in (0, 1) if reservation_cycle is None else cycle == reservation_cycle + 1, 'Reservation cycle gap'
+                reservation_cycle = cycle
+            else:
+                reservation_step(cycle)
+            continue
         fields = line.split()
-        if fields[:1] == ['RESERVATION_WAIT']:
+        if not fields:
+            continue
+        kind0 = fields[0]
+        if kind0 == 'CYCLE':
+            assert device is not None or enable_counters, 'Unexpected platform event'
+            cycle = int(fields[1])
+            tick = int(fields[2], 16)
+            external = int(fields[3], 16)
+            effective = int(fields[4], 16)
+            sleeping = int(fields[5], 16)
+            if device is not None:
+                device.begin_cycle(cycle, tick)
+                time_value = device.time
+            else:
+                external_time = (external_time + int(previous_tick)) & MASK
+                previous_tick = bool(tick)
+                time_value = external_time
+            overflow = False
+            if enable_counters:
+                for model in models:
+                    if model.begin_cycle(cycle, time_value):
+                        overflow = True
+            assert tick == int(cycle % time_tick_cycles == 0), 'Platform timebase divider mismatch'
+            if (overflow or interrupt_dirty or external != previous_external or
+                    time_value < previous_time or time_value >= next_timer or
+                    (enable_sstc and time_value >= next_sstc)):
+                expected_levels, wake_mask = 0, 0
+                next_sstc = MASK + 1
+                for hart, model in enumerate(models):
+                    levels = (device.levels(hart) if device is not None else 0) | ((external >> (3 * hart)) & 7)
+                    expected_levels |= levels << (3 * hart)
+                    model.set_interrupts(levels)
+                    wake[hart] = bool(model.csrs[0x304] & model.read_csr(0x344))
+                    wake_mask |= int(wake[hart]) << hart
+                    if enable_sstc and model.csrs[0x30a] >> 63:
+                        cmp_s = model.csrs[0x14d]
+                        if cmp_s > time_value and cmp_s < next_sstc:
+                            next_sstc = cmp_s
+                        if enable_h and ((model.csrs[0x60a] & (model.csrs[0x30a] | (MASK ^ (3 << 62)))) >> 63):
+                            delta_h = model.csrs[0x605]
+                            v_target = (model.csrs[0x24d] - delta_h) & MASK
+                            if v_target > time_value and v_target < next_sstc:
+                                next_sstc = v_target
+                            v_wrap = (-delta_h) & MASK
+                            if v_wrap > time_value and v_wrap < next_sstc:
+                                next_sstc = v_wrap
+                next_timer = min((value for value in device.compare if value > device.time), default=MASK + 1) if device is not None else MASK + 1
+                interrupt_dirty, previous_external = False, external
+            previous_time = time_value
+            assert effective == expected_levels, f'Platform interrupt mismatch at cycle {cycle}'
+            assert sleeping == waiting_mask, f'Architectural wait mismatch at cycle {cycle}'
+            waking = waiting_mask & wake_mask
+            if waking:
+                waiting_mask &= ~waking
+                while waking:
+                    bit = waking & -waking
+                    hart = bit.bit_length() - 1
+                    sleep_cycles[hart] += cycle - wait_started[hart] + 1
+                    waiting[hart] = False
+                    waking ^= bit
+            continue
+        if shared and kind0 in SHARED_RECORDS:
+            shared.send(fields)
+        if kind0 == 'RESERVATION_WAIT':
             hart, pc, word, cycle = int(fields[1]), int(fields[2], 16), int(fields[3], 16), int(fields[4])
-            assert config.get('enableZawrs') and 0 <= hart < harts and word in (0x00d00073, 0x01d00073) and cycle >= 0
+            assert enable_zawrs and 0 <= hart < harts and word in (0x00d00073, 0x01d00073) and cycle >= 0
             key = hart, pc, word
             wait_owners[key] = wait_owners.get(key, 0) + 1
             assert wait_owners[key] <= 64, 'Reservation wait exceeded its finite quantum'
             continue
-        if fields[:1] == ['RESERVATION_STEP']:
-            assert config.get('enableA', True), 'Reservation event with A disabled'
-            reservation_step(int(fields[1])); continue
-        if fields[:1] == ['WRITE_ACK']:
-            hart, address, mask, response, exclusive = int(fields[1]), *(int(value, 16) for value in fields[2:])
+        if kind0 == 'WRITE_ACK':
+            hart, address, mask, response, exclusive = int(fields[1]), int(fields[2], 16), int(fields[3], 16), int(fields[4], 16), int(fields[5], 16)
             assert 0 <= hart < harts and address % 8 == 0 and 0 <= mask < 256 and exclusive in (0, 1) and response in range(4) and reservation_cycle is not None
             writer = maintenance if maintenance and maintenance['hart'] == hart and maintenance['bus'] else next((owner for owner in owners.values() if owner['hart'] == hart and owner['bus'] and owner['event'][0] in ('write', 'atomic')), None)
             assert writer is not None, 'Write acknowledgement lacks its accepted owner'
@@ -2292,15 +2588,15 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             assert address == expected_address & ~7 and mask == expected_mask and bool(exclusive) == (writer is not maintenance and writer['event'][0] == 'atomic'), 'Write acknowledgement changed address or bytes'
             if response == int(bool(exclusive)): reservation_changes.append(('write', address, mask))
             continue
-        if fields[:1] == ['COVER']:
+        if kind0 == 'COVER':
             covers.append(list(map(int, fields[1:])))
             continue
-        if fields[:1] == ['WORK_CYCLE']:
+        if kind0 == 'WORK_CYCLE':
             hart, terminal, cycle = map(int, fields[1:])
             assert 0 <= hart < harts and terminal in (0, 1) and (hart, terminal) not in work_samples, 'Duplicate or malformed work interval'
             work_samples[hart, terminal] = cycle, dict(cache_counts[hart])
             continue
-        if fields[:1] == ['INVALIDATE']:
+        if kind0 == 'INVALIDATE':
             recipient, address, cycle = int(fields[1]), int(fields[2], 16), int(fields[3])
             assert data_cache and config.get('dCacheRefillBytes', 8) == 64 and 0 <= recipient < harts and cycle >= 0 and address % 64 == 0, 'Invalid cache invalidation recipient'
             writers = [owner for owner in owners.values() if owner and owner['event'][1] // 64 == address // 64 and (writeback or invalidating_write(owner))]
@@ -2314,93 +2610,62 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                         address // 64) % (config['dCacheBytes'] // (64 * config.get('dCacheWays', 1))) == (access['event'][1] // 64) % (config['dCacheBytes'] // (64 * config.get('dCacheWays', 1))):
                     access['invalidated'] = True
             continue
-        if fields[:1] == ['RESULT']:
+        if kind0 == 'RESULT':
             results.append((int(fields[1]), int(fields[2], 16)))
             continue
-        if fields[:1] == ['PHYSICAL_RESULT']:
+        if kind0 == 'PHYSICAL_RESULT':
             assert writeback and software, 'Unexpected physical result snapshot'
             physical_results.append((int(fields[1]), int(fields[2], 16)))
             continue
-        if fields == ['PASS']:
+        if kind0 == 'PASS' and len(fields) == 1:
             passed = True
             continue
-        if fields[:1] == ['CYCLE']:
-            assert device is not None or config.get('enableCounters'), 'Unexpected platform event'
-            cycle, tick = int(fields[1]), int(fields[2], 16)
-            external, effective, sleeping = (int(value, 16) for value in fields[3:])
-            if device is not None:
-                device.begin_cycle(cycle, tick)
-            else:
-                external_time = (external_time + int(previous_tick)) & MASK
-                previous_tick = bool(tick)
-            time_value = device.time if device is not None else external_time
-            for model in models:
-                model.begin_cycle(cycle, time_value)
-            assert tick == int(cycle % (software['timeTickCycles'] if software else 1) == 0), 'Platform timebase divider mismatch'
-            if config.get('enableCounters') or interrupt_dirty or external != previous_external or time_value < previous_time or time_value >= next_timer:
-                expected_levels, wake_mask = 0, 0
-                for hart, model in enumerate(models):
-                    levels = (device.levels(hart) if device is not None else 0) | ((external >> (3 * hart)) & 7)
-                    expected_levels |= levels << (3 * hart)
-                    model.set_interrupts(levels)
-                    wake[hart] = bool(model.csrs[0x304] & model.read_csr(0x344))
-                    wake_mask |= int(wake[hart]) << hart
-                next_timer = min((value for value in device.compare if value > device.time), default=MASK + 1) if device is not None else MASK + 1
-                interrupt_dirty, previous_external = False, external
-            previous_time = time_value
-            assert effective == expected_levels, f'Platform interrupt mismatch at cycle {cycle}'
-            assert sleeping == waiting_mask, f'Architectural wait mismatch at cycle {cycle}'
-            waking = waiting_mask & wake_mask
-            waiting_mask &= ~waking
-            while waking:
-                bit = waking & -waking
-                hart = bit.bit_length() - 1
-                sleep_cycles[hart] += cycle - wait_started[hart] + 1
-                waiting[hart] = False
-                waking ^= bit
-            continue
-        if fields[:1] == ['CONSOLE']:
+        if kind0 == 'CONSOLE':
             assert software and console_events and console_events.popleft() == (int(fields[1]), int(fields[2], 16)), 'Console byte without matching software service'
             continue
-        if fields[:1] == ['EXCLUSIVE']:
+        if kind0 == 'EXCLUSIVE':
             assert observed_reservations is None
             observed_reservations = int(fields[1])
             continue
-        if fields[:1] == ['CYCLES']:
+        if kind0 == 'CYCLES':
             assert elapsed_cycles is None
             elapsed_cycles = int(fields[1])
             continue
-        if fields[:1] == ['READ_CONCURRENCY']:
+        if kind0 == 'READ_CONCURRENCY':
             assert read_observed is None, 'Duplicate read-concurrency summary'
             read_observed = tuple(map(int, fields[1:]))
             continue
-        if fields[:1] == ['EXTERNAL_READS']:
+        if kind0 == 'EXTERNAL_READS':
             assert external_memory is None, 'Duplicate external memory counters'
             external_memory = dict(zip(('reads', 'readBytes', 'dataReads', 'dataReadBytes'), map(int, fields[1:])))
             continue
-        if fields[:1] == ['LINE_CONCURRENCY']:
+        if kind0 == 'LINE_CONCURRENCY':
             assert line_observed is None, 'Duplicate line-concurrency summary'
             line_observed = tuple(map(int, fields[1:]))
             assert len(line_observed) == 2 and min(line_observed) >= 0
             continue
-        if fields[:1] == ['RECOVERY']:
+        if kind0 == 'RECOVERY':
             hart = int(fields[1])
             assert 0 <= hart < harts
             fetch_checks[hart].send((line, fields))
             continue
-        if fields[:1] == ['HART']:
+        if kind0 == 'HART':
             hart, fields = int(fields[1]), fields[2:]
-        elif harts == 1 and fields and fields[0] in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER', 'EARLY_LOAD', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
+        elif harts == 1 and kind0 in SINGLE_HART_EVENTS:
             hart = 0
         else:
             continue
         assert 0 <= hart < harts
-        explicit_source = int(fields[1]) if fields[:1] == ['SOURCE'] else None
-        if explicit_source is not None:
+        if fields and fields[0] == 'SOURCE':
+            explicit_source = int(fields[1])
             fields = fields[2:]
-        transport_tag = int(fields[1], 16) if fields[:1] == ['TAG'] else None
-        if transport_tag is not None:
+        else:
+            explicit_source = None
+        if fields and fields[0] == 'TAG':
+            transport_tag = int(fields[1], 16)
             fields = fields[2:]
+        else:
+            transport_tag = None
         kind = fields[0]
         if kind == 'LSU_CANCEL' and reservation_cycle is not None: reservation_changes.append(('clear', hart))
         if kind in ('PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY'):
@@ -2432,22 +2697,22 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             tag = (int(fields[5], 16) if kind in ('ARCH_DATA_REQUEST', 'REQUEST') else int(fields[3], 16) if kind in ('ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE') else
                    active['tag'] if active and physical_source % 2 and not active.get('walk') else None)
             architectural[hart] = lsu_slots[hart].get(tag) or (active.get('access') if active and active.get('tag') == tag and not active.get('walk') else None)
-        if kind != 'TRACE':
-            fetch_checks[hart].send((line, fields))
+        if kind != 'TRACE' and kind in FETCH_CHECKER_EVENTS:
+            if (kind not in ('TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE') or fields[1] == '0') and (kind != 'BUS' or fields[1] == 'fetch'):
+                fetch_checks[hart].send((line, fields))
         if kind == 'EARLY_LOAD':
             early_loads[hart][int(fields[1], 16), int(fields[2], 16)] = int(fields[3], 16)
             continue
         if kind == 'FETCH_RETIRE':
             retire_tags[hart][int(fields[1], 16)] = int(fields[2], 16)
-            retirement_groups[hart] = retirement_group(fields, config.get('issueWidth', 1))
+            retirement_groups[hart] = retirement_group(fields, issue_width)
             continue
         if kind in ('ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER'):
             if kind == 'ARCH_REQUEST':
                 assert wide_fetch or active is None or active['hart'] != hart or active['event'][0] != 'fetch', 'New fetch replaced an undrained instruction owner'
                 fetch_privileges[hart] = retired_privileges[hart]
-                ctx = (int(fields[2], 16),
-                    [models[hart].pmp_config(index) for index in range(config['pmpEntries'])],
-                    [models[hart].csrs[0x3b0 + index] for index in range(config['pmpEntries'])])
+                pmp_cfgs, pmp_addrs = models[hart].pmp_snapshot()
+                ctx = (int(fields[2], 16), pmp_cfgs, pmp_addrs)
                 fetch_protection[hart] = ctx
                 fetch_protection_by_tag[hart][ctx[0]] = ctx
             tag_ctx = fetch_protection_by_tag[hart].pop(int(fields[4], 16), None) if kind == 'ARCH_FETCH' else None
@@ -2479,7 +2744,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 concurrent['instructionCancelDuringDataService'] += int(any(owner['event'][0] == 'fetch' for owner in local) and
                     any(owner['event'][0] != 'fetch' for owner in local))
             continue
-        assert kind in ('ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'REQUEST', 'ACCESS_PRIVILEGE', 'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE', 'TRAP_CONTEXT', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE', 'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE'), 'Unknown hart event'
+        assert kind in VALID_HART_EVENTS, 'Unknown hart event'
         if kind == 'ATOMIC_ACCEPT':
             pc, word, address, size, fault, tag, slot = [int(value, 10 if index == 3 else 16) for index, value in enumerate(fields[1:])]
             assert config.get('enableA', True) and not fault and word & 127 == 47 and size in (4, 8), 'Invalid accepted atomic instruction'
@@ -3055,18 +3320,21 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         elif kind == 'IRQ':
             if device is None:
                 models[hart].set_interrupts(int(fields[1], 16))
+                interrupt_dirty = True
                 if models[hart].csrs[0x304] & models[hart].read_csr(0x344):
                     waiting[hart] = False
             else:
-                assert int(fields[1], 16) == sum((bool(models[hart].csrs[0x344] & (1 << bit)) << index)
-                                               for index, bit in enumerate((3, 7, 11))), 'Retirement IRQ disagrees with cycle sample'
+                mip = models[hart].csrs[0x344]
+                assert int(fields[1], 16) == (((mip >> 3) & 1) | ((mip >> 6) & 2) | ((mip >> 9) & 4)), 'Retirement IRQ disagrees with cycle sample'
         elif kind == 'TRAP_CONTEXT':
-            assert config.get('enableHypervisorMode') and len(fields) == 7, 'Invalid H trap observation'
+            assert enable_h and len(fields) == 7, 'Invalid H trap observation'
             observed_traps[hart].append(tuple(int(value, 16) for value in fields[1:]))
             check_trap_context(hart)
         elif kind == 'TRACE':
             assert not waiting[hart], 'Architectural event while waiting without a wakeup'
-            observed = tuple(int(v, 16) for v in fields[1:])
+            observed = (int(fields[1], 16), int(fields[2], 16), int(fields[3], 16), int(fields[4], 16),
+                        int(fields[5], 16), int(fields[6], 16), int(fields[7], 16), int(fields[8], 16),
+                        int(fields[9], 16), int(fields[10], 16))
             stalled = wait_owners.pop((hart, observed[1], observed[2]), 0)
             reservation_waits[hart] += int(stalled > 0 and not observed[7])
             if observed[7]:
@@ -3176,6 +3444,8 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 translation_counts['dirtyPteBarriers'] += 1
             wake[hart] = bool(models[hart].csrs[0x304] & models[hart].read_csr(0x344))
             wake_mask = (wake_mask & ~(1 << hart)) | (int(wake[hart]) << hart)
+            if enable_sstc and (wanted[7] or (wanted[2] & 127) == 0x73):
+                interrupt_dirty = True
             if wanted[7]:
                 waiting[hart] = False
                 if tracked_lsu:
@@ -3184,10 +3454,10 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             elif wanted[2] == 0x10500073:
                 waiting[hart] = config['enableInterrupts'] and not wake[hart]
                 if waiting[hart]:
-                    wait_started[hart] = device.cycle + 1 if device is not None else models[hart].counter_cycle + 1 if config.get('enableCounters') else 0
+                    wait_started[hart] = device.cycle + 1 if device is not None else models[hart].counter_cycle + 1 if enable_counters else 0
             waiting_mask = (waiting_mask & ~(1 << hart)) | (int(waiting[hart]) << hart)
             events += 1
-            if any(owner is not None for owner in owners.values() if owner and owner['hart'] != hart):
+            if harts > 1 and owners and any(owner is not None for owner in owners.values() if owner and owner['hart'] != hart):
                 concurrent['trapDuringPeerService'] += int(bool(wanted[7]))
                 concurrent['redirectDuringPeerService'] += int(wanted[3] != wanted[1] + 4)
             if not wanted[7] and wanted[1] == program.stop:
@@ -3342,7 +3612,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
     if fault_pair:
         assert [concurrent[key] for key in ('faultParent0', 'faultParent1', 'faultPending', 'faultDrain')] == [1] * 4 and concurrent['faultCancel'] > 0 and data_read_peak == [2], 'Incomplete fault-pair schedule'
         assert all(models[0].registers[r] == value for r, value in program.expected_registers.items()), 'Fault-pair register preservation'
-    return dict(**(dict(memoryOutcome=check_memory_outcome([outcome_loads[h] for h in range(harts)], memory_outcomes['allowed'])) if memory_outcomes else {}), **(dict(sharedCache=check_shared_cache(lines, config)) if config.get('l2CacheBytes') else {}), **(dict(externalMemory=external_memory) if external_memory is not None else {}), **(dict(results=results) if software_output else {}), **(dict(dataCache=[dict(count) for count in cache_counts]) if data_cache else {}), **(dict(translation=dict(translation_counts)) if translated else {}), events=events, activeHarts=len(finished), sources=sorted(sources),
+    return dict(**(dict(memoryOutcome=check_memory_outcome([outcome_loads[h] for h in range(harts)], memory_outcomes['allowed'])) if memory_outcomes else {}), **(dict(sharedCache=shared.result() if shared else check_shared_cache(lines, config)) if config.get('l2CacheBytes') else {}), **(dict(externalMemory=external_memory) if external_memory is not None else {}), **(dict(results=results) if software_output else {}), **(dict(dataCache=[dict(count) for count in cache_counts]) if data_cache else {}), **(dict(translation=dict(translation_counts)) if translated else {}), events=events, activeHarts=len(finished), sources=sorted(sources),
                 cycles=elapsed_cycles, transactions=transactions, axiTransactions=axi_transactions, lineReadBeats=line_beats,
                 readConcurrency=dict(maxOutstanding=read_peak, reorderedResponses=read_reordered),
                 dataReadConcurrency=dict(maxOutstanding=data_read_peak, reorderedResponses=data_read_reordered),
@@ -3357,9 +3627,59 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 busCoverage=dict(zip(('awBeforeW', 'wBeforeAw', 'awWithW', 'arStall', 'awStall', 'wStall'), covers[0])))
 
 
-def compare_multicore(binary, directory, config, selected=(), platform=False):
+def _compare_multicore_schedule(task):
+    binary, directory, config, name, program, seed, image_path, image_hash = task
+    base = int(config['resetVector'])
+    log = directory / f'{name}-{seed}.log'
+    command = [binary, f'+IMAGE={image_path}', f'+BASE={base:x}', f'+STOP={program.stop:x}', f'+SEED={seed}']
+    command += [f'+FAULT_{kind.upper()}={address:x}' for kind, address in program.faults.items()]
+    command += [f'+{key.upper()}={getattr(program, key, 0)}' for key in ('exclusive_failures', 'interference', 'writeback_failures')]
+    if hasattr(program, 'parallel_reads') or getattr(program, 'load_window', False):
+        command.append('+REORDER_READS=1')
+    if hasattr(program, 'data_cache') and 'work' in program.data_cache:
+        command += [f'+WORK_{key.upper()}={program.data_cache["work"][key]:x}' for key in ('begin', 'end')]
+    if name in ('load_cancel', 'load_fault', 'cache_conflict'):
+        command.append(f'+FIXED_READ_DELAY={128 if name != "cache_conflict" else 32}')
+    if hasattr(program, 'interrupts'):
+        command += [f'+IRQ_{key.upper()}={value:x}' if key == 'target' else f'+IRQ_{key.upper()}={value}'
+                    for key, value in program.interrupts.items()]
+    sim_started = monotonic()
+    run(command, log)
+    sim_finished = monotonic()
+    lines = log.read_text().splitlines()
+    assert 'PASS' in lines, f'{name}: incomplete multicore run'
+    report = dict(test=name, seed=seed, loadedMemoryHash=image_hash, performance=performance_metrics(lines, config),
+                  **check_multicore(lines, config, program, name, atomic_metadata=True))
+    if seed == 1 and hasattr(program, 'memory_outcomes'):
+        bad = SimpleNamespace(**vars(program))
+        bad.memory_outcomes = dict(program.memory_outcomes, allowed=tuple(value for value in program.memory_outcomes['allowed'] if value != tuple(report['memoryOutcome'])))
+        try:
+            check_multicore(lines, config, bad, name, atomic_metadata=True)
+        except AssertionError as error:
+            assert str(error) == 'Forbidden memory outcome', error
+        else:
+            raise AssertionError('Memory outcome constraint was not consumed')
+        report['memoryOutcomeGuardRejected'] = True
+    if (seed == 1 or name == 'atomic_lrsc_collision') and any('ATOMIC_ACCEPT ' in line for line in lines):
+        targets = [(i, event_fields(line)[0]) for i, line in enumerate(lines) if event_fields(line)]
+        controls = [('parentAddress', next(i for i, event in targets if event == 'ATOMIC_ACCEPT'), 3, 8, 'Atomic parent operand differs from independent instruction'), ('cycleGap', [i for i, event in targets if event == 'RESERVATION_STEP'][1], None, 0, 'Reservation cycle gap')]
+        controls.append(('parentFault', next(i for i, event in targets if event == 'ATOMIC_ACCEPT'), 5, 1, 'Invalid accepted atomic instruction'))
+        if any(event == 'WRITE_ACK' for _, event in targets): controls.append(('ackMask', next(i for i, event in targets if event == 'WRITE_ACK'), 3, 1, 'Write acknowledgement changed address or bytes'))
+        report['reservationGuards'] = check_event_guards(lines, config, program, name, controls)
+    if fault_pair_test := getattr(program, 'load_fault', None):
+        records = [(i, event_fields(line)) for i, line in enumerate(lines)]
+        find = lambda kind, field, value: next(i for i, record in records if record and record[0] == kind and int(record[field], 16) == value)
+        young_tag = int(event_fields(lines[find('LSU_REQUEST', 2, fault_pair_test[1])])[1], 16)
+        report['cancellationGuards'] = check_event_guards(lines, config, program, name, [('parentAddress', find('LSU_REQUEST', 2, fault_pair_test[1]), 5, 64, 'Fault-pair effective address'), ('childSize', find('ARCH_DATA_REQUEST', 2, fault_pair_test[2] + 64), 3, 12, 'Child range differs from parent'), ('duplicateCompletion', find('LSU_RESPONSE', 2, fault_pair_test[1]), None, 2, 'LSU completion identity'), ('missingCancellation', find('LSU_CANCEL', 1, 1 << young_tag), None, 0, 'Fault-pair completion lacked in-flight cancellation')])
+    check_finished = monotonic()
+    sim_s, check_s = sim_finished - sim_started, check_finished - sim_finished
+    report['seconds'] = sim_s + check_s
+    report['timing'] = dict(sim=sim_s, check=check_s, total=sim_s + check_s)
+    return report
+
+
+def compare_multicore(binary, directory, config, selected=(), platform=False, jobs=None):
     harts, base = config['hartCount'], int(config['resetVector'])
-    reports = []
     programs = ((name, platform_program(base, harts, local_interrupt_base(config), wait=name == 'platform_wait'))
                 for name in ('platform', 'platform_wait')) if platform else multicore_cases(
         base, harts, bool(config['pmpEntries']), config['enableInterrupts'], config.get('enableUserMode', False), config.get('dCacheWriteback', False), collision='atomic_lrsc_collision' in selected)
@@ -3369,63 +3689,37 @@ def compare_multicore(binary, directory, config, selected=(), platform=False):
         programs = chain(programs,
             ((name, program) for name, program in multicore_cases(base, harts, bool(config['pmpEntries']), config['enableInterrupts'], True) if name == 'user_isolation'),
             ((name, program) for name, program in cases(base, bool(config['pmpEntries']), config['enableInterrupts'], True, local_interrupt_base(config)) if name == 'user_device'))
+    tasks, groups = [], []
     for name, program in programs:
         if selected and name not in selected or not selected and hasattr(program, 'memory_outcomes'):
             continue
         image = directory / (name + '.hex')
-        image.write_text('\n'.join(f'{program.memory.get(base + i, 0):02x}' for i in range(65536)) + '\n')
-        first = len(reports)
+        image_bytes = ('\n'.join(f'{program.memory.get(base + i, 0):02x}' for i in range(65536)) + '\n').encode()
+        image.write_bytes(image_bytes)
+        image_hash = hashlib.sha256(image_bytes).hexdigest()
+        first = len(tasks)
         for seed in ((18,) if name == 'atomic_lrsc_collision' else (1, 17, 2026)):
-            log = directory / f'{name}-{seed}.log'
-            command = [binary, f'+IMAGE={image.resolve()}', f'+BASE={base:x}', f'+STOP={program.stop:x}', f'+SEED={seed}']
-            command += [f'+FAULT_{kind.upper()}={address:x}' for kind, address in program.faults.items()]
-            command += [f'+{key.upper()}={getattr(program, key, 0)}' for key in ('exclusive_failures', 'interference', 'writeback_failures')]
-            if hasattr(program, 'parallel_reads') or getattr(program, 'load_window', False):
-                command.append('+REORDER_READS=1')
-            if hasattr(program, 'data_cache') and 'work' in program.data_cache:
-                command += [f'+WORK_{key.upper()}={program.data_cache["work"][key]:x}' for key in ('begin', 'end')]
-            if name in ('load_cancel', 'load_fault', 'cache_conflict'):
-                command.append(f'+FIXED_READ_DELAY={128 if name != "cache_conflict" else 32}')
-            if hasattr(program, 'interrupts'):
-                command += [f'+IRQ_{key.upper()}={value:x}' if key == 'target' else f'+IRQ_{key.upper()}={value}'
-                            for key, value in program.interrupts.items()]
-            run(command, log)
-            lines = log.read_text().splitlines()
-            assert 'PASS' in lines, f'{name}: incomplete multicore run'
-            reports.append(dict(test=name, seed=seed, loadedMemoryHash=hashlib.sha256(image.read_bytes()).hexdigest(), performance=performance_metrics(lines, config),
-                                **check_multicore(lines, config, program, name, atomic_metadata=True)))
-            if seed == 1 and hasattr(program, 'memory_outcomes'):
-                bad = SimpleNamespace(**vars(program))
-                bad.memory_outcomes = dict(program.memory_outcomes, allowed=tuple(value for value in program.memory_outcomes['allowed'] if value != tuple(reports[-1]['memoryOutcome'])))
-                try:
-                    check_multicore(lines, config, bad, name, atomic_metadata=True)
-                except AssertionError as error:
-                    assert str(error) == 'Forbidden memory outcome', error
-                else:
-                    raise AssertionError('Memory outcome constraint was not consumed')
-                reports[-1]['memoryOutcomeGuardRejected'] = True
-            if (seed == 1 or name == 'atomic_lrsc_collision') and any('ATOMIC_ACCEPT ' in line for line in lines):
-                targets = [(i, event_fields(line)[0]) for i, line in enumerate(lines) if event_fields(line)]
-                controls = [('parentAddress', next(i for i, event in targets if event == 'ATOMIC_ACCEPT'), 3, 8, 'Atomic parent operand differs from independent instruction'), ('cycleGap', [i for i, event in targets if event == 'RESERVATION_STEP'][1], None, 0, 'Reservation cycle gap')]
-                controls.append(('parentFault', next(i for i, event in targets if event == 'ATOMIC_ACCEPT'), 5, 1, 'Invalid accepted atomic instruction'))
-                if any(event == 'WRITE_ACK' for _, event in targets): controls.append(('ackMask', next(i for i, event in targets if event == 'WRITE_ACK'), 3, 1, 'Write acknowledgement changed address or bytes'))
-                reports[-1]['reservationGuards'] = check_event_guards(lines, config, program, name, controls)
-            if fault_pair_test := getattr(program, 'load_fault', None):
-                records = [(i, event_fields(line)) for i, line in enumerate(lines)]
-                find = lambda kind, field, value: next(i for i, record in records if record and record[0] == kind and int(record[field], 16) == value)
-                young_tag = int(event_fields(lines[find('LSU_REQUEST', 2, fault_pair_test[1])])[1], 16)
-                reports[-1]['cancellationGuards'] = check_event_guards(lines, config, program, name, [('parentAddress', find('LSU_REQUEST', 2, fault_pair_test[1]), 5, 64, 'Fault-pair effective address'), ('childSize', find('ARCH_DATA_REQUEST', 2, fault_pair_test[2] + 64), 3, 12, 'Child range differs from parent'), ('duplicateCompletion', find('LSU_RESPONSE', 2, fault_pair_test[1]), None, 2, 'LSU completion identity'), ('missingCancellation', find('LSU_CANCEL', 1, 1 << young_tag), None, 0, 'Fault-pair completion lacked in-flight cancellation')])
+            tasks.append((binary, directory, config, name, program, seed, image.resolve(), image_hash))
+        groups.append((name, program, first, len(tasks)))
+    assert tasks, 'No selected multicore program'
+    workers = min(parallel_workers(jobs), len(tasks))
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            reports = list(executor.map(_compare_multicore_schedule, tasks))
+    else:
+        reports = [_compare_multicore_schedule(task) for task in tasks]
+    for name, program, first, last in groups:
         if hasattr(program, 'memory_outcomes'):
-            assert all(sum(report['busCoverage'][key] for report in reports[first:]) for key in reports[first]['busCoverage'] if key != 'awWithW'), 'Missing memory outcome AXI scheduling coverage'
-        if name == 'atomic_lrsc_collision': assert sum(r['concurrency'].get('scWriteLossAtAccept', 0) for r in reports[first:]), 'SC acceptance lacked simultaneous write loss'
+            assert all(sum(report['busCoverage'][key] for report in reports[first:last]) for key in reports[first]['busCoverage'] if key != 'awWithW'), 'Missing memory outcome AXI scheduling coverage'
+        if name == 'atomic_lrsc_collision': assert sum(r['concurrency'].get('scWriteLossAtAccept', 0) for r in reports[first:last]), 'SC acceptance lacked simultaneous write loss'
         if harts > 1 and 'atomic' not in name and not any(hasattr(program, key) for key in ('synchronization', 'data_cache', 'parallel_reads', 'memory_outcomes')) and not platform and not name.startswith('user_'):
             concurrent = Counter()
-            for report in reports[first:]:
+            for report in reports[first:last]:
                 concurrent.update(report['concurrency'])
             assert concurrent['trapDuringPeerService'] and concurrent['redirectDuringPeerService'], f'{name}: missing concurrent trap or redirect {dict(concurrent)}'
-        print(f'  {harts} harts, {name}: {len(reports) - first} shared-memory schedules', flush=True)
-    assert reports, 'No selected multicore program'
-    return dict(events=sum(report['events'] for report in reports), cases=reports,
+        print(f'  {harts} harts, {name}: {last - first} shared-memory schedules', flush=True)
+    return dict(buildTiming=build_timing(directory / 'rtl', directory), events=sum(report['events'] for report in reports), cases=reports,
+                slowestCases=slowest_cases(reports),
                 **(dict(sharedCacheGuards=check_shared_guards(directory / f'{reports[0]["test"]}-{reports[0]["seed"]}.log', config)) if config.get('l2CacheBytes') else {}))
 
 
@@ -3742,69 +4036,162 @@ def load_software(image, config_path):
 
 def test_source_hashes():
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for name in
-            ('verify.py', 'contracts.py', 'model.py', 'floating.py', 'programs.py', 'core_tb.sv', 'memory_tb.sv')
+            ('verify.py', 'trace_replay.py', 'contracts.py', 'model.py', 'floating.py', 'programs.py', 'core_tb.sv', 'memory_tb.sv')
             for p in (Path('test') / name,)}
 
 
-def check_software_output(lines, config, program, console):
-    report = check_multicore(lines, config, program, 'software', atomic_metadata=True, software_output=True)
+def legacy_scan():
+    return os.getenv('DITDAH_LEGACY_TRACE_SCAN') == '1'
+
+
+def check_software_output(lines, config, program, console, *, performance=False):
+    report = {}
+    if legacy_scan():
+        if performance:
+            report['performance'] = performance_metrics(lines, config)
+        report.update(check_multicore(lines, config, program, 'software', atomic_metadata=True, software_output=True))
+    else:
+        metrics = Consumer(metric_records(config)) if performance else None
+        witness = Consumer(software_witnesses(config, program))
+
+        source = iter(log_lines(lines))
+        metric_set = METRIC_RECORDS
+        def route():
+            while True:
+                try:
+                    line = next(source)
+                except StopIteration:
+                    return
+                except Exception as error:
+                    if metrics and metrics.error is None:
+                        metrics.error = error
+                    raise
+                if not line.startswith(('RESERVATION_STEP ', 'CYCLE ')):
+                    first = line.partition(' ')[0]
+                    if first == 'HART' or first in metric_set:
+                        try:
+                            hart, fields = hart_record(line)
+                        except (IndexError, ValueError) as error:
+                            for consumer in (metrics, witness):
+                                if consumer and consumer.error is None:
+                                    consumer.error = error
+                        else:
+                            kind = fields[0] if fields else ''
+                            if metrics and kind in metric_set:
+                                metrics.send((hart, fields))
+                            if kind == 'TRACE':
+                                witness.send((hart, fields))
+                        if metrics and metrics.error is not None:
+                            raise metrics.error
+                yield line
+
+        try:
+            report = check_multicore(route(), config, program, 'software', atomic_metadata=True, software_output=True)
+        except Exception:
+            if metrics and metrics.error is None:
+                deque(route(), maxlen=0)
+                metrics.result()
+            raise
+        if metrics:
+            report = dict(performance=metrics.result(), **report)
     assert Counter(console.read_text().splitlines()) == Counter(f'[hart {hart}] {line}' for hart, text in enumerate(program.software['expectedConsole']) for line in text.splitlines()), 'Console log differs from software bytes'
-    required = set(program.software.get('requiredExtensions', [])) & {'C', 'F', 'D', 'Zba', 'Zbb', 'Zbs', 'Zicond', 'Zimop', 'Zcb', 'Zcmop', 'Zfa', 'Zfhmin', 'Zawrs', 'Zicbom', 'Zicboz', 'Zihintpause', 'Zihintntl', 'Zicntr', 'Zihpm', 'Sscounterenw', 'Sscofpmf', 'Sstc'}
+    report.update(consume(software_witnesses(config, program), map(hart_record, log_lines(lines))) if legacy_scan() else witness.result())
+    return report
+
+
+METRIC_RECORDS = frozenset(('TRACE', 'CYCLES', 'METRICS', 'METRIC_WIDTH', 'REFILL_WAIT', 'REFILL_STALL', 'READ_OCCUPANCY', 'READ_STALL'))
+
+
+def software_witnesses(config, program):
+    required_ext_list = program.software.get('requiredExtensions', [])
+    required = set(required_ext_list) & {'C', 'F', 'D', 'Zba', 'Zbb', 'Zbs', 'Zicond', 'Zimop', 'Zcb', 'Zcmop', 'Zfa', 'Zfhmin', 'Zawrs', 'Zicbom', 'Zicboz', 'Zihintpause', 'Zihintntl', 'Zicntr', 'Zihpm', 'Sscounterenw', 'Sscofpmf', 'Sstc'}
     target = program.software.get('testInstruction') if program.software['kind'] == 'arch-test' else None
     if target in FLOATING_ENCODINGS:
         required -= {'F', 'D'}
     elif target and target.startswith('c.f'):
         required.discard('F')
     required_instructions = set(program.software.get('requiredInstructions', []))
+    check_h = 'H' in required_ext_list
+    fp_bits = config.get('floatingPointBits', 0)
+    fp64 = fp_bits == 64
+    req_checks = tuple((name, name in SCALAR_ENCODINGS, *(SCALAR_ENCODINGS[name][1:] if name in SCALAR_ENCODINGS else FLOATING_ENCODINGS[name][:2]))
+                       for name in required_instructions)
+    bitmanip_checks = tuple(BITMANIP_ENCODINGS.values())
+    scalar_checks = tuple(SCALAR_ENCODINGS.values())
+    fp_feature_checks = tuple((extension, FLOATING_ENCODINGS[name][0], FLOATING_ENCODINGS[name][1]) for name, extension in FLOATING_FEATURES.items())
+    target_scalar = SCALAR_ENCODINGS[target][1:] if target in SCALAR_ENCODINGS else None
+    target_fp = FLOATING_ENCODINGS[target][:2] if target in FLOATING_ENCODINGS else None
+    csr_ext_map = {**{a: 'Zicntr' for a in range(0xc00, 0xc03)},
+                   **{a: 'Zihpm' for a in (*range(0xb03, 0xb20), *range(0xc03, 0xc20))},
+                   0x106: 'Sscounterenw', 0xda0: 'Sscofpmf', 0x14d: 'Sstc'}
     observed, exercised, witnessed, csr_witnesses = set(), set(), set(), set()
     maintenance, guest_memory = set(), set()
-    for line in log_lines(lines):
-        fields = line.split()
-        hart = int(fields[1]) if fields[:1] == ['HART'] else 0
-        fields = fields[2:] if fields[:1] == ['HART'] else fields
-        if fields[:1] != ['TRACE'] or int(fields[8], 16):
+    insn_cache = {}
+    while (record := (yield)) is not None:
+        hart, fields = record
+        if not fields or fields[0] != 'TRACE' or int(fields[8], 16):
             continue
         instruction = int(fields[3], 16)
-        if instruction in (0x18000073, 0x18100073) or instruction & 0xfe007fff == 0x16000073:
-            maintenance.add((hart, instruction & 0xfe007fff if instruction & 0xfe007fff == 0x16000073 else instruction))
-        if instruction & 3 != 3:
-            observed.add((hart, 'C'))
-        canonical = compressed_instruction(instruction, config.get('floatingPointBits') == 64, config) if instruction & 3 != 3 else instruction
-        if 'H' in program.software.get('requiredExtensions', []):
-            encoding = canonical & (0xfe007fff if canonical >> 25 & 1 else 0xfff0707f)
-            if encoding in HYPERVISOR_MEMORY:
-                guest_memory.add((hart, encoding))
-        if canonical & 127 == 0x73 and (canonical >> 12) & 7 in (1, 2, 3, 5, 6, 7):
-            csr_witnesses.add((hart, canonical >> 20))
-            for name, addresses in (('Zicntr', range(0xc00, 0xc03)), ('Zihpm', (*range(0xb03, 0xb20), *range(0xc03, 0xc20))),
-                                    ('Sscounterenw', (0x106,)), ('Sscofpmf', (0xda0,)), ('Sstc', (0x14d,))):
-                if canonical >> 20 in addresses:
-                    observed.add((hart, name))
-        for name in required_instructions:
-            encoding, mask = SCALAR_ENCODINGS[name][1:] if name in SCALAR_ENCODINGS else FLOATING_ENCODINGS[name][:2]
-            if (instruction if name in SCALAR_ENCODINGS else canonical) & mask == encoding:
+        info = insn_cache.get(instruction)
+        if info is None:
+            maint_val = None
+            if instruction in (0x18000073, 0x18100073) or instruction & 0xfe007fff == 0x16000073:
+                maint_val = instruction & 0xfe007fff if instruction & 0xfe007fff == 0x16000073 else instruction
+            obs = []
+            if instruction & 3 != 3:
+                obs.append('C')
+                canonical = compressed_instruction(instruction, fp64, config)
+            else:
+                canonical = instruction
+            guest_val = None
+            if check_h:
+                encoding = canonical & (0xfe007fff if canonical >> 25 & 1 else 0xfff0707f)
+                if encoding in HYPERVISOR_MEMORY:
+                    guest_val = encoding
+            csr_val = None
+            if canonical & 127 == 0x73 and (canonical >> 12) & 7 in (1, 2, 3, 5, 6, 7):
+                csr_val = canonical >> 20
+                csr_ext = csr_ext_map.get(csr_val)
+                if csr_ext is not None:
+                    obs.append(csr_ext)
+            wit = []
+            for name, is_scalar, encoding, mask in req_checks:
+                if (instruction if is_scalar else canonical) & mask == encoding:
+                    wit.append(name)
+            for extension, encoding, mask in bitmanip_checks:
+                if canonical & mask == encoding:
+                    obs.append(extension)
+            for extension, encoding, mask in scalar_checks:
+                if instruction & mask == encoding:
+                    obs.append(extension)
+            hit_target = False
+            if target_scalar is not None and instruction & target_scalar[1] == target_scalar[0]:
+                hit_target = True
+            floating = floating_decode(canonical, fp_bits, config) if fp_bits and (canonical & 127) in (7, 0x27, 0x43, 0x47, 0x4b, 0x4f, 0x53) else None
+            if floating:
+                for extension, encoding, mask in fp_feature_checks:
+                    if canonical & mask == encoding:
+                        obs.append(extension)
+                obs.append('F' if floating[-1] == 32 else 'D')
+            if target_fp is not None and canonical & target_fp[1] == target_fp[0]:
+                hit_target = True
+            info = (maint_val, guest_val, csr_val, tuple(wit), tuple(obs), hit_target)
+            insn_cache[instruction] = info
+        maint_val, guest_val, csr_val, wit, obs, hit_target = info
+        if maint_val is not None:
+            maintenance.add((hart, maint_val))
+        if guest_val is not None:
+            guest_memory.add((hart, guest_val))
+        if csr_val is not None:
+            csr_witnesses.add((hart, csr_val))
+        if wit:
+            for name in wit:
                 witnessed.add((hart, name))
-        for extension, encoding, mask in BITMANIP_ENCODINGS.values():
-            if canonical & mask == encoding:
-                observed.add((hart, extension))
-        for extension, encoding, mask in SCALAR_ENCODINGS.values():
-            if instruction & mask == encoding:
-                observed.add((hart, extension))
-        if target in SCALAR_ENCODINGS:
-            _, encoding, mask = SCALAR_ENCODINGS[target]
-            if instruction & mask == encoding:
-                exercised.add(hart)
-        for name, extension in FLOATING_FEATURES.items():
-            encoding, mask, *_ = FLOATING_ENCODINGS[name]
-            if canonical & mask == encoding and floating_decode(canonical, config.get('floatingPointBits', 0), config):
-                observed.add((hart, extension))
-        if target in FLOATING_ENCODINGS:
-            encoding, mask, *_ = FLOATING_ENCODINGS[target]
-            if canonical & mask == encoding:
-                exercised.add(hart)
-        floating = floating_decode(canonical, config.get('floatingPointBits', 0), config)
-        if floating:
-            observed.add((hart, 'F' if floating[-1] == 32 else 'D'))
+        if obs:
+            for ext in obs:
+                observed.add((hart, ext))
+        if hit_target:
+            exercised.add(hart)
     assert {(hart, name) for hart in range(config['hartCount']) for name in required_instructions} <= witnessed, 'Software instruction target did not retire on every hart'
     assert {(hart, address) for hart in range(config['hartCount']) for address in program.software.get('requiredCsrs', [])} <= csr_witnesses, 'Software CSR target did not retire on every hart'
     if 'H' in program.software.get('requiredExtensions', []):
@@ -3814,6 +4201,7 @@ def check_software_output(lines, config, program, console):
     assert target not in SCALAR_ENCODINGS or exercised == set(range(config['hartCount'])), 'Architecture test did not retire its scalar target'
     assert target not in FLOATING_ENCODINGS or exercised == set(range(config['hartCount'])), 'Architecture test did not retire its floating target'
     assert {(hart, name) for hart in range(config['hartCount']) for name in required} <= observed, 'Software profile lacks extension retirement on every hart'
+    report = {}
     report['instructionWitnesses'] = {str(hart): sorted(name for owner, name in witnessed if owner == hart) for hart in range(config['hartCount'])}
     report['csrWitnesses'] = {str(hart): sorted(address for owner, address in csr_witnesses if owner == hart) for hart in range(config['hartCount'])} if program.software.get('requiredCsrs') else {}
     if 'H' in program.software.get('requiredExtensions', []):
@@ -3821,148 +4209,286 @@ def check_software_output(lines, config, program, console):
     return report
 
 
-def check_counter_guards(lines, config, program):
-    records = [re.sub(r'^HART \d+ ', '', line).split() for line in lines]
-    target = next(i for i, f in enumerate(records) if f[:1] == ['TRACE'] and int(f[3], 16) & 127 == 0x73 and int(f[3], 16) >> 20 == 0xc02 and int(f[6], 16) and not int(f[8], 16))
-    fields = lines[target].split()
-    value = 9 if fields[0] == 'HART' else 7
-    fields[value] = f'{int(fields[value], 16) ^ 1:x}'
-    mutations = (('counterReadValue', target, ' '.join(fields)),
-                 ('counterCycle', next(i for i, f in enumerate(records) if f[:1] == ['CYCLE']), None))
-    guards = []
-    for name, index, replacement in mutations:
-        changed = [*lines[:index], *([replacement] if replacement is not None else []), *lines[index + 1:]]
-        try:
-            check_multicore(changed, config, program, 'software', atomic_metadata=True, software_output=True)
-        except AssertionError:
-            guards.append(name)
-        else:
-            raise AssertionError(f'Counter oracle accepted {name}')
-    return guards
+def _collect_software_guards(lines, config, *, translation=False, writeback=False, counter=False, cache_block=False):
+    enable_h = bool(config.get('enableHypervisorMode'))
+    enable_svpbmt = bool(config.get('enableSvpbmt'))
+    enable_zicbom = bool(config.get('enableZicbom'))
+    need_atomic_cls = translation and bool(atomic_translation_entries(config))
+    need_cbo_inval = cache_block and bool(config.get('dCacheBytes') and not config.get('dCacheWriteback') and config.get('dCacheRefillBytes') == 64)
 
-
-def check_translation_guards(lines, config, program):
-    cached_response, contexts = None, {}
     def paged_request(fields):
-        if fields[:1] != ['TRANSLATE_REQUEST']:
-            return False
         hcontext = hypervisor_context(fields, config)
         guest = bool(hcontext and hcontext[0])
         root = hcontext[1] if guest else int(fields[6], 16)
         return int(fields[3], 16) != 3 and root >> 60 in (8, 9) or guest and hcontext[2] >> 60 in (8, 9)
-    paged = any(paged_request(fields) for fields in map(event_fields, lines))
-    for index, line in enumerate(lines):
-        fields = line.split()
-        if not fields:
+
+    paged = False
+    first_paged_fields = None
+    cached_response = None
+    contexts = {}
+    first_tr = {}
+    first_walk = None
+    first_atomic_tr = None
+    h_request = h_response = h_trap = h_last_trap = None
+    wb_first = {}
+    wb_release = wb_release_error = None
+    cnt_target = cnt_cycle = None
+    cbo_mgmt = cbo_zero_prefix = cbo_child = cbo_inval = None
+
+    for index, line in enumerate(journal(lines)):
+        if line.startswith('RESERVATION_STEP '):
             continue
-        hart = int(fields[1]) if fields[0] == 'HART' else 0
-        if fields[0] == 'HART':
-            fields = fields[2:]
-        if fields[0] == 'TRANSLATE_REQUEST':
-            contexts[hart, int(fields[1])] = dict(paged=paged_request(fields))
-        elif fields[0] == 'WALK_REQUEST':
-            contexts[hart, int(fields[3])]['walked'] = True
-        elif fields[0] == 'ARCH_CANCEL' and (hart, 0) in contexts:
-            contexts[hart, 0]['cancelled'] = True
-        elif fields[0] == 'TRANSLATE_RESPONSE':
-            context = contexts.pop((hart, int(fields[1])))
-            if context['paged'] and not context.get('walked') and not context.get('cancelled') and not int(fields[3], 16):
-                cached_response = index
-                break
-    mutations = (('contextPrivilege', 'TRANSLATE_REQUEST', 3, 1),
-                 ('contextRoot', 'TRANSLATE_REQUEST', 6, 1),
-                 ('physicalResult', 'TRANSLATE_RESPONSE', 2, 0x1000),
-                 ('lsuAddress', 'ARCH_DATA_REQUEST', 2, 8))
-    if any(event_fields(line)[:1] == ['WALK_REQUEST'] for line in lines):
-        mutations += (('pteAddress', 'WALK_REQUEST', 1, 8),
-                      ('pteOwner', 'WALK_REQUEST', 3, 1), ('pteData', 'WALK_RESPONSE', 1, 1))
-    else:
-        assert not paged, 'Paged translation omitted page-table service'
-    if atomic_translation_entries(config):
-        mutations += (('atomicClass', 'TRANSLATE_REQUEST', 9, 1),)
-    if config.get('enableSvpbmt'):
-        mutations += (('pbmteControl', 'TRANSLATE_REQUEST', 10 + bool(config.get('enableZicbom')), 1),)
-    if config.get('tlbEntries') and paged:
-        assert cached_response is not None, 'Translation cache was not exercised'
-        mutations += (('cachedResult', 'TRANSLATE_RESPONSE', 2, 8),)
-    for name, event, field, mask in mutations:
-        changed = list(lines)
-        index = cached_response if name == 'cachedResult' else next(i for i, line in enumerate(lines) if event_fields(line)[0] == event and (name != 'atomicClass' or event_fields(line)[1] == '1'))
-        fields = changed[index].split()
-        field += 2 if fields[0] == 'HART' else 0
-        fields[field] = f'{int(fields[field], 16) ^ mask:x}'
-        changed[index] = ' '.join(fields)
-        try:
-            check_multicore(changed, config, program, 'software', atomic_metadata=True, software_output=True)
-        except AssertionError:
+        if line.startswith('CYCLE '):
+            if counter and cnt_cycle is None:
+                cnt_cycle = index
             continue
-        raise AssertionError(f'Translation oracle accepted {name}')
-    guards = [item[0] for item in mutations]
-    if config.get('enableHypervisorMode'):
-        events = [event_fields(line) for line in lines]
-        request = next(i for i, fields in enumerate(events) if fields[:1] == ['TRANSLATE_REQUEST'] and hypervisor_context(fields, config)[0])
-        offset = 10 + bool(config.get('enableZicbom')) + bool(config.get('enableSvpbmt'))
-        message = 'H translation context snapshot differs from its accepted owner'
-        hguards = [(label, request, offset + field, 1, message) for field, label in enumerate(
-            ('guestMode', 'vsRoot', 'gRoot', 'vsSum', 'vsMxr', 'vsPbmte', 'executeRead'))]
-        response = next((i for i, fields in enumerate(events) if fields[:1] == ['TRANSLATE_RESPONSE'] and int(fields[4], 16) == 20), None)
-        if response is not None:
-            offset = 5 + bool(config.get('enableSvpbmt'))
-            message = 'Guest translation result lacks matching ownership, permissions or fault metadata'
-            hguards += [(label, response, offset + field, 1, message) for field, label in enumerate(('guestFaultValue', 'implicitRead'))]
-        trap = next((i for i, fields in enumerate(events) if fields[:1] == ['TRAP_CONTEXT'] and int(fields[2], 16) == 20), None)
-        if trap is not None:
-            message = 'Consuming CSR trap metadata differs from its architectural owner'
-            hguards += [(label, trap, field + 1, 1, message) for field, label in enumerate(
-                ('trapPc', 'trapCause', 'trapValue', 'trapGva', 'trapGuestValue', 'trapImplicitRead'))]
-        last = max(i for i, fields in enumerate(events) if fields[:1] == ['TRAP_CONTEXT'])
-        hguards.append(('missingTrapContext', last, None, 0, 'Missing or unowned H trap metadata'))
-        guards += check_event_guards(lines, config, program, 'software', hguards)
-    if config.get('tlbEntries') and paged:
-        fields = next(line.split()[2:] if line.startswith('HART ') else line.split() for line in lines
-                      if paged_request(event_fields(line)))
-        context = dict(port=int(fields[1]), address=int(fields[2], 16), privilege=int(fields[3], 16),
-                       kind='fetch' if int(fields[4]) else 'write' if int(fields[5]) else 'read',
-                       satp=int(fields[6], 16), status=(int(fields[7]) << 18) | (int(fields[8]) << 19),
-                       hcontext=hypervisor_context(fields, config), reads=[])
-        permitted = dict(config, pmpEntries=0)
-        try:
-            check_translation_result(context, (context['address'], False, 0) + ((0,) if config.get('enableSvpbmt') else ()) +
-                ((0, 0) if config.get('enableHypervisorMode') else ()), permitted, Model(permitted, {}, {}), [])
-        except AssertionError:
-            guards.append('fabricatedHit')
+        raw = line.split()
+        if not raw:
+            continue
+        hart = int(raw[1]) if raw[0] == 'HART' else 0
+        fields = raw[2:] if raw[0] == 'HART' else raw
+        ev_fields = fields[2:] if fields[:1] == ['SOURCE'] else fields
+        if ev_fields[:1] == ['TAG']:
+            ev_fields = ev_fields[2:]
+        if not ev_fields:
+            continue
+        ev0 = ev_fields[0]
+
+        if counter:
+            if cnt_cycle is None and fields[:1] == ['CYCLE']:
+                cnt_cycle = index
+            elif cnt_target is None and fields[:1] == ['TRACE']:
+                word = int(fields[3], 16)
+                if word & 127 == 0x73 and word >> 20 == 0xc02 and int(fields[6], 16) and not int(fields[8], 16):
+                    cnt_target = index
+
+        if translation:
+            if ev0 == 'TRANSLATE_REQUEST':
+                is_paged = paged_request(ev_fields)
+                if is_paged:
+                    paged = True
+                    if first_paged_fields is None:
+                        first_paged_fields = fields
+                if cached_response is None:
+                    contexts[hart, int(fields[1])] = dict(paged=is_paged)
+                first_tr.setdefault('TRANSLATE_REQUEST', index)
+                if need_atomic_cls and first_atomic_tr is None and ev_fields[1] == '1':
+                    first_atomic_tr = index
+                if enable_h and h_request is None and hypervisor_context(ev_fields, config)[0]:
+                    h_request = index
+            elif ev0 == 'WALK_REQUEST':
+                if first_walk is None:
+                    first_walk = index
+                first_tr.setdefault('WALK_REQUEST', index)
+                if cached_response is None and (hart, int(fields[3])) in contexts:
+                    contexts[hart, int(fields[3])]['walked'] = True
+            elif ev0 == 'WALK_RESPONSE':
+                first_tr.setdefault('WALK_RESPONSE', index)
+            elif ev0 == 'ARCH_DATA_REQUEST':
+                first_tr.setdefault('ARCH_DATA_REQUEST', index)
+            elif ev0 == 'ARCH_CANCEL' and cached_response is None and (hart, 0) in contexts:
+                contexts[hart, 0]['cancelled'] = True
+            elif ev0 == 'TRANSLATE_RESPONSE':
+                first_tr.setdefault('TRANSLATE_RESPONSE', index)
+                if cached_response is None and (hart, int(fields[1])) in contexts:
+                    context = contexts.pop((hart, int(fields[1])))
+                    if context['paged'] and not context.get('walked') and not context.get('cancelled') and not int(fields[3], 16):
+                        cached_response = index
+                if enable_h and h_response is None and int(ev_fields[4], 16) == 20:
+                    h_response = index
+            elif enable_h and ev0 == 'TRAP_CONTEXT':
+                if h_trap is None and int(ev_fields[2], 16) == 20:
+                    h_trap = index
+                h_last_trap = index
+
+        if writeback and len(ev_fields) >= 2:
+            wb_ev = 'BUS writeback' if ev0 == 'BUS' and ev_fields[1] == 'writeback' and len(ev_fields) > 2 else ev0
+            if wb_ev in ('CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'RESULT', 'PHYSICAL_RESULT', 'BUS writeback'):
+                wb_first.setdefault(wb_ev, (index, ev_fields))
+            elif wb_ev == 'REQUEST' and wb_release is None and wb_release_error is None:
+                try:
+                    if ev_fields[6] == '2':
+                        wb_release = index
+                except IndexError as error:
+                    wb_release_error = error
+            elif wb_ev == 'ACCESS_PRIVILEGE' and wb_release is not None:
+                wb_first.setdefault('releasePrivilege', (index, ev_fields))
+
+        if cache_block:
+            if cbo_mgmt is None and ev0 == 'REQUEST' and len(ev_fields) > 1 and ev_fields[1] == 'management':
+                cbo_mgmt = index
+            if cbo_zero_prefix is None and ev0 == 'LSU_REQUEST' and int(ev_fields[4], 16) & 0xfff07fff == 0x0040200f:
+                cbo_zero_prefix = f'HART {raw[1]} ' if raw[0] == 'HART' else ''
+            elif cbo_zero_prefix is not None and cbo_child is None and line.startswith(cbo_zero_prefix) and ev0 == 'ARCH_DATA_REQUEST' and len(ev_fields) > 1 and ev_fields[1] == 'write':
+                cbo_child = index
+            if need_cbo_inval and cbo_mgmt is not None and cbo_inval is None and index > cbo_mgmt and ev0 == 'INVALIDATE':
+                cbo_inval = index
+
+    tr_edits, h_edits, wb_edits, cnt_edits, cbo_edits = [], [], [], [], []
+    if translation:
+        tr_specs = [('contextPrivilege', 'TRANSLATE_REQUEST', 3, 1),
+                    ('contextRoot', 'TRANSLATE_REQUEST', 6, 1),
+                    ('physicalResult', 'TRANSLATE_RESPONSE', 2, 0x1000),
+                    ('lsuAddress', 'ARCH_DATA_REQUEST', 2, 8)]
+        if first_walk is not None:
+            tr_specs += [('pteAddress', 'WALK_REQUEST', 1, 8),
+                         ('pteOwner', 'WALK_REQUEST', 3, 1), ('pteData', 'WALK_RESPONSE', 1, 1)]
         else:
-            raise AssertionError('Translation oracle accepted an unfilled cache hit')
+            assert not paged, 'Paged translation omitted page-table service'
+        if need_atomic_cls:
+            tr_specs.append(('atomicClass', 'TRANSLATE_REQUEST', 9, 1))
+        if enable_svpbmt:
+            tr_specs.append(('pbmteControl', 'TRANSLATE_REQUEST', 10 + bool(enable_zicbom), 1))
+        if config.get('tlbEntries') and paged:
+            assert cached_response is not None, 'Translation cache was not exercised'
+            tr_specs.append(('cachedResult', 'TRANSLATE_RESPONSE', 2, 8))
+        for label, event, field, mask in tr_specs:
+            idx = cached_response if label == 'cachedResult' else first_atomic_tr if label == 'atomicClass' else first_tr.get(event)
+            if idx is None:
+                raise StopIteration
+            tr_edits.append((label, idx, field, mask))
+        if enable_h:
+            if h_request is None or h_last_trap is None:
+                raise StopIteration
+            offset = 10 + bool(enable_zicbom) + bool(enable_svpbmt)
+            message = 'H translation context snapshot differs from its accepted owner'
+            h_edits = [(label, h_request, offset + field, 1, message) for field, label in enumerate(
+                ('guestMode', 'vsRoot', 'gRoot', 'vsSum', 'vsMxr', 'vsPbmte', 'executeRead'))]
+            if h_response is not None:
+                offset = 5 + bool(enable_svpbmt)
+                message = 'Guest translation result lacks matching ownership, permissions or fault metadata'
+                h_edits += [(label, h_response, offset + field, 1, message) for field, label in enumerate(('guestFaultValue', 'implicitRead'))]
+            if h_trap is not None:
+                message = 'Consuming CSR trap metadata differs from its architectural owner'
+                h_edits += [(label, h_trap, field + 1, 1, message) for field, label in enumerate(
+                    ('trapPc', 'trapCause', 'trapValue', 'trapGva', 'trapGuestValue', 'trapImplicitRead'))]
+            h_edits.append(('missingTrapContext', h_last_trap, None, 0, 'Missing or unowned H trap metadata'))
+
+    if writeback:
+        for event, label, field, mask in (
+                ('CACHE_STORE', 'cachedStoreData', 2, 1), ('CACHE_STORE', 'cachedStoreTag', 3, 1),
+                ('CACHE_STORE', 'missingCachedStore', None, 0),
+                ('WRITEBACK_REQUEST', 'writebackData', 2, None),
+                ('WRITEBACK_REQUEST', 'writebackPrivilege', 5, 1),
+                ('WRITEBACK_RESPONSE', 'writebackTag', 2, 1),
+                ('WRITEBACK_RESPONSE', 'missingWritebackReply', None, 0),
+                ('RESULT', 'coherentResult', 2, 1), ('PHYSICAL_RESULT', 'physicalResult', 2, 1),
+                ('BUS writeback', 'writebackStrobes', 5, 1)):
+            if event not in wb_first:
+                continue
+            idx, flds = wb_first[event]
+            if mask is None:
+                dirty = int(flds[3], 16)
+                mask = 1 << (8 * ((dirty & -dirty).bit_length() - 1))
+            wb_edits.append((label, idx, field, mask))
+        if wb_release_error is not None:
+            raise wb_release_error
+        if wb_release is not None:
+            if 'releasePrivilege' not in wb_first:
+                raise StopIteration
+            wb_edits.append(('releasePrivilege', wb_first['releasePrivilege'][0], 1, 1, 'Accepted access privilege differs from architectural context'))
+
+    if counter:
+        if cnt_target is None or cnt_cycle is None:
+            raise StopIteration
+        cnt_edits = [('counterReadValue', cnt_target, 7, 1), ('counterCycle', cnt_cycle, None, 0)]
+
+    if cache_block:
+        if cbo_mgmt is None or cbo_child is None:
+            raise StopIteration
+        cbo_edits = [('managementClass', cbo_mgmt, 6, 3, 'Management service class differs from its request'),
+                     ('zeroChildRange', cbo_child, 2, 8, 'Child range differs from parent')]
+        if need_cbo_inval:
+            if cbo_inval is None:
+                raise StopIteration
+            cbo_edits.append(('managementInvalidation', cbo_inval, None, 0, 'Management omitted a private-cache invalidation'))
+
+    return dict(paged=paged, first_paged_fields=first_paged_fields,
+                tr=tr_edits, h=h_edits, wb=wb_edits, cnt=cnt_edits, cbo=cbo_edits)
+
+
+def _check_fabricated_hit(config, first_paged_fields):
+    fields = first_paged_fields
+    context = dict(port=int(fields[1]), address=int(fields[2], 16), privilege=int(fields[3], 16),
+                   kind='fetch' if int(fields[4]) else 'write' if int(fields[5]) else 'read',
+                   satp=int(fields[6], 16), status=(int(fields[7]) << 18) | (int(fields[8]) << 19),
+                   hcontext=hypervisor_context(fields, config), reads=[])
+    permitted = dict(config, pmpEntries=0)
+    try:
+        check_translation_result(context, (context['address'], False, 0) + ((0,) if config.get('enableSvpbmt') else ()) +
+            ((0, 0) if config.get('enableHypervisorMode') else ()), permitted, Model(permitted, {}, {}), [])
+    except AssertionError:
+        return True
+    raise AssertionError('Translation oracle accepted an unfilled cache hit')
+
+
+def check_software_guards(lines, config, program, *, translation=False, writeback=False, counter=False, cache_block=False):
+    if not (translation or writeback or counter or cache_block):
+        return [], [], [], []
+    collected = _collect_software_guards(lines, config, translation=translation, writeback=writeback,
+                                         counter=counter, cache_block=cache_block)
+    tr_labels = {edit[0] for edit in collected['tr']}
+    all_edits = [*collected['tr'], *collected['h'], *collected['wb'], *collected['cnt'], *collected['cbo']]
+    if all_edits:
+        def replace(line, edit):
+            label, _, field, mask, *_ = edit
+            if field is None:
+                return [line] * mask
+            fields = line.split()
+            offset = (2 if fields[0] == 'HART' else 0) if label in tr_labels else len(fields) - len(event_fields(line))
+            decimal = label == 'invalidationRecipient'
+            value = int(fields[offset + field], 10 if decimal else 16) ^ mask
+            fields[offset + field] = str(value) if decimal else f'{value:x}'
+            return [' '.join(fields)]
+
+        def check(stream):
+            return check_multicore(stream, config, program, 'software', atomic_metadata=True, software_output=True)
+
+        _, errors = Replay(lines, all_edits, replace, limit=min(6, max(4, parallel_workers(cap=6))), verify_clean=False).run(check, 'Event')
+        for label, _, _, _, *expected in all_edits:
+            if expected:
+                assert errors[label] == expected[0], (label, errors[label])
+    guards = [edit[0] for edit in collected['tr']] + [edit[0] for edit in collected['h']]
+    if translation and config.get('tlbEntries') and collected['paged']:
+        if _check_fabricated_hit(config, collected['first_paged_fields']):
+            guards.append('fabricatedHit')
+    return (guards, [edit[0] for edit in collected['wb']],
+            [edit[0] for edit in collected['cnt']], [edit[0] for edit in collected['cbo']])
+
+
+def check_counter_guards(lines, config, program):
+    collected = _collect_software_guards(lines, config, counter=True)
+    return check_event_guards(lines, config, program, 'software', collected['cnt'], 'Counter')
+
+
+def check_translation_guards(lines, config, program):
+    guards, _, _, _ = check_software_guards(lines, config, program, translation=True)
     return guards
 
 
 def check_cache_block_guards(lines, config, program):
-    management = next(i for i, line in enumerate(lines) if event_fields(line)[:2] == ['REQUEST', 'management'])
-    zero = next(i for i, line in enumerate(lines) if (fields := event_fields(line))[:1] == ['LSU_REQUEST'] and
-                int(fields[4], 16) & 0xfff07fff == 0x0040200f)
-    raw = lines[zero].split()
-    prefix = f'HART {raw[1]} ' if raw[0] == 'HART' else ''
-    child = next(i for i in range(zero + 1, len(lines)) if lines[i].startswith(prefix) and
-                 event_fields(lines[i])[:2] == ['ARCH_DATA_REQUEST', 'write'])
-    mutations = [('managementClass', management, 6, 3, 'Management service class differs from its request'),
-                 ('zeroChildRange', child, 2, 8, 'Child range differs from parent')]
-    if config.get('dCacheBytes') and not config.get('dCacheWriteback') and config.get('dCacheRefillBytes') == 64:
-        index = next(i for i in range(management + 1, len(lines)) if event_fields(lines[i])[:1] == ['INVALIDATE'])
-        mutations.append(('managementInvalidation', index, None, 0, 'Management omitted a private-cache invalidation'))
-    return check_event_guards(lines, config, program, 'software', mutations)
+    collected = _collect_software_guards(lines, config, cache_block=True)
+    return check_event_guards(lines, config, program, 'software', collected['cbo'])
 
 
 def software_schedule(task):
     binary, image, output, config, program, seed, transaction_limit, cycle_limit, timeout = task
     console, log = output / f'console-{seed}.log', output / f'software-{seed}.log'
+    sim_started = monotonic()
     run([binary, f'+IMAGE={image.resolve()}', f'+BASE={int(config["resetVector"]):x}', f'+STOP={program.stop:x}', f'+SEED={seed}',
          f'+CONSOLE_BASE={program.software["console"]:x}', f'+CONSOLE_LOG={console.resolve()}',
          f'+RESULTS={program.software["results"]:x}', f'+TRANSACTIONS={transaction_limit}', f'+CYCLE_LIMIT={cycle_limit}'], log, timeout=timeout)
-    return dict(seed=seed, consoleLog=str(console), performance=performance_metrics(log, config),
-                **check_software_output(log, config, program, console))
+    sim_finished = monotonic()
+    report = dict(seed=seed, consoleLog=str(console), **check_software_output(log, config, program, console, performance=True))
+    check_finished = monotonic()
+    sim_s, check_s = sim_finished - sim_started, check_finished - sim_finished
+    report['seconds'] = sim_s + check_s
+    report['timing'] = dict(sim=sim_s, check=check_s, total=sim_s + check_s)
+    return report
 
 
 def verify_software(args):
+    total_start = monotonic()
     args.output.mkdir(parents=True, exist_ok=True)
     summary_path = args.output / 'summary.json'
     summary_path.unlink(missing_ok=True)
@@ -3974,8 +4500,10 @@ def verify_software(args):
     test_hashes = test_source_hashes()
     config_path, rtl = args.output / 'input.json', args.output / 'rtl'
     config_path.write_text(json.dumps(config, indent=2) + '\n')
+    rtl_start = monotonic()
     if not args.use_generated:
         run(['build-ditdah-a1', '--trace', '--config', config_path, '--output', rtl], args.output / 'build.log')
+    rtl_seconds = monotonic() - rtl_start
     manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
     assert manifest['top'] == 'DitDahA1' and manifest['validationScope'] == 'system'
     assert set(software.get('requiredExtensions', [])) <= set(manifest['implementation']['extensions']), 'Software extension profile exceeds RTL capabilities'
@@ -3993,29 +4521,61 @@ def verify_software(args):
     assert transaction_limit > 0
     cycle_limit = transaction_limit * 128 + profile['idleCycles'] if args.software_transactions else (50000 if config['hartCount'] == 1 else transaction_limit * 128)
     assert cycle_limit < 1 << 31, 'Software budget exceeds simulator counter width'
-    unit_contracts = (verify_contracts(rtl, args.output.parent / 'contracts',
-                      ['DitDahA1Decode', 'DitDahA1Execute', 'DitDahA1Csr', 'DitDahA1Lsu', 'DitDahA1Translation', 'DitDahA1Pmp'])
-                      if getattr(args, 'software_hypervisor_matrix', False) else None)
-    binary = compile_tb(rtl, args.output, config['axiDataBits'], config['physicalAddressBits'], software=profile)
+    workers = parallel_workers(args.jobs)
+    contracts_seconds = 0.0
+    compile_start = monotonic()
+    if getattr(args, 'software_hypervisor_matrix', False):
+        if workers > 1:
+            compile_jobs = max(1, min(4, workers - 1))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                c_fut = pool.submit(verify_contracts, rtl, args.output.parent / 'contracts',
+                                    ['DitDahA1Decode', 'DitDahA1Execute', 'DitDahA1Csr', 'DitDahA1Lsu', 'DitDahA1Translation', 'DitDahA1Pmp'])
+                b_fut = pool.submit(compile_tb, rtl, args.output, config['axiDataBits'], config['physicalAddressBits'], software=profile, jobs=compile_jobs)
+                unit_contracts = c_fut.result()
+                binary = b_fut.result()
+            contracts_seconds = monotonic() - compile_start
+        else:
+            c_start = monotonic()
+            unit_contracts = verify_contracts(rtl, args.output.parent / 'contracts',
+                              ['DitDahA1Decode', 'DitDahA1Execute', 'DitDahA1Csr', 'DitDahA1Lsu', 'DitDahA1Translation', 'DitDahA1Pmp'])
+            contracts_seconds = monotonic() - c_start
+            compile_start = monotonic()
+            binary = compile_tb(rtl, args.output, config['axiDataBits'], config['physicalAddressBits'], software=profile, jobs=workers)
+    else:
+        unit_contracts = None
+        binary = compile_tb(rtl, args.output, config['axiDataBits'], config['physicalAddressBits'], software=profile, jobs=workers)
+    compile_seconds = monotonic() - compile_start
     base, harts = int(config['resetVector']), config['hartCount']
     image = args.output / 'software.hex'
     image.write_text('\n'.join(f'{program.memory.get(base + i, 0):02x}' for i in range(profile['memoryBytes'])) + '\n')
     tasks = [(binary, image, args.output, manifest['parameters'], program, seed, transaction_limit, cycle_limit, software_timeout)
              for seed in args.seeds]
-    with ProcessPoolExecutor(max_workers=min(args.jobs, len(tasks))) as executor:
-        reports = list(executor.map(software_schedule, tasks))
-    guards = (check_translation_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program)
-              if config.get('virtualAddressBits') in (39, 48) and config['hartCount'] == 1 and not config['dCacheBytes'] else [])
-    writeback_guards = check_writeback_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program, 'software') if config.get('dCacheWriteback') else []
-    counter_guards = check_counter_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program) if 0xc02 in profile.get('requiredCsrs', []) else []
-    block_guards = (check_cache_block_guards((args.output / f'software-{args.seeds[0]}.log').read_text().splitlines(), manifest['parameters'], program)
-                    if {'cbo.clean', 'cbo.zero'} <= set(profile.get('requiredInstructions', [])) else [])
+    sched_workers = min(workers, len(tasks))
+    if sched_workers > 1:
+        with ProcessPoolExecutor(max_workers=sched_workers) as executor:
+            reports = list(executor.map(software_schedule, tasks))
+    else:
+        reports = [software_schedule(task) for task in tasks]
+    guard_start = monotonic()
+    first_log = args.output / f'software-{args.seeds[0]}.log'
+    guards, writeback_guards, counter_guards, block_guards = check_software_guards(
+        first_log, manifest['parameters'], program,
+        translation=bool(config.get('virtualAddressBits') in (39, 48) and config['hartCount'] == 1 and not config['dCacheBytes']),
+        writeback=bool(config.get('dCacheWriteback')),
+        counter=0xc02 in profile.get('requiredCsrs', []),
+        cache_block={'cbo.clean', 'cbo.zero'} <= set(profile.get('requiredInstructions', [])))
+    guard_seconds = monotonic() - guard_start
     hashes = {**manifest['sourceHashes'], **test_hashes, **software['sourceHashes']}
     assert all(hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()), 'Sources changed during software verification'
     assert hashlib.sha256(args.elf.read_bytes()).hexdigest() == software['imageHash'], 'Image changed during software verification'
     assert hashlib.sha256(args.config.read_bytes()).hexdigest() == software['configurationHash'], 'Configuration changed during software verification'
     assert hashlib.sha256(args.elf.with_name('manifest.json').read_bytes()).hexdigest() == software_manifest_hash, 'Software manifest changed during verification'
-    summary = dict(scope='implemented scalar software execution and console', sourceHashes=hashes,
+    timing = dict(rtl_gen=rtl_seconds, contracts=contracts_seconds, compile=compile_seconds,
+                  sim=sum(r['timing']['sim'] for r in reports), check=sum(r['timing']['check'] for r in reports),
+                  guards=guard_seconds, total=monotonic() - total_start)
+    summary = dict(buildTiming=build_timing(rtl, args.output), guardSeconds=guard_seconds, timing=timing,
+        slowestCases=slowest_cases(reports),
+        scope='implemented scalar software execution and console', sourceHashes=hashes,
         software=software, poisonBss=args.poison_bss, zeroLoadedBssBytes=program.software['bss'][1] - program.software['bss'][0],
         issueWidth=config.get('issueWidth', 1), hartCount=harts, axiDataBits=config['axiDataBits'], clockHz=100000000, timebaseHz=profile['timebaseHz'],
         cyclesPerTimeTick=profile['timeTickCycles'], transactionLimit=transaction_limit, cycleLimit=cycle_limit,
@@ -4027,6 +4587,7 @@ def verify_software(args):
 
 
 def verify_software_matrix(args):
+    total_start = monotonic()
     args.output.mkdir(parents=True, exist_ok=True)
     summary_path = args.output / 'summary.json'
     summary_path.unlink(missing_ok=True)
@@ -4035,10 +4596,9 @@ def verify_software_matrix(args):
     if args.l2_cache_bytes is not None:
         template = dict(template, l2CacheBytes=args.l2_cache_bytes)
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in (args.config, Path('Makefile'))}
-    profiles = []
     memory, hypervisor = args.software_memory_matrix, getattr(args, 'software_hypervisor_matrix', False)
+    specs = []
     for harts in args.harts or (1, 2, 16):
-        expected = None
         for selection in ((0,) if hypervisor else (False, True) if memory else (2, 4) if args.software_read_matrix else (8, 64) if args.software_refill_matrix else (1, 2, 3)):
             width = min(harts, 3) if hypervisor else (3 if selection or harts == 16 else harts) if memory else args.issue_width if args.software_refill_matrix or args.software_read_matrix else selection
             refill = (8 if harts == 1 else 64) if hypervisor else (8 if harts == 1 and not selection else 64) if memory else selection if args.software_refill_matrix else args.dcache_refill_bytes
@@ -4075,65 +4635,98 @@ def verify_software_matrix(args):
                 ram = next(r for r in config['memoryRegions'] if int(r['base']) == int(config['resetVector']) and r['writable'] and r['executable'])
                 ram['size'] = str(max(int(ram['size']), 1048576 if harts == 16 else 524288))
             config_path.write_text(json.dumps(config, indent=2) + '\n')
-            software = directory / 'software'
-            program = 'hypervisor.S' if hypervisor else 'virtual_memory.S' if memory and selection else 'atomic.c' if memory else 'integer.c'
-            run(['python3', 'scripts/build_software.py', '--config', config_path,
-                 '--program', 'software/tests/' + program, '--stack-bytes', '512',
-                 '--console-base', '0x10000000', '--output', software] +
-                (['--isa', 'rv64iafd', '--scalar', 'Zicbom', 'Zicboz'] if hypervisor else ['--isa', 'rv64imac', '--bitmanip', 'Zba', 'Zbb', 'Zbs', '--scalar', 'Zawrs', 'Zicbom', 'Zicboz'] +
-                 (['--expected-interrupt', '3'] if selection else []) if memory else []), directory / 'software-build.log')
-            run_args = SimpleNamespace(**{**vars(args), 'elf': software / 'software.elf',
-                                         'config': config_path, 'output': directory / 'verification', 'dcache_refill_bytes': refill,
-                                         'software_transactions': args.software_transactions or (524288 if harts == 1 else 200000 * harts) if hypervisor else args.software_transactions or 2048 * harts if memory else args.software_transactions})
-            summary = verify_software(run_args)
-            payload = hashlib.sha256((run_args.output / 'software.hex').read_bytes()).hexdigest()
-            for report in summary['cases']:
-                if args.software_read_matrix:
-                    assert report['readConcurrency']['maxOutstanding'] == selection, 'Software did not exercise the configured read capacity'
-                if args.software_refill_matrix:
-                    assert all(bool(count.get('lineReads')) == (refill == 64) and count['hits'] > 0 for count in report['dataCache']), 'Software did not consume the selected refill mode and cache hits'
-                    if harts == 16 and refill == 64 and not args.dcache_writeback:
-                        assert report['lineConcurrency']['maxOutstanding'] == 2 and report['lineConcurrency']['overlapCycles'] > 0, 'Software did not exercise simultaneous line reads'
-                if args.dcache_writeback:
-                    assert sum(count.get('cachedStores', 0) for count in report['dataCache']) > 0, 'Software did not exercise cached stores'
-                observed = None if memory or hypervisor else payload, report['results'], report['console']
-                if expected is None:
-                    expected = observed
-                assert observed == expected, 'Loaded software, per-hart results or console differ across paired configurations or schedules'
-            for path, digest in summary['sourceHashes'].items():
-                assert path not in hashes or hashes[path] == digest, 'Mixed matrix source snapshots'
-                hashes[path] = digest
-            report_path = run_args.output / 'summary.json'
-            profiles.append(dict(issueWidth=width, dCacheRefillBytes=refill, hartCount=harts, summary=str(report_path),
-                                 summaryHash=hashlib.sha256(report_path.read_bytes()).hexdigest(),
-                                 loadedMemoryHash=payload, **(dict(unitContracts=summary['unitContracts']) if hypervisor else {})))
+            specs.append((harts, selection, width, refill, directory, config_path, config))
+
+    total_workers = parallel_workers(args.jobs)
+    outer_workers = min(total_workers, len(specs))
+    inner_jobs = max(1, total_workers // outer_workers)
+
+    def run_profile(spec):
+        harts, selection, width, refill, directory, config_path, config = spec
+        software = directory / 'software'
+        program = 'hypervisor.S' if hypervisor else 'virtual_memory.S' if memory and selection else 'atomic.c' if memory else 'integer.c'
+        run(['python3', 'scripts/build_software.py', '--config', config_path,
+             '--program', 'software/tests/' + program, '--stack-bytes', '512',
+             '--console-base', '0x10000000', '--output', software] +
+            (['--isa', 'rv64iafd', '--scalar', 'Zicbom', 'Zicboz'] if hypervisor else ['--isa', 'rv64imac', '--bitmanip', 'Zba', 'Zbb', 'Zbs', '--scalar', 'Zawrs', 'Zicbom', 'Zicboz'] +
+             (['--expected-interrupt', '3'] if selection else []) if memory else []), directory / 'software-build.log')
+        run_args = SimpleNamespace(**{**vars(args), 'jobs': inner_jobs, 'elf': software / 'software.elf',
+                                     'config': config_path, 'output': directory / 'verification', 'dcache_refill_bytes': refill,
+                                     'software_transactions': args.software_transactions or (524288 if harts == 1 else 200000 * harts) if hypervisor else args.software_transactions or 2048 * harts if memory else args.software_transactions})
+        summary = verify_software(run_args)
+        payload = hashlib.sha256((run_args.output / 'software.hex').read_bytes()).hexdigest()
+        return spec, run_args.output, summary, payload
+
+    if outer_workers > 1:
+        with ThreadPoolExecutor(max_workers=outer_workers) as pool:
+            results = list(pool.map(run_profile, specs))
+    else:
+        results = [run_profile(spec) for spec in specs]
+
+    profiles = []
+    expected_by_harts = {}
+    last_config = None
+    for (harts, selection, width, refill, directory, config_path, config), out_dir, summary, payload in results:
+        last_config = config
+        for report in summary['cases']:
+            if args.software_read_matrix:
+                assert report['readConcurrency']['maxOutstanding'] == selection, 'Software did not exercise the configured read capacity'
+            if args.software_refill_matrix:
+                assert all(bool(count.get('lineReads')) == (refill == 64) and count['hits'] > 0 for count in report['dataCache']), 'Software did not consume the selected refill mode and cache hits'
+                if harts == 16 and refill == 64 and not args.dcache_writeback:
+                    assert report['lineConcurrency']['maxOutstanding'] == 2 and report['lineConcurrency']['overlapCycles'] > 0, 'Software did not exercise simultaneous line reads'
+            if args.dcache_writeback:
+                assert sum(count.get('cachedStores', 0) for count in report['dataCache']) > 0, 'Software did not exercise cached stores'
+            observed = None if memory or hypervisor else payload, report['results'], report['console']
+            if harts not in expected_by_harts:
+                expected_by_harts[harts] = observed
+            assert observed == expected_by_harts[harts], 'Loaded software, per-hart results or console differ across paired configurations or schedules'
+        for path, digest in summary['sourceHashes'].items():
+            assert path not in hashes or hashes[path] == digest, 'Mixed matrix source snapshots'
+            hashes[path] = digest
+        report_path = out_dir / 'summary.json'
+        profiles.append(dict(issueWidth=width, dCacheRefillBytes=refill, hartCount=harts, summary=str(report_path),
+                             summaryHash=hashlib.sha256(report_path.read_bytes()).hexdigest(),
+                             loadedMemoryHash=payload, seconds=summary['timing']['total'], timing=summary['timing'],
+                             **(dict(unitContracts=summary['unitContracts']) if hypervisor else {})))
     assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest for path, digest in hashes.items()), 'Matrix sources changed'
     if hypervisor:
-        disabled = args.output / 'disabled'
-        disabled.mkdir(exist_ok=True)
-        off = disabled / 'input.json'
-        off.write_text(json.dumps(dict(config, enableHypervisorMode=False), indent=2) + '\n')
-        run(['build-ditdah-a1', '--top', 'DitDahA1Backend', '--config', off, '--output', disabled / 'rtl'], disabled / 'build.log')
-        disabled_contracts = verify_contracts(disabled / 'rtl', disabled / 'contracts', ['DitDahA1Decode'])
-        debug = args.output / 'debug'
-        debug.mkdir(exist_ok=True)
-        debug_config = debug / 'input.json'
-        debug_config.write_text(json.dumps(dict(config, enableJtag=True, jtagIdcode=0xa1000000 | (0x13579b << 1) | 1,
-                                               debugBase='1048576'), indent=2) + '\n')
-        run(['build-ditdah-a1', '--top', 'DitDahA1Backend', '--config', debug_config, '--output', debug / 'rtl'], debug / 'build.log')
-        debug_contracts = verify_contracts(debug / 'rtl', debug / 'contracts', ['DitDahA1Csr'])
+        def run_hypervisor_extra(kind):
+            sub = args.output / kind
+            sub.mkdir(exist_ok=True)
+            cfg_file = sub / 'input.json'
+            if kind == 'disabled':
+                cfg_file.write_text(json.dumps(dict(last_config, enableHypervisorMode=False), indent=2) + '\n')
+                mod = ['DitDahA1Decode']
+            else:
+                cfg_file.write_text(json.dumps(dict(last_config, enableJtag=True, jtagIdcode=0xa1000000 | (0x13579b << 1) | 1,
+                                                    debugBase='1048576'), indent=2) + '\n')
+                mod = ['DitDahA1Csr']
+            run(['build-ditdah-a1', '--top', 'DitDahA1Backend', '--config', cfg_file, '--output', sub / 'rtl'], sub / 'build.log')
+            return verify_contracts(sub / 'rtl', sub / 'contracts', mod)
+        if total_workers > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                disabled_contracts, debug_contracts = list(pool.map(run_hypervisor_extra, ('disabled', 'debug')))
+        else:
+            disabled_contracts = run_hypervisor_extra('disabled')
+            debug_contracts = run_hypervisor_extra('debug')
     dimension = 'Hypervisor' if hypervisor else 'Memory' if memory else 'ReadSlots' if args.software_read_matrix else 'Refills' if args.software_refill_matrix else 'Widths'
     summary_path.write_text(json.dumps(dict(scope='guest execution, effective controls and console at each hart count' if hypervisor else 'software memory contracts at each hart count' if memory else f'same software across {dimension.lower()} for each hart count',
         sourceHashes=hashes, configurations=profiles, busSchedules=len(profiles) * len(args.seeds),
+        timing=dict(total=monotonic() - total_start),
         **(dict(resultsEqualAcrossSchedules=True, consoleEqualAcrossSchedules=True, disabledContracts=disabled_contracts, debugContracts=debug_contracts) if hypervisor else
            {key + dimension: True for key in (('resultsEqualAcross', 'consoleEqualAcross') if memory else ('loadedBytesEqualAcross', 'resultsEqualAcross', 'consoleEqualAcross'))})), indent=2) + '\n')
     print(f'Software matrix passed {len(profiles)} configurations and {len(profiles) * len(args.seeds)} schedules', flush=True)
 
 
 def verify_shared_arrays(args):
+    total_start = monotonic()
     args.output.mkdir(parents=True, exist_ok=True)
-    inputs, reports, sources = test_source_hashes(), [], None
-    for width in args.width or (64, 128, 256, 512):
+    inputs, sources = test_source_hashes(), None
+    widths = list(args.width or (64, 128, 256, 512))
+
+    def run_width(width):
+        t0 = monotonic()
         directory = args.output / f'axi{width}'
         directory.mkdir(parents=True, exist_ok=True)
         pa = 32 if width <= 128 else 56
@@ -4143,14 +4736,30 @@ def verify_shared_arrays(args):
         config_path, rtl = directory / 'input.json', directory / 'rtl'
         config_path.write_text(json.dumps(config, indent=2) + '\n')
         run(['build-ditdah-a1', '--top', 'DitDahA1SharedCache', '--config', config_path, '--output', rtl], directory / 'build.log')
+        t_rtl = monotonic()
         manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
-        assert sources is None or sources == manifest['sourceHashes'], 'Mixed shared-array sources'
-        sources = manifest['sourceHashes']
-        reports.append(dict(axiDataBits=width, parameters=manifest['parameters'],
-            contracts=verify_contracts(rtl, directory / 'contracts', ('DitDahA1SharedCache',)),
-            storage=verify_storage(rtl, directory / 'storage')))
+        contracts = verify_contracts(rtl, directory / 'contracts', ('DitDahA1SharedCache',))
+        t_contracts = monotonic()
+        storage = verify_storage(rtl, directory / 'storage')
+        t_end = monotonic()
+        return manifest['sourceHashes'], dict(axiDataBits=width, parameters=manifest['parameters'],
+            contracts=contracts, storage=storage, seconds=t_end - t0,
+            timing=dict(rtl_gen=t_rtl - t0, contracts=t_contracts - t_rtl, storage=t_end - t_contracts, total=t_end - t0))
+
+    workers = min(parallel_workers(args.jobs), len(widths))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(run_width, widths))
+    else:
+        outcomes = [run_width(w) for w in widths]
+    reports = []
+    for src, report in outcomes:
+        assert sources is None or sources == src, 'Mixed shared-array sources'
+        sources = src
+        reports.append(report)
     assert inputs == test_source_hashes(), 'Shared-array checker changed'
-    (args.output / 'summary.json').write_text(json.dumps(dict(sourceHashes=sources | inputs, configurations=reports), indent=2) + '\n')
+    (args.output / 'summary.json').write_text(json.dumps(dict(sourceHashes=sources | inputs, configurations=reports,
+        timing=dict(total=monotonic() - total_start)), indent=2) + '\n')
 
 
 def comparison_cases(current, baseline, parameter, value):
@@ -4187,42 +4796,60 @@ def translation_cache_comparison(current, baseline):
 
 
 def verify_cache_matrix(args):
+    total_start = monotonic()
     args.output.mkdir(parents=True, exist_ok=True)
     summary_path = args.output / 'summary.json'
     summary_path.unlink(missing_ok=True)
-    reports, sources = [], None
     test_hashes = test_source_hashes()
-    for capacity in ((args.dcache_bytes,) if args.dcache_bytes else (8192, 16384, 32768, 65536)):
-        for refill in (8, 64):
-            for writeback in (False, True):
-                directory = args.output / f'c{capacity}-r{refill}-w{int(writeback)}'
-                directory.mkdir(parents=True, exist_ok=True)
-                config = dict(configuration(64 if capacity == 8192 else 128),
-                    dCacheBytes=capacity, dCacheWays=args.dcache_ways, dCacheRefillBytes=refill, dCacheWriteback=writeback,
-                    loadQueueEntries=args.load_queue_entries,
-                    memoryRegions=[dict(base='0', size=str(1 << 48), dataCacheable=True),
-                                   dict(base=str(1 << 48), size='65536')])
-                config['physicalAddressBits'] = 56
-                config_path = directory / 'input.json'
-                config_path.write_text(json.dumps(config, indent=2) + '\n')
-                rtl = directory / 'rtl'
-                if not args.use_generated:
-                    run(['build-ditdah-a1', '--top', 'DitDahA1DataCache', '--config', config_path,
-                         '--output', rtl], directory / 'build.log')
-                manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
-                assert all(manifest['parameters'][key] == value for key, value in config.items() if key != 'memoryRegions'), 'Stale cache matrix configuration'
-                assert len(manifest['parameters']['memoryRegions']) == len(config['memoryRegions'])
-                assert all(all(actual[key] == value for key, value in expected.items())
-                           for actual, expected in zip(manifest['parameters']['memoryRegions'], config['memoryRegions'])), 'Stale cache matrix regions'
-                assert all(hashlib.sha256(Path(key).read_bytes()).hexdigest() == value for key, value in manifest['sourceHashes'].items()), 'Stale cache matrix sources'
-                sources = sources or manifest['sourceHashes']
-                assert manifest['sourceHashes'] == sources, 'Mixed cache matrix sources'
-                arrays = verify_storage(rtl, directory / 'storage')
-                contracts = verify_contracts(rtl, directory / 'contracts', ['DitDahA1DataCache'])
-                reports.append(dict(parameters=manifest['parameters'], arrays=arrays, contracts=contracts))
+    specs = [(capacity, refill, writeback)
+             for capacity in ((args.dcache_bytes,) if args.dcache_bytes else (8192, 16384, 32768, 65536))
+             for refill in (8, 64) for writeback in (False, True)]
+
+    def run_entry(spec):
+        capacity, refill, writeback = spec
+        t0 = monotonic()
+        directory = args.output / f'c{capacity}-r{refill}-w{int(writeback)}'
+        directory.mkdir(parents=True, exist_ok=True)
+        config = dict(configuration(64 if capacity == 8192 else 128),
+            dCacheBytes=capacity, dCacheWays=args.dcache_ways, dCacheRefillBytes=refill, dCacheWriteback=writeback,
+            loadQueueEntries=args.load_queue_entries,
+            memoryRegions=[dict(base='0', size=str(1 << 48), dataCacheable=True),
+                           dict(base=str(1 << 48), size='65536')])
+        config['physicalAddressBits'] = 56
+        config_path = directory / 'input.json'
+        config_path.write_text(json.dumps(config, indent=2) + '\n')
+        rtl = directory / 'rtl'
+        if not args.use_generated:
+            run(['build-ditdah-a1', '--top', 'DitDahA1DataCache', '--config', config_path,
+                 '--output', rtl], directory / 'build.log')
+        t_rtl = monotonic()
+        manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
+        assert all(manifest['parameters'][key] == value for key, value in config.items() if key != 'memoryRegions'), 'Stale cache matrix configuration'
+        assert len(manifest['parameters']['memoryRegions']) == len(config['memoryRegions'])
+        assert all(all(actual[key] == value for key, value in expected.items())
+                   for actual, expected in zip(manifest['parameters']['memoryRegions'], config['memoryRegions'])), 'Stale cache matrix regions'
+        assert all(hashlib.sha256(Path(key).read_bytes()).hexdigest() == value for key, value in manifest['sourceHashes'].items()), 'Stale cache matrix sources'
+        arrays = verify_storage(rtl, directory / 'storage')
+        t_storage = monotonic()
+        contracts = verify_contracts(rtl, directory / 'contracts', ['DitDahA1DataCache'])
+        t_end = monotonic()
+        return manifest['sourceHashes'], dict(parameters=manifest['parameters'], arrays=arrays, contracts=contracts,
+            seconds=t_end - t0, timing=dict(rtl_gen=t_rtl - t0, storage=t_storage - t_rtl, contracts=t_end - t_storage, total=t_end - t0))
+
+    workers = min(parallel_workers(args.jobs), len(specs))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(run_entry, specs))
+    else:
+        outcomes = [run_entry(spec) for spec in specs]
+    reports, sources = [], None
+    for src, report in outcomes:
+        sources = sources or src
+        assert src == sources, 'Mixed cache matrix sources'
+        reports.append(report)
     assert test_source_hashes() == test_hashes, 'Cache checker inputs changed'
     summary_path.write_text(json.dumps(dict(sourceHashes=sources, testSourceHashes=test_hashes,
-        configurations=reports), indent=2) + '\n')
+        configurations=reports, timing=dict(total=monotonic() - total_start)), indent=2) + '\n')
     print(f'Cache array matrix passed {len(reports)} configurations', flush=True)
 
 
@@ -4248,7 +4875,7 @@ def main():
     parser.add_argument('--software-transactions', type=int)
     parser.add_argument('--software-timeout', type=int)
     parser.add_argument('--seeds', type=int, nargs='+', default=(1, 17, 2026))
-    parser.add_argument('--jobs', type=int, choices=range(1, 17), default=1)
+    parser.add_argument('--jobs', type=int, choices=range(1, 17), default=None)
     parser.add_argument('--user-mode', action='store_true')
     parser.add_argument('--supervisor-mode', action='store_true')
     paging = parser.add_mutually_exclusive_group()
@@ -4328,8 +4955,8 @@ def main():
         parser.error('--sstc requires --counters and --supervisor-mode')
     if len(set(args.seeds)) != len(args.seeds) or any(not 0 < seed < 1 << 32 for seed in args.seeds):
         parser.error('--seeds requires distinct nonzero 32-bit integers')
-    if not (args.elf or matrix) and (args.jobs != 1 or tuple(args.seeds) != (1, 17, 2026)):
-        parser.error('--seeds and --jobs require --elf')
+    if not (args.elf or matrix) and tuple(args.seeds) != (1, 17, 2026):
+        parser.error('--seeds requires --elf')
     if args.software_timeout is not None and (not (args.elf or matrix) or args.software_timeout <= 0):
         parser.error('--software-timeout requires --elf and a positive integer')
     if matrix:
@@ -4348,6 +4975,8 @@ def main():
     summary_path = args.output / 'summary.json'
     summary_path.unlink(missing_ok=True)
     test_hashes = test_source_hashes()
+    main_start = monotonic()
+    workers = parallel_workers(args.jobs)
     summary = {'scope': 'implemented scalar subset; simulation and assertions', 'selectedCases': args.selected,
                'fetchOracleGuards': check_fetch_oracle(), 'dataOracleGuards': check_data_oracle(), 'configurations': []}
     frozen_sources = None
@@ -4371,6 +5000,7 @@ def main():
                     for width in args.width or (64, 512)]
     assert profiles or args.multicore_only or args.platform_only, 'No configurations match the requested profile'
     for width, entries, interrupts in profiles:
+        prof_start = monotonic()
         directory = args.output / f'{"irq-" if interrupts else ""}{"pmp16-" if entries else ""}axi{width}'
         directory.mkdir(parents=True, exist_ok=True)
         config = configuration(width)
@@ -4390,9 +5020,28 @@ def main():
         config_path = directory / 'input.json'
         config_path.write_text(json.dumps(config, indent=2) + '\n')
         rtl = directory / 'rtl'
+        core = directory / 'core'
+        core_config = dict(config, axiDataBits=256, dCacheBytes=0, dCacheRefillBytes=8, dCacheWriteback=False, l2CacheBytes=0)
+        core_key = json.dumps(core_config, sort_keys=True)
+        need_core = core_key not in core_profiles
+        if need_core:
+            core.mkdir(exist_ok=True)
+            core_input = core / 'input.json'
+            core_input.write_text(json.dumps(core_config, indent=2) + '\n')
+        rtl_start = monotonic()
         if not args.use_generated:
             print(f'Generating AXI{width} RTL', flush=True)
-            run(['build-ditdah-a1', '--trace', '--config', config_path, '--output', rtl], directory / 'build.log')
+            if need_core and workers > 1:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_axi = pool.submit(run, ['build-ditdah-a1', '--trace', '--config', config_path, '--output', rtl], directory / 'build.log')
+                    f_core = pool.submit(run, ['build-ditdah-a1', '--top', 'DitDahA1Core', '--trace', '--config', core_input, '--output', core / 'rtl'], core / 'build.log')
+                    f_axi.result()
+                    f_core.result()
+            else:
+                run(['build-ditdah-a1', '--trace', '--config', config_path, '--output', rtl], directory / 'build.log')
+                if need_core:
+                    run(['build-ditdah-a1', '--top', 'DitDahA1Core', '--trace', '--config', core_input, '--output', core / 'rtl'], core / 'build.log')
+        rtl_seconds = monotonic() - rtl_start
         manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
         freeze_sources(manifest)
         assert manifest['top'] == 'DitDahA1' and manifest['validationScope'] == 'system'
@@ -4401,36 +5050,52 @@ def main():
             assert hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest, f'Stale RTL source: {name}'
         for key, value in config.items():
             assert manifest['parameters'][key] == value, f'Stale RTL configuration: {key}'
-        interface_contracts = verify_contracts(rtl, directory / 'contracts')
-        storage = verify_storage(rtl, directory / 'storage')
-        binary = compile_tb(rtl, directory, width, config['physicalAddressBits'])
+        core_manifest = None
+        if need_core:
+            core_manifest = json.loads((core / 'rtl/ditdah_a1_config.json').read_text())
+            assert core_manifest['top'] == 'DitDahA1Core' and core_manifest['validationScope'] == 'core'
+            assert all(core_manifest['parameters'][k] == v for k, v in core_config.items()), 'Stale Core configuration'
+            assert core_manifest['sourceHashes'] == manifest['sourceHashes'], 'Stale Core sources'
+            assert not (core / 'rtl/DitDahA1Axi.sv').exists(), 'AXI dependency in standalone Core'
+        prep_start = monotonic()
+        if workers > 1:
+            compile_j = max(1, min(2, workers // 2))
+            with ThreadPoolExecutor(max_workers=min(4, workers)) as pool:
+                f_contracts = pool.submit(verify_contracts, rtl, directory / 'contracts')
+                f_storage = pool.submit(verify_storage, rtl, directory / 'storage')
+                f_bin = pool.submit(compile_tb, rtl, directory, width, config['physicalAddressBits'], jobs=compile_j)
+                f_core_bin = (pool.submit(compile_tb, core / 'rtl', core, width, config['physicalAddressBits'], 'memory_tb',
+                                          Path('test/memory_tb.sv').resolve(), [(rtl / 'DitDahA1Memory.sv').resolve()], jobs=compile_j)
+                              if need_core else None)
+                interface_contracts = f_contracts.result()
+                storage = f_storage.result()
+                binary = f_bin.result()
+                core_binary = f_core_bin.result() if f_core_bin is not None else None
+            prep_seconds = monotonic() - prep_start
+        else:
+            interface_contracts = verify_contracts(rtl, directory / 'contracts')
+            storage = verify_storage(rtl, directory / 'storage')
+            binary = compile_tb(rtl, directory, width, config['physicalAddressBits'], jobs=args.jobs)
+            core_binary = (compile_tb(core / 'rtl', core, width, config['physicalAddressBits'], 'memory_tb',
+                                      Path('test/memory_tb.sv').resolve(), [(rtl / 'DitDahA1Memory.sv').resolve()], jobs=args.jobs)
+                           if need_core else None)
+            prep_seconds = monotonic() - prep_start
         print(f'Checking AXI{width}', flush=True)
-        report = compare(binary, directory, manifest['parameters'], selected=args.selected)
+        report = compare(binary, directory, manifest['parameters'], selected=args.selected, jobs=args.jobs)
         report['interfaceContracts'] = interface_contracts
         report['instructionStorage'] = storage
         report.update(issueWidth=args.issue_width, loadQueueEntries=args.load_queue_entries, axiDataBits=width, physicalAddressBits=config['physicalAddressBits'], pmpEntries=entries, enableInterrupts=interrupts, iCacheBytes=args.icache_bytes, dCacheBytes=args.dcache_bytes, dCacheWays=args.dcache_ways, dCacheRefillBytes=args.dcache_refill_bytes, dCacheWriteback=args.dcache_writeback,
                       branchPredictorEntries=args.branch_predictor_entries, enableBranchPrediction=args.branch_prediction, parameters=manifest['parameters'])
-        summary['configurations'].append(report)
-        core = directory / 'core'
-        core_config = dict(config, axiDataBits=256, dCacheBytes=0, dCacheRefillBytes=8, dCacheWriteback=False, l2CacheBytes=0)
-        core_key = json.dumps(core_config, sort_keys=True)
-        if core_key in core_profiles:
+        if not need_core:
             report['coreReuse'] = core_profiles[core_key]
-            continue
-        core.mkdir(exist_ok=True)
-        core_input = core / 'input.json'
-        core_input.write_text(json.dumps(core_config, indent=2) + '\n')
-        if not args.use_generated:
-            run(['build-ditdah-a1', '--top', 'DitDahA1Core', '--trace', '--config', core_input, '--output', core / 'rtl'], core / 'build.log')
-        core_manifest = json.loads((core / 'rtl/ditdah_a1_config.json').read_text())
-        assert core_manifest['top'] == 'DitDahA1Core' and core_manifest['validationScope'] == 'core'
-        assert all(core_manifest['parameters'][k] == v for k, v in core_config.items()), 'Stale Core configuration'
-        assert core_manifest['sourceHashes'] == manifest['sourceHashes'], 'Stale Core sources'
-        assert not (core / 'rtl/DitDahA1Axi.sv').exists(), 'AXI dependency in standalone Core'
-        binary = compile_tb(core / 'rtl', core, width, config['physicalAddressBits'], 'memory_tb',
-                            Path('test/memory_tb.sv').resolve(), [(rtl / 'DitDahA1Memory.sv').resolve()])
-        report['core'] = compare(binary, core, core_manifest['parameters'], 'memory', args.selected)
-        core_profiles[core_key] = str(core)
+        else:
+            report['core'] = compare(core_binary, core, core_manifest['parameters'], 'memory', args.selected, jobs=args.jobs)
+            core_profiles[core_key] = str(core)
+        report['timing'] = dict(rtl_gen=rtl_seconds, compile_and_contracts=prep_seconds,
+                                sim=sum(c['timing']['sim'] for c in report['cases']),
+                                check=sum(c['timing']['check'] for c in report['cases']),
+                                total=monotonic() - prof_start)
+        summary['configurations'].append(report)
     if args.multicore_only or args.platform_only:
         shared_profiles = ((1, 64, 0, True), (2, 64, 0, True), (3, 128, 16, True), (16, 512, 16, True)) if args.platform_only else (
             (2, 64, 0, False), (2, 512, 16, True), (3, 64, 16, True), (16, 512, 16, True))
@@ -4442,6 +5107,7 @@ def main():
                 continue
             if args.pmp_entries is not None and entries != args.pmp_entries:
                 continue
+            prof_start = monotonic()
             directory = args.output / f'harts{harts}-axi{width}'
             directory.mkdir(parents=True, exist_ok=True)
             config = dict(configuration(width), enableM=not args.no_m, enableA=not args.no_a, l2CacheBytes=args.l2_cache_bytes or 0, issueWidth=args.issue_width, loadQueueEntries=args.load_queue_entries, hartCount=harts, pmpEntries=entries, enableInterrupts=interrupts, iCacheBytes=args.icache_bytes, dCacheBytes=args.dcache_bytes, dCacheWays=args.dcache_ways, dCacheRefillBytes=args.dcache_refill_bytes, dCacheWriteback=args.dcache_writeback, tlbEntries=args.tlb_entries, iTlbEntries=args.i_tlb_entries, dTlbEntries=args.d_tlb_entries, asidBits=args.asid_bits, enableBurstRefill=args.burst_refill, enableBranchPrediction=args.branch_prediction, branchPredictorEntries=args.branch_predictor_entries)
@@ -4464,21 +5130,42 @@ def main():
                                                     writable=True, executable=False, device=True, atomic=False, dataCacheable=False))
             config_path, rtl = directory / 'input.json', directory / 'rtl'
             config_path.write_text(json.dumps(config, indent=2) + '\n')
+            rtl_start = monotonic()
             if not args.use_generated:
                 run(['build-ditdah-a1', '--trace', '--config', config_path, '--output', rtl], directory / 'build.log')
+            rtl_seconds = monotonic() - rtl_start
             manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
             freeze_sources(manifest)
             assert manifest['implementation']['hartCount'] == harts
             assert all(manifest['parameters'][key] == value for key, value in config.items())
             assert all(hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest for name, digest in manifest['sourceHashes'].items())
-            binary = compile_tb(rtl, directory, width, config['physicalAddressBits'])
-            report = compare_multicore(binary, directory, manifest['parameters'], args.selected, args.platform_only)
-            report['interfaceContracts'] = verify_contracts(
-                rtl, directory / 'contracts', modules=('DitDahA1MemoryArbiter', 'DitDahA1MemoryFabric', *(('DitDahA1ReadQueue',) if config.get('fabricReadSlots') or harts > 1 else ()),
-                                                      *(('DitDahA1Backend', 'DitDahA1Lsu') if args.load_queue_entries == 2 and not (args.sv39 or args.sv48) else ()),
-                                                      *(('DitDahA1DataCache', 'DitDahA1Coherence') if args.dcache_bytes else ()),
-                                                      *(('DitDahA1LocalInterrupts',) if args.platform_only else ())))
-            report['instructionStorage'] = verify_storage(rtl, directory / 'storage')
+            contract_modules = ('DitDahA1MemoryArbiter', 'DitDahA1MemoryFabric', *(('DitDahA1ReadQueue',) if config.get('fabricReadSlots') or harts > 1 else ()),
+                                *(('DitDahA1Backend', 'DitDahA1Lsu') if args.load_queue_entries == 2 and not (args.sv39 or args.sv48) else ()),
+                                *(('DitDahA1DataCache', 'DitDahA1Coherence') if args.dcache_bytes else ()),
+                                *(('DitDahA1LocalInterrupts',) if args.platform_only else ()))
+            prep_start = monotonic()
+            if workers > 1:
+                compile_j = max(1, min(3, workers - 1))
+                with ThreadPoolExecutor(max_workers=min(3, workers)) as pool:
+                    f_bin = pool.submit(compile_tb, rtl, directory, width, config['physicalAddressBits'], jobs=compile_j)
+                    f_contracts = pool.submit(verify_contracts, rtl, directory / 'contracts', modules=contract_modules)
+                    f_storage = pool.submit(verify_storage, rtl, directory / 'storage')
+                    binary = f_bin.result()
+                    interface_contracts = f_contracts.result()
+                    storage = f_storage.result()
+                prep_seconds = monotonic() - prep_start
+            else:
+                binary = compile_tb(rtl, directory, width, config['physicalAddressBits'], jobs=args.jobs)
+                interface_contracts = verify_contracts(rtl, directory / 'contracts', modules=contract_modules)
+                storage = verify_storage(rtl, directory / 'storage')
+                prep_seconds = monotonic() - prep_start
+            report = compare_multicore(binary, directory, manifest['parameters'], args.selected, args.platform_only, jobs=args.jobs)
+            report['interfaceContracts'] = interface_contracts
+            report['instructionStorage'] = storage
+            report['timing'] = dict(rtl_gen=rtl_seconds, compile_and_contracts=prep_seconds,
+                                    sim=sum(c['timing']['sim'] for c in report['cases']),
+                                    check=sum(c['timing']['check'] for c in report['cases']),
+                                    total=monotonic() - prof_start)
             report.update(parameters=manifest['parameters'], issueWidth=args.issue_width, loadQueueEntries=args.load_queue_entries, hartCount=harts, axiDataBits=width, pmpEntries=entries, enableInterrupts=interrupts, iCacheBytes=args.icache_bytes, dCacheBytes=args.dcache_bytes, dCacheWays=args.dcache_ways, dCacheRefillBytes=args.dcache_refill_bytes, dCacheWriteback=args.dcache_writeback)
             if not args.icache_bytes and not args.dcache_bytes and not args.platform_only:
                 for count in ((15, 16) if harts == 16 else (harts,)):
@@ -4556,6 +5243,10 @@ def main():
                         comparison.append(dict(test=new['test'], seed=new['seed'], transport=transport, before=old['pipeline']['workCycles'], after=new['pipeline']['workCycles']))
         assert comparison, 'Missing prediction window'
         summary['predictionComparison'] = comparison
+    all_cases = [case for cfg in summary['configurations']
+                 for case in (*cfg.get('cases', ()), *cfg.get('core', {}).get('cases', ()))]
+    summary['timing'] = dict(total=monotonic() - main_start)
+    summary['slowestCases'] = slowest_cases(all_cases)
     summary_path.write_text(json.dumps(summary, indent=2) + '\n')
     print('Scalar RTL verification passed', flush=True)
 

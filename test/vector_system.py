@@ -5,16 +5,74 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+from time import monotonic
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dag_runner import worker_limit  # noqa: E402
+from simulator_cache import compile_sim  # noqa: E402
 import vector_diff as vd  # noqa: E402
+
+
+def _resolve_jobs(requested: int | None) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    env_slots = os.environ.get("DITDAH_PARALLEL_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots))
+    return worker_limit(min(6, os.cpu_count() or 1), 2)
+
+
+def _compile_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int) -> tuple[Path, dict[str, Any]]:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    sv_files = [
+        (rtl_dir / name).resolve()
+        for name in (rtl_dir / "filelist.f").read_text().splitlines()
+        if name.strip() and not name.startswith("ref_")
+    ]
+    with tempfile.TemporaryDirectory() as temp:
+        bench = Path(temp)
+        wrapper_sv = bench / "dut_diff_top.sv"
+        harness_cpp = bench / "diff_harness.cpp"
+        meta = vd.generate_sv_wrapper(rtl_dir, wrapper_sv)
+        vd.generate_cpp_harness(meta, harness_cpp)
+        extra_flags: list[str] = []
+        extra_files: list[Path] = []
+        if meta["lanes"] > 1:
+            vlt = bench / "hier_lanes.sv"
+            vlt.write_text(
+                '`verilator_config\n'
+                'hier_block -module "DitDahA1VectorInt"\n'
+                'hier_block -module "DitDahA1VectorFp"\n'
+            )
+            extra_flags.append("--hierarchical")
+            extra_files.append(vlt)
+        command = [
+            "verilator", "--cc", "--exe", "--build", "-j", str(build_jobs), "-Wno-fatal",
+            *extra_flags,
+            "--output-split", "20000",
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
+            f"-I{rtl_dir.resolve()}",
+            "--top-module", "DitDahA1DiffTop",
+            "--Mdir", build_dir / "obj",
+            *extra_files,
+            *sv_files,
+            wrapper_sv,
+            harness_cpp,
+        ]
+        binary = compile_sim(command, rtl_dir, bench, build_dir)
+    return binary, meta
 
 
 ILLEGAL_MATRIX_ASM = r"""
@@ -935,18 +993,36 @@ def run_elf_diff(
     extra_isa: str = "",
     max_cycles: int = 800000,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    t_case = monotonic()
     vlen = meta["vlen"]
     dlen = meta["dlen"]
+    timing: dict[str, float] = {}
+
+    t0 = monotonic()
     dut_events = vd.run_dut_trace(sim_bin, bin_path, work_dir / "dut_trace.jsonl", max_cycles=max_cycles)
+    timing["sim"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
     ref_events = run_spike_trace_isa(elf_path, vlen, work_dir / "spike.log", extra_isa=extra_isa)
+    timing["spike"] = round(monotonic() - t0, 3)
+
+    t0 = monotonic()
     stats = vd.compare_traces(dut_events, ref_events, vlen=vlen, agnostic_policy="undisturbed")
+    timing["diff_check"] = round(monotonic() - t0, 3)
+
     if run_sail:
+        t0 = monotonic()
         vd.run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=stats["final_vrf"])
+        timing["sail"] = round(monotonic() - t0, 3)
+
+    sec = round(monotonic() - t_case, 3)
+    stats["seconds"] = sec
+    stats["timing"] = timing
     oracle_label = "Spike+Sail" if run_sail else "Spike"
     print(
         f"[SYS DIFF PASS] {name} VLEN={vlen}/DLEN={dlen}: "
         f"commits={stats['commits']} vreg_updates={stats['vreg_updates']} "
-        f"vec_mem_txns={stats['vec_mem_txns']} ({oracle_label})"
+        f"vec_mem_txns={stats['vec_mem_txns']} ({oracle_label}, {sec:.2f}s)"
     )
     return stats, dut_events, ref_events
 
@@ -960,8 +1036,15 @@ def run_asm_diff(
     run_sail: bool = True,
     extra_isa: str = "",
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    t0 = monotonic()
     elf_path, bin_path = vd.assemble_elf(asm_source, work_dir)
-    return run_elf_diff(name, elf_path, bin_path, sim_bin, meta, work_dir, run_sail=run_sail, extra_isa=extra_isa)
+    asm_sec = round(monotonic() - t0, 3)
+    stats, dut_ev, ref_ev = run_elf_diff(
+        name, elf_path, bin_path, sim_bin, meta, work_dir, run_sail=run_sail, extra_isa=extra_isa,
+    )
+    stats["timing"]["assemble"] = asm_sec
+    stats["seconds"] = round(stats["seconds"] + asm_sec, 3)
+    return stats, dut_ev, ref_ev
 
 
 def run_external_suites(
@@ -969,11 +1052,11 @@ def run_external_suites(
     sim_map: dict[str, tuple[Path, dict[str, Any]]],
     work_dir: Path,
     run_sail: bool,
+    jobs: int = 1,
 ) -> dict[str, Any]:
     """Run upstream chipsalliance/riscv-vector-tests and camel-cdr/rvv-bench kernels."""
     summary: dict[str, Any] = {"riscv_vector_tests": {}, "rvv_bench": {}}
     gcc = vd.find_tool("riscv64-unknown-elf-gcc", "RISCV_GCC", "/usr/bin/riscv64-unknown-elf-gcc")
-    objcopy = vd.find_tool("riscv64-unknown-elf-objcopy", "RISCV_OBJCOPY", "/usr/bin/riscv64-unknown-elf-objcopy")
 
     # 1. Upstream camel-cdr/rvv-bench assembly kernels (memcpy, utf8_count, byteswap)
     bench_dir = external_root / "rvv-bench" / "bench"
@@ -1030,22 +1113,15 @@ _start:
     sd t1, 0(t0)
 2:  j 2b
 """
-        for pname, (sim_bin, meta) in sim_map.items():
+        def _run_bench(item: tuple[str, tuple[Path, dict[str, Any]]]) -> tuple[str, int]:
+            pname, (sim_bin, meta) = item
             case_dir = work_dir / f"rvv_bench_{pname}"
             case_dir.mkdir(parents=True, exist_ok=True)
             ld_path = case_dir / "link.ld"
             ld_path.write_text(vd.LINKER_LD)
             drv = case_dir / "driver.S"
             drv.write_text(wrapper_s)
-            # Compile upstream memcpy.S, utf8_count.S, byteswap.S with MX=m2
             combined = case_dir / "kernels.S"
-            combined.write_text(
-                "#define MX(x) x##m2\n#define MX_N 2\n#define MX2(x) x##m4\n"
-                f'#include "{bench_dir / "memcpy.S"}"\n'
-                f'#include "{bench_dir / "utf8_count.S"}"\n'
-                f'#include "{bench_dir / "byteswap.S"}"\n'
-            )
-            # Note: upstream macros use MX() with empty arg -> m2, MX2() -> m4
             text = (
                 "#define CONCAT2(a, b) a##b\n"
                 "#define MX(...) CONCAT2(__VA_ARGS__, m2)\n"
@@ -1073,7 +1149,11 @@ _start:
             ])
             vd.elf_to_bin(elf, bin_p)
             stats, _, _ = run_elf_diff(f"rvv_bench_{pname}", elf, bin_p, sim_bin, meta, case_dir, run_sail=run_sail)
-            summary["rvv_bench"][pname] = stats["commits"]
+            return pname, stats["commits"]
+
+        with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(sim_map)))) as pool:
+            for pname, commits in pool.map(_run_bench, sim_map.items()):
+                summary["rvv_bench"][pname] = commits
 
     # 2. Upstream chipsalliance/riscv-vector-tests across all 4 engines (v + zvbb + zvfhmin)
     rvt_dir = external_root / "riscv-vector-tests"
@@ -1104,14 +1184,13 @@ _start:
                 cwd=rvt_dir,
                 timeout=120,
             )
-            # Pick one representative shard per opcode (smallest shard to stay fast while hitting all 23 opcodes)
             by_op: dict[str, list[Path]] = {}
             for sfile in sorted(gen_out.glob("*.S")):
                 op_key = sfile.stem.rsplit("-", 1)[0]
                 by_op.setdefault(op_key, []).append(sfile)
-            passed = 0
-            total_commits = 0
-            for op_key, shards in sorted(by_op.items()):
+
+            def _run_rvt_op(item: tuple[str, list[Path]]) -> int:
+                op_key, shards = item
                 shard = min(shards, key=lambda p: p.stat().st_size)
                 case_dir = work_dir / f"rvt_{pname}" / op_key
                 case_dir.mkdir(parents=True, exist_ok=True)
@@ -1166,8 +1245,12 @@ _start:
                     run_sail=run_sail,
                     max_cycles=4000000,
                 )
-                passed += 1
-                total_commits += stats["commits"]
+                return stats["commits"]
+
+            with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(by_op)))) as pool:
+                commits_list = list(pool.map(_run_rvt_op, sorted(by_op.items())))
+            passed = len(commits_list)
+            total_commits = sum(commits_list)
             assert passed == len(patterns), (
                 f"Expected {len(patterns)} upstream riscv-vector-tests opcodes for {pname}, got {passed}"
             )
@@ -1221,6 +1304,7 @@ def run_system_negatives(
 
 
 def main() -> None:
+    t_total = monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("result/vector-system"))
     parser.add_argument("--rtl-root", type=Path, default=None)
@@ -1229,86 +1313,175 @@ def main() -> None:
     parser.add_argument("--external-root", type=Path, default=None)
     parser.add_argument("--skip-sail", action="store_true")
     parser.add_argument("--skip-hypervisor", action="store_true")
+    parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
+
+    workers = _resolve_jobs(args.jobs)
+    build_jobs = min(4, workers)
 
     profiles = [("128_64", 128, 64, 64), ("512_512", 512, 512, 256)]
     rtl_root = args.rtl_root
+    need_base_rtl = rtl_root is None
     if rtl_root is None:
         rtl_root = args.output / "rtl"
-        vd.build_trace_rtl(rtl_root, args.base_config, profiles)
+
+    rtl_h = args.rtl_h_dir
+    need_h_rtl = (not args.skip_hypervisor) and (rtl_h is None)
+    if need_h_rtl:
+        rtl_h = args.output / "rtl_h" / "rtl_512_512_h"
+
+    rtl_timing: dict[str, float] = {}
+
+    def _build_h_rtl() -> float:
+        t0 = monotonic()
+        rtl_h_root = args.output / "rtl_h"
+        rtl_h_root.mkdir(parents=True, exist_ok=True)
+        base = json.loads(args.base_config.read_text())
+        params = dict(base.get("parameters", base))
+        params.update({
+            "hartCount": 1, "issueWidth": 1, "iCacheBytes": 0, "dCacheBytes": 0, "l2CacheBytes": 0,
+            "axiDataBits": 64, "pmpEntries": 16, "enableM": True, "enableA": True, "enableC": False,
+            "enableZba": True, "enableZbb": True, "enableZbs": True, "enableZicond": True,
+            "enableZimop": False, "enableZcb": False, "enableZcmop": False, "enableZfa": False,
+            "enableZfhmin": True, "floatingPointBits": 64, "enableUserMode": True,
+            "enableSupervisorMode": True, "enableHypervisorMode": True, "enableInterrupts": True,
+            "enableCounters": False, "virtualAddressBits": 39, "tlbEntries": 4,
+            "iTlbEntries": 4, "dTlbEntries": 4, "asidBits": 4,
+            "enableVector": True, "vectorVlen": 512, "vectorDlen": 512,
+            "vectorQueueEntries": 8, "vectorMemBits": 256,
+            "enableZvfhmin": True, "enableZvbb": True, "enableTrace": True,
+        })
+        cfg_h = rtl_h_root / "cfg_512_512_h.json"
+        cfg_h.write_text(json.dumps(params, indent=2) + "\n")
+        assert rtl_h is not None
+        vd.run_cmd(["build-ditdah-a1", "--trace", "--config", str(cfg_h), "--output", str(rtl_h)], timeout=600)
+        return round(monotonic() - t0, 3)
+
+    rtl_tasks = (len(profiles) if need_base_rtl else 0) + (1 if need_h_rtl else 0)
+    if rtl_tasks:
+        with ThreadPoolExecutor(max_workers=min(workers, rtl_tasks)) as pool:
+            base_futs = {}
+            if need_base_rtl:
+                for p in profiles:
+                    def _run_base(spec=p) -> float:
+                        t0 = monotonic()
+                        vd.build_trace_rtl(rtl_root, args.base_config, [spec])
+                        return round(monotonic() - t0, 3)
+                    base_futs[pool.submit(_run_base)] = p[0]
+            h_fut = pool.submit(_build_h_rtl) if need_h_rtl else None
+            for fut, pname in base_futs.items():
+                rtl_timing[pname] = fut.result()
+            if h_fut is not None:
+                rtl_timing["512_512_h"] = h_fut.result()
 
     sim_map: dict[str, tuple[Path, dict[str, Any]]] = {}
-    summary: dict[str, Any] = {}
-    last_illegal: tuple[list[dict[str, Any]], list[dict[str, Any]], int] | None = None
-
+    compile_timing: dict[str, float] = {}
     for pname, _, _, _ in profiles:
-        rtl_dir = rtl_root / f"rtl_{pname}"
-        sim_dir = args.output / f"sim_{pname}"
-        sim_bin, meta = vd.compile_dut_sim(rtl_dir, sim_dir)
+        t0 = monotonic()
+        sim_bin, meta = _compile_diff_sim(rtl_root / f"rtl_{pname}", args.output / f"sim_{pname}", build_jobs)
+        compile_timing[pname] = round(monotonic() - t0, 3)
         sim_map[pname] = (sim_bin, meta)
 
-        s_ill, dut_ill, ref_ill = run_asm_diff(
-            f"illegal_matrix_{pname}", ILLEGAL_MATRIX_ASM, sim_bin, meta,
-            args.output / f"run_{pname}" / "illegal_matrix", run_sail=not args.skip_sail,
+    sim_h_pair: tuple[Path, dict[str, Any]] | None = None
+    if not args.skip_hypervisor:
+        assert rtl_h is not None
+        t0 = monotonic()
+        sim_h_pair = _compile_diff_sim(rtl_h, args.output / "sim_512_512_h", build_jobs)
+        compile_timing["512_512_h"] = round(monotonic() - t0, 3)
+
+    def _run_gcc_c(pname: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        sim_bin, meta = sim_map[pname]
+        cdir = args.output / f"run_{pname}" / "gcc_c"
+        t0 = monotonic()
+        elf_c, bin_c = compile_c_elf(GCC_C_INTRINSICS_CRT, GCC_C_INTRINSICS_SRC, cdir)
+        sw_sec = round(monotonic() - t0, 3)
+        stats, dut_ev, ref_ev = run_elf_diff(
+            f"gcc_c_intrinsics_{pname}", elf_c, bin_c, sim_bin, meta, cdir, run_sail=not args.skip_sail,
         )
-        s_ctx, _, _ = run_asm_diff(
-            f"ctxswitch_state_{pname}", CTXSWITCH_STATE_ASM, sim_bin, meta,
-            args.output / f"run_{pname}" / "ctxswitch_state", run_sail=not args.skip_sail,
-        )
-        elf_c, bin_c = compile_c_elf(GCC_C_INTRINSICS_CRT, GCC_C_INTRINSICS_SRC, args.output / f"run_{pname}" / "gcc_c")
-        s_c, _, _ = run_elf_diff(
-            f"gcc_c_intrinsics_{pname}", elf_c, bin_c, sim_bin, meta,
-            args.output / f"run_{pname}" / "gcc_c", run_sail=not args.skip_sail,
-        )
+        stats["timing"]["sw_compile"] = sw_sec
+        stats["seconds"] = round(stats["seconds"] + sw_sec, 3)
+        return stats, dut_ev, ref_ev
+
+    # Schedule heaviest cases first across one shared pool.
+    case_jobs: list[tuple[str, Any]] = []
+    if sim_h_pair is not None:
+        case_jobs.append((
+            "hypervisor_vector_512_512",
+            lambda: run_asm_diff(
+                "hypervisor_vector_512_512", HYPERVISOR_VECTOR_ASM, sim_h_pair[0], sim_h_pair[1],
+                args.output / "run_512_512_h", run_sail=False, extra_isa="h",
+            ),
+        ))
+    for pname in ("512_512", "128_64"):
+        sim_bin, meta = sim_map[pname]
+        case_jobs.extend([
+            (
+                f"ctxswitch_state_{pname}",
+                lambda p=pname, sb=sim_bin, m=meta: run_asm_diff(
+                    f"ctxswitch_state_{p}", CTXSWITCH_STATE_ASM, sb, m,
+                    args.output / f"run_{p}" / "ctxswitch_state", run_sail=not args.skip_sail,
+                ),
+            ),
+            (f"gcc_c_intrinsics_{pname}", lambda p=pname: _run_gcc_c(p)),
+            (
+                f"illegal_matrix_{pname}",
+                lambda p=pname, sb=sim_bin, m=meta: run_asm_diff(
+                    f"illegal_matrix_{p}", ILLEGAL_MATRIX_ASM, sb, m,
+                    args.output / f"run_{p}" / "illegal_matrix", run_sail=not args.skip_sail,
+                ),
+            ),
+        ])
+
+    case_out: dict[str, tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(case_jobs))) as pool:
+        futs = {pool.submit(fn): cname for cname, fn in case_jobs}
+        for fut, cname in futs.items():
+            case_out[cname] = fut.result()
+
+    summary: dict[str, Any] = {}
+    case_timing: dict[str, dict[str, Any]] = {}
+    for pname, _, _, _ in profiles:
+        s_ill = case_out[f"illegal_matrix_{pname}"][0]
+        s_ctx = case_out[f"ctxswitch_state_{pname}"][0]
+        s_c = case_out[f"gcc_c_intrinsics_{pname}"][0]
         summary[pname] = {
             "illegal_matrix": s_ill["commits"],
             "ctxswitch_state": s_ctx["commits"],
             "gcc_c_intrinsics": s_c["commits"],
         }
-        if pname == "512_512":
-            last_illegal = (dut_ill, ref_ill, meta["vlen"])
+        for cname, st in (
+            (f"illegal_matrix_{pname}", s_ill),
+            (f"ctxswitch_state_{pname}", s_ctx),
+            (f"gcc_c_intrinsics_{pname}", s_c),
+        ):
+            case_timing[cname] = {"commits": st["commits"], "seconds": st["seconds"], "timing": st["timing"]}
 
     h_dut: list[dict[str, Any]] | None = None
     h_ref: list[dict[str, Any]] | None = None
-    if not args.skip_hypervisor:
-        rtl_h = args.rtl_h_dir
-        if rtl_h is None:
-            rtl_h_root = args.output / "rtl_h"
-            rtl_h_root.mkdir(parents=True, exist_ok=True)
-            base = json.loads(args.base_config.read_text())
-            params = dict(base.get("parameters", base))
-            params.update({
-                "hartCount": 1, "issueWidth": 1, "iCacheBytes": 0, "dCacheBytes": 0, "l2CacheBytes": 0,
-                "axiDataBits": 64, "pmpEntries": 16, "enableM": True, "enableA": True, "enableC": False,
-                "enableZba": True, "enableZbb": True, "enableZbs": True, "enableZicond": True,
-                "enableZimop": False, "enableZcb": False, "enableZcmop": False, "enableZfa": False,
-                "enableZfhmin": True, "floatingPointBits": 64, "enableUserMode": True,
-                "enableSupervisorMode": True, "enableHypervisorMode": True, "enableInterrupts": True,
-                "enableCounters": False, "virtualAddressBits": 39, "tlbEntries": 4,
-                "iTlbEntries": 4, "dTlbEntries": 4, "asidBits": 4,
-                "enableVector": True, "vectorVlen": 512, "vectorDlen": 512,
-                "vectorQueueEntries": 8, "vectorMemBits": 256,
-                "enableZvfhmin": True, "enableZvbb": True, "enableTrace": True,
-            })
-            cfg_h = rtl_h_root / "cfg_512_512_h.json"
-            cfg_h.write_text(json.dumps(params, indent=2) + "\n")
-            rtl_h = rtl_h_root / "rtl_512_512_h"
-            vd.run_cmd(["build-ditdah-a1", "--trace", "--config", str(cfg_h), "--output", str(rtl_h)], timeout=600)
-        sim_h, meta_h = vd.compile_dut_sim(rtl_h, args.output / "sim_512_512_h")
-        s_h, h_dut, h_ref = run_asm_diff(
-            "hypervisor_vector_512_512", HYPERVISOR_VECTOR_ASM, sim_h, meta_h,
-            args.output / "run_512_512_h", run_sail=False, extra_isa="h",
-        )
+    if sim_h_pair is not None:
+        s_h, h_dut, h_ref = case_out["hypervisor_vector_512_512"]
         summary["hypervisor_512_512"] = s_h["commits"]
+        case_timing["hypervisor_vector_512_512"] = {
+            "commits": s_h["commits"], "seconds": s_h["seconds"], "timing": s_h["timing"],
+        }
 
-    assert last_illegal is not None
-    run_system_negatives(last_illegal[0], last_illegal[1], h_dut, h_ref, last_illegal[2])
+    _, dut_ill_512, ref_ill_512 = case_out["illegal_matrix_512_512"]
+    t0 = monotonic()
+    run_system_negatives(dut_ill_512, ref_ill_512, h_dut, h_ref, sim_map["512_512"][1]["vlen"])
+    neg_sec = round(monotonic() - t0, 3)
 
     if args.external_root is not None:
         summary["external"] = run_external_suites(
-            args.external_root, sim_map, args.output / "external", run_sail=not args.skip_sail,
+            args.external_root, sim_map, args.output / "external", run_sail=not args.skip_sail, jobs=workers,
         )
 
+    summary["timing"] = {
+        "total_seconds": round(monotonic() - t_total, 3),
+        "rtl_gen": rtl_timing,
+        "compile": compile_timing,
+        "negatives": neg_sec,
+        "cases": case_timing,
+    }
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("ALL_VECTOR_SYSTEM_TESTS_PASS")

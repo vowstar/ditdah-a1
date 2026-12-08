@@ -3,19 +3,21 @@
 """Generate a validated processor configuration and its RTL."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
+
+from artifact_cache import artifact, cache_key, copy_file, digest, measure, tool, write_json
 
 
 def source_hashes():
-    paths = sorted(Path("ditdah_a1/src").glob("*.scala")) + sorted(p for p in Path("rtl").rglob("*") if p.is_file()) + [
-        Path(name) for name in ("flake.nix", "flake.lock", "nix/stable-toolchain.nix", "scripts/build_rtl.py")]
-    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    paths = sorted(Path("ditdah_a1/src").rglob("*.scala")) + sorted(p for p in Path("rtl").rglob("*") if p.is_file()) + [
+        Path(name) for name in ("flake.nix", "flake.lock", "nix/stable-toolchain.nix", "scripts/build_rtl.py", "scripts/artifact_cache.py")]
+    return {str(path): digest(path) for path in paths}
 
 
 def main():
@@ -26,6 +28,7 @@ def main():
     trace_options.add_argument("--trace", action="store_true", default=None)
     trace_options.add_argument("--no-trace", action="store_false", dest="trace")
     parser.add_argument("--top", choices=["DitDahA1", "DitDahA1Core", "DitDahA1Backend", "DitDahA1Gpr", "DitDahA1Frontend", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue", "DitDahA1Fetch", "DitDahA1Lsu", "DitDahA1Translation", "DitDahA1LocalInterrupts", "DitDahA1DataCache", "DitDahA1Coherence", "DitDahA1SharedCache", "DitDahA1JtagDtm", "DitDahA1DmiBridge", "DitDahA1DebugModule", "DitDahA1VectorVrf", "DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorTop"], default="DitDahA1")
+    total_start = monotonic()
     args = parser.parse_args()
     hashes = source_hashes()
     output = args.output.resolve()
@@ -39,13 +42,44 @@ def main():
             scope = "debugTransport"
         if args.top == "DitDahA1DebugModule":
             scope = "debugModule"
-        command = ["configure-ditdah-a1", "--output", str(work / "manifest.json")]
-        if scope == "system":
-            command += ["--rtl"]
-        if args.config:
-            command += ["--config", str(args.config.resolve())]
-        subprocess.run(command, check=True)
-        manifest = json.loads((work / "manifest.json").read_text())
+        tools = {name: tool(name, "--version") for name in ("firld", "firtool")}
+        tools.update(java=tool(os.environ.get("DITDAH_JAVA", "java"), "-version"),
+                     scala=tool("scala-cli", "version", "--cli-version"),
+                     configure=tool("configure-ditdah-a1"), elaborate=tool("elaborate-ditdah-a1"))
+        config_path = args.config.resolve() if args.config else None
+        config_digest = digest(config_path) if config_path else None
+        timing = dict(configure=0., elaborate=0., lower=0.)
+        manifest_box = {}
+        config_key = cache_key(
+            "config",
+            sources=list(hashes.items()),
+            rtl=(scope == "system"),
+            config=config_digest,
+            tools={k: tools[k] for k in ("java", "scala", "configure")},
+            jvm=os.environ.get("JAVA_TOOL_OPTIONS"),
+        )
+
+        def generate_config(payload):
+            command = ["configure-ditdah-a1", "--output", str(payload / "manifest.json")]
+            if scope == "system":
+                command += ["--rtl"]
+            if config_path:
+                command += ["--config", str(config_path)]
+            with measure(timing, "configure"):
+                subprocess.run(command, check=True)
+
+        def config_names(payload):
+            json.loads((payload / "manifest.json").read_text())
+            return ["manifest.json"]
+
+        def install_config(payload, receipt):
+            manifest_box["value"] = json.loads((payload / "manifest.json").read_text())
+
+        config_res = artifact("config", config_key, generate_config, config_names, install_config)
+        if config_path and digest(config_path) != config_digest:
+            raise RuntimeError("Config changed during RTL build")
+        timing["configCache"] = config_res["cache"]
+        manifest = manifest_box["value"]
         trace = manifest["parameters"]["enableTrace"] if args.trace is None else args.trace
         manifest["parameters"]["enableTrace"] = trace
         manifest["top"] = args.top
@@ -91,54 +125,74 @@ def main():
         parameter.write_text(json.dumps(manifest["parameters"]))
         env = dict(os.environ, DITDAH_A1_SOURCE=str(Path("ditdah_a1/src").resolve()),
                    DITDAH_A1_GENERATOR="DitDahA1Module" if args.top == "DitDahA1" else args.top)
-        subprocess.run(["elaborate-ditdah-a1", "design", str(parameter)], cwd=work, env=env, check=True)
-        subprocess.run(["firld", *map(str, sorted(work.glob("*.mlirbc"))), "--base-circuit", args.top,
-                        "--no-mangle", "--emit-bytecode", "-o", str(work / "linked.mlirbc")], check=True)
-        subprocess.run(["firtool", str(work / "linked.mlirbc"), "--split-verilog",
-                        "-disable-all-randomization", "--lowering-options=noAlwaysComb,disallowLocalVariables,locationInfoStyle=none",
-                        "-o", str(work / "rtl")], check=True)
-        if source_hashes() != hashes:
-            raise RuntimeError("Sources changed during RTL generation")
-        manifest["firtoolVersion"] = subprocess.check_output(["firtool", "--version"], text=True).strip()
-        generated = work / "rtl"
-        if not trace:
-            for path in generated.iterdir():
-                if "DV" in path.name or path.name.startswith("ref_"):
+        link = ["--base-circuit", args.top, "--no-mangle", "--emit-bytecode"]
+        lower = ["--split-verilog", "-disable-all-randomization",
+                 "--lowering-options=noAlwaysComb,disallowLocalVariables,locationInfoStyle=none"]
+        manifest["firtoolVersion"] = tools["firtool"][-1]
+        key = cache_key("rtl", sources=list(hashes.items()), manifest=manifest, tools=tools,
+                        link=link, lower=lower, jvm=os.environ.get("JAVA_TOOL_OPTIONS"))
+
+        def generate(generated):
+            with measure(timing, "elaborate"):
+                subprocess.run(["elaborate-ditdah-a1", "design", str(parameter)], cwd=work, env=env, check=True)
+            with measure(timing, "lower"):
+                subprocess.run(["firld", *map(str, sorted(work.glob("*.mlirbc"))), *link,
+                                "-o", str(work / "linked.mlirbc")], check=True)
+                subprocess.run(["firtool", str(work / "linked.mlirbc"), *lower, "-o", generated], check=True)
+            if not trace:
+                for path in generated.iterdir():
+                    if "DV" in path.name or path.name.startswith("ref_"):
+                        path.unlink()
+            need_scalar_fpu = manifest["parameters"]["floatingPointBits"] and (generated / "DitDahA1Backend.sv").exists()
+            need_vector_fpu = manifest["parameters"]["enableVector"] and (
+                (generated / "DitDahA1VectorFp.sv").exists()
+                or (generated / "DitDahA1VectorTop.sv").exists()
+                or (generated / "DitDahA1Backend.sv").exists()
+            )
+            if need_scalar_fpu or need_vector_fpu:
+                library = Path("rtl/ieee754")
+                def inline(path):
+                    def header(match):
+                        include = next((folder / match[1] for folder in (library / "RISCV", library) if (folder / match[1]).is_file()), None)
+                        assert include is not None, "Missing arithmetic header"
+                        return inline(include)
+                    return re.sub(r'`include "([^"]+)"', header, path.read_text())
+                if need_scalar_fpu:
+                    (generated / "DitDahA1Fpu.sv").write_bytes(Path("rtl/DitDahA1Fpu.sv").read_bytes())
+                if need_vector_fpu:
+                    (generated / "DitDahA1VectorFpu.sv").write_bytes(Path("rtl/DitDahA1VectorFpu.sv").read_bytes())
+                (generated / "DitDahA1FloatLibrary.sv").write_text("\n".join(inline(path) for path in sorted(library.rglob("*.v"))))
+            files = sorted(path.name for path in generated.glob("*.sv"))
+            (generated / "filelist.f").write_text("\n".join(files) + "\n")
+            (generated / "ditdah_a1_config.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            if source_hashes() != hashes:
+                raise RuntimeError("Sources changed during RTL generation")
+
+        def names(generated):
+            files = (generated / "filelist.f").read_text().splitlines()
+            if (not files or files != sorted(p.name for p in generated.glob("*.sv"))
+                    or args.top + ".sv" not in files
+                    or json.loads((generated / "ditdah_a1_config.json").read_text()) != manifest):
+                raise ValueError("Invalid generated RTL")
+            return [*files, "filelist.f", "ditdah_a1_config.json"]
+
+        def install(generated, receipt):
+            if not trace:
+                for path in output.glob("ref_*.sv"):
                     path.unlink()
-        need_scalar_fpu = manifest["parameters"]["floatingPointBits"] and (generated / "DitDahA1Backend.sv").exists()
-        need_vector_fpu = manifest["parameters"]["enableVector"] and (
-            (generated / "DitDahA1VectorFp.sv").exists()
-            or (generated / "DitDahA1VectorTop.sv").exists()
-            or (generated / "DitDahA1Backend.sv").exists()
-        )
-        if need_scalar_fpu or need_vector_fpu:
-            library = Path("rtl/ieee754")
-            def inline(path):
-                def header(match):
-                    include = next((folder / match[1] for folder in (library / "RISCV", library) if (folder / match[1]).is_file()), None)
-                    assert include is not None, "Missing arithmetic header"
-                    return inline(include)
-                return re.sub(r'`include "([^"]+)"', header, path.read_text())
-            if need_scalar_fpu:
-                (generated / "DitDahA1Fpu.sv").write_bytes(Path("rtl/DitDahA1Fpu.sv").read_bytes())
-            if need_vector_fpu:
-                (generated / "DitDahA1VectorFpu.sv").write_bytes(Path("rtl/DitDahA1VectorFpu.sv").read_bytes())
-            (generated / "DitDahA1FloatLibrary.sv").write_text("\n".join(inline(path) for path in sorted(library.rglob("*.v"))))
-        files = sorted(path.name for path in generated.glob("*.sv"))
-        # Remove only files owned by the previous generated manifest.
-        previous = output / "filelist.f"
-        if previous.exists():
-            for name in previous.read_text().splitlines():
-                if Path(name).name == name and name.endswith(".sv"):
-                    (output / name).unlink(missing_ok=True)
-        if not trace:
-            for path in output.glob("ref_*.sv"):
-                path.unlink()
-        for path in generated.iterdir():
-            if path.is_file() and path.name != "filelist.f":
-                (output / path.name).write_bytes(path.read_bytes())
-        previous.write_text("\n".join(files) + "\n")
-        (output / "ditdah_a1_config.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            previous = output / "filelist.f"
+            if previous.exists():
+                for name in set(previous.read_text().splitlines()) - set(names(generated)):
+                    if Path(name).name == name and name.endswith(".sv"):
+                        (output / name).unlink(missing_ok=True)
+            for name, _ in receipt["files"]:
+                copy_file(generated / name, output / name)
+
+        timing.update(artifact("rtl", key, generate, names, install))
+        if source_hashes() != hashes:
+            raise RuntimeError("Sources changed during RTL build")
+        timing["total"] = monotonic() - total_start
+        write_json(output / "build-timing.json", timing)
     print(output)
 
 

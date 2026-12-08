@@ -3,14 +3,19 @@
 """Prove execution and transaction safety on generated RTL."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+from time import monotonic
 import subprocess
+import tempfile
 
+from dag_runner import Task, worker_limit, schedule, __file__ as scheduler_file
+from artifact_cache import artifact, cache_key, digest as file_digest, tool as cache_tool
 import click
 from contracts import axi_cache_attributes, backend_control_signals, translation_banks, atomic_translation_entries, __file__ as binding_helper_file
 from model import BITMANIP_ENCODINGS, SCALAR_ENCODINGS, HYPERVISOR_MEMORY, Model, __file__ as model_file
@@ -5077,7 +5082,7 @@ def hypervisor_backend_modes(parameters):
     return ('prove-control', 'prove-memory', 'prove-wfi', *(('prove-queue-core',) if parameters['issueWidth'] == 3 else ()), 'prove-queue', 'prove-encoding', *(('prove-guest-input',) if parameters['issueWidth'] == 3 else ()), 'prove-guest', 'prove') if parameters.get('loadQueueEntries', 1) == 2 else ('prove',)
 
 
-def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
+def hypervisor_backend_proof(parameters, original, mode, parents, license_text):
     backend, lsu = 'DitDahA1Backend.sv', 'DitDahA1Lsu.sv'
     pattern = r'\bassert\([^;]+;'
     effects = set(re.findall(pattern, backend_names(hypervisor_backend_case(parameters, original)[1], original[backend])))
@@ -5092,7 +5097,7 @@ def hypervisor_backend_proof(parameters, original, mode, reports, license_text):
         if mode == 'prove': required.add('queue')
         if mode == 'prove-queue' and parameters['issueWidth'] == 3: required.add('queue-core')
         if mode == 'prove-guest' and parameters['issueWidth'] == 3: required.add('guest-input')
-        assert all(any(r['propertyGroup'] == 'HypervisorBackend' and r['mode'] == 'prove-' + part and r['status'] == 'PASS' for r in reports) for part in required), 'Missing backend proof prerequisite'
+        parents.update('prove-' + part for part in required)
     def retain(name, match):
         statement = match[0]
         if mode == 'prove-control': return ';' if statement in effects or statement == balance else statement
@@ -8074,12 +8079,150 @@ def partition_covers(text, selected, count):
     return re.sub(pattern, lambda match: match[0] if next(positions) in selected else 'begin end', text)
 
 
-def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
-    assert jobs >= 1
+def partition_engine(name, mode, engine, bitwuzla):
+    if not (bitwuzla and engine.startswith('smtbmc ') and engine.endswith(' z3')):
+        return engine
+    proves = {
+        ('HypervisorBackend', 'prove-memory'),
+        ('HypervisorCsr', 'prove'),
+        ('DataCache', 'prove'),
+        ('DataCacheAssociativity', 'prove'),
+        ('DataCacheAssociativity', 'prove-response'),
+        ('DataCacheAssociativity', 'prove-victims'),
+        ('DataCacheAssociativity', 'prove-last'),
+        ('DataCacheWriteback', 'prove'),
+        ('Coherence', 'prove'),
+    }
+    prove_prefixes = {
+        'HypervisorTranslation': (
+            'prove-state', 'prove-control', 'prove-tlb',
+            'prove-instructionTlb', 'prove-dataTlb', 'prove-atomicTlb',
+        ),
+        'Translation': ('prove-tlb', 'prove-instructionTlb', 'prove-dataTlb', 'prove-atomicTlb'),
+        'ReadQueue': ('prove-control', 'prove-read-data', 'prove-response-', 'prove-storage', 'prove-payload'),
+    }
+    single_covers = {'DataCacheAssociativity', 'HypervisorBackend', 'CounterCsr'}
+    mutations = {
+        'CounterCsr', 'HypervisorCsr', 'HypervisorTranslation', 'Translation',
+        'DataCache', 'DataCacheAssociativity', 'ReadQueue', 'MemoryFabric',
+    }
+    selected = (
+        (name, mode) in proves
+        or mode.startswith(prove_prefixes.get(name, ()))
+        or (name in single_covers and mode.startswith('cover-'))
+        or (name in mutations and mode.startswith('mutation')
+            and not (name == 'DataCache' and mode.startswith('mutation-store-')))
+    )
+    if not selected:
+        return engine
+    tokens = [token for token in engine.split() if token != '--syn']
+    tokens[-1] = 'bitwuzla'
+    return ' '.join(tokens)
+
+
+def reachable_sources(files, top):
+    defined = {}
+    for filename, text in files.items():
+        for module_name in re.findall(r'^\s*module\s+(\w+)\b', text, re.M):
+            defined[module_name] = filename
+    if top not in defined:
+        return dict(files)
+    needed = set()
+    pending = [defined[top]]
+    known = tuple(defined.items())
+    while pending:
+        current = pending.pop()
+        if current in needed:
+            continue
+        needed.add(current)
+        if '`include' in files[current]:
+            return dict(files)
+        tokens = set(re.findall(r'\b[A-Za-z_]\w*\b', files[current]))
+        for module_name, filename in known:
+            if filename not in needed and module_name in tokens:
+                pending.append(filename)
+    return {filename: text for filename, text in files.items() if filename in needed}
+
+
+def formal_workers(jobs):
+    slots = os.environ.get('DITDAH_PARALLEL_SLOTS')
+    if jobs is None:
+        requested = int(slots) if slots else min(os.cpu_count() or 1, 8)
+    elif jobs == 1 and slots and int(slots) > 1:
+        requested = int(slots)
+    else:
+        requested = jobs
+    return worker_limit(requested, 2)
+
+
+def sby_phase_timing(log_text):
+    events = []
+    for hour, minute, second, message in re.findall(
+        r'^SBY\s+(\d+):(\d+):(\d+)\s+\[proof\]\s+(.*)$', log_text, re.M
+    ):
+        events.append((int(hour) * 3600 + int(minute) * 60 + int(second), message))
+    if not events:
+        return dict(base=0, prep=0, model=0, solve=0)
+    origin = events[0][0]
+    offset = lambda t: t - origin if t >= origin else t + 86400 - origin
+    starts, ends = {}, {}
+    solve_start = solve_end = None
+    for stamp, message in events:
+        mark = offset(stamp)
+        started = re.match(r'^(base|prep|smt2|smt2_syn|aig|btor): starting process', message)
+        if started:
+            starts[started[1]] = mark
+        finished = re.match(r'^(base|prep|smt2|smt2_syn|aig|btor): finished', message)
+        if finished:
+            ends[finished[1]] = mark
+        if re.match(r'^engine_0(?:\.\w+)?: starting process', message) and solve_start is None:
+            solve_start = mark
+        if re.match(r'^engine_0(?:\.\w+)?: (?:finished|terminating)', message):
+            solve_end = mark
+    span = lambda phase: max(0, ends[phase] - starts[phase]) if phase in starts and phase in ends else 0
+    return dict(
+        base=span('base'),
+        prep=span('prep'),
+        model=sum(span(phase) for phase in ('smt2', 'smt2_syn', 'aig', 'btor')),
+        solve=max(0, solve_end - solve_start) if solve_start is not None and solve_end is not None else 0,
+    )
+
+
+def critical_path_estimates(tasks):
+    children = {name: [] for name in tasks}
+    for name, task in tasks.items():
+        for parent in task.parents:
+            if parent in children:
+                children[parent].append(name)
+    memo = {}
+    visiting = set()
+
+    def weight(name):
+        if name in memo:
+            return memo[name]
+        if name in visiting:
+            return tasks[name].estimate
+        visiting.add(name)
+        total = tasks[name].estimate + max((weight(child) for child in children[name]), default=0)
+        visiting.remove(name)
+        memo[name] = total
+        return total
+
+    return {name: Task(task.run, task.parents, weight(name)) for name, task in tasks.items()}
+
+
+def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=None, smt_solver="auto"):
+    assert jobs is None or jobs >= 1
     assert mutations is None or modules and all(mode.startswith('mutation') for mode in mutations), 'Select modules and negative controls'
     directory.mkdir(parents=True, exist_ok=True)
     summary = directory / 'summary.json'
+    try:
+        estimates = {(r['propertyGroup'], r['mode'], r['engine']): float(r.get('uncachedSeconds', r['seconds']))
+                     for r in json.loads(summary.read_text())['reports']}
+    except (OSError, KeyError, ValueError, TypeError):
+        estimates = {}
     summary.unlink(missing_ok=True)
+    wall_start = monotonic()
     manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
     translation_witnesses = (('mutation-pbmt', 'mutation-dirty', 'mutation-alias',
                               'mutation-tlb-refill', 'mutation-tlb-permission', 'mutation-tlb-asid')
@@ -8098,7 +8241,8 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
     backend_dv = rtl / 'DitDahA1Backend_DV.sv'
     observation_sources = {backend_dv.name: backend_dv.read_text()} if backend_dv.exists() else {}
     license = '\n'.join(line.replace('#', '//', 1) for line in Path(__file__).read_text().splitlines()[:2]) + '\n'
-    reports = []
+    tasks = {}
+    scheduler_hash = hashlib.sha256(Path(scheduler_file).read_bytes()).hexdigest()
     checker_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     helper_hash = hashlib.sha256(Path(binding_helper_file).read_bytes()).hexdigest()
     model_hash = hashlib.sha256(Path(model_file).read_bytes()).hexdigest() if manifest['parameters'].get('enableJtag') else None
@@ -8111,28 +8255,95 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=1, rvfi_dir=None):
         int(p['base']) <= (int(r['base']) & ~63) < int(p['base']) + int(p['size']) for p in regions)), None)
     tools = {name: subprocess.check_output(command, text=True).strip() for name, command in (
         ('yosys', ['yosys', '-V']), ('sby', ['sby', '--version']), ('z3', ['z3', '--version']))}
+    available = shutil.which('bitwuzla')
+    if available:
+        tools['bitwuzla'] = subprocess.check_output([available, '--version'], text=True).strip()
+    tool_fingerprints = {
+        'yosys': cache_tool('yosys', '-V'),
+        'sby': cache_tool('sby', '--version'),
+        'z3': cache_tool('z3', '--version'),
+        **({'bitwuzla': cache_tool('bitwuzla', '--version')} if available else {}),
+        **({'yosys-abc': cache_tool('yosys-abc')} if shutil.which('yosys-abc') else {}),
+    }
+    bitwuzla = available and smt_solver == 'auto'
     # Readline must echo the entire ABC source command for the Yosys prompt handshake.
     proof_env = dict(os.environ, COLUMNS=str(len(os.environ.get('TMPDIR', '')) + 256), PYTHONPATH=str(Path(click.__file__).parent.parent)
                      + os.pathsep + os.environ.get('PYTHONPATH', ''))
-    executor = ThreadPoolExecutor(max_workers=jobs)
-    proof_futures = []
-    proof_group = None
 
-    def run_check(work, timeout, name, mode, module, engine, counted):
+    def run_check(work, timeout, name, mode, module, engine, depth, assertions, covers, task_files):
         mutating = mode.startswith('mutation')
-        with (work / 'run.log').open('w') as log:
-            result = subprocess.run(['sby', '--link', '-f', '-d', 'proof', 'check.sby'], cwd=work, env=proof_env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout + 30)
-        assert 'multiple conflicting drivers' not in (work / 'run.log').read_text(), 'Conflicting proof drivers'
-        assert 'is implicitly declared' not in (work / 'run.log').read_text(), 'Undeclared proof signal'
-        status_file = work / 'proof/status'
-        assert status_file.exists(), (work / 'run.log').read_text()[-3000:]
-        status = status_file.read_text().split()[0]
-        assert status == ('FAIL' if mutating else 'PASS') and result.returncode == (2 if mutating else 0), (name, mode, status, work)
+        start = monotonic()
+        sby_text = (work / 'check.sby').read_text()
+        key = cache_key(
+            'formal',
+            name=name,
+            mode=mode,
+            module=module,
+            engine=engine,
+            depth=depth,
+            assertions=assertions,
+            covers=covers,
+            sby=sby_text,
+            files=[[filename, file_digest(work / filename)] for filename in sorted(task_files)],
+            tools=tool_fingerprints,
+        )
+        cached_report = {}
+
+        def build(payload):
+            run_start = monotonic()
+            with (work / 'run.log').open('w') as log:
+                result = subprocess.run(['sby', '--link', '-f', '-d', 'proof', 'check.sby'], cwd=work, env=proof_env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout + 30)
+            log_text = (work / 'run.log').read_text()
+            assert 'multiple conflicting drivers' not in log_text, 'Conflicting proof drivers'
+            assert 'is implicitly declared' not in log_text, 'Undeclared proof signal'
+            status_file = work / 'proof/status'
+            assert status_file.exists(), log_text[-3000:]
+            status = status_file.read_text().split()[0]
+            if (status, result.returncode) != (('FAIL', 2) if mutating else ('PASS', 0)):
+                raise AssertionError((name, mode, status, work))
+            traces = sorted((work / 'proof/engine_0').glob('trace*.vcd')) if mutating else []
+            if mutating:
+                assert traces, 'Missing mutation counterexample'
+            phases = sby_phase_timing(log_text)
+            shutil.copy2(work / 'run.log', payload / 'run.log')
+            shutil.copy2(status_file, payload / 'status')
+            if traces:
+                shutil.copy2(traces[0], payload / 'trace.vcd')
+            (payload / 'report.json').write_text(json.dumps(dict(
+                status=status, phases=phases, uncachedSeconds=monotonic() - run_start,
+            )) + '\n')
+
+        def names(payload):
+            expected = ['report.json', 'run.log', 'status']
+            if mutating:
+                expected.append('trace.vcd')
+            return expected
+
+        def install(payload, receipt):
+            shutil.copy2(payload / 'run.log', work / 'run.log')
+            (work / 'proof').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(payload / 'status', work / 'proof/status')
+            if mutating:
+                (work / 'proof/engine_0').mkdir(parents=True, exist_ok=True)
+                shutil.copy2(payload / 'trace.vcd', work / 'proof/engine_0/trace.vcd')
+            cached_report.update(json.loads((payload / 'report.json').read_text()))
+
+        state = artifact('formal', key, build, names, install)
+        status = (work / 'proof/status').read_text().split()[0]
+        if status != ('FAIL' if mutating else 'PASS'):
+            raise AssertionError((name, mode, status, work))
         if mutating:
             assert list((work / 'proof/engine_0').glob('trace*.vcd')), 'Missing mutation counterexample'
-        print(f'  {module} [{name}] {mode}: {status}', flush=True)
-        return dict(module=module, propertyGroup=name, mode=mode, status=status, engine=engine,
-                    assertions=len(re.findall(r'assert\((?!1\);)', counted)), covers=counted.count('cover('))
+        elapsed = monotonic() - start
+        phases = cached_report['phases']
+        cache_tag = f' [{state["cache"]}]' if state['cache'] == 'hit' else ''
+        print(f'  {module} [{name}] {mode}: {status} ({elapsed:.2f}s{cache_tag})', flush=True)
+        return dict(
+            module=module, propertyGroup=name, mode=mode, status=status, engine=engine,
+            solver=engine.split()[-1] if engine.startswith('smtbmc ') else engine,
+            depth=depth, seconds=elapsed, uncachedSeconds=cached_report['uncachedSeconds'],
+            phases=phases, cache=state['cache'], assertions=assertions, covers=covers,
+        )
     enabled = manifest['parameters']['pmpEntries'] != 0
     cases = protection_cases(manifest['parameters']) if enabled else (
             ('Fetch', FETCH, '& ~discard', '& ~cancel'),
@@ -9844,6 +10055,7 @@ endmodule''', 1)
             mode, before, after, *target = check
             if mutations is not None and mode not in mutations:
                 continue
+            parents = set()
             mutated_file = target[0] if target else module + '.sv'
             mutating = mode.startswith('mutation')
             proving = mode.startswith('prove')
@@ -9875,7 +10087,7 @@ endmodule''', 1)
                         text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if m[0]==selected[0] else 'assert(1);', text)
                 if unit == 'Translation' and proving and mode not in ('prove', 'prove-shape') and filename == module + '.sv':
                     if mode not in ('prove-control', 'prove-state'):
-                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing translation control prerequisite'
+                        parents.add('prove-control')
                     def payload_bank(match):
                         owner = re.match(r'assert\((?:\$stable\(\{|\{)?(tlb|instructionTlb|dataTlb|atomicTlb)_\d+_(?:vpn|asid)\b', match[0])
                         return owner[1] if owner else None
@@ -9964,14 +10176,14 @@ endmodule''', 1)
                     if mode == 'prove-predictor':
                         text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if re.search(r'front_(?:valid|tag|targets|counters|conditional)', m[0]) else 'assert(1);', text)
                     elif mode in ('prove-query', 'prove-control') or mode.startswith('prove-bits-'):
-                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-predictor' and r['status'] == 'PASS' for r in reports), 'Missing predictor state prerequisite'
+                        parents.add('prove-predictor')
                         model = predictor_state(manifest['parameters'])
                         assert text.count(model) == 1
                         text = text.replace(model, predictor_state(manifest['parameters'], abstract=True))
                         if mode == 'prove-query':
                             text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if 'query_' in m[0] else 'assert(1);', text)
                         else:
-                            assert any(r['propertyGroup'] == name and r['mode'] == 'prove-query' and r['status'] == 'PASS' for r in reports), 'Missing frontend query prerequisite'
+                            parents.add('prove-query')
                             words = (4 if manifest['parameters']['issueWidth'] >= 2 else 1) if manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC') else 1
                             for lane, (_, taken, target) in enumerate(frontend_queries(sources[module + '.sv'], words)):
                                 for signal in (taken, target):
@@ -9986,7 +10198,7 @@ endmodule''', 1)
                         if mode == 'prove-control':
                             text = re.sub(r'\bassert\([^;]+;', lambda m: 'assert(1);' if '[front_bit]' in m[0] else m[0], text)
                         elif mode.startswith('prove-bits-'):
-                            assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing frontend control prerequisite'
+                            parents.add('prove-control')
                             text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if '[front_bit]' in m[0] else m[0].replace('assert(', 'assume(', 1), text)
                             declaration = '(* anyconst *) reg [8:0] front_bit;'
                             assert text.count(declaration) == 1
@@ -9996,7 +10208,7 @@ endmodule''', 1)
                     if mode == 'prove-control':
                         text = re.sub(r'\bassert\([^;]+;', lambda m: 'assert(1);' if '[front_bit]' in m[0] else m[0], text)
                     elif mode.startswith('prove-bits-'):
-                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing frontend control prerequisite'
+                        parents.add('prove-control')
                         text = re.sub(r'\bassert\([^;]+;', lambda m: m[0] if '[front_bit]' in m[0] else m[0].replace('assert(', 'assume(', 1), text)
                         bit = int(mode.rsplit('-', 1)[1])
                         text, cnt = re.subn(r'\(\* anyconst \*\) reg \[(\d+):0\] front_bit;',
@@ -10004,10 +10216,10 @@ endmodule''', 1)
                         assert cnt == 1
                 if name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] > 1 or manifest['parameters'].get('loadQueueEntries', 1) == 2 or manifest['parameters'].get('enableBranchPrediction')) and proving:
                     if mode != 'prove-control':
-                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-control' and r['status'] == 'PASS' for r in reports), 'Missing pipeline control prerequisite'
+                        parents.add('prove-control')
                     if mode not in ('prove-control', 'prove-owned', 'prove-forward'):
-                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-owned' and r['status'] == 'PASS' for r in reports), 'Missing pipeline owned prerequisite'
-                        assert any(r['propertyGroup'] == name and r['mode'] == 'prove-forward' and r['status'] == 'PASS' for r in reports), 'Missing pipeline forward prerequisite'
+                        parents.add('prove-owned')
+                        parents.add('prove-forward')
                     def partition_pipeline(match):
                         s = match[0]
                         identity = '[pipeline_bit]' in s
@@ -10031,6 +10243,8 @@ endmodule''', 1)
                             text = text.replace('assert(', 'assume(')
                         authorization = writeback_storage_case(manifest['parameters'])
                         active = ('SHAPE', 'BYTES', 'FRAME').index({'prove-storage-shape': 'SHAPE', 'prove-storage-bytes': 'BYTES'}.get(mode, 'FRAME'))
+                        if proving:
+                            parents.update(('prove', 'prove-storage-shape', 'prove-storage-bytes')[:active+1])
                         for position, role in enumerate(('SHAPE', 'BYTES', 'FRAME')):
                             if proving and position > active:
                                 authorization = re.sub(r'AUTH_' + role + r'\([^;]+;', 'assert(1);', authorization)
@@ -10046,6 +10260,12 @@ endmodule''', 1)
                 if unit == 'MemoryFabric' and filename == 'DitDahA1ReadQueue.sv' and mode.startswith(('prove-ports-', 'prove-tags', 'prove-stability-')):
                     text = text.replace('assert(', 'assume(')
                 if unit == 'MemoryFabric' and filename == module + '.sv' and mode.startswith('prove-'):
+                    if mode != 'prove-control':
+                        parents.add('prove-control')
+                    if mode.startswith(('prove-tags', 'prove-stability-')):
+                        parents.update(port_modes)
+                    if mode.startswith('prove-stability-'):
+                        parents.update(tag_modes)
                     def partition_fabric(match):
                         expression = match[0]
                         port = re.search(r'\b((?:instruction|data)_\d+)_response_bits_data\b', expression)
@@ -10115,6 +10335,10 @@ endmodule''', 1)
                         guidance += f'    assume(!{"instruction" if port % 2 == 0 else "data"}_{port//2}_request_valid);\n'
                     text = text.replace('\nendmodule', '\n' + guidance + '  end\nendmodule')
                 if unit == 'Axi' and filename == module + '.sv' and mode in ('prove-control', 'prove-payload-state', *axi_output_modes()):
+                    if mode != 'prove-control':
+                        parents.add('prove-control')
+                    if mode.startswith('prove-payload-output-'):
+                        parents.add('prove-payload-state')
                     def partition_axi(match):
                         expression = match.group()
                         payload = re.search(r'\b(request_data|old_value|axi_w_bits_data|memory_response_bits_data|block)\b', expression)
@@ -10162,6 +10386,13 @@ endmodule''', 1)
                             text = re.sub(r'wire rq_permission_' + str(slot) + r' =[^;]+;',
                                           f'wire rq_permission_{slot} = rq_dut_permission_{slot};', text)
                         if mode == 'prove-control' or mode.startswith(('prove-response', 'prove-storage', 'prove-payload')):
+                            parents.update(('prove-permission', 'prove-permission-hold', 'prove-read-data'))
+                            if mode != 'prove-control':
+                                parents.add('prove-control')
+                            if mode.startswith(('prove-storage', 'prove-payload')):
+                                parents.update(response_modes)
+                            if mode.startswith('prove-payload'):
+                                parents.add(mode.split('-ports-')[0].replace('payload', 'storage'))
                             for slot, suffix in enumerate(read_suffixes):
                                 driver = re.search(r'wire rq_dut_permission_' + str(slot) + r' = (\w+);', body)[1]
                                 shape = f'!request_write{suffix} && !request_atomic{suffix} && (request_size{suffix} <= 3 || (request_size{suffix} == 6 && (request_fetch{suffix} ? {int(bool(manifest["parameters"].get("enableBurstRefill")))} : {int(manifest["parameters"].get("dCacheRefillBytes") == 64)})))'
@@ -10794,7 +11025,7 @@ endmodule''', 1)
                             for prop in victims: text = text.replace(prop, 'begin end')
                     else:
                         if mode == 'prove-last':
-                            assert any(r['propertyGroup'] == name and r['mode'] == 'prove' and r['status'] == 'PASS' for r in reports), 'Missing associativity proof prerequisite'
+                            parents.add('prove')
                         selected = victims if mode == 'prove-victims' else (held,)
                         probe_idle = 'assert(probeState == 0 || state != 1);'
                         text = re.sub(r'\bassert\([^;]+;', lambda match: match[0] if match[0] in selected else ('assume(probeState == 0 || state != 1);' if mode == 'prove-last' and match[0] == probe_idle else 'begin end'), text)
@@ -11073,7 +11304,7 @@ endmodule''', 1)
                 (work / filename).write_text(text)
             if name == 'HypervisorBackend' and proving and manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 prepared = {filename: (work / filename).read_text() for filename in files}
-                prepared, top, backend_original_assertions = hypervisor_backend_proof(manifest['parameters'], prepared, mode, reports, license)
+                prepared, top, backend_original_assertions = hypervisor_backend_proof(manifest['parameters'], prepared, mode, parents, license)
                 for filename, text in prepared.items():
                     (work / filename).write_text(text)
                     if filename not in files: files[filename] = text
@@ -11087,13 +11318,14 @@ endmodule''', 1)
                     files['wrapper.sv'] = observation_wrapper(source, top, license)
                     (work / 'wrapper.sv').write_text(files['wrapper.sv'])
                 else:
-                    assert any(r['propertyGroup'] == name and r['mode'] == 'prove-shape' and r['status'] == 'PASS' for r in reports), 'Missing translation shape prerequisite'
+                    parents.add('prove-shape')
                     for shape in shapes:
                         assert source.count(shape) == 1
                         source = source.replace(shape, shape.replace('assert(', 'assume('), 1)
                     source = source.replace('endmodule', local.replace('assert(', 'assume(') + '\nendmodule', 1)
                     if hypervisor_translation_state_split(manifest['parameters']):
-                        assert mode == 'prove-state' or any(r['propertyGroup'] == name and r['mode'] == 'prove-state' and r['status'] == 'PASS' for r in reports), 'Missing translation state prerequisite'
+                        if mode != 'prove-state':
+                            parents.add('prove-state')
                         source = hypervisor_translation_control(source, mode)
                 (work / (module + '.sv')).write_text(source)
             if unit == 'MulDiv' and 'latency' in mode:
@@ -11184,7 +11416,10 @@ endmodule''', 1)
                     mode == 'prove-storage-bytes' and manifest['parameters']['dCacheBytes'] > 8192):
                 engine = 'smtbmc --syn --unroll z3'
             if name == 'DataCacheAssociativity' and mode in ('prove', 'prove-response') and manifest['parameters'].get('dCacheWriteback'):
-                engine = 'abc pdr'
+                if bitwuzla and manifest['parameters']['dCacheBytes'] > 8192:
+                    engine = 'smtbmc --unroll z3' if mode == 'prove-response' else 'smtbmc z3'
+                else:
+                    engine = 'abc pdr'
                 if manifest['parameters']['dCacheBytes'] > 8192:
                     timeout = 300
             if name == 'DataCacheAssociativity' and mode == 'prove-last' and manifest['parameters'].get('dCacheWriteback'):
@@ -11280,6 +11515,8 @@ endmodule''', 1)
             if name == 'HypervisorBackend' and mode in ('prove-queue-core', 'prove-queue'): depth = 3
             if name == 'HypervisorTranslation' and mutating and any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
                 engine, timeout = 'smtbmc --nopresat z3', 300
+            engine = partition_engine(name, mode, engine, bitwuzla)
+            task_files = reachable_sources({filename: (work / filename).read_text() for filename in files}, top)
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''
             model_defines = '-D RISCV_FORMAL_XLEN=64 -D RISCV_FORMAL_ILEN=32 ' if name == 'RvfiExecute' else ''
             config = f'''[options]
@@ -11289,35 +11526,31 @@ timeout {timeout}
 {multiclock}{witness_option}[engines]
 {engine}
 [script]
-read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', 'DebugModule', 'DmiBridge', 'MulDiv', 'RvfiExecute', 'ZktControl', 'FloatingFpu', 'FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'CsrBackend', 'PipelineBackend', 'LsuFragments', 'LsuContext', 'DataCacheAssociativity', 'MemoryFabric') or name == 'DebugCsr' and manifest['parameters'].get('enableHypervisorMode') else ''}{' '.join(files)}
+read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', 'DebugModule', 'DmiBridge', 'MulDiv', 'RvfiExecute', 'ZktControl', 'FloatingFpu', 'FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'CsrBackend', 'PipelineBackend', 'LsuFragments', 'LsuContext', 'DataCacheAssociativity', 'MemoryFabric') or name == 'DebugCsr' and manifest['parameters'].get('enableHypervisorMode') else ''}{' '.join(task_files)}
 {preparation}
 [files]
-''' + '\n'.join(files) + '\n'
+''' + '\n'.join(task_files) + '\n'
             (work / 'check.sby').write_text(config)
             counted = (work / (module + '.sv')).read_text() if unit in ('PlatformMemory', 'ReadQueue', 'Axi', 'DataCache', 'MemoryFabric', 'Translation') or name in ('FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'CsrBackend', 'PipelineBackend', 'WfiFrontend', 'InterruptBackend', 'LsuContext', 'DebugCsr') else body
             if name == 'HypervisorBackend' and proving and manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 counted += (work / 'DitDahA1Lsu.sv').read_text()
             if unit == 'MulDiv' and 'latency' in mode:
                 counted = paired
-            arguments = (work, timeout, name, mode, module, engine, counted)
-            parallel_group = next((prefix for prefix in (
-                'prove-bits-', 'prove-storage-bits-', 'prove-payload-bits-',
-                'prove-response-', 'prove-stability-')
-                if mode.startswith(prefix)), None)
-            if proof_futures and parallel_group != proof_group:
-                reports.extend(future.result() for future in proof_futures)
-                proof_futures.clear()
-            proof_group = parallel_group
-            if jobs > 1 and parallel_group is not None:
-                proof_futures.append(executor.submit(run_check, *arguments))
-                if len(proof_futures) >= jobs:
-                    reports.append(proof_futures.pop(0).result())
-            else:
-                reports.append(run_check(*arguments))
-        reports.extend(future.result() for future in proof_futures)
-        proof_futures.clear()
-    executor.shutdown()
+            dependencies = {f'{name.lower()}-{p}' for p in parents}
+            if name == 'Pmp' and proving:
+                dependencies.update(('pmpinterval-prove', 'pmpdecode-prove'))
+            assertions = len(re.findall(r'assert\((?!1\);)', counted))
+            action = partial(run_check, work, timeout, name, mode, module, engine, depth, assertions, counted.count('cover('), tuple(task_files))
+            if work.name in tasks:
+                raise ValueError(f'Duplicate proof {work.name}')
+            default_estimate = max(timeout, 120) if proving else 60 if mode == 'cover' else 40 if mutating else 25
+            estimate = estimates.get((name, mode, engine), default_estimate)
+            tasks[work.name] = Task(action, tuple(sorted(dependencies)), estimate)
+    workers = formal_workers(jobs)
+    receipts = Path(tempfile.mkdtemp(prefix='run-', dir=directory)) / 'receipts'
+    reports = schedule(critical_path_estimates(tasks), workers, receipts)
     assert all((rtl / p).read_text() == text for p, text in (sources | observation_sources).items()), 'RTL changed during proofs'
+    assert scheduler_hash == hashlib.sha256(Path(scheduler_file).read_bytes()).hexdigest(), 'Scheduler changed during proofs'
     assert checker_hash == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), 'Checker changed during proofs'
     assert helper_hash == hashlib.sha256(Path(binding_helper_file).read_bytes()).hexdigest(), 'Binding helper changed during proofs'
     assert model_hash is None or model_hash == hashlib.sha256(Path(model_file).read_bytes()).hexdigest(), 'Instruction model changed during proofs'
@@ -11588,7 +11821,41 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
         counterWitnessGuidance='overflow-pending and VS-filter negatives only: CSR writes and MRET through real inputs; unrestricted safety proof' if any(r['propertyGroup']=='CounterCsr' and r['mode'] in ('mutation-pending', 'mutation-filter-vs') for r in reports) and manifest['parameters'].get('enableHypervisorMode') else None,
         counterRetirement='actual Csr retiredCount connection equals the sum of valid nonfault Commit slots; all retirement counts and a fault are reachable; no hidden trace or fault-consuming retirement count used' if 'CounterBackend' in proved else None,
         csrWitnessGuidance='cover and mutations only: one real CSR or a pure CSR read followed by an independent ADDI; pending changes through an external input after EX; unrestricted safety proof' if any(r['propertyGroup']=='CsrBackend' for r in reports) else None,
-        checkerHash=checker_hash, bindingHelperHash=helper_hash, instructionModelHash=model_hash, tools=tools, reports=reports), indent=2) + '\n')
+        solverSelection=dict(requested=smt_solver, preferredAvailable=bool(available)),
+        timingSummary=dict(
+            wallSeconds=monotonic() - wall_start,
+            totalCpuSeconds=sum(r['seconds'] for r in reports),
+            uncachedCpuSeconds=sum(r.get('uncachedSeconds', r['seconds']) for r in reports),
+            baseSeconds=sum(r.get('phases', {}).get('base', 0) for r in reports),
+            prepSeconds=sum(r.get('phases', {}).get('prep', 0) for r in reports),
+            modelSeconds=sum(r.get('phases', {}).get('model', 0) for r in reports),
+            solveSeconds=sum(r.get('phases', {}).get('solve', 0) for r in reports),
+            cacheHits=sum(r.get('cache') == 'hit' for r in reports),
+            cacheMisses=sum(r.get('cache') != 'hit' for r in reports),
+            workers=workers,
+            taskCount=len(reports),
+        ),
+        slowestTasks=[
+            dict(
+                task=f"{r['propertyGroup']}/{r['mode']}",
+                engine=r['engine'],
+                solver=r['solver'],
+                seconds=round(r['seconds'], 3),
+                uncachedSeconds=round(r.get('uncachedSeconds', r['seconds']), 3),
+                phases=r.get('phases', {}),
+                status=r['status'],
+                cache=r.get('cache', 'disabled'),
+            )
+            for r in sorted(reports, key=lambda r: r['seconds'], reverse=True)[:10]
+        ],
+        schedulerHash=scheduler_hash, checkerHash=checker_hash, bindingHelperHash=helper_hash, instructionModelHash=model_hash, tools=tools, reports=reports), indent=2) + '\n')
+    ranked = sorted(reports, key=lambda r: r['seconds'], reverse=True)[:5]
+    top_summary = ', '.join(
+        f"{r['propertyGroup']}/{r['mode']}={r['seconds']:.1f}s"
+        f"(prep={r['phases']['base']+r['phases']['prep']}s,mod={r['phases']['model']}s,solve={r['phases']['solve']}s,{r['solver']})"
+        for r in ranked
+    )
+    print(f'Formal timing ({len(reports)} tasks, {workers} workers, wall={monotonic()-wall_start:.1f}s): {top_summary}', flush=True)
 
 
 if __name__ == '__main__':
@@ -11596,8 +11863,9 @@ if __name__ == '__main__':
     parser.add_argument('--rtl', type=Path, default=Path('result/production'))
     parser.add_argument('--output', type=Path, default=Path('result/formal'))
     parser.add_argument('--mutations', nargs='+')
-    parser.add_argument('--jobs', type=int, default=1)
+    parser.add_argument('--jobs', type=int, default=None)
     parser.add_argument('--modules', nargs='+', choices=('ZktControl', 'RvfiExecute', 'PlatformMemory', 'DebugModule', 'DmiBridge', 'DebugCsr', 'CounterCsr', 'CounterBackend', 'CsrBackend', 'FloatingBackend', 'FloatingFpu', 'Fetch', 'CompressedFetch', 'WideFetch', 'Gpr', 'MulDiv', 'Backend', 'PipelineBackend', 'Pmp', 'PmpDecode', 'PmpInterval', 'PmpSubset', 'Csr', 'FloatingCsr', 'UserCsr', 'UserExecute', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'SupervisorCsr', 'SupervisorExecute', 'SupervisorFetch', 'Lsu', 'LsuReads', 'LsuFragments', 'LsuContext', 'InterruptCsr', 'InterruptBackend', 'SynchronizationBackend', 'SharedCache', 'InstructionCache', 'DataCache', 'DataCacheWriteback', 'DataCacheAssociativity', 'Coherence', 'MemoryArbiter', 'ReadQueue', 'MemoryFabric', 'Memory', 'Axi', 'WordDecode', 'WordExecute', 'BitManipDecode', 'BitManipExecute', 'IntegerDecode', 'IntegerExecute', 'WfiBackend', 'WfiFrontend', 'LocalInterrupts', 'Translation', 'TranslationCore'))
+    parser.add_argument('--smt-solver', choices=('auto', 'z3'), default='auto')
     parser.add_argument('--instruction-model-dir', type=Path)
     args = parser.parse_args()
-    verify(args.rtl, args.output, args.modules, args.mutations, args.jobs, args.instruction_model_dir)
+    verify(args.rtl, args.output, args.modules, args.mutations, args.jobs, args.instruction_model_dir, args.smt_solver)

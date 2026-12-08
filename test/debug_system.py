@@ -9,6 +9,7 @@ import json
 import os
 import re
 from pathlib import Path
+import select
 import socket
 import shutil
 import subprocess
@@ -23,21 +24,24 @@ from debug_module import software
 from formal import module_ports
 from model import Model
 from programs import csr, ld, sd
-from verify import configuration, run
+from verify import configuration, run, verilator_jobs
 
 
 class Jtag:
     def __init__(self, dut):
         self.dut = dut
+        self.tms = dut.jtag_tms
+        self.tdi = dut.jtag_tdi
+        self.tdo = dut.jtag_tdo
+        self.tck = dut.jtag_tck
 
     async def cycle(self, tms, tdi=0):
-        d = self.dut
-        d.jtag_tms.value, d.jtag_tdi.value = int(tms), tdi
+        self.tms.value, self.tdi.value = int(tms), tdi
         await Timer(10, unit='ns')
-        value = int(d.jtag_tdo.value)
-        d.jtag_tck.value = 1
+        value = int(self.tdo.value)
+        self.tck.value = 1
         await Timer(10, unit='ns')
-        d.jtag_tck.value = 0
+        self.tck.value = 0
         await Timer(10, unit='ns')
         return value
 
@@ -119,54 +123,101 @@ async def memory_service(dut, memory, debug_base):
     beat = None
     write_reply = None
     cycles = 0
-    def get(name):
-        return int(getattr(dut, 'axi_' + name).value)
-    def put(name, value):
-        getattr(dut, 'axi_' + name).value = value
+    clock = dut.clock
+    system_reset_active = dut.systemResetActive
+    ar_ready_sig = dut.axi_ar_ready
+    aw_ready_sig = dut.axi_aw_ready
+    w_ready_sig = dut.axi_w_ready
+    r_valid_sig = dut.axi_r_valid
+    r_ready_sig = dut.axi_r_ready
+    r_data_sig = dut.axi_r_bits_data
+    r_id_sig = dut.axi_r_bits_id
+    r_last_sig = dut.axi_r_bits_last
+    r_resp_sig = dut.axi_r_bits_resp
+    b_valid_sig = dut.axi_b_valid
+    b_ready_sig = dut.axi_b_ready
+    b_id_sig = dut.axi_b_bits_id
+    b_resp_sig = dut.axi_b_bits_resp
+    ar_valid_sig = dut.axi_ar_valid
+    ar_addr_sig = dut.axi_ar_bits_addr
+    ar_id_sig = dut.axi_ar_bits_id
+    ar_size_sig = dut.axi_ar_bits_size
+    ar_len_sig = dut.axi_ar_bits_len
+    aw_valid_sig = dut.axi_aw_valid
+    aw_addr_sig = dut.axi_aw_bits_addr
+    aw_id_sig = dut.axi_aw_bits_id
+    aw_len_sig = dut.axi_aw_bits_len
+    aw_lock_sig = dut.axi_aw_bits_lock
+    w_valid_sig = dut.axi_w_valid
+    w_last_sig = dut.axi_w_bits_last
+    w_data_sig = dut.axi_w_bits_data
+    w_strb_sig = dut.axi_w_bits_strb
+    r_resp_sig.value = 0
+    b_resp_sig.value = 0
+    prev_ar_ready = prev_aw_ready = prev_w_ready = None
+    prev_r_valid = prev_b_valid = None
+    prev_r_beat = prev_b_id = None
+    mem_get = memory.get
+    debug_end = debug_base + 4096
     while True:
-        await FallingEdge(dut.clock)
-        reset = int(dut.systemResetActive.value)
+        await FallingEdge(clock)
+        reset = int(system_reset_active.value)
         if reset:
             reads.clear(); writes.clear(); payloads.clear()
             beat = write_reply = None
         if beat is None and reads:
             address, ident, size, remaining = reads[0]
             aligned = address & -8
-            data = sum(memory.get(aligned+n, 0) << (8*n) for n in range(8))
+            data = (mem_get(aligned, 0) | (mem_get(aligned+1, 0) << 8)
+                    | (mem_get(aligned+2, 0) << 16) | (mem_get(aligned+3, 0) << 24)
+                    | (mem_get(aligned+4, 0) << 32) | (mem_get(aligned+5, 0) << 40)
+                    | (mem_get(aligned+6, 0) << 48) | (mem_get(aligned+7, 0) << 56))
             beat = (data, ident, int(remaining == 0))
-        for name, value in dict(ar_ready=not reset and cycles % 3 != 0,
-                                aw_ready=not reset and cycles % 5 != 0,
-                                w_ready=not reset and cycles % 7 != 0,
-                                r_valid=not reset and beat is not None,
-                                r_bits_data=beat[0] if beat else 0,
-                                r_bits_id=beat[1] if beat else 0,
-                                r_bits_last=beat[2] if beat else 0, r_bits_resp=0,
-                                b_valid=not reset and write_reply is not None,
-                                b_bits_id=write_reply or 0, b_bits_resp=0).items():
-            put(name, int(value))
-        await RisingEdge(dut.clock)
+        ar_ready = int(not reset and cycles % 3 != 0)
+        aw_ready = int(not reset and cycles % 5 != 0)
+        w_ready = int(not reset and cycles % 7 != 0)
+        r_valid = int(not reset and beat is not None)
+        b_valid = int(not reset and write_reply is not None)
+        if ar_ready != prev_ar_ready:
+            ar_ready_sig.value = prev_ar_ready = ar_ready
+        if aw_ready != prev_aw_ready:
+            aw_ready_sig.value = prev_aw_ready = aw_ready
+        if w_ready != prev_w_ready:
+            w_ready_sig.value = prev_w_ready = w_ready
+        if r_valid != prev_r_valid:
+            r_valid_sig.value = prev_r_valid = r_valid
+        r_beat = beat if beat is not None else (0, 0, 0)
+        if r_beat != prev_r_beat:
+            r_data_sig.value, r_id_sig.value, r_last_sig.value = r_beat
+            prev_r_beat = r_beat
+        if b_valid != prev_b_valid:
+            b_valid_sig.value = prev_b_valid = b_valid
+        b_id = write_reply or 0
+        if b_id != prev_b_id:
+            b_id_sig.value = prev_b_id = b_id
+        await RisingEdge(clock)
         if reset:
             continue
         cycles += 1
-        if get('r_valid') and get('r_ready'):
+        if r_valid and int(r_ready_sig.value):
             address, ident, size, remaining = reads.popleft()
             if remaining:
                 reads.appendleft((address + (1 << size), ident, size, remaining-1))
             beat = None
-        if get('b_valid') and get('b_ready'):
+        if b_valid and int(b_ready_sig.value):
             write_reply = None
-        if get('ar_valid') and get('ar_ready'):
-            address = get('ar_bits_addr')
-            assert not debug_base <= address < debug_base+4096, 'Debug request escaped to AXI'
-            reads.append((address, get('ar_bits_id'), get('ar_bits_size'), get('ar_bits_len')))
-        if get('aw_valid') and get('aw_ready'):
-            address = get('aw_bits_addr')
-            assert not debug_base <= address < debug_base+4096, 'Debug write escaped to AXI'
-            assert get('aw_bits_len') == 0 and not get('aw_bits_lock')
-            writes.append((address & -8, get('aw_bits_id')))
-        if get('w_valid') and get('w_ready'):
-            assert get('w_bits_last')
-            payloads.append((get('w_bits_data'), get('w_bits_strb')))
+        if ar_ready and int(ar_valid_sig.value):
+            address = int(ar_addr_sig.value)
+            assert not debug_base <= address < debug_end, 'Debug request escaped to AXI'
+            reads.append((address, int(ar_id_sig.value), int(ar_size_sig.value), int(ar_len_sig.value)))
+        if aw_ready and int(aw_valid_sig.value):
+            address = int(aw_addr_sig.value)
+            assert not debug_base <= address < debug_end, 'Debug write escaped to AXI'
+            assert int(aw_len_sig.value) == 0 and not int(aw_lock_sig.value)
+            writes.append((address & -8, int(aw_id_sig.value)))
+        if w_ready and int(w_valid_sig.value):
+            assert int(w_last_sig.value)
+            payloads.append((int(w_data_sig.value), int(w_strb_sig.value)))
         if writes and payloads and write_reply is None:
             address, write_reply = writes.popleft()
             data, mask = payloads.popleft()
@@ -175,8 +226,14 @@ async def memory_service(dut, memory, debug_base):
                     memory[address+n] = data >> (8*n) & 255
 
 
-async def remote_bitbang(dut, listener):
+async def remote_bitbang(dut, listener, allow_fast=True):
     connection = None
+    jtag_tck = dut.jtag_tck
+    jtag_tms = dut.jtag_tms
+    jtag_tdi = dut.jtag_tdi
+    jtag_tdo = dut.jtag_tdo
+    jtag_trst = dut.jtag_trstN
+    system_reset = dut.systemReset
     try:
         while connection is None:
             try:
@@ -184,29 +241,43 @@ async def remote_bitbang(dut, listener):
                 connection.setblocking(False)
                 connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except BlockingIOError:
-                time.sleep(0.0001)
-                await Timer(100, unit='ns')
+                ready, _, _ = select.select([listener], [], [], 0.005)
+                if not ready:
+                    await Timer(100, unit='ns')
+        idle_polls = 0
         while True:
             try:
                 payload = connection.recv(4096)
             except BlockingIOError:
-                time.sleep(0.0001)
-                await Timer(100, unit='ns')
+                if not allow_fast or idle_polls < 15:
+                    ready, _, _ = select.select([connection], [], [], 0.001)
+                    if ready:
+                        continue
+                    idle_polls += 1
+                    await Timer(500 if not allow_fast and idle_polls >= 2 else 100, unit='ns')
+                else:
+                    await Timer(2000, unit='ns')
                 continue
             if not payload:
                 return
+            idle_polls = 0
+            replies = bytearray()
             for value in payload:
                 if 48 <= value <= 55:
                     bits = value-48
-                    dut.jtag_tck.value, dut.jtag_tms.value, dut.jtag_tdi.value = bits >> 2, bits >> 1 & 1, bits & 1
-                elif value == ord('R'):
-                    connection.sendall(b'1' if int(dut.jtag_tdo.value) else b'0')
-                elif ord('r') <= value <= ord('u'):
-                    bits = value-ord('r')
-                    dut.jtag_trstN.value, dut.systemReset.value = int(not bits & 2), bits & 1
-                elif value == ord('Q'):
+                    jtag_tck.value, jtag_tms.value, jtag_tdi.value = bits >> 2, bits >> 1 & 1, bits & 1
+                elif value == 82:
+                    replies.append(49 if int(jtag_tdo.value) else 48)
+                elif 114 <= value <= 117:
+                    bits = value-114
+                    jtag_trst.value, system_reset.value = int(not bits & 2), bits & 1
+                elif value == 81:
+                    if replies:
+                        connection.sendall(replies)
                     return
                 await Timer(10, unit='ns')
+            if replies:
+                connection.sendall(replies)
     finally:
         if connection:
             connection.close()
@@ -216,8 +287,7 @@ async def process_done(process, timeout=120):
     deadline = time.monotonic() + timeout
     while process.poll() is None:
         assert time.monotonic() < deadline, 'External debug tool timed out'
-        time.sleep(0.0001)
-        await Timer(100, unit='ns')
+        await Timer(2000, unit='ns')
     assert process.returncode == 0, f'External debug tool exited {process.returncode}'
 
 
@@ -289,6 +359,7 @@ def openocd_configuration(config, bitbang_port, port):
 
 
 async def tool_debug(dut, root, config):
+    started = time.monotonic()
     with socket.socket() as listener, socket.socket() as reservation:
         listener.bind(('127.0.0.1', 0))
         listener.listen(1)
@@ -356,17 +427,23 @@ async def tool_debug(dut, root, config):
         script[position:position+1] = ['python',
             'for thread in sorted(gdb.selected_inferior().threads(), key=lambda t: t.num): print(thread.num, thread.name)', 'end']
         (root / 'gdb.commands').write_text('\n'.join(script)+'\n')
-        bridge = cocotb.start_soon(remote_bitbang(dut, listener))
+        bridge = cocotb.start_soon(remote_bitbang(dut, listener, allow_fast=False))
         process = debugger = None
         try:
-            with (root / 'openocd.log').open('w') as log, (root / 'gdb.log').open('w') as gdb_log:
+            openocd_log = root / 'openocd.log'
+            with openocd_log.open('w') as log, (root / 'gdb.log').open('w') as gdb_log:
                 process = subprocess.Popen([os.environ['A1_DEBUG_OPENOCD'], '-f', root / 'openocd.cfg'],
                                            stdout=log, stderr=subprocess.STDOUT)
                 deadline = time.monotonic()+90+40*config['hartCount']
-                while 'DEBUG_READY' not in (root / 'openocd.log').read_text():
-                    assert process.poll() is None and time.monotonic() < deadline, (root / 'openocd.log').read_text()
-                    time.sleep(0.0001)
-                    await Timer(100, unit='ns')
+                last_size = -1
+                while True:
+                    size = openocd_log.stat().st_size
+                    if size != last_size:
+                        last_size = size
+                        if 'DEBUG_READY' in openocd_log.read_text():
+                            break
+                    assert process.poll() is None and time.monotonic() < deadline, openocd_log.read_text()
+                    await Timer(2000, unit='ns')
                 debugger = subprocess.Popen([os.environ['A1_DEBUG_GDB'], '-q', '-nx', '-batch', '-x', root / 'gdb.commands'],
                                             stdout=gdb_log, stderr=subprocess.STDOUT)
                 await process_done(debugger, 120+75*config['hartCount'])
@@ -378,23 +455,24 @@ async def tool_debug(dut, root, config):
             (root / 'tools-summary.json').write_text(json.dumps(dict(harts=config['hartCount'], registers=True,
                 programBufferMemory=True, executableLoad=True, softwareBreakpoint=True,
                 floatingPointBits=config['floatingPointBits'], singleStepBytes=step,
-                cachedCodeVisibilityHarts=cached_peers, output=output))+'\n')
+                cachedCodeVisibilityHarts=cached_peers, seconds=round(time.monotonic()-started, 4),
+                output=output))+'\n')
         finally:
+            bridge.cancel()
+            await Timer(1, unit='ns')
             for child in (debugger, process):
                 if child is not None and child.poll() is None:
                     child.terminate()
-                    deadline = time.monotonic()+5
-                    while child.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.0001)
-                        await Timer(100, unit='ns')
-                    if child.poll() is None:
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
                         child.kill()
-                    child.wait()
-            bridge.cancel()
+                        child.wait()
 
 
 @cocotb.test()
 async def debug_system(dut):
+    started = time.monotonic()
     root = Path(os.environ['A1_DEBUG_TEST_ROOT'])
     manifest = json.loads((root / 'manifest.json').read_text())
     config = manifest['parameters']
@@ -461,12 +539,14 @@ async def debug_system(dut):
         assert await jtag.register(13) == 0
     (root / 'pin-summary.json').write_text(json.dumps(dict(harts=harts, productionTop=True,
         debugWindowStaysInternal=True, nonDebugReset=True, protectedTranslation=config['virtualAddressBits'] in (39, 48),
-        dirtyPeerCoherence=harts > 1 and config['dCacheWriteback']))+'\n')
+        dirtyPeerCoherence=harts > 1 and config['dCacheWriteback'],
+        seconds=round(time.monotonic()-started, 4)))+'\n')
     if os.environ.get('A1_DEBUG_GDB'):
         await tool_debug(dut, root, config)
 
 
 def main():
+    started = time.monotonic()
     from cocotb_tools.runner import get_runner
     parser = argparse.ArgumentParser()
     source = parser.add_mutually_exclusive_group(required=True)
@@ -482,6 +562,7 @@ def main():
     inputs = ('test/debug_system.py', 'test/debug_module.py', 'test/programs.py', 'test/model.py', 'test/verify.py')
     hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in inputs}
     rtl = args.rtl.resolve() if args.rtl else root / 'rtl'
+    rtl_started = time.monotonic()
     if args.profile:
         harts = dict(single=1, pair=2, compressed=3, supervisor=1, coherent=2, shared=2, float32=1, float64=1, smp=16)[args.profile]
         config = dict(configuration(64), enableJtag=True, debugBase='65536', jtagIdcode=0xa126afff,
@@ -496,6 +577,7 @@ def main():
             config.update(floatingPointBits=int(args.profile[5:]), issueWidth=3)
         (root / 'input.json').write_text(json.dumps(config, indent=2)+'\n')
         run(['build-ditdah-a1', '--config', root / 'input.json', '--output', rtl], root / 'build.log')
+    rtl_seconds = time.monotonic() - rtl_started
     manifest = json.loads((rtl / 'ditdah_a1_config.json').read_text())
     assert manifest['top'] == 'DitDahA1' and manifest['parameters']['axiDataBits'] == 64
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in manifest['sourceHashes'].items())
@@ -510,13 +592,15 @@ def main():
              '-Wl,-Ttext=0x800', source, '-o', root / 'probe.elf'], root / 'probe-build.log')
     for name in ('pin-summary.json', 'tools-summary.json', 'summary.json'):
         (root / name).unlink(missing_ok=True)
+    compile_started = time.monotonic()
     runner = get_runner('verilator')
     visibility = root / 'ports.vlt'
     visibility.write_text('`verilator_config\n' + ''.join(f'public_flat_rw -module "DitDahA1" -var "{port}"\n'
         for _, _, port in module_ports((rtl / 'DitDahA1.sv').read_text())))
     runner.build(sources=[rtl / p for p in (rtl / 'filelist.f').read_text().splitlines()],
-                 hdl_toplevel='DitDahA1', build_dir=root / 'native', build_args=['-Wno-fatal', '--no-public-flat-rw', str(visibility), '-j', '2'],
+                 hdl_toplevel='DitDahA1', build_dir=root / 'native', build_args=['-Wno-fatal', '--no-public-flat-rw', str(visibility), '-j', verilator_jobs()],
                  timescale=('1ns', '1ps'), log_file=root / 'compile.log')
+    compile_seconds = time.monotonic() - compile_started
     environment = {'A1_DEBUG_TEST_ROOT': str(root), 'A1_DEBUG_GDB': '', 'A1_DEBUG_OPENOCD': ''}
     if args.gdb:
         for name, tool in [('A1_DEBUG_GDB', args.gdb), ('A1_DEBUG_OPENOCD', args.openocd)]:
@@ -524,9 +608,11 @@ def main():
             assert path, 'External debug tools are required'
             environment[name] = str(Path(path).resolve())
     os.environ.update(environment)
+    sim_started = time.monotonic()
     results = runner.test(test_module='debug_system', hdl_toplevel='DitDahA1', test_dir=root,
                 extra_env=environment,
                 log_file=root / 'run.log')
+    sim_seconds = time.monotonic() - sim_started
     assert (root / 'pin-summary.json').is_file()
     report = ET.parse(results)
     assert len(report.findall('.//testcase')) == 1 and not any(report.findall('.//' + kind) for kind in ('failure', 'error', 'skipped'))
@@ -536,8 +622,14 @@ def main():
     tools = {name: dict(sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
                        version=subprocess.check_output([path, '--version'], stderr=subprocess.STDOUT, text=True))
              for name, path in environment.items() if name in ('A1_DEBUG_GDB', 'A1_DEBUG_OPENOCD') and path}
+    pin_seconds = json.loads((root / 'pin-summary.json').read_text()).get('seconds', 0.0)
+    tool_seconds = json.loads((root / 'tools-summary.json').read_text()).get('seconds', 0.0) if args.gdb else 0.0
+    timing = dict(rtl_gen=round(rtl_seconds, 4), compile=round(compile_seconds, 4),
+                  sim=round(sim_seconds, 4), pin_test=round(pin_seconds, 4),
+                  tool_test=round(tool_seconds, 4), total=round(time.monotonic()-started, 4))
     (root / 'summary.json').write_text(json.dumps(dict(manifest=manifest, testSourceHashes=hashes,
-        cocotb=cocotb.__version__, tools=tools, externalTools=bool(args.gdb)), indent=2)+'\n')
+        cocotb=cocotb.__version__, tools=tools, externalTools=bool(args.gdb),
+        seconds=timing['total'], timing=timing), indent=2)+'\n')
 
 
 if __name__ == '__main__':
