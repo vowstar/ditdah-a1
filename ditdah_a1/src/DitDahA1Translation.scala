@@ -28,8 +28,8 @@ class DitDahA1TranslationIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val ports = Flipped(Vec(2, new TranslationPort(parameter)))
   val registeredDataValid = Aligned(Bool())
   val registeredDataResponse = Aligned(new TranslationResponse(parameter))
-  val instructionLocalReady = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
-  val instructionLocalResponseValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
+  val instructionLocalReady = Option.when(parameter.fastFetchLocal)(Aligned(Bool()))
+  val instructionLocalResponseValid = Option.when(parameter.fastFetchLocal)(Aligned(Bool()))
   val cancelInstruction = Flipped(Bool())
   val invalidate = Option.when(parameter.hasTranslationCache)(Flipped(Bool()))
   val maintenance = Option.when(parameter.preciseTranslationMaintenance)(Flipped(new TranslationMaintenance(parameter)))
@@ -71,7 +71,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val killed = RegInit(false.B)
     val held = Seq.fill(2)(RegInit(false.B))
     val heldResponse = Seq.fill(2)(Reg(new TranslationResponse(parameter)))
-    val fastExec = parameter.fetchWords > 1 && !parameter.enableHypervisorMode
+    val fastExec = parameter.iCacheBytes != 0
     val walkExecAllowed = Option.when(fastExec)(RegInit(false.B))
     // Keep the narrow walker expressions local so its elaborated netlist stays identical.
     val sv48 = parameter.virtualAddressBits == 48
@@ -220,10 +220,10 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         }
       }
     val availableLocal = (0 until 2).map { i =>
-      !held(i) & !((state =/= 0.U(3)) & (owner === (i == 1).B)) & !maintaining
+      !held(i) & !((state =/= 0.U(3)) & (owner === (i == 1).B)) & (if i == 0 then true.B else !maintaining)
     }
     val available = (0 until 2).map { i =>
-      availableLocal(i) & (if i == 0 then !io.cancelInstruction else true.B)
+      availableLocal(i) & (if i == 0 then !io.cancelInstruction & !maintaining else true.B)
     }
     val lookups = (0 until 2).map { i =>
       val incoming = io.ports(i).request.bits
@@ -268,8 +268,8 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       val vsType = paged.?(pte.bits(62, 61).asUInt, 0.U(2))
       val gType = guestPaged.?(entry.gPte.getOrElse(0.U(64)).asBits.bits(62, 61).asUInt, 0.U(2))
       result.pbmt.foreach(_ := (hit & !failed).?((vsType =/= 0.U(2)).?(vsType, gType), 0.U(2)))
-      result.translated.foreach(_ := paged)
-      result.execAllowed.foreach(_ := paged & hit & !failed & (vsType === 0.U(2)) & entry.execAllowed.get)
+      result.translated.foreach(_ := paged | guestPaged)
+      result.execAllowed.foreach(_ := (paged | guestPaged) & hit & !failed & (vsType === 0.U(2)) & (gType === 0.U(2)) & entry.execAllowed.get)
       result.address := (hit & !failed).?(guestPaged.?(mapped(entry.gPte.getOrElse(0.U(64)).asBits,
         entry.gLevel.getOrElse(0.U(2)), gpa), gpa), incoming.address)
       result.fault := failed

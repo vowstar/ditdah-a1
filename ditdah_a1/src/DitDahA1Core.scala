@@ -34,12 +34,20 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     if parameter.pmpEntries != 0 then frontend.io.pmp.get :<= backend.io.pmp.get
     backend.io.instruction :<>= frontend.io.output
     frontend.io.backendIdle.foreach(_ := backend.io.idle.get)
+    val rawHalt = if parameter.enableJtag then backend.io.status.sleep | (io.debug.get.haltReq & !backend.io.debug.get.mode)
+      else backend.io.status.sleep
+    if parameter.iCacheBytes != 0 && parameter.enableC then
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      val haltReg = RegInit(false.B)
+      haltReg := rawHalt
+      frontend.io.halt := haltReg
+    else
+      frontend.io.halt := rawHalt
     if parameter.iCacheBytes != 0 || parameter.wideUncachedFetch then frontend.io.invalidate.get := backend.io.invalidate.get
     frontend.io.redirect := backend.io.redirect
     frontend.io.redirectPc := backend.io.redirectPc
     frontend.io.prediction.foreach(_ :<= backend.io.prediction.get)
-    frontend.io.halt := backend.io.status.sleep
-    if parameter.enableJtag then frontend.io.halt := backend.io.status.sleep | (io.debug.get.haltReq & !backend.io.debug.get.mode)
     frontend.io.privilege := backend.io.privilege
     frontend.io.virtualMode.foreach(_ := backend.io.virtualMode.get)
     frontend.io.debugMode.foreach(_ := backend.io.debug.get.mode)

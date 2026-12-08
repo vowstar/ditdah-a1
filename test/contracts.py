@@ -7355,6 +7355,8 @@ def verify(rtl, directory, modules=None):
             mirrors = ''
             if '.localRequestValid(' in source:
                 mirrors += '  always @(*) localRequestValid = request_valid;\n'
+            if '.idlePc(' in source:
+                mirrors += '  always @(*) idlePc = request_bits_pc;\n'
             if '.localOutputReady(' in source:
                 mirrors += '  always @(*) localOutputReady = output_ready;\n'
             if '.translationLocalReady(' in source:

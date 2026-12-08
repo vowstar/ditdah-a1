@@ -34,6 +34,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       fetch.io.translationLocalResponseValid.foreach(_ := io.translationLocalResponseValid.get)
     fetch.io.request.valid := !io.redirect & !io.halt
     fetch.io.request.bits.pc := requestPc
+    fetch.io.idlePc.foreach(_ := pc)
     fetch.io.request.bits.tag := tag
     fetch.io.cancel := io.redirect
     if parameter.iCacheBytes != 0 || parameter.wideUncachedFetch then fetch.io.invalidate.get := io.invalidate.get
@@ -199,10 +200,17 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     else queued === 0.U
     val fetchReady = !flush & (if twoOwners then queueCanReceive else true.B)
     val returned = fetch.io.output.valid & fetchReady
-    val localReturned = if twoOwners then fetch.io.localOutputValid.get & queueCanReceive else returned
+    val localReturned = if twoOwners then fetch.io.localOutputValid.get & queueCanReceive
+      else if parameter.fastFetchLocal then fetch.io.localOutputValid.get
+      else returned
     val fetched = fetch.io.output.bits
-    if parameter.enableC && parameter.iCacheBytes != 0 then
-      when(returned) { requestPc := (fetched.pc + fetched.length).asBits.bits(63, 0).asUInt }
+    val nextSeqPc = if parameter.enableC && parameter.iCacheBytes != 0 then
+      val nextOff13 = ((0.B(1) ## fetched.pc.asBits.bits(11, 0)).asUInt + fetched.length).asBits
+      val nextHi52 = nextOff13.bit(12).?((fetched.pc.asBits.bits(63, 12).asUInt + 1.U(52)).asBits.bits(51, 0), fetched.pc.asBits.bits(63, 12))
+      val nxt = (nextHi52 ## nextOff13.bits(11, 0)).asUInt
+      when(localReturned) { requestPc := nxt }
+      nxt
+    else pc
     val incoming = Wire(Vec(words, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     for i <- 0 until words do
       incoming(i).pc := (fetched.pc + (4 * i).U(64)).asBits.bits(63, 0).asUInt
@@ -419,7 +427,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val expected = if words == 1 then 1.U(fetchCountBits) else
       (words.U(fetchCountBits) - requestPc.asBits.bits(Integer.numberOfTrailingZeros(words) + 1, 2).asUInt)
         .asBits.bits(fetchCountBits - 1, 0).asUInt
-    val owned = remaining + (pending & !returned).?(reserved, 0.U(fetchCountBits))
+    val localAvailable = (queued + localReturnedCount).asBits.bits(countBits - 1, 0).asUInt
+    val owned = (if parameter.iCacheBytes != 0 && capacity > words then localAvailable else remaining) +
+      (pending & !(if parameter.fastFetchLocal then localReturned else returned)).?(reserved, 0.U(fetchCountBits))
     val expectedReturn = if twoOwners then
       (words.U(fetchCountBits) - fetched.pc.asBits.bits(Integer.numberOfTrailingZeros(words) + 1, 2).asUInt)
     else reserved
@@ -437,8 +447,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val admit = if twoOwners then !cancelTail.get & !localStop &
       (if words > width then !queuedFault else queued === 0.U) &
       ((pendingCount.get =/= 2.U(2)) | localReturned)
+    else if parameter.fastFetchLocal && capacity >= 2 then !queuedFault & (queued <= (capacity - 2).U(countBits))
     else !queuedFault & !(returned & fetched.fault) & !short & (owned + expected <= capacity.U)
-    fetch.io.localOutputReady.foreach(_ := queueCanReceive)
+    fetch.io.localOutputReady.foreach(_ := (if twoOwners then queueCanReceive else true.B))
     fetch.io.localRequestValid.foreach(_ := !io.halt & !faultPending & admit)
     fetch.io.request.valid := !flush & !io.halt & !faultPending & admit
     val accepted = fetch.io.request.valid & fetch.io.request.ready
@@ -506,9 +517,10 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     }
     when(accepted) {
       pending := true.B
-      pendingPc := requestPc
+      val acceptedPc = if parameter.enableC && parameter.iCacheBytes != 0 then returned.?(nextSeqPc, pc) else requestPc
+      pendingPc := acceptedPc
       reserved := expected
-      pc := (if parameter.enableC then requestPc else fbtbPredTaken.?(fbtbNextPc, (requestPc + (expected << 2)).asBits.bits(63, 0).asUInt))
+      pc := (if parameter.enableC then acceptedPc else fbtbPredTaken.?(fbtbNextPc, (requestPc + (expected << 2)).asBits.bits(63, 0).asUInt))
       tag := (tag + expected).asBits.bits(7, 0).asUInt
     }
     when(flush) {

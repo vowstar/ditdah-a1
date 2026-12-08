@@ -67,14 +67,32 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       core.io.fetchLine.foreach(_ := fabric.io.fetchLine.get)
       if parameter.dCacheBytes == 0 then fabric.io.data(hart) :<>= core.io.data
       else
-        given sourcecode.Name.Machine = sourcecode.Name.Machine(s"data_cache_$hart")
-        val cache = DitDahA1DataCache.instantiate(parameter)
+        val cache =
+          given sourcecode.Name.Machine = sourcecode.Name.Machine(s"data_cache_$hart")
+          DitDahA1DataCache.instantiate(parameter)
         cache.io.clock := io.clock
         cache.io.reset := processorReset
         cache.io.upstream :<>= core.io.data
         cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
         fabric.io.data(hart) :<>= cache.io.downstream
-        cache.io.probe :<>= fabric.io.probe.get(hart)
+        if parameter.dCacheWriteback && parameter.hartCount > 1 then
+          given ClockScope = ClockScope.posedge(io.clock)
+          given ResetScope = ResetScope.syncActiveHigh(processorReset)
+          cache.io.probe.request :<>= fabric.io.probe.get(hart).request
+          val probeRespValid = RegInit(false.B)
+          val probeRespBits = Reg(new CacheProbeResponse)
+          val probeRespFire = probeRespValid & fabric.io.probe.get(hart).response.ready
+          fabric.io.probe.get(hart).response.valid := probeRespValid
+          fabric.io.probe.get(hart).response.bits :<= probeRespBits
+          cache.io.probe.response.ready := probeRespFire
+          when(probeRespFire) { probeRespValid := false.B }
+            .otherwise {
+              when(!probeRespValid & cache.io.probe.response.valid) {
+                probeRespValid := true.B
+                probeRespBits :<= cache.io.probe.response.bits
+              }
+            }
+        else cache.io.probe :<>= fabric.io.probe.get(hart)
         cache.io.writeEvent.foreach(event => writes.get(hart + 1) :<= event)
     fabric.io.clock := io.clock
     fabric.io.reset := processorReset
@@ -92,7 +110,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       for (core, hart) <- cores.zipWithIndex do
         val reservation = core.io.reservation.get
         reservation.begin := io.axi.ar.valid & io.axi.ar.ready & io.axi.ar.bits.lock & (io.axi.ar.bits.id === hart.U(parameter.axiIdBits))
-        reservation.invalidate := events.map { event =>
+        val rawInvalidate = events.map { event =>
           val overlap = (0 until parameter.memoryPortBits / 64).map { word =>
             val address = if word == 0 then event.address else (event.address + (word * 8).U(64)).asBits.bits(63, 0).asUInt
             (address === reservation.address) &
@@ -100,6 +118,13 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
           }.reduce(_ | _)
           event.valid & overlap
         }.reduce(_ | _)
+        if parameter.hartCount > 1 then
+          given ClockScope = ClockScope.posedge(io.clock)
+          given ResetScope = ResetScope.syncActiveHigh(processorReset)
+          val invReg = RegInit(false.B)
+          invReg := rawInvalidate
+          reservation.invalidate := invReg
+        else reservation.invalidate := rawInvalidate
     }
     io.status.trap := cores.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
     io.status.busy := cores.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)

@@ -240,6 +240,7 @@ case class DitDahA1Parameter(
   val pipelineStages: Int = 8
   val cacheLineBytes: Int = 64
   val fetchWords: Int = if iCacheBytes == 0 || enableC then 1 else if issueWidth >= 2 then 4 else 1
+  val fastFetchLocal: Boolean = fetchWords > 1 || (iCacheBytes != 0 && enableC)
   val fetchCountBits: Int = 32 - Integer.numberOfLeadingZeros(fetchWords)
   val wideUncachedWords: Int = if wideUncachedFetch && issueWidth >= 2 then 4 else 1
   val frontendFetchWords: Int = math.max(fetchWords, wideUncachedWords)

@@ -18,7 +18,7 @@ class DitDahA1InstructionCacheIO(parameter: DitDahA1Parameter) extends HWBundle(
   val localResponseReady = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
   val deferRefill = Option.when(parameter.fetchWords > 1 && parameter.hartCount > 1)(Flipped(Bool()))
   val localRequestReady = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
-  val localResponseValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
+  val localResponseValid = Option.when(parameter.fastFetchLocal)(Aligned(Bool()))
   val discardedPending = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val checkAddress = Aligned(UInt(64))
   val checkSize = Aligned(UInt(3))
@@ -79,7 +79,9 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       sel
     }.getOrElse(up.request.bits)
     val promote = pendingValid.map(_ => pendingPromote | directAccept).getOrElse(accepted)
-    val readArray = pendingValid.map(pv => (pv & (idle | readAhead)) | (accepted & !pv & (idle | readAhead))).getOrElse(accepted)
+    val localLookupHit = Wire(Bool())
+    val readArray = pendingValid.map(pv => (pv & (idle | readAhead)) | (accepted & !pv & (idle | readAhead))).getOrElse(
+      if parameter.fastFetchLocal then up.request.valid & (idle | (!killed & (localLookupHit | completeResponse))) else accepted)
     val cancel = io.cancel | io.invalidate
     io.discardedPending.foreach(_ := pendingValid.get & cancel)
     val pendingWide = pending.map(_ => Reg(Bool()))
@@ -157,11 +159,11 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val hit = (pbmt.getOrElse(0.U(2)) === 0.U(2)) & !DitDahA1Memory.debugWindow(parameter, address, 0.U(3)) & (valid.asUInt >> index).asBits.bit(0) &
       (tagRead === address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt)
     val lookupHit = lookup & hit & !abort
-    val localLookupHit = lookup & hit & !killed
+    localLookupHit := lookup & hit & !killed
     up.response.valid := lookupHit | (state === 5.U(3))
     io.localResponseValid.foreach(_ := localLookupHit | (state === 5.U(3)))
-    up.response.bits.data := lookupHit.?(parcel(wordRead), data)
-    up.response.bits.fault := !lookupHit & fault
+    up.response.bits.data := localLookupHit.?(parcel(wordRead), data)
+    up.response.bits.fault := !localLookupHit & fault
     up.response.bits.count.foreach(_ := lookupHit.?(lookupCount, count.get))
     up.request.ready := !cancel & pendingValid.map(value => !value | pendingPromote).getOrElse(idle | (!killed & completed))
     io.localRequestReady.foreach { ready =>

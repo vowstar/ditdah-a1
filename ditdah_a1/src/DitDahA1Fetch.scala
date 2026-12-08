@@ -17,16 +17,17 @@ class DitDahA1FetchIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val reset = Flipped(Reset())
   val privilege = Flipped(UInt(2))
   val request = Flipped(new Decoupled(new FetchRequest))
-  val localRequestValid = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
+  val idlePc = Option.when(parameter.iCacheBytes != 0 && parameter.enableC)(Flipped(UInt(64)))
+  val localRequestValid = Option.when(parameter.fastFetchLocal)(Flipped(Bool()))
   val output = Aligned(new Decoupled(new FetchPacket(parameter.frontendFetchWords, hypervisor = parameter.enableHypervisorMode)))
-  val localOutputReady = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
-  val localOutputValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
+  val localOutputReady = Option.when(parameter.fastFetchLocal)(Flipped(Bool()))
+  val localOutputValid = Option.when(parameter.fastFetchLocal)(Aligned(Bool()))
   val cancel = Flipped(Bool())
   val cancelYounger = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
   val invalidate = Option.when(parameter.iCacheBytes != 0 || parameter.wideUncachedFetch)(Flipped(Bool()))
   val translation = Option.when(parameter.enableTranslation)(Aligned(new TranslationPort(parameter)))
-  val translationLocalReady = Option.when(parameter.enableTranslation && parameter.fetchWords > 1)(Flipped(Bool()))
-  val translationLocalResponseValid = Option.when(parameter.enableTranslation && parameter.fetchWords > 1)(Flipped(Bool()))
+  val translationLocalReady = Option.when(parameter.enableTranslation && parameter.fastFetchLocal)(Flipped(Bool()))
+  val translationLocalResponseValid = Option.when(parameter.enableTranslation && parameter.fastFetchLocal)(Flipped(Bool()))
   val memory = Aligned(new MemoryPort(parameter))
   val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
 
@@ -73,8 +74,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val accepting = Wire(Bool())
     val localAccepting = Wire(Bool())
     val idle = state === 0.U(stateBits)
-    val idleData = if wide then idle else localAccepting
-    val wordSnapshot = if parameter.enableC then !accepting.?(io.request.bits.pc, packet.pc).asBits.bit(1) else true.B
+    val idleData = if wide || fastC then idle else localAccepting
+    val idleReqPc = io.idlePc.getOrElse(io.request.bits.pc)
+    val wordSnapshot = if parameter.enableC then !idleData.?(idleReqPc, packet.pc).asBits.bit(1) else true.B
     val demandSize = wordSnapshot.?(2.U(3), 1.U(3))
     val wholeBlock = Option.when(wide)(Reg(Bool()))
     val privilege = Option.when(parameter.enableUserMode)(Reg(UInt(2)))
@@ -86,7 +88,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val cache = Option.when(parameter.iCacheBytes != 0)(DitDahA1InstructionCache.instantiate(parameter))
     val request = cache.map(_.io.upstream.request).getOrElse(io.memory.request)
     val response = cache.map(_.io.upstream.response).getOrElse(io.memory.response)
-    val rechecking = if wide then state === 6.U(stateBits) else false.B
+    val fastPmp = parameter.enableTranslation && (wide || fastC)
+    val hasRecheck = wide || fastPmp
+    val rechecking = if hasRecheck then state === 6.U(stateBits) else false.B
     val translating = if parameter.enableTranslation then state === 5.U(stateBits) else false.B
     val checkingDemand = accepting | translating | rechecking | parcelCheck
     val refillCheck = cache.flatMap(_.io.checkValid).getOrElse(false.B)
@@ -96,12 +100,12 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val refillPrivilege = head.flatMap(_.privilege).getOrElse(demandPrivilege)
     val refillDebug = head.flatMap(_.debug).getOrElse(debugging)
     val demandAddress = io.translation.map(t => (idleData | translating | parcelCheck).?(t.response.bits.address,
-      physicalAddress.get)).getOrElse(idleData.?(io.request.bits.pc, parcelAddress))
+      physicalAddress.get)).getOrElse(idleData.?(idleReqPc, parcelAddress))
     val demandPbmt = if parameter.enableSvpbmt then (idleData | translating | parcelCheck).?(io.translation.get.response.bits.pbmt.get, pbmt.get) else 0.U(2)
-    val narrowDemand = rechecking | (demandPbmt =/= 0.U(2))
+    val narrowDemand = if wide then rechecking | (demandPbmt =/= 0.U(2)) else false.B
     val allowDemand = (demandPbmt =/= 2.U(2)) | (cacheEmpty & io.allowNonIdempotent.getOrElse(true.B))
-    val fastPmp = parameter.enableTranslation && wide && !parameter.enableHypervisorMode
-    val pmpDemandAddress = if fastPmp then idleData.?(io.request.bits.pc, (translating | parcelCheck).?(io.translation.get.response.bits.address, physicalAddress.get)) else demandAddress
+    val pmpDemandAddress = if fastPmp then (if wide then idleData.?(idleReqPc, (translating | parcelCheck).?(io.translation.get.response.bits.address, physicalAddress.get))
+      else idleData.?(idleReqPc, parcelCheck.?(parcelAddress, physicalAddress.get))) else demandAddress
     val checkedAddress = if wide then narrowDemand.?(demandAddress,
       (demandAddress.asBits.bits(63, bankBits + 2) ## 0.B(bankBits + 2)).asUInt) else demandAddress
     val pmpCheckedAddress = if fastPmp then narrowDemand.?(pmpDemandAddress,
@@ -177,7 +181,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       DitDahA1Memory.executable(parameter, lineBaseAddr, 64) & (demandPbmt === 0.U(2)) & !debugging & !pmpSplitsLine
     else false.B
     val cStraddle = if fastC then
-      cacheOwned & response.valid & !second.get & !(response.bits.fault | (response.bits.tag =/= packet.tag)) &
+      cacheOwned & localResponseValid & !second.get & !(response.bits.fault | (response.bits.tag =/= packet.tag)) &
         packet.pc.asBits.bit(1) & (response.bits.data.asBits.bits(1, 0) === 3.B(2))
     else false.B
     val cacheResponse = if pipelined then cacheOwned & response.valid
@@ -186,21 +190,41 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val localCacheResponse = if pipelined then cacheOwned & localResponseValid
       else if fastC then cacheOwned & localResponseValid & !cStraddle
       else false.B
+    val fastPageOk = Option.when(fastC)(RegInit(false.B))
+    val pmpAnyLocked = if parameter.pmpEntries == 0 then false.B else
+      (0 until parameter.pmpEntries).map(i => io.pmp.get.config.asBits.bit(i * 8 + 7)).reduce(_ | _)
+    val curPhys = physicalAddress.getOrElse(packet.pc)
+    val fastLen = (response.bits.data.asBits.bits(1, 0) === 3.B(2)).?(4.U(12), 2.U(12))
+    val samePageOff = (packet.pc.asBits.bits(11, 0).asUInt + fastLen).asBits.bits(11, 0)
+    val samePagePc = (packet.pc.asBits.bits(63, 12) ## samePageOff).asUInt
+    val samePagePhys = (curPhys.asBits.bits(63, 12) ## samePageOff).asUInt
+    val samePageSize = (!samePageOff.bit(1)).?(2.U(3), 1.U(3))
+    val samePageCand = fastPageOk.map { ok =>
+      (!parameter.enableBranchPrediction).B & ok & !second.get & (packet.pc.asBits.bits(11, 2) =/= 0x3ff.B(10)) &
+        (io.privilege === privilege.getOrElse(3.U(2))) &
+        (io.virtualMode.getOrElse(false.B) === virtualMode.getOrElse(false.B)) &
+        !io.debugMode.getOrElse(false.B)
+    }.getOrElse(false.B)
+    val localFastSamePageFire = if fastC then
+      localCacheResponse & io.localOutputReady.get & !(response.bits.fault | (response.bits.tag =/= packet.tag)) & !killed & samePageCand
+    else false.B
+    val fastSamePageFire = localFastSamePageFire & !flush & io.output.ready
     val faultResponse = (state === 3.U(stateBits)) & cacheEmpty
     accepting := (if wide then idle & room & !discard
       else idle |
         (if pipelined then io.output.valid & io.output.ready & !io.output.bits.fault
-         else if fastC then cacheResponse & io.output.ready & !io.output.bits.fault & !discard
+         else if fastC then fastSamePageFire
          else if wideUncached then faultResponse & io.output.ready & !packet.fault & !discard
          else false.B))
-    localAccepting := (if wide then idle & localRoom & !draining.get else accepting)
-    val aligned = if parameter.enableC then !io.request.bits.pc.asBits.bit(0) else io.request.bits.pc.asBits.bits(1, 0) === 0.B(2)
+    localAccepting := (if wide then idle & localRoom & !draining.get else if fastC then idle | localFastSamePageFire else accepting)
+    val aligned = if parameter.enableC then !idleReqPc.asBits.bit(0) else io.request.bits.pc.asBits.bits(1, 0) === 0.B(2)
     val localRequestReady = if wide then localAccepting & io.translationLocalReady.map(_ | !aligned).getOrElse(!localRefillCheck)
+      else if fastC then (idle & io.translationLocalReady.map(_ | !aligned).getOrElse(true.B)) | localFastSamePageFire
       else accepting & io.translation.map(t => t.request.ready | !aligned).getOrElse(if fastDirect then request.ready else true.B)
     io.request.ready := localRequestReady & !flush
-    val localAccepted = if wide then io.localRequestValid.get & localRequestReady else io.request.valid & localRequestReady
+    val localAccepted = if wide || fastC then io.localRequestValid.get & localRequestReady else io.request.valid & localRequestReady
     val accepted = localAccepted & !flush
-    io.localOutputValid.foreach(_ := (faultResponse | localCacheResponse) & !draining.get)
+    io.localOutputValid.foreach(_ := (faultResponse | localCacheResponse) & !draining.getOrElse(killed))
     io.output.valid := (faultResponse | cacheResponse) & !discard
     for field <- Seq("pc", "tag", "instruction", "length", "cause", "tval") do
       io.output.bits.asRecord.field[UInt](field) := packet.asRecord.field[UInt](field)
@@ -248,37 +272,46 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         }
       }
     val translated = io.translation.map(t => t.response.valid & !t.response.bits.fault).getOrElse(true.B)
-    val localTranslated = if wide then
-      io.translation.map(t => idleData.?(io.translationLocalResponseValid.get, t.response.valid) & !t.response.bits.fault).getOrElse(true.B)
+    val localTranslated = if wide || fastC then
+      io.translation.map(t => io.translationLocalResponseValid.get & !t.response.bits.fault).getOrElse(true.B)
     else translated
     val lineHit = if wideUncached then
       lineValid.get & (demandAddress.asBits.bits(63, 6).asUInt === lineBase.get) &
         (demandPrivilege === linePriv.get) & demandPermitted & translated & !debugging & (demandPbmt === 0.U(2))
     else false.B
-    val direct = ((if wide then accepted else io.request.valid & accepting) & aligned) |
+    val direct = ((if wide then accepted else if fastC then idle & accepted else io.request.valid & accepting) & aligned) |
       (if parameter.enableTranslation && !wide then translating & !discard else false.B)
-    val localDirect = if wide then (localAccepted & aligned) else direct
+    val localDirect = if wide then (localAccepted & aligned)
+      else if fastC then ((idle & io.localRequestValid.get & localRequestReady & aligned) | (if parameter.enableTranslation then translating & !killed else false.B))
+      else direct
     val prepared = state === 1.U(stateBits)
     val newDemand = if fastDirect then direct & !flush & demandPermitted & translated & allowDemand
       else if wideUncached then direct & !flush & demandPermitted & translated & allowDemand & !lineHit
       else false.B
-    val localNewDemand = if wide && pipelined then localDirect & demandPermitted & localTranslated & allowDemand else newDemand
+    val localNewDemand = if (wide && pipelined) || fastC then localDirect & demandPermitted & localTranslated & allowDemand else newDemand
     val retry = if wide then rechecking & demandPermitted else false.B
-    val localRequestValidToCache = if wide then (prepared | retry | localNewDemand) & localRoom & !draining.get & allowDemand else prepared | newDemand
+    val localRequestValidToCache = if wide then (prepared | retry | localNewDemand) & localRoom & !draining.get & allowDemand
+      else if fastC then prepared | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
+      else prepared | newDemand
     request.valid := (if wide then localRequestValidToCache & !flush else localRequestValidToCache)
     val directOrWide = fastDirect || wideUncached
     request.bits.address := (if wide && pipelined then idleData.?(io.translation.map(_.response.bits.address).getOrElse(io.request.bits.pc), physicalAddress.getOrElse(parcelAddress))
       else if wideUncached then (newDemand.?(lineOk, lineFetch.get)).?(lineBaseAddr, demandAddress)
+      else if fastC then localFastSamePageFire.?(samePagePhys, demandAddress)
       else if fastDirect then demandAddress else physicalAddress.getOrElse(parcelAddress))
     request.bits.data := 0.U(64)
     request.bits.size := (if wide then (!narrowDemand & (idleData | translating).?(true.B, wholeBlock.get)).?((bankBits + 2).U(3), 2.U(3))
       else if wideUncached then (newDemand.?(lineOk, lineFetch.get)).?(6.U(3), 2.U(3))
+      else if fastC then localFastSamePageFire.?(samePageSize, demandSize)
       else demandSize)
     request.bits.mask := 0.U(8)
-    request.bits.tag := (if directOrWide then idleData.?(io.request.bits.tag, packet.tag) else packet.tag)
+    request.bits.tag := (if fastC then (idleData | localFastSamePageFire).?(io.request.bits.tag, packet.tag)
+      else if directOrWide then idleData.?(io.request.bits.tag, packet.tag) else packet.tag)
     request.bits.fetch := true.B
-    request.bits.privileged := (if directOrWide && parameter.enableUserMode then
-      idleData.?(io.privilege, privilege.get) =/= 0.U(2)
+    request.bits.privileged := (if fastC && parameter.enableUserMode then
+      (idleData | localFastSamePageFire).?(io.privilege, privilege.get) =/= 0.U(2)
+      else if directOrWide && parameter.enableUserMode then
+        idleData.?(io.privilege, privilege.get) =/= 0.U(2)
       else privilege.map(_ =/= 0.U(2)).getOrElse(true.B))
     request.bits.write := false.B
     request.bits.atomic := false.B
@@ -287,8 +320,8 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     request.bits.scEligible := false.B
     request.bits.wide.foreach(_ := false.B)
     request.bits.refillSize := 0.U(3)
-    request.bits.pbmt.foreach(_ := demandPbmt)
-    request.bits.debug.foreach(_ := (if directOrWide then debugging else debugOrigin.get))
+    request.bits.pbmt.foreach(_ := (if fastC then localFastSamePageFire.?(0.U(2), demandPbmt) else demandPbmt))
+    request.bits.debug.foreach(_ := (if fastC then localFastSamePageFire.?(false.B, debugging) else if directOrWide then debugging else debugOrigin.get))
     response.ready := cacheOwned & (if pipelined then discard | io.output.ready else if fastC then discard | cStraddle | io.output.ready else true.B)
     val enqueued = if wide then localRequestValidToCache & !flush & cache.map(_.io.localRequestReady.get).getOrElse(request.ready)
       else request.valid & request.ready
@@ -310,8 +343,8 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       count := (remainingOwners.get + enqueued.asBits.asUInt).asBits.bits(1, 0).asUInt
     }
     io.translation.foreach { t =>
-      t.request.valid := (((if wide then localAccepting & io.localRequestValid.get else accepting & io.request.valid) & aligned) | (parcelCheck & !killed)) & !flush
-      t.request.bits.address := idleData.?(io.request.bits.pc, parcelAddress)
+      t.request.valid := (((if wide then localAccepting & io.localRequestValid.get else if fastC then idle & io.localRequestValid.get else accepting & io.request.valid) & aligned) | (parcelCheck & !killed)) & !flush
+      t.request.bits.address := idleData.?(idleReqPc, parcelAddress)
       t.request.bits.privilege := idleData.?(io.privilege, privilege.getOrElse(3.U(2)))
       t.request.bits.virtualMode.foreach(_ := idleData.?(io.virtualMode.get, virtualMode.get))
       t.request.bits.fetch := true.B
@@ -321,17 +354,20 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       t.request.bits.management.foreach(_ := false.B)
       t.response.ready := (if wide then (translating | (accepted & aligned)) &
         (discard | (!refillCheck & (allowDemand | t.response.bits.fault)))
+      else if fastC then (translating | (((idle & io.localRequestValid.get & aligned) | (parcelCheck & !killed)) & !flush)) &
+        (allowDemand | t.response.bits.fault | discard)
       else (translating | (((accepting & io.request.valid & aligned) | (parcelCheck & !killed)) & !flush)) &
         (allowDemand | t.response.bits.fault | discard))
       when(parcelCheck & t.request.valid & t.request.ready) { state := 5.U(stateBits) }
     }
-    if wide then
+    if hasRecheck then
       when(rechecking & !refillCheck) {
         state := 1.U(stateBits)
         when(!demandPermitted) {
+          if parameter.enableC then packet.instruction := 0.U(32)
           packet.fault := true.B
           packet.cause := 1.U(64)
-          packet.tval := packet.pc
+          packet.tval := (if parameter.enableC then parcelAddress else packet.pc)
           packet.gva.foreach(_ := virtualMode.get)
           state := 3.U(stateBits)
         }
@@ -391,6 +427,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     }
     if wideUncached then when(io.invalidate.get) { lineValid.get := false.B }
     when(flush & (state =/= 0.U(stateBits))) { killed := true.B }
+    when(flush) { fastPageOk.foreach(_ := false.B) }
     when(faultResponse & (discard | io.output.ready)) { state := 0.U(stateBits) }
     when(accepted) {
       privilege.foreach(_ := io.privilege)
@@ -412,6 +449,20 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       lineFetch.foreach(_ := false.B)
       wideCount.foreach(_ := 1.U(parameter.frontendFetchCountBits))
       state := (if parameter.enableTranslation then 5 else if fastDirect && !wide then 2 else 1).U(stateBits)
+      if fastC then
+        when(fastSamePageFire) {
+          packet.pc := samePagePc
+          physicalAddress.foreach(_ := samePagePhys)
+          state := 2.U(stateBits)
+        }.otherwise {
+          fastPageOk.foreach(_ := false.B)
+          if !parameter.enableTranslation then
+            val pageBase = (demandAddress.asBits.bits(63, 12) ## 0.B(12)).asUInt
+            when(enqueued) {
+              fastPageOk.foreach(_ := (demandPrivilege === 3.U(2)) & !pmpAnyLocked & !debugging &
+                DitDahA1Memory.executable(parameter, pageBase, 4096))
+            }
+        }
       if wide && !parameter.enableTranslation then when(enqueued) { state := 0.U(stateBits) }
       if wideUncached && !parameter.enableTranslation then
         when(aligned & demandPermitted) {
@@ -455,7 +506,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         packet.guestValue.foreach(_ := t.response.bits.fault.?(t.response.bits.guestValue.get, 0.U(62)))
         packet.implicitRead.foreach(_ := t.response.bits.fault & t.response.bits.implicitRead.get)
         packet.gva.foreach(_ := idleData.?(io.virtualMode.get, virtualMode.get) & (t.response.bits.fault | !demandPermitted))
-        if parameter.enableC then when(t.response.bits.fault | !demandPermitted) { packet.instruction := 0.U(32) }
+        if parameter.enableC then when(t.response.bits.fault | (!demandPermitted & !(if fastPmp then translatedDemand else false.B))) { packet.instruction := 0.U(32) }
         state := enqueued.?((if wide then 0 else 2).U(stateBits), 1.U(stateBits))
         if wideUncached then
           when(!t.response.bits.fault & demandPermitted) {
@@ -470,12 +521,29 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           if wide then
             wholeBlock.get := false.B
             state := 6.U(stateBits)
+          else if fastPmp then
+            when(translatedDemand) {
+              state := 6.U(stateBits)
+            }.otherwise {
+              packet.fault := true.B
+              packet.cause := 1.U(64)
+              packet.tval := va
+              state := 3.U(stateBits)
+            }
           else
             packet.fault := true.B
             packet.cause := 1.U(64)
             packet.tval := va
             state := 3.U(stateBits)
         }
+        if fastC then
+          val pageBase = (t.response.bits.address.asBits.bits(63, 12) ## 0.B(12)).asUInt
+          val barePageOk = (demandPrivilege === 3.U(2)) & !pmpAnyLocked & !debugging &
+            (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2)) &
+            DitDahA1Memory.executable(parameter, pageBase, 4096)
+          val pagedPageOk = t.response.bits.execAllowed.get & !debugging
+          fastPageOk.foreach(_ := enqueued & !second.get & !t.response.bits.fault &
+            t.response.bits.translated.get.?(pagedPageOk, barePageOk))
         when(t.response.bits.fault | (if wide then discard else (!accepting & killed) | flush)) { state := 3.U(stateBits) }
       }
     }

@@ -588,4 +588,4 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(io.output.valid & io.output.ready) { state := 0.U(stateBits) }
     else
       when(io.cancel.get) { reserved.foreach(_ := false.B) }
-    io.reservation.foreach(port => when(port.invalidate) { reserved.get := false.B })
+    io.reservation.foreach(port => when(port.invalidate) { reserved.get := false.B; scEligible.get := false.B })

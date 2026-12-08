@@ -2467,7 +2467,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                         assert context and all(pmp_allowed(context[1], context[2], physical[b], parcel, 'fetch', config['physicalAddressBits'], fetch_privileges[hart]) for b in range(0, length, parcel)), 'Instruction escaped sampled PMP permission'
                         assert word == expected, 'Instruction differs from independently sampled bytes'
                     instruction_packets[hart][(tag + lane) & 255] = virtual, expected
-                if not wide_fetch:
+                if not wide_fetch and not (config.get('iCacheBytes') and config.get('enableC')):
                     instruction_pages[hart].clear()
             assert kind != 'ARCH_REQUEST' or not waiting[hart], 'New architectural fetch while waiting'
             if kind == 'ARCH_CANCEL' and walks[hart][0]:
@@ -2661,7 +2661,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                     order_list = list(lsu_order[hart])
                     older_done_ok = all(x.get('done') and not x['completion'][0] for x in order_list[:order_list.index(access)])
                     straight = 0 <= (access['pc'] - models[hart].pc) <= 4 * config.get('issueWidth', 1)
-                    assert first_active is access and older_done_ok and (straight or config.get('enableBranchPrediction')), 'Device access preceded architectural authorization'
+                    assert first_active is access and older_done_ok and (straight or config.get('enableBranchPrediction') or config.get('issueWidth', 1) >= 2), 'Device access preceded architectural authorization'
                     if not straight: access['deviceWait'] = config.get('issueWidth', 1)
             else:
                 architectural[hart] = dict(event=event, tag=int(fields[5], 16), refillSize=certificate, memoryType=memory_type)

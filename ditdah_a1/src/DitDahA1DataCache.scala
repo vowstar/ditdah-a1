@@ -165,14 +165,15 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val responseFault = down.response.bits.fault | (down.response.bits.tag =/= request.tag) | poisoned.getOrElse(false.B)
     val lineFault = responseFault | (down.response.bits.last =/= lastWord)
     val responding = down.response.valid & down.response.ready & (if concurrent then currentMatch else true.B)
+    val responseCollision = if parameter.dCacheWriteback then probeActive else collision
     val wordFilling = (state === 3.U(3)) & responding & !releaseActive & !responseFault & !lineActive & !fault & eligible &
-      ((request.size === 3.U(3)) | expanded) & !invalidated & !collision
-    val lineFilling = (state === 3.U(3)) & responding & !releaseActive & lineActive & !lineFault & !fault & !invalidated & !collision
+      ((request.size === 3.U(3)) | expanded) & !invalidated & !responseCollision
+    val lineFilling = (state === 3.U(3)) & responding & !releaseActive & lineActive & !lineFault & !fault & !invalidated & !responseCollision
     val publish = lineFilling & lastWord & down.response.bits.last
     val localStoreHit = Wire(Bool())
     localStoreHit := false.B
     val storeComplete = (state === 3.U(3)) & responding & !releaseActive & request.write
-    val storeUpdating = storeComplete & storeHit & !responseFault & !fault & !invalidated & !collision
+    val storeUpdating = storeComplete & storeHit & !responseFault & !fault & !invalidated & !responseCollision
     val storeFailed = if parameter.dCacheWriteback then false.B else storeComplete & responseFault
     io.writeEvent.foreach { event =>
       event.valid := (storeUpdating & acquireActive) | localStoreHit
@@ -244,7 +245,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       readVal
     }
     val hitWordValid = readWordValid.getOrElse((valid.asUInt >> word).asBits.bit(0))
-    val hit = hitWordValid & (tagRead === tag) & !collision & !invalidated
+    val hit = hitWordValid & (tagRead === tag) & !responseCollision & !invalidated
     storeDataHit := ((wordRead.asBits & ~storeMask) | ((request.data << shift).asBits.bits(63, 0) & storeMask)).asUInt
     localStoreHit := singleHartWriteback.B & (state === 1.U(3)) & request.write & cacheable & hit
     val readMask = Wire(UInt(64))
