@@ -710,7 +710,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val width = parameter.issueWidth
     val noOlderStoreDff = !(issuedValid & (0 until width).map { l =>
       val op = issuedPackets(l).decoded.operation
-      (l.U < issuedCount) & (issuedPackets(l).decoded.serializing | Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store, DitDahA1Isa.Atomic)
+      (l.U < issuedCount) & (issuedPackets(l).decoded.serializing | Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store, DitDahA1Isa.AmoaddD, DitDahA1Isa.Atomic)
         .map(s => op === s.U(DitDahA1Isa.operationBits)).reduce(_ | _))
     }.reduce(_ | _)) &
       !(resultValid & (resultActiveMem.store | resultActiveMem.atomic | resultPacket.fenceI | (resultPacket.instruction.instruction.asBits.bits(6, 0) === 0x0f.B(7)))) &
@@ -831,7 +831,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       val bareMMode = (csr.io.dataPrivilege === 3.U(2)) & !pmpAnyLocked & !debugging & !stepping & noOlderStore & !sleeping
       val isStoreOp = (0 until width).map { l =>
         val p = decodedPackets(l)
-        p.serializing | Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store, DitDahA1Isa.Atomic)
+        p.serializing | Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store, DitDahA1Isa.AmoaddD, DitDahA1Isa.Atomic)
           .map(op => p.operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _)
       }
       val isOrdLoad = (0 until width).map { lane =>
@@ -1040,8 +1040,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     commit.io.input.bits :<= commitPacket
     when(waitFault) {
       commit.io.input.bits.instruction.fault := true.B
-      commit.io.input.bits.instruction.cause := 2.U(64)
+      commit.io.input.bits.instruction.cause := csr.io.waitVirtual.getOrElse(false.B).?(22.U(64), 2.U(64))
       commit.io.input.bits.instruction.tval := commitPacket.instruction.instruction
+      commit.io.input.bits.instruction.gva.foreach(_ := false.B)
     }
     when(commitCsr & !commitPacket.instruction.fault) {
       commit.io.input.bits.value := csr.io.readData

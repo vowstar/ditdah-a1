@@ -1066,6 +1066,15 @@ def pipeline_case(source, parameters):
     cover(({lsu['translation_request_ready']}) && !pipeline_atomic_complete);
   end
 '''
+    if 'earlyLoad_reqValid' in source:
+        amoadd_in_issued = ' || '.join(
+            f"(issuedCount > {l} && issuedPackets_{l}_decoded_operation == 5'd15)"
+            for l in range(parameters['issueWidth'])
+        )
+        body += f'''  always @(posedge clock) if (pipeline_past && !reset && issuedValid && ({amoadd_in_issued})) begin
+    assert(!earlyLoad_reqValid);
+  end
+'''
     return ('PipelineBackend', backend_names(body, source), before, "commitPackets_0_instruction_pc <= 64'h0;")
 
 
@@ -1377,6 +1386,14 @@ def protection_cases(parameters):
         if min(lo + 2, width - 1) == width - 1 else
         f'((a[{min(lo + 2, width - 1)}:{lo}] < b[{min(lo + 2, width - 1)}:{lo}]) && (a[{width - 1}:{lo + 3}] == b[{width - 1}:{lo + 3}]))'
         for lo in range(0, width, 3))
+    has_page_size = bool(parameters.get('enableSupervisorMode') and parameters.get('virtualAddressBits') in (39, 48) and parameters.get('iCacheBytes', 0) != 0)
+    has_aligned_access = bool(parameters.get('enableVector') and 64 < parameters.get('vectorMemBits', 0) <= parameters.get('axiDataBits', 64))
+    span_expr = "(pageSize == 1 ? 65'd4096 : pageSize == 2 ? 65'd65536 : pageSize == 3 ? 65'd2097152 : pageSize == 4 ? 65'd1073741824 : (65'd1 << size))" if has_page_size else "(65'd1 << size)"
+    page_assume = '    assume(pageSize <= 4);\n' if has_page_size else ''
+    if has_aligned_access:
+        page_assume += f'    if (alignedAccess) assume(({{1\'b0, address}} & ({span_expr} - 65\'d1)) == 0);\n'
+    decode_supported = f'pageSize != 0 || {supported}' if has_page_size else supported
+    pmp_range = f'pageSize != 0 || size <= 3{line_size}' if has_page_size else f'size <= 3{line_size}'
     decode = f'''
   function automatic formal_less(input [{width - 1}:0] a, input [{width - 1}:0] b);
     formal_less = {less_chunks};
@@ -1390,11 +1407,11 @@ def protection_cases(parameters):
   reg [64:0] point, low, high, length, start_w, last_w, end_a, wmask;
   integer i, b;
   always @* begin
-    start_w = {{1'b0, address}} >> 2;
-    end_a = {{1'b0, address}} + (65'd1 << size);
+{page_assume}    start_w = {{1'b0, address}} >> 2;
+    end_a = {{1'b0, address}} + {span_expr};
     last_w = (end_a - 65'd1) >> 2;
     cfg = 0; point = 0; low = 0; high = 0; length = 0; wmask = 0; formal_napot_carry = 0;
-    if (({supported}) && end_a <= (65'd1 << {width + 2})) begin
+    if (({decode_supported}) && end_a <= (65'd1 << {width + 2})) begin
       assert(formal_less(state_address[0 +: {width}], state_address[{width} +: {width}]) ==
         (state_address[0 +: {width}] < state_address[{width} +: {width}]));
       for (i = 0; i < 16; i = i + 1) begin
@@ -1463,10 +1480,9 @@ def protection_cases(parameters):
     cover(overlap && !contained && size == EXTRA);
   end
 '''.replace('OFFSET', str(max(span_sizes)-1)).replace('SUPPORTED', supported).replace('EXTRA', str(max(span_sizes)))
+    execute_read = 'executeRead ? state_config[i*8] && state_config[i*8+2] : ' if parameters.get('enableHypervisorMode') else ''
     management = 'management ? state_config[i*8] || state_config[i*8+1] : ' if parameters.get('enableZicbom') else ''
-    check_empty = bool(parameters.get('enableZicbom') or parameters.get('enableZicboz') or
-                       (parameters.get('virtualAddressBits') in (39, 48) and parameters.get('issueWidth', 1) == 3 and
-                        not parameters.get('enableC', False) and not parameters.get('enableHypervisorMode')))
+    check_empty = bool(parameters.get('enableZicbom') or parameters.get('enableZicboz') or has_page_size)
     aligned_hit = '(formal_sb[i] || formal_si[i]) && (!formal_lb[i] || formal_li[i])' if check_empty else 'formal_si[i] || formal_li[i] || (formal_sb[i] && !formal_lb[i])'
     pmp = f'''
   function automatic formal_less(input [{width - 1}:0] a, input [{width - 1}:0] b);
@@ -1480,8 +1496,8 @@ def protection_cases(parameters):
   reg [64:0] end_a;
   integer i;
   always @* begin
-    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0;
-    end_a = {{1'b0, address}} + (65'd1 << size);
+{page_assume}    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0;
+    end_a = {{1'b0, address}} + {span_expr};
     for (i = 15; i >= 0; i = i - 1) begin
       if (i == 0) tor_nonempty = state_address[0 +: {width}] != 0;
       else tor_nonempty = formal_less(state_address[(i-1)*{width} +: {width}], state_address[i*{width} +: {width}]);
@@ -1496,10 +1512,10 @@ def protection_cases(parameters):
         every_byte = 1'b0;
       end
       if (any_byte) expected = every_byte && (({machine}) && !state_config[i*8+7] ||
-        ({management}atomic ? state_config[i*8] && state_config[i*8+1] :
+        ({execute_read}{management}atomic ? state_config[i*8] && state_config[i*8+1] :
           fetch ? state_config[i*8+2] : write ? state_config[i*8+1] : state_config[i*8]));
     end
-    assert(allowed == (expected && (size <= 3{line_size}) && end_a <= (65'd1 << {width + 2})));
+    assert(allowed == (expected && ({pmp_range}) && end_a <= (65'd1 << {width + 2})));
     cover(allowed && fetch);
     cover(!allowed && write);
     cover(!allowed && size == 3 && !state_config[7]);
@@ -4457,6 +4473,15 @@ def integer_cases(parameters):
     cover(input_valid && i_opcode == 7'h2f && i_funct3 == 1 && i_operation == 0);
   end
 '''
+    if parameters.get('enableVector'):
+        decode = decode.replace(
+            '    cover(input_valid && !input_bits_fault',
+            "    if (i_opcode == 7'h57 && i_funct3 == 3'd2 && i_word[31:26] == 6'h10) begin\n"
+            "      assert(output_bits_writesRd == (!input_bits_fault && (i_word[19:15] == 5'h00 || i_word[19:15] == 5'h10 || i_word[19:15] == 5'h11)));\n"
+            "    end\n"
+            '    cover(input_valid && !input_bits_fault',
+            1,
+        )
     if parameters.get('enableSupervisorMode'):
         decode = decode.replace("i_word == 32'h10500073 ? 29 : 0", "i_word == 32'h10500073 ? 29 : i_word == 32'h10200073 ? 31 : 0")
         decode = decode.replace("!input_bits_fault && i_word == 32'h10500073", "!input_bits_fault && (i_word == 32'h10500073 || i_word == 32'h10200073)")
@@ -5337,6 +5362,14 @@ def hypervisor_csr_case(parameters, source):
     end
   end
 '''
+    if parameters.get('enableZawrs'):
+        body = body.replace(
+            '      assert(wfiLegal==((privilege==3 || privilege==1 && !status[21]) && !wfiVirtual));\n',
+            '      assert(wfiLegal==((privilege==3 || privilege==1 && !status[21]) && !wfiVirtual));\n'
+            '      assert(waitVirtual==(virtualMode && !status[21] && hstatus[21]));\n'
+            '      assert(waitTimeout==((privilege!=3 && status[21]) || waitVirtual));\n',
+            1,
+        )
     if parameters.get('enableJtag'):
         body += '  always @* begin assume(!debug_enter && !debug_dret); if(hc_past) assert(!debug_mode); end\n'
     for bank, base, route in (('m', 0x300, '!hc_hs'), ('s', 0x100, 'hc_hs && !hc_vs'), ('vs', 0x200, 'hc_vs')):
@@ -5359,7 +5392,7 @@ def hypervisor_csr_case(parameters, source):
     for address, name in ((0x180, 'satp'), (0x280, 'vsatp'), (0x680, 'hgatp')):
         mask = (15 << 60) | (host_ppn & ~3 if name == 'hgatp' else asid_ppn)
         fits = f"writeData[43:0] <= 44'h{host_ppn:x}" if name == 'satp' else "1'b1"
-        unsupported = "64'd0" if name == 'hgatp' else f'translationState_{name}'
+        unsupported = f'translationState_{name}'
         body += f"""
   wire [63:0] hc_next_{name} = !write || hc_write_address != 12'h{address:x} ? translationState_{name} :
     writeData[63:60] == 0 ? 0 : paged_mode(writeData[63:60]) && ({fits}) ? writeData & 64'h{mask:x} : {unsupported};
@@ -5391,6 +5424,8 @@ def hypervisor_csr_case(parameters, source):
               'privilege==0 && guestAccessLegal && guestPrivilege==1',
               'virtualMode && status[21] && !wfiVirtual && !wfiLegal',
               'virtualMode && privilege==1 && hstatus[22] && !status[22] && sretVirtual']
+    if parameters.get('enableZawrs'):
+        covers.append('virtualMode && !status[21] && hstatus[21] && waitVirtual && waitTimeout')
     body += ''.join(f'  always @(posedge clock) if(hc_past) cover(!reset && {value});\n' for value in covers)
     before = re.search(r'assign trapVector = [^;]+;', source).group()
     return ('HypervisorCsr', body, before, 'assign trapVector = mtvec;')
@@ -5826,6 +5861,7 @@ def wide_fetch_case(parameters):
       if (!{scalar}) local_denied <= 1;
     end
     if (memory_request_valid) begin
+      {"if (memory_request_bits_pbmt == 2'd2) assert(allowNonIdempotent);" if parameters.get('enableSvpbmt') else ''}
       if (accepting) begin
         assert(request_valid && {full}{' && translation_response_valid && translation_request_ready && !translation_response_bits_fault' if translated else ''});
         assert(memory_request_bits_address == {candidate} && memory_request_bits_tag == request_bits_tag && memory_request_bits_size == {bits+2});

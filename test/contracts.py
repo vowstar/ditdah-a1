@@ -5737,7 +5737,7 @@ def hypervisor_csr_contract(parameters):
     write(0x680, (8 << 60) | (0xffff << 44) | 7)
     read(0x680, (8 << 60) | 4)
     write(0x680, (9 << 60) | 8)
-    read(0x680, (9 << 60) | 8 if parameters["virtualAddressBits"] == 48 else 0)
+    read(0x680, (9 << 60) | 8 if parameters["virtualAddressBits"] == 48 else (8 << 60) | 4)
     ppn = (1 << (parameters['physicalAddressBits'] - 12)) - 1
     write(0x680, (8 << 60) | ((1 << 44) - 1))
     read(0x680, (8 << 60) | (ppn & ~3))

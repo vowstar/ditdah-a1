@@ -203,7 +203,8 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       val isStrided = (vecLoad | vecStore) & (insn.bits(27, 26) === 2.B(2))
       val usesScalar1 = vecLoad | vecStore | ((opcode === 0x57.B(7)) & ((funct3 === 4.B(3)) | (funct3 === 6.B(3)) | (isVset & !isVsetivli)))
       val usesScalar2 = isStrided | isVsetvl
-      val writesScalarRd = isVset | ((opcode === 0x57.B(7)) & (funct3 === 2.B(3)) & ((insn.bits(31, 26) === 0x10.B(6)) & (insn.bits(24, 20) === 0.B(5))))
+      val writesScalarRd = isVset | ((opcode === 0x57.B(7)) & (funct3 === 2.B(3)) & (insn.bits(31, 26) === 0x10.B(6)) &
+        ((insn.bits(19, 15) === 0.B(5)) | (insn.bits(19, 15) === 0x10.B(5)) | (insn.bits(19, 15) === 0x11.B(5))))
       when(vecOp) {
         out.vector.get := true.B
         out.operation := Arithmetic.U(operationBits)

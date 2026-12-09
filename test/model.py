@@ -1119,7 +1119,10 @@ class Model:
         elif address == 0x680:
             mode = value >> 60
             root = value & ((1 << (self.config['physicalAddressBits'] - 12)) - 1) & ~3
-            self.csrs[address] = (mode << 60) | root if mode == 8 or mode == 9 and self.config['virtualAddressBits'] == 48 else 0
+            if mode == 0:
+                self.csrs[address] = 0
+            elif mode == 8 or mode == 9 and self.config['virtualAddressBits'] == 48:
+                self.csrs[address] = (mode << 60) | root
         elif address in (0x180, 0x280) and self.config.get('virtualAddressBits') in (39, 48):
             if value >> 60 == 0:
                 self.csrs[address] = 0
@@ -1299,9 +1302,11 @@ class Model:
                     raise Fault(2, insn)
             elif insn in (0x00d00073, 0x01d00073) and self.config.get('enableZawrs'):
                 if (insn == 0x00d00073 and self.local_reservation and self.privilege < 3
-                        and self.csrs[0x300] & (1 << 21)
                         and not self.csrs[0x304] & self.read_csr(0x344)):
-                    raise Fault(2, insn)
+                    if self.csrs[0x300] & (1 << 21):
+                        raise Fault(2, insn)
+                    if self.virtual_mode and self.csrs.get(0x600, 0) & (1 << 21):
+                        raise Fault(22, insn)
             elif insn == 0x10500073:
                 if self.privilege < 3 and self.csrs[0x300] & (1 << 21):
                     raise Fault(2, insn)

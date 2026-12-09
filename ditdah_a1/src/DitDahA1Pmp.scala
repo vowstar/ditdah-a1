@@ -11,7 +11,7 @@ class DitDahA1PmpIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val state = Flipped(new PmpState(parameter))
   val address = Flipped(UInt(64))
   val size = Flipped(UInt(3))
-  val pageSize = Option.when(parameter.enableTranslation && parameter.fetchWords > 1 && !parameter.enableHypervisorMode)(Flipped(UInt(3)))
+  val pageSize = Option.when(parameter.enableTranslation && parameter.iCacheBytes != 0)(Flipped(UInt(3)))
   val write = Flipped(Bool())
   val fetch = Flipped(Bool())
   val atomic = Flipped(Bool())

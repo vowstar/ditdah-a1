@@ -147,7 +147,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val debugDemand = debugging & DitDahA1Memory.debugWindow(parameter, pmpCheckedAddress, checkedSize)
     val rawDemandPermitted = if cache.isDefined then (permitted & ordinaryDemand) | debugDemand else permitted
     val translatedDemand = if fastPmp then (idleData | translating | parcelCheck) & io.translation.get.response.bits.translated.get & !debugging else false.B
-    val demandPermitted = !localRefillCheck & (if fastPmp then translatedDemand.?(io.translation.get.response.bits.execAllowed.get, rawDemandPermitted) else rawDemandPermitted)
+    val demandPermitted = !localRefillCheck & (if fastPmp then translatedDemand.?(io.translation.get.response.bits.execAllowed.get, (if wide then true.B else !translating) & rawDemandPermitted) else rawDemandPermitted)
     val localResponseReady = if wide then cacheOwned & (draining.get | io.localOutputReady.get) else response.ready
     val localResponseValid = cache.flatMap(_.io.localResponseValid).getOrElse(response.valid)
     cache.foreach(_.io.localResponseReady.foreach(_ := localResponseReady))
@@ -291,8 +291,8 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val localNewDemand = if (wide && pipelined) || fastC then localDirect & demandPermitted & localTranslated & allowDemand else newDemand
     val retry = if wide then rechecking & demandPermitted else false.B
     val localRequestValidToCache = if wide then (prepared | retry | localNewDemand) & localRoom & !draining.get & allowDemand
-      else if fastC then prepared | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
-      else prepared | newDemand
+      else if fastC then (prepared & allowDemand) | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
+      else (prepared & allowDemand) | newDemand
     request.valid := (if wide then localRequestValidToCache & !flush else localRequestValidToCache)
     val directOrWide = fastDirect || wideUncached
     request.bits.address := (if wide && pipelined then idleData.?(io.translation.map(_.response.bits.address).getOrElse(io.request.bits.pc), physicalAddress.getOrElse(parcelAddress))
@@ -355,9 +355,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       t.response.ready := (if wide then (translating | (accepted & aligned)) &
         (discard | (!refillCheck & (allowDemand | t.response.bits.fault)))
       else if fastC then (translating | (((idle & io.localRequestValid.get & aligned) | (parcelCheck & !killed)) & !flush)) &
-        (allowDemand | t.response.bits.fault | discard)
+        (allowDemand | t.response.bits.fault | flush | (translating & killed))
       else (translating | (((accepting & io.request.valid & aligned) | (parcelCheck & !killed)) & !flush)) &
-        (allowDemand | t.response.bits.fault | discard))
+        (allowDemand | t.response.bits.fault | flush | (translating & killed)))
       when(parcelCheck & t.request.valid & t.request.ready) { state := 5.U(stateBits) }
     }
     if hasRecheck then
@@ -506,7 +506,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         packet.guestValue.foreach(_ := t.response.bits.fault.?(t.response.bits.guestValue.get, 0.U(62)))
         packet.implicitRead.foreach(_ := t.response.bits.fault & t.response.bits.implicitRead.get)
         packet.gva.foreach(_ := idleData.?(io.virtualMode.get, virtualMode.get) & (t.response.bits.fault | !demandPermitted))
-        if parameter.enableC then when(t.response.bits.fault | (!demandPermitted & !(if fastPmp then translatedDemand else false.B))) { packet.instruction := 0.U(32) }
+        if parameter.enableC then when(t.response.bits.fault | (!demandPermitted & !(if fastPmp then translatedDemand | translating else false.B))) { packet.instruction := 0.U(32) }
         state := enqueued.?((if wide then 0 else 2).U(stateBits), 1.U(stateBits))
         if wideUncached then
           when(!t.response.bits.fault & demandPermitted) {
@@ -522,7 +522,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
             wholeBlock.get := false.B
             state := 6.U(stateBits)
           else if fastPmp then
-            when(translatedDemand) {
+            when(translatedDemand | translating) {
               state := 6.U(stateBits)
             }.otherwise {
               packet.fault := true.B

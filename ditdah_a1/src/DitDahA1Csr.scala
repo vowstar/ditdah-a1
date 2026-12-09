@@ -54,6 +54,7 @@ class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val sfenceLegal = Aligned(Bool())
   val wfiLegal = Aligned(Bool())
   val waitTimeout = Option.when(parameter.enableZawrs)(Aligned(Bool()))
+  val waitVirtual = Option.when(parameter.enableHypervisorMode && parameter.enableZawrs)(Aligned(Bool()))
   val zeroLegal = Option.when(parameter.enableZicboz)(Aligned(Bool()))
   val zeroVirtual = Option.when(parameter.enableHypervisorMode && parameter.enableZicboz)(Aligned(Bool()))
   val cleanLegal = Option.when(parameter.enableZicbom)(Aligned(Bool()))
@@ -245,7 +246,9 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val savedPrivilege = mode.getOrElse(user.map(_.?(0.U(2), 3.U(2))).getOrElse(3.U(2)))
     val privilege = if parameter.enableJtag then debugging.?(3.U(2), savedPrivilege) else savedPrivilege
     io.privilege := privilege
-    io.waitTimeout.foreach(_ := (privilege =/= 3.U(2)) & status.asBits.bit(21))
+    val waitGuestTimeout = virtualMode & !status.asBits.bit(21) & hstatus.map(_.asBits.bit(21)).getOrElse(false.B)
+    io.waitTimeout.foreach(_ := ((privilege =/= 3.U(2)) & status.asBits.bit(21)) | waitGuestTimeout)
+    io.waitVirtual.foreach(_ := waitGuestTimeout)
     io.dataPrivilege := (if parameter.enableUserMode then
       ((privilege === 3.U(2)) & status.asBits.bit(17)).?(status.asBits.bits(12, 11).asUInt, privilege)
     else 3.U(2))
@@ -299,7 +302,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(readAddress === 0x680.U(12)) { io.readData := hgatp.get; implementedLegal := true.B }
       when(io.write & (writeAddress === 0x680.U(12))) {
         val mode = io.writeData.asBits.bits(63, 60)
-        hgatp.get := 0.U(64)
+        when(mode === 0.B(4)) { hgatp.get := 0.U(64) }
         when(if sv48 then mode.bits(3, 1) === 4.B(3) else mode === 8.B(4)) {
           hgatp.get := (storedMode(mode) ## 0.B(16) ## 0.B(56 - parameter.physicalAddressBits) ##
             io.writeData.asBits.bits(parameter.physicalAddressBits - 13, 2) ## 0.B(2)).asUInt
