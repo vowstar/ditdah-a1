@@ -22,7 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from dag_runner import worker_limit  # noqa: E402
-from simulator_cache import compile_sim  # noqa: E402
+from simulator_cache import compile_sim, rtl_dv_sources  # noqa: E402
 import vector_diff as vd  # noqa: E402
 
 
@@ -39,11 +39,12 @@ def _resolve_jobs(requested: int | None) -> int:
 
 def _compile_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int) -> tuple[Path, dict[str, Any]]:
     build_dir.mkdir(parents=True, exist_ok=True)
+    dv_files, dv_inc = rtl_dv_sources(rtl_dir)
     sv_files = [
         (rtl_dir / name).resolve()
         for name in (rtl_dir / "filelist.f").read_text().splitlines()
         if name.strip() and not name.startswith("ref_")
-    ]
+    ] + dv_files
     with tempfile.TemporaryDirectory() as temp:
         bench = Path(temp)
         wrapper_sv = bench / "dut_diff_top.sv"
@@ -66,7 +67,7 @@ def _compile_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int) -> tuple[
             *extra_flags,
             "--output-split", "20000",
             "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
-            f"-I{rtl_dir.resolve()}",
+            f"-I{rtl_dir.resolve()}", *dv_inc,
             "--top-module", "DitDahA1DiffTop",
             "--Mdir", build_dir / "obj",
             *extra_files,

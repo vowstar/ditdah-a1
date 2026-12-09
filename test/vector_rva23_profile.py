@@ -22,7 +22,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dag_runner import worker_limit  # noqa: E402
-from simulator_cache import build_timing, compile_sim, copy_file, measure  # noqa: E402
+from simulator_cache import build_timing, compile_sim, copy_file, measure, rtl_dv_sources, rtl_probe_file  # noqa: E402
 import vector_diff as vd  # noqa: E402
 
 
@@ -187,7 +187,7 @@ def generate_rva23_diff_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any
     probes = dict(
         re.findall(
             r"`define\s+ref_DitDahA1Backend_(\w+)\s+(\S+)",
-            (rtl_dir / "ref_DitDahA1Backend.sv").read_text(),
+            rtl_probe_file(rtl_dir).read_text(),
         )
     )
     top_sv = (rtl_dir / "DitDahA1.sv").read_text()
@@ -813,10 +813,12 @@ def compile_vector_sim(
     harness: list[Path],
     hier_blocks: tuple[str, ...] = (),
     build_jobs: int = 4,
+    include_dv: bool = False,
 ) -> Path:
     output.mkdir(parents=True, exist_ok=True)
+    dv_files, dv_inc = rtl_dv_sources(rtl) if include_dv else ([], [])
     files = [(rtl / name).resolve() for name in (rtl / "filelist.f").read_text().splitlines()
-             if name.strip() and not name.startswith("ref_")]
+             if name.strip() and not name.startswith("ref_")] + dv_files
     extra_flags: list[str] = []
     extra_files: list[Path] = []
     if hier_blocks:
@@ -832,7 +834,7 @@ def compile_vector_sim(
         *extra_flags,
         "--output-split", "20000",
         "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0 OPT_GLOBAL=-O1",
-        f"-I{rtl.resolve()}",
+        f"-I{rtl.resolve()}", *dv_inc,
         "--top-module", top, "--Mdir", output / "obj",
         *extra_files, *files, *harness,
     ]
@@ -851,7 +853,7 @@ def compile_1h_diff_sim(rtl_dir: Path, build_dir: Path, build_jobs: int = 4) -> 
         hier = ("DitDahA1VectorInt", "DitDahA1VectorFp") if meta["lanes"] > 1 else ()
         return compile_vector_sim(
             rtl_dir, build_dir, bench, "DitDahA1Rva23DiffTop", [wrapper, harness],
-            hier_blocks=hier, build_jobs=build_jobs,
+            hier_blocks=hier, build_jobs=build_jobs, include_dv=True,
         ), meta
 
 

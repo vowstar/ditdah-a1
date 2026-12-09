@@ -107,8 +107,14 @@ def artifact(domain, key, build, names, install):
 
     def inventory(payload):
         ordered = names(payload)
-        if (not ordered or any(Path(n).name != n or not n for n in ordered)
-                or sorted(ordered) != sorted(p.name for p in payload.iterdir())):
+        actual = sorted(
+            p.relative_to(payload).as_posix()
+            for p in payload.rglob('*')
+            if p.is_file() or p.is_symlink()
+        )
+        if (not ordered
+                or any(not n or Path(n).is_absolute() or '..' in Path(n).parts for n in ordered)
+                or sorted(ordered) != actual):
             raise ValueError('Incomplete artifact inventory')
         files = []
         for n in ordered:

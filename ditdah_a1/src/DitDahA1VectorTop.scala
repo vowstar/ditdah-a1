@@ -2561,6 +2561,9 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         val r0ActiveAvail = respSlotAvail & r0IdleAvail
         val allWrBeatBusy = lsuActive.?(sqPreLsuBusyOut, sqBusyOut) |
           (permActive & !(lsuActive & permOlderLsuReg)).?(permWrBeatBusy, 0.B(numBusy))
+        DitDahA1VectorFormal.vectorTopPermOlderLsu(
+          parameter, numBusy, lsuActive, permOlderLsuReg, allWrBeatBusy, sqPreLsuBusyOut
+        )
         val permAuxSnoop = permActive & !(lsuActive & !lsuDisp.lsuIsStore) & (state =/= SBeatStream.U(6)) &
           balancedAnd((0 until lanes).map { l =>
             val pw = perm.io.vrfWrite(l).req
@@ -2853,6 +2856,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     perm.io.vrfRead2.foreach { pr2 =>
       val canUseR1Resp = (permR2Pending | (state === SIdle.U(6)) | ((state === SBeatStream.U(6)) & streamR1Free)) & permActive & !io.flush
       val canUseR1Req = canUseR1Resp & !streamStartFromIdle & !streamChainFire
+      DitDahA1VectorFormal.vectorTopR1DecPop(parameter, canUseR1Req, decPopQ)
       for l <- 0 until lanes do
         val vrfR1 = vrf.io.lanes(l).read(1)
         pr2(l).req.ready := canUseR1Req & (vrf.io.lanes(l).read1Avail | pr2(l).resp.ready)
@@ -2873,6 +2877,10 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       }
     }
     initCommitWire(streamCommit, streamCommitTag, streamCommitVd)
+    DitDahA1VectorFormal.vectorTopCtrl(
+      parameter, faultInFlight, lsuCommitFire, lsu.io.resp.bits.fault,
+      lsuCanLaunch, permCanLaunch, canStreamChain, lsuActive, permR2Cnt
+    )
     streamCommit.writeVstart := true.B
     streamCommit.nextVstart := 0.U(vstartBits)
     streamCommit.setVsDirty := true.B
@@ -3039,7 +3047,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       io: Interface[DitDahA1VectorTopIO],
       intUnits: Seq[Instance[DitDahA1VectorIntIO, DitDahA1UnitProbe]],
       fpUnits: Seq[Instance[DitDahA1VectorFpIO, DitDahA1UnitProbe]],
-      fpUnits2: Seq[Instance[DitDahA1VectorFpIO, DitDahA1UnitProbe]],
+      fpUnits2: Seq[Instance[DitDahA1VectorFpIO, DitDahA1NoProbe]],
       perm: Instance[DitDahA1VectorPermIO, DitDahA1UnitProbe],
       lsu: Instance[DitDahA1VectorLsuIO, DitDahA1UnitProbe])
       (using Arena, Context, Block, InstanceContext): Unit =
@@ -3623,7 +3631,7 @@ private[a1] object DitDahA1VectorTopEngines:
       parameter: DitDahA1Parameter,
       vrf: Instance[DitDahA1VectorVrfIO, DitDahA1UnitProbe],
       fpUnits: Seq[Instance[DitDahA1VectorFpIO, DitDahA1UnitProbe]],
-      fpUnits2: Seq[Instance[DitDahA1VectorFpIO, DitDahA1UnitProbe]],
+      fpUnits2: Seq[Instance[DitDahA1VectorFpIO, DitDahA1NoProbe]],
       intUnits: Seq[Instance[DitDahA1VectorIntIO, DitDahA1UnitProbe]],
       intBeat: Referable[Bool], intOp: Reg[UInt], intSigned: Reg[Bool], intScalar: Referable[UInt],
       intReads: Seq[Reg[Bool]], intActive: Seq[Reg[UInt]],
@@ -3654,7 +3662,7 @@ private[a1] object DitDahA1VectorTopEngines:
       streamR1Free: Wire[Bool], streamChainFire: Wire[Bool], streamCommitValid: Wire[Bool],
       streamCommitTag: Wire[UInt], streamWriteTag: Wire[UInt], streamCommitVd: Wire[UInt],
       streamCommitFp: Wire[Bool], streamCommitFlags: Wire[UInt])
-      (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+      (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree]): Unit =
     val lanes = parameter.vectorLanes
     val dualFma = parameter.vectorFmaPipes == 2
     val vlen = parameter.vectorVlen
@@ -3832,6 +3840,7 @@ private[a1] object DitDahA1VectorTopEngines:
     streamDualHeadOut.foreach(_ := (sqNotEmptyReg & sqDualHead & !olderLsuSq) | fastGenActive)
     val reading = !lastRead & (!operands | issue) & !hazRaw & sqHasRoom & !fastGenElig
     streamR1Free := running & lastRead & !operands
+    DitDahA1VectorFormal.vectorTopStreamPreLsu(parameter, numBusy, olderLsuDispIn, sqPreLsuBusyOut, sqPreLsuBusy)
 
     when(!running | flush) {
       credit := false.B

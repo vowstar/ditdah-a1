@@ -554,3 +554,5 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         when(!waitTranslation) { state := 0.U(stateBits) }
       }
     }
+
+    DitDahA1CoreFormal.fetch(parameter, io, allowDemand, demandPbmt, cacheEmpty)

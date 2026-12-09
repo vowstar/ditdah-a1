@@ -7,6 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from time import monotonic
@@ -27,7 +28,9 @@ def main():
     trace_options = parser.add_mutually_exclusive_group()
     trace_options.add_argument("--trace", action="store_true", default=None)
     trace_options.add_argument("--no-trace", action="store_false", dest="trace")
-    parser.add_argument("--top", choices=["DitDahA1", "DitDahA1Core", "DitDahA1Backend", "DitDahA1Gpr", "DitDahA1Frontend", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue", "DitDahA1Fetch", "DitDahA1Lsu", "DitDahA1Translation", "DitDahA1LocalInterrupts", "DitDahA1DataCache", "DitDahA1Coherence", "DitDahA1SharedCache", "DitDahA1JtagDtm", "DitDahA1DmiBridge", "DitDahA1DebugModule", "DitDahA1VectorVrf", "DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorTop"], default="DitDahA1")
+    formal_options = parser.add_mutually_exclusive_group()
+    formal_options.add_argument("--formal-layers", action="store_true", default=None)
+    formal_options.add_argument("--no-formal-layers", action="store_false", dest="formal_layers")
     total_start = monotonic()
     args = parser.parse_args()
     hashes = source_hashes()
@@ -37,7 +40,6 @@ def main():
     scratch = scratch if scratch and Path(scratch).is_dir() and os.access(scratch, os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="ditdah-a1-", dir=scratch) as directory:
         work = Path(directory)
-        scope = {"DitDahA1Core": "core", "DitDahA1Backend": "backend", "DitDahA1Gpr": "gpr", "DitDahA1Frontend": "frontend", "DitDahA1MemoryFabric": "fabric", "DitDahA1MemoryArbiter": "fabric", "DitDahA1ReadQueue": "fabric", "DitDahA1LocalInterrupts": "localInterrupts", "DitDahA1DataCache": "dataCache", "DitDahA1Coherence": "coherence", "DitDahA1SharedCache": "sharedCache", "DitDahA1VectorVrf": "vector", "DitDahA1VectorInt": "vector", "DitDahA1VectorFp": "vector", "DitDahA1VectorPerm": "vector", "DitDahA1VectorLsu": "vector", "DitDahA1VectorTop": "vector"}.get(args.top, "system")
         if args.top in ("DitDahA1JtagDtm", "DitDahA1DmiBridge"):
             scope = "debugTransport"
         if args.top == "DitDahA1DebugModule":
@@ -82,6 +84,8 @@ def main():
         manifest = manifest_box["value"]
         trace = manifest["parameters"]["enableTrace"] if args.trace is None else args.trace
         manifest["parameters"]["enableTrace"] = trace
+        formal_layers = manifest["parameters"].get("enableFormalLayers", False) if args.formal_layers is None else args.formal_layers
+        manifest["parameters"]["enableFormalLayers"] = formal_layers
         manifest["top"] = args.top
         manifest["validationScope"] = scope
         manifest["implementation"]["hartCount"] = manifest["parameters"]["hartCount"] if args.top == "DitDahA1" else int(args.top == "DitDahA1Core")
@@ -126,11 +130,24 @@ def main():
         env = dict(os.environ, DITDAH_A1_SOURCE=str(Path("ditdah_a1/src").resolve()),
                    DITDAH_A1_GENERATOR="DitDahA1Module" if args.top == "DitDahA1" else args.top)
         link = ["--base-circuit", args.top, "--no-mangle", "--emit-bytecode"]
-        lower = ["--split-verilog", "-disable-all-randomization",
-                 "--lowering-options=noAlwaysComb,disallowLocalVariables,locationInfoStyle=none"]
+        lowering_opts = "noAlwaysComb,disallowLocalVariables,locationInfoStyle=none"
+        lower = ["--split-verilog", "-disable-all-randomization"]
+        if formal_layers:
+            lower.append("--verification-flavor=sva")
+            lowering_opts = "verifLabels," + lowering_opts
+        lower.append(f"--lowering-options={lowering_opts}")
         manifest["firtoolVersion"] = tools["firtool"][-1]
         key = cache_key("rtl", sources=list(hashes.items()), manifest=manifest, tools=tools,
                         link=link, lower=lower, jvm=os.environ.get("JAVA_TOOL_OPTIONS"))
+
+        def is_formal_file(name: str) -> bool:
+            return "_Formal" in name or "-Formal" in name
+
+        def is_dv_file(name: str) -> bool:
+            return (
+                not is_formal_file(name)
+                and (name.endswith("_DV.sv") or name.endswith("-DV.sv") or name.startswith("ref_"))
+            )
 
         def generate(generated):
             with measure(timing, "elaborate"):
@@ -139,10 +156,48 @@ def main():
                 subprocess.run(["firld", *map(str, sorted(work.glob("*.mlirbc"))), *link,
                                 "-o", str(work / "linked.mlirbc")], check=True)
                 subprocess.run(["firtool", str(work / "linked.mlirbc"), *lower, "-o", generated], check=True)
-            if not trace:
-                for path in generated.iterdir():
-                    if "DV" in path.name or path.name.startswith("ref_"):
+            dv_files = []
+            formal_files = []
+            for path in sorted(generated.iterdir()):
+                if not path.is_file():
+                    continue
+                if is_formal_file(path.name):
+                    if formal_layers:
+                        formal_files.append(path)
+                    else:
                         path.unlink()
+                elif is_dv_file(path.name):
+                    if trace:
+                        dv_files.append(path)
+                    else:
+                        path.unlink()
+            if dv_files:
+                dv_dir = generated / "dv"
+                dv_dir.mkdir(exist_ok=True)
+                for path in dv_files:
+                    path.rename(dv_dir / path.name)
+                dv_list = sorted(p.name for p in dv_dir.glob("*.sv") if not p.name.startswith("ref_"))
+                if dv_list:
+                    (dv_dir / "filelist.f").write_text("\n".join(dv_list) + "\n")
+            if formal_files:
+                formal_dir = generated / "formal"
+                formal_dir.mkdir(exist_ok=True)
+                for path in formal_files:
+                    path.rename(formal_dir / path.name)
+                all_formal = sorted(p.name for p in formal_dir.glob("*.sv"))
+                safety_list = [n for n in all_formal if "Formal_Safety" in n or "Formal-Safety" in n]
+                assume_list = [n for n in all_formal if "Formal_Assume" in n or "Formal-Assume" in n]
+                cover_list = [n for n in all_formal if "Formal_Cover" in n or "Formal-Cover" in n]
+                liveness_list = [n for n in all_formal if "Formal_Liveness" in n or "Formal-Liveness" in n]
+                (formal_dir / "filelist.f").write_text("\n".join(all_formal) + "\n")
+                for fname, entries in (
+                    ("safety.f", safety_list),
+                    ("assume.f", assume_list),
+                    ("cover.f", cover_list),
+                    ("liveness.f", liveness_list),
+                ):
+                    if entries:
+                        (formal_dir / fname).write_text("\n".join(entries) + "\n")
             need_scalar_fpu = manifest["parameters"]["floatingPointBits"] and (generated / "DitDahA1Backend.sv").exists()
             need_vector_fpu = manifest["parameters"]["enableVector"] and (
                 (generated / "DitDahA1VectorFp.sv").exists()
@@ -174,12 +229,23 @@ def main():
                     or args.top + ".sv" not in files
                     or json.loads((generated / "ditdah_a1_config.json").read_text()) != manifest):
                 raise ValueError("Invalid generated RTL")
-            return [*files, "filelist.f", "ditdah_a1_config.json"]
+            result = [*files, "filelist.f", "ditdah_a1_config.json"]
+            for sub in ("dv", "formal"):
+                sub_dir = generated / sub
+                if sub_dir.is_dir():
+                    result.extend(sorted(p.relative_to(generated).as_posix() for p in sub_dir.rglob("*") if p.is_file()))
+            return result
 
         def install(generated, receipt):
-            if not trace:
-                for path in output.glob("ref_*.sv"):
-                    path.unlink()
+            for path in output.glob("ref_*.sv"):
+                path.unlink()
+            for path in output.glob("*_DV.sv"):
+                path.unlink()
+            for path in output.glob("layers-*.sv"):
+                path.unlink()
+            for sub in ("dv", "formal"):
+                if (output / sub).is_dir():
+                    shutil.rmtree(output / sub)
             previous = output / "filelist.f"
             if previous.exists():
                 for name in set(previous.read_text().splitlines()) - set(names(generated)):

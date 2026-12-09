@@ -2817,3 +2817,5 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         state := sIdle
       }
     }
+
+    DitDahA1VectorFormal.vectorLsu(parameter, io, fastRespBypass, vrfDrainCnt)

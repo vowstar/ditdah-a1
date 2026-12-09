@@ -18,7 +18,7 @@ from time import monotonic
 from types import SimpleNamespace
 
 from trace_replay import Consumer, Replay, journal
-from simulator_cache import build_timing, compile_sim, copy_file
+from simulator_cache import build_timing, compile_sim, copy_file, rtl_dv_sources, rtl_probe_file
 
 from contracts import verify as verify_contracts, verify_storage, backend_control_signals, axi_cache_attributes, atomic_translation_entries
 from floating import FLOATING_FEATURES, FLOATING_ENCODINGS, floating_decode
@@ -94,11 +94,13 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
     source = source or Path('test/core_tb.sv').resolve()
     original_source = source
     files = [(rtl / name).resolve() for name in (rtl / 'filelist.f').read_text().splitlines()]
+    dv_files, dv_inc = rtl_dv_sources(rtl)
+    files.extend(dv_files)
     parameters = json.loads((rtl / 'ditdah_a1_config.json').read_text())['parameters']
     interrupts, harts = parameters['enableInterrupts'], parameters['hartCount']
     issue_width = parameters['issueWidth']
     probes = dict(re.findall(r'`define ref_DitDahA1Backend_(\w+) (\S+)',
-                             (rtl / 'ref_DitDahA1Backend.sv').read_text()))
+                             rtl_probe_file(rtl).read_text()))
     fields = dict(pc=64, instruction=32, nextPc=64, rd=5, rdWrite=1,
                   value=64, trap=1, cause=64, tval=64)
     retirement = [f'''  localparam integer ISSUE_WIDTH = {issue_width};
@@ -623,7 +625,7 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
          f'-DAXI_BITS={width}', f'-DPA_BITS={pa}', f'-DHARTS={harts}',
          f'-DFABRIC_READ_SLOTS={parameters.get("fabricReadSlots") or (2 if harts > 1 else 0)}',
          f'-DLOAD_QUEUE_ENTRIES={parameters.get("loadQueueEntries", 1)}', f'-DCOMPRESSED={int(parameters.get("enableC", False))}',
-         '-I' + str(directory.resolve()), '-I' + str(Path('test').resolve()), *(['-DENABLE_M'] if parameters.get('enableM', True) else []), *(['-DENABLE_A'] if parameters.get('enableA', True) else []), *(['-DENABLE_INTERRUPTS'] if interrupts else []), '-I' + str(rtl.resolve()),
+         '-I' + str(directory.resolve()), '-I' + str(Path('test').resolve()), *(['-DENABLE_M'] if parameters.get('enableM', True) else []), *(['-DENABLE_A'] if parameters.get('enableA', True) else []), *(['-DENABLE_INTERRUPTS'] if interrupts else []), '-I' + str(rtl.resolve()), *dv_inc,
          *(['-DICACHE'] if parameters['iCacheBytes'] else []),
          *(['-DLOCAL_INTERRUPTS'] if local_base is not None else []),
          *(['-DSOFTWARE'] if software else []),

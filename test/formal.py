@@ -8274,7 +8274,9 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
         assert rvfi_dir, 'Set RISCV_FORMAL_DIR or --instruction-model-dir'
         rvfi_models = ['add', 'sub'] + (['andn'] if manifest['parameters'].get('enableZbb') else [])
         rvfi_sources = {f'rvfi_insn_{name}.sv': (Path(rvfi_dir) / 'insns' / f'insn_{name}.v').read_text() for name in rvfi_models}
-    backend_dv = rtl / 'DitDahA1Backend_DV.sv'
+    backend_dv = rtl / 'dv' / 'DitDahA1Backend_DV.sv'
+    if not backend_dv.exists():
+        backend_dv = rtl / 'DitDahA1Backend_DV.sv'
     observation_sources = {backend_dv.name: backend_dv.read_text()} if backend_dv.exists() else {}
     license = '\n'.join(line.replace('#', '//', 1) for line in Path(__file__).read_text().splitlines()[:2]) + '\n'
     tasks = {}
@@ -8337,14 +8339,17 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
             status = status_file.read_text().split()[0]
             if (status, result.returncode) != (('FAIL', 2) if mutating else ('PASS', 0)):
                 raise AssertionError((name, mode, status, work))
-            traces = sorted((work / 'proof/engine_0').glob('trace*.vcd')) if mutating else []
+            traces = sorted(
+                p for pat in ('trace*.yw', 'trace*.aiw', 'trace*.vcd')
+                for p in (work / 'proof/engine_0').glob(pat)
+            ) if mutating else []
             if mutating:
                 assert traces, 'Missing mutation counterexample'
             phases = sby_phase_timing(log_text)
             shutil.copy2(work / 'run.log', payload / 'run.log')
             shutil.copy2(status_file, payload / 'status')
             if traces:
-                shutil.copy2(traces[0], payload / 'trace.vcd')
+                shutil.copy2(traces[0], payload / 'trace.yw')
             (payload / 'report.json').write_text(json.dumps(dict(
                 status=status, phases=phases, uncachedSeconds=monotonic() - run_start,
             )) + '\n')
@@ -8352,7 +8357,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
         def names(payload):
             expected = ['report.json', 'run.log', 'status']
             if mutating:
-                expected.append('trace.vcd')
+                expected.append('trace.yw')
             return expected
 
         def install(payload, receipt):
@@ -8361,7 +8366,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
             shutil.copy2(payload / 'status', work / 'proof/status')
             if mutating:
                 (work / 'proof/engine_0').mkdir(parents=True, exist_ok=True)
-                shutil.copy2(payload / 'trace.vcd', work / 'proof/engine_0/trace.vcd')
+                shutil.copy2(payload / 'trace.yw', work / 'proof/engine_0/trace.yw')
             cached_report.update(json.loads((payload / 'report.json').read_text()))
 
         state = artifact('formal', key, build, names, install)
@@ -8369,7 +8374,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
         if status != ('FAIL' if mutating else 'PASS'):
             raise AssertionError((name, mode, status, work))
         if mutating:
-            assert list((work / 'proof/engine_0').glob('trace*.vcd')), 'Missing mutation counterexample'
+            assert list((work / 'proof/engine_0').glob('trace*.yw')), 'Missing mutation counterexample'
         elapsed = monotonic() - start
         phases = cached_report['phases']
         cache_tag = f' [{state["cache"]}]' if state['cache'] == 'hit' else ''
@@ -8402,7 +8407,10 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
         if 'DitDahA1Backend.sv' in sources:
             cases.append(counter_backend_case(manifest['parameters'], sources['DitDahA1Backend.sv']))
     if 'DitDahA1Backend.sv' in sources and (not modules or 'CsrBackend' in modules):
-        trace = dict(re.findall(r'`define ref_DitDahA1Backend_(\w+) (\S+)', (rtl / 'ref_DitDahA1Backend.sv').read_text())) if observation_sources else None
+        ref_backend = rtl / 'dv' / 'ref_DitDahA1Backend.sv'
+        if not ref_backend.exists():
+            ref_backend = rtl / 'ref_DitDahA1Backend.sv'
+        trace = dict(re.findall(r'`define ref_DitDahA1Backend_(\w+) (\S+)', ref_backend.read_text())) if observation_sources else None
         cases.append(csr_backend_case(manifest['parameters'], sources['DitDahA1Backend.sv'], trace))
     if manifest['parameters'].get('enableHypervisorMode') and 'DitDahA1Backend.sv' in sources and (not modules or 'HypervisorBackend' in modules):
         cases.append(hypervisor_backend_case(manifest['parameters'], sources))
@@ -11559,6 +11567,7 @@ endmodule''', 1)
 mode {task}
 depth {depth}
 timeout {timeout}
+vcd off
 {multiclock}{witness_option}[engines]
 {engine}
 [script]

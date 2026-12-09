@@ -65,6 +65,7 @@ case class DitDahA1Parameter(
   enableBranchPrediction: Boolean = false,
   branchPredictorEntries: Int = 0,
   enableTrace: Boolean = false,
+  enableFormalLayers: Boolean = false,
   enableJtag: Boolean = false,
   jtagIdcode: Option[Long] = None,
   debugBase: Option[BigInt] = None,

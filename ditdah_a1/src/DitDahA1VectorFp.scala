@@ -375,14 +375,14 @@ case class DitDahA1VectorFpuParameters(ZVFHMIN: Int = 1) extends VerilogParamete
 
 @generator
 object DitDahA1VectorFpu
-    extends VerilogWrapper[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1VectorFpIO, DitDahA1UnitProbe, DitDahA1VectorFpuParameters]:
+    extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe, DitDahA1VectorFpuParameters]:
   def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFpu"
   def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
     DitDahA1VectorFpuParameters(if parameter.enableZvfhmin then 1 else 0)
 
 @generator
 object DitDahA1VectorFmaOnly
-    extends VerilogWrapper[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1VectorFpIO, DitDahA1UnitProbe, DitDahA1VectorFpuParameters]:
+    extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe, DitDahA1VectorFpuParameters]:
   def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFmaOnly"
   def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
     DitDahA1VectorFpuParameters(if parameter.enableZvfhmin then 1 else 0)

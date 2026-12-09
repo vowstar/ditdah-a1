@@ -140,6 +140,38 @@
           set -euo pipefail
           exec python3 scripts/build_rtl.py "$@"
         '';
+        yosysSlang = pkgs.stdenv.mkDerivation {
+          pname = "yosys-slang";
+          version = "3251530";
+          src = pkgs.fetchgit {
+            url = "https://github.com/povik/yosys-slang";
+            rev = "3251530961e0e8a8054098c9bb8376474958944a";
+            fetchSubmodules = true;
+            hash = "sha256-e3DPddB5dQeA7EvUxO5wl7GwhI6bSoAulADl2MDIk70=";
+          };
+          nativeBuildInputs = [ pkgs.cmake pkgs.pkg-config pkgs.python3 ];
+          buildInputs = [ pkgs.yosys ];
+          dontUseCmakeConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            cmake -S . -B build \
+              -DYOSYS_CONFIG=${pkgs.yosys}/bin/yosys-config \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DSLANG_INCLUDE_TESTS=OFF \
+              -DSLANG_USE_CPPTRACE=OFF \
+              -DBUILD_TESTING=OFF
+            cmake --build build -j$NIX_BUILD_CORES
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 build/slang.so "$out/share/yosys/plugins/slang.so"
+            runHook postInstall
+          '';
+          passthru.plugin = "slang";
+        };
+        yosysWithSlang = pkgs.yosys.withPlugins [ yosysSlang ];
+        sbyWithSlang = pkgs.sby.override { yosys = yosysWithSlang; };
         configuration = pkgs.runCommand "ditdah-a1-configuration" {
           nativeBuildInputs = [
             pkgs.scala-cli
@@ -168,12 +200,13 @@
         devShells.default = pkgs.mkShell {
           buildInputs = [
             configure elaborate build pkgs.scala-cli pkgs.circt-install pkgs.mlir-install
-            pkgs.jextract pkgs.verilator pkgs.iverilog pkgs.yosys pkgs.sby pkgs.z3 pkgs.bitwuzla
+            pkgs.jextract pkgs.verilator pkgs.iverilog yosysWithSlang sbyWithSlang pkgs.z3 pkgs.bitwuzla
             pkgs.pkgsCross.riscv64-embedded.buildPackages.gdb
             (pkgs.python313.withPackages (ps: [ ps.pytest ps.click ps.pyelftools ps.cocotb ]))
           ];
           env = {
             RISCV_FORMAL_DIR = self.inputs.riscv-formal.outPath;
+            YOSYS_SLANG_PLUGIN = "${yosysSlang}/share/yosys/plugins/slang.so";
             DITDAH_JAVA = "${pkgs.jdk25}/bin/java";
             ZAOZI_JAR = jar;
             CIRCT_INSTALL_PATH = pkgs.circt-install;

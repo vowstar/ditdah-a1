@@ -338,7 +338,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     (prefix, stalled, issueCount, issueL1Late, issueL1LateKind, issueL1LateSrc1, issueL1LateSrc2,
       issueL2Late, issueL2LateProd1, issueL2LateKind, issueL2LateSrc1, issueL2LateSrc2)
   private def connectFpuAndMulDiv(parameter: DitDahA1Parameter,
-      fpu: Option[Instance[DitDahA1FpuIO, DitDahA1UnitProbe]],
+      fpu: Option[Instance[DitDahA1FpuIO, DitDahA1NoProbe]],
       mulDiv: Option[Instance[DitDahA1MulDivIO, DitDahA1UnitProbe]],
       csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe],
@@ -933,7 +933,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
   private def connectExecuteAndLsu(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       execute: Instance[DitDahA1ExecuteIO, DitDahA1UnitProbe], csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
       lsu: Instance[DitDahA1LsuIO, DitDahA1UnitProbe], gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe],
-      mulDiv: Option[Instance[DitDahA1MulDivIO, DitDahA1UnitProbe]], fpu: Option[Instance[DitDahA1FpuIO, DitDahA1UnitProbe]],
+      mulDiv: Option[Instance[DitDahA1MulDivIO, DitDahA1UnitProbe]], fpu: Option[Instance[DitDahA1FpuIO, DitDahA1NoProbe]],
       vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
       issuedPacket: Referable[IssuedPacket], commitCsr: Referable[Bool], commitPacket: Referable[ResultPacket])
       (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =

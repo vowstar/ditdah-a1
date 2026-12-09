@@ -115,6 +115,22 @@ def _with_build_jobs(args, jobs):
     return [args[0], '-j', str(jobs), *args[1:]]
 
 
+def rtl_probe_file(rtl, name='ref_DitDahA1Backend.sv'):
+    rtl = Path(rtl)
+    dv = rtl / 'dv' / name
+    return dv if dv.is_file() else rtl / name
+
+
+def rtl_dv_sources(rtl):
+    rtl = Path(rtl)
+    dv_dir = rtl / 'dv'
+    dv_list = dv_dir / 'filelist.f'
+    if not dv_list.is_file():
+        return [], []
+    files = [(dv_dir / name).resolve() for name in dv_list.read_text().splitlines() if name.strip()]
+    return files, [f'-I{dv_dir.resolve()}']
+
+
 def compile_sim(command, rtl, bench, output, extra_inputs=()):
     """Use compiler-discovered include dependencies and stable source paths in the actual build."""
     command = list(map(str, command))
@@ -138,6 +154,12 @@ def compile_sim(command, rtl, bench, output, extra_inputs=()):
             roots.append(path.absolute().parent)
     inputs = [rtl / 'filelist.f', rtl / 'ditdah_a1_config.json', *extra_inputs]
     inputs.extend(rtl / name for name in (rtl / 'filelist.f').read_text().splitlines())
+    dv_dir = rtl.resolve() / 'dv'
+    if any(Path(arg).suffix in ('.sv', '.v') and Path(arg).resolve().is_relative_to(dv_dir) for arg in command):
+        dv_list = dv_dir / 'filelist.f'
+        if dv_list.is_file():
+            inputs.append(dv_list)
+            inputs.extend(dv_dir / name for name in dv_list.read_text().splitlines() if name.strip())
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
 

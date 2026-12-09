@@ -19,6 +19,7 @@ from time import monotonic, perf_counter
 from typing import Any
 
 from dag_runner import Task, schedule, worker_limit
+from formal_slang import run_slang_sby_task
 from artifact_cache import artifact, cache_key, digest as file_digest, tool as cache_tool
 
 
@@ -1926,7 +1927,7 @@ endmodule
 
         def build_native_rtl() -> dict[str, Any]:
             build_start = perf_counter()
-            subprocess.run(["build-ditdah-a1", "--no-trace", "--config", str(cfg_path),
+            subprocess.run(["build-ditdah-a1", "--no-trace", "--formal-layers", "--config", str(cfg_path),
                             "--output", str(wide_rtl)], check=True)
             return {"build": "native_rtl", "seconds": perf_counter() - build_start}
 
@@ -1943,9 +1944,10 @@ endmodule
             src = wide_rtl / "DitDahA1VectorLsu.sv"
             mut = args.output / "mut_native_lsu_bypass.sv"
             txt = src.read_text()
-            m_fb = re.search(r"wire\s+fastRespBypass\s*=[^;]+;", txt)
-            assert m_fb is not None and "& wideMem_response_ready_0" in m_fb.group(0)
-            mut_block = m_fb.group(0).replace("& wideMem_response_ready_0", "", 1)
+            m_fb = re.search(r"wire\s+fastRespBypass(?:_layerCapture)?\s*=[^;]+;", txt)
+            assert m_fb is not None
+            mut_block, n_sub = re.subn(r"\s*&\s*wideMem_response_ready(?:_\d+)?\b", "", m_fb.group(0), count=1)
+            assert n_sub == 1, f"wideMem_response_ready not found in: {m_fb.group(0)}"
             mut.write_text(txt.replace(m_fb.group(0), mut_block, 1))
             return run_sby(args.output, "native_lsu_neg_bypass", "formal_vector_lsu", "bmc", 16,
                            [mut, wide_rtl / "DitDahA1Pmp.sv"], native_lsu_wrap, expect_pass=False)
@@ -1962,49 +1964,53 @@ endmodule
                     continue
                 hdr = module_header(src_p.read_text(), mod).group(0)
                 outs = [
-                    name
-                    for direction, _width, name in module_ports(src_p.read_text(), mod)
+                    (width, name)
+                    for direction, width, name in module_ports(src_p.read_text(), mod)
                     if direction == "output"
                 ]
-                body = "\n".join(f"  assign {name} = $anyseq;" for name in outs)
+                body = "\n".join(
+                    f"  (* anyseq *) reg {width} __any_{name}; assign {name} = __any_{name};"
+                    for width, name in outs
+                )
                 out_p = stub_dir / f"{mod}.sv"
                 out_p.write_text(f"{hdr}\n{body}\nendmodule\n")
                 stubs.append(out_p)
             return stubs
 
-        vtop_ctrl_checks = """
-`ifdef FORMAL
-  reg f_vtop_past = 0;
-  always @(posedge clock) begin
-    f_vtop_past <= 1;
-    if (!f_vtop_past) assume(reset); else assume(!reset);
-    if (!reset) begin
-      if (faultInFlight || (lsuCommitFire && _lsu_resp_bits_fault)) begin
-        assert(!lsuCanLaunch);
-        assert(!permCanLaunch);
-        assert(!canStreamChain);
-      end
-      if (|permR2Cnt) assert(!canStreamChain);
-      assert(!(canUseR1Req && decPopQ));
-      if (lsuActive && dispOlderLsuReg)
-        assert((sqPreLsuBusyOut & ~sqPreLsuBusy) == 32'd0);
-      if (lsuActive && permOlderLsuReg)
-        assert((allWrBeatBusy & ~sqPreLsuBusyOut) == 32'd0);
-    end
-  end
-`endif
-"""
-
         def run_vtop_ctrl(tag: str, mut_fn: Any = None, expect_pass: bool = True, depth: int = 8) -> dict[str, Any]:
             stubs = make_vtop_stubs()
             design = (wide_rtl / "DitDahA1VectorTop.sv").read_text()
+            mut_map: dict[str, str] = {}
             if mut_fn is not None:
                 mutated = mut_fn(design)
                 assert mutated != design, f"Mutation {tag} had no effect"
-                design = mutated
-            idx = design.rfind("endmodule")
-            wrapped = design[:idx] + vtop_ctrl_checks + "\nendmodule\n" + design[idx + len("endmodule"):]
-            return run_sby(args.output, tag, "DitDahA1VectorTop", "bmc", depth, stubs, wrapped, expect_pass=expect_pass)
+                mut_map["DitDahA1VectorTop.sv"] = mutated
+            res = run_slang_sby_task(
+                work_dir=args.output / "vtop_ctrl_slang",
+                rtl_dir=wide_rtl,
+                top="DitDahA1VectorTop",
+                tag=tag,
+                mode="bmc",
+                depth=depth,
+                expect_pass=expect_pass,
+                top_only=True,
+                rtl_files_override=[wide_rtl / "DitDahA1VectorTop.sv", *stubs],
+                mutated_files=mut_map,
+            )
+            return {
+                "task": tag,
+                "mode": "bmc",
+                "depth": depth,
+                "expect_pass": expect_pass,
+                "ok": True,
+                "seconds": res["seconds"],
+                "uncachedSeconds": res["uncachedSeconds"],
+                "engine": res["engine"],
+                "solver": "bitwuzla",
+                "solver_status": res["solver_status"],
+                "phases": res["phases"],
+                "cache": res["cache"],
+            }
 
         add_task("vtop_ctrl_bmc", partial(run_vtop_ctrl, "vtop_ctrl_bmc", None, True, 9), parents=("native_rtl_build",))
         add_task(
@@ -2028,58 +2034,54 @@ endmodule
             partial(
                 run_vtop_ctrl,
                 "vtop_ctrl_neg_prelsu",
-                lambda s: s.replace(
-                    "assign sqPreLsuBusyOut = isBeatStreamReg ? allPreLsuBusyOut : 32'h0;",
-                    "assign sqPreLsuBusyOut = isBeatStreamReg ? allBusyOut : 32'h0;",
-                    1,
+                lambda s: re.sub(
+                    r"assign\s+sqPreLsuBusyOut\s*=[^;]+;",
+                    "assign sqPreLsuBusyOut = sqBusyOut;",
+                    s,
+                    count=1,
                 ),
                 False,
                 9,
             ),
             parents=("native_rtl_build",),
         )
-        cache_checks = """
-  always @(posedge clock) begin
-    if (!reset && probe_clean)
-      assert(dirtyLines == 0 && state == 0 && probeState == 0 &&
-             !upstream_request_valid && !parkedValid && !replayValid);
-    if (!$initstate && !$past(reset) && $past(probe_dropSet && probe_clean)) begin
-      assert(((valid >> {$past(probe_request_bits_address[11:6]), 3'b0}) & 255) == 0);
-      assert(((valid[1023:512] >> {$past(probe_request_bits_address[11:6]), 3'b0}) & 255) == 0);
-    end
-  end
-"""
-        coherence_checks = """
-  always @(posedge clock) begin
-    if (probe_0_dropSet) begin
-      assert(state == 0 && upstream_request_valid && coherent && probe_0_clean);
-      assert(upstream_request_bits_wide && upstream_request_bits_write && !upstream_request_bits_atomic);
-      assert(upstream_request_bits_cacheOperation == 0 && probe_0_request_bits_address == upstream_request_bits_address);
-    end
-    if (state == 0 && upstream_request_valid && coherent && downstream_request_valid)
-      assert(probe_0_clean && upstream_request_bits_wide && !upstream_request_bits_atomic &&
-             upstream_request_bits_cacheOperation == 0 && (!upstream_request_bits_write || probe_0_dropSet));
-    if (!$initstate && !$past(reset) && $past(state) == 0 && state == 4)
-      assert($past(probe_0_clean && upstream_request_bits_wide && !upstream_request_bits_atomic &&
-                   upstream_request_bits_cacheOperation == 0));
-    cover(probe_0_dropSet && downstream_request_ready);
-    cover(!$initstate && !$past(reset) && $past(state) == 0 && state == 4);
-  end
-"""
 
-        def run_native_unit(unit: str, checks: str, leaf_glob: str | None, mode: str) -> dict[str, Any]:
+        def run_native_unit(unit: str, leaf_glob: str | None, mode: str) -> dict[str, Any]:
             leaves = sorted(wide_rtl.glob(leaf_glob)) if leaf_glob else []
-            design = (wide_rtl / f"{unit}.sv").read_text()
-            assert design.count("endmodule") == 1
-            return run_sby(args.output, f"{unit}_{mode}", unit, mode, 10,
-                           leaves, design.replace("endmodule", checks + "endmodule"))
+            res = run_slang_sby_task(
+                work_dir=args.output / "native_unit_slang",
+                rtl_dir=wide_rtl,
+                top=unit,
+                tag=f"{unit}_{mode}",
+                mode=mode,
+                depth=10,
+                expect_pass=True,
+                include_safety=(mode != "cover"),
+                include_cover=(mode == "cover"),
+                top_only=True,
+                rtl_files_override=[wide_rtl / f"{unit}.sv", *leaves],
+            )
+            return {
+                "task": f"{unit}_{mode}",
+                "mode": mode,
+                "depth": 10,
+                "expect_pass": True,
+                "ok": True,
+                "seconds": res["seconds"],
+                "uncachedSeconds": res["uncachedSeconds"],
+                "engine": res["engine"],
+                "solver": "bitwuzla",
+                "solver_status": res["solver_status"],
+                "phases": res["phases"],
+                "cache": res["cache"],
+            }
 
-        for unit, checks, leaf_glob, modes in [
-            ("DitDahA1DataCache", cache_checks, "data*.sv", ["prove"]),
-            ("DitDahA1Coherence", coherence_checks, None, ["prove", "cover"]),
+        for unit, leaf_glob, modes in [
+            ("DitDahA1DataCache", "data*.sv", ["prove"]),
+            ("DitDahA1Coherence", None, ["prove", "cover"]),
         ]:
             for mode in modes:
-                add_task(f"{unit}_{mode}", partial(run_native_unit, unit, checks, leaf_glob, mode), parents=("native_rtl_build",))
+                add_task(f"{unit}_{mode}", partial(run_native_unit, unit, leaf_glob, mode), parents=("native_rtl_build",))
         mut_lsu = args.output / "mut_DitDahA1VectorLsu.sv"
         lsu_txt = (args.rtl_128 / "DitDahA1VectorLsu.sv").read_text()
         m_sw = re.search(r"assign slowMem_request_valid = ([^;]+);", lsu_txt)

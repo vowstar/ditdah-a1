@@ -832,3 +832,5 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.legal := implementedLegal & privilegeAllowed & !hostTvm & !guestTvm & machineStateAllowed & hypervisorStateAllowed
     io.virtualInstruction.foreach(_ := virtualAccess | (virtualMode & implementedLegal & machineStateAllowed &
       (requiredPrivilege =/= 3.U(2)) & (!privilegeAllowed | guestTvm | !hypervisorStateAllowed)))
+
+    DitDahA1CoreFormal.csr(parameter, hgatp)

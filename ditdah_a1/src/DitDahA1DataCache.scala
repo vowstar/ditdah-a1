@@ -510,3 +510,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       probe.sampleData <== sampleData
       probe.sampleSize <== sampleSize
       probe.sampleTag <== sampleTag
+
+    DitDahA1CoreFormal.dataCache(
+      parameter, io, indexBits, words, state, valid, dirtyLines, probeState, parkedValid, replayValid
+    )

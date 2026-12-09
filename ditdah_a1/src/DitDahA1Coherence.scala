@@ -163,3 +163,5 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     when((state === 4.U(3)) & special & up.request.valid) { state := 5.U(3) }
     when(up.response.valid & up.response.ready & up.response.bits.last) { state := 0.U(3) }
+
+    DitDahA1CoreFormal.coherence(parameter, io, state, coherent)

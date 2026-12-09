@@ -134,8 +134,9 @@ for directory, top in profiles:
         assert manifest['implementation']['translation'] == 'Sv39/Svade'
         assert 'sfence.vma' in manifest['implementation']['instructions']
     verify_storage(rtl, rtl / 'storage-check')
-    assert files and all("DV" not in name and not name.startswith("ref_") for name in files)
-    assert not list(rtl.glob("*DV*.sv")) and not list(rtl.glob("ref_*.sv"))
+    assert files and all("DV" not in name and "Formal" not in name and not name.startswith(("ref_", "layers-")) for name in files)
+    assert not list(rtl.glob("*DV*.sv")) and not list(rtl.glob("*Formal*.sv")) and not list(rtl.glob("ref_*.sv")) and not list(rtl.glob("layers-*.sv"))
+    assert not (rtl / "dv").exists() and not (rtl / "formal").exists()
     header = (rtl / (top + ".sv")).read_text().split(");", 1)[0]
     assert "trace" not in header.lower()
     names = [f'interrupts_{h}_{name}' if top == 'DitDahA1' else f'interrupts_{name}'

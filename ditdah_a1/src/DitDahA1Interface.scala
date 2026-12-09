@@ -7,11 +7,20 @@ import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 
-class DitDahA1UnitLayers(parameter: DitDahA1Parameter) extends LayerInterface(parameter):
+object DitDahA1LayerSchema:
+  val formalLayer: Layer = Layer(
+    "Formal",
+    Seq(Layer("Safety"), Layer("Assume"), Layer("Cover"), Layer("Liveness"))
+  )
+
+class DitDahA1NoLayers(parameter: DitDahA1Parameter) extends LayerInterface(parameter):
   def layers = Seq.empty
+class DitDahA1NoProbe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1NoLayers](parameter)
+class DitDahA1UnitLayers(parameter: DitDahA1Parameter) extends LayerInterface(parameter):
+  def layers = if parameter.enableFormalLayers then Seq(DitDahA1LayerSchema.formalLayer) else Seq.empty
 class DitDahA1UnitProbe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1UnitLayers](parameter)
 class DitDahA1Layers(parameter: DitDahA1Parameter) extends LayerInterface(parameter):
-  def layers = Seq(Layer("DV"))
+  def layers = Seq(Layer("DV")) ++ (if parameter.enableFormalLayers then Seq(DitDahA1LayerSchema.formalLayer) else Seq.empty)
 
 class Decoupled[T <: Data](gen: T) extends Bundle:
   val ready = Flipped(Bool())
