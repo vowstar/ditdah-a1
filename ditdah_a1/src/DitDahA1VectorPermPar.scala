@@ -548,7 +548,7 @@ object VectorPermPar:
     lanes: Int
   )(using Arena, Context, Block, InstanceContext): Seq[Referable[UInt]] =
     val dlenBytes = 8 * lanes
-    val maxWinElems = math.min(64, 4 * dlenBytes)
+    val maxWinElems = math.max(dlenBytes, math.min(64, 4 * dlenBytes))
     val allSrcBytes: Seq[Referable[UInt]] = srcBuf.flatMap(laneWordsToBytes)
     val sharedCands: Seq[Seq[Referable[UInt]]] = (0 until 8).map { mod8 =>
       (0 until maxWinElems).map { k =>

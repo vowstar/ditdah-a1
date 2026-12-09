@@ -209,6 +209,7 @@ def run_sby(
         "[options]",
         f"mode {mode}",
         f"depth {depth}",
+        *([] if (expect_pass and mode != "cover") else ["vcd off"]),
         "",
         "[engines]",
         engine,
@@ -263,14 +264,19 @@ def run_sby(
             assert f"failed assertion {failed_assertion} " in combined, (
                 f"{task_name} did not produce a counterexample for {failed_assertion}"
             )
-        traces = sorted((out_dir / "engine_0").glob("trace*.vcd")) if not expect_pass else []
+        traces = (
+            sorted((out_dir / "engine_0").glob("trace*.yw"))
+            or sorted((out_dir / "engine_0").glob("trace*.vcd"))
+            if not expect_pass
+            else []
+        )
         if not expect_pass:
             assert traces, f"{task_name} did not produce a counterexample trace"
         phases = sby_phase_timing(combined)
         (payload / "logfile.txt").write_text(combined if combined.strip() else f"{solver_status}\n")
         shutil.copy2(status_path, payload / "status")
         if traces:
-            shutil.copy2(traces[0], payload / "trace.vcd")
+            shutil.copy2(traces[0], payload / "trace.yw")
         (payload / "report.json").write_text(
             json.dumps(
                 {
@@ -285,7 +291,7 @@ def run_sby(
     def names(payload: Path) -> list[str]:
         expected = ["logfile.txt", "report.json", "status"]
         if not expect_pass:
-            expected.append("trace.vcd")
+            expected.append("trace.yw")
         return expected
 
     def install(payload: Path, receipt: dict[str, Any]) -> None:
@@ -294,7 +300,7 @@ def run_sby(
         shutil.copy2(payload / "status", out_dir / "status")
         if not expect_pass:
             (out_dir / "engine_0").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(payload / "trace.vcd", out_dir / "engine_0" / "trace.vcd")
+            shutil.copy2(payload / "trace.yw", out_dir / "engine_0" / "trace.yw")
         cached_meta.update(json.loads((payload / "report.json").read_text()))
 
     state = artifact("vector-formal", key, build, names, install)
@@ -309,7 +315,10 @@ def run_sby(
             f"{task_name} did not produce a counterexample for {failed_assertion}"
         )
     if not expect_pass:
-        assert list((out_dir / "engine_0").glob("trace*.vcd")), f"{task_name} missing counterexample trace"
+        assert (
+            list((out_dir / "engine_0").glob("trace*.yw"))
+            or list((out_dir / "engine_0").glob("trace*.vcd"))
+        ), f"{task_name} missing counterexample trace"
     status = "PASS" if expect_pass else "REJECTED (NEG PASS)"
     scope = "unbounded" if mode == "prove" else ("cover" if mode == "cover" else f"bounded(depth={depth})")
     cache_tag = ", hit" if state["cache"] == "hit" else ""
@@ -1187,6 +1196,7 @@ def make_lsu_wrapper(native: bool = False) -> str:
     native_ports = """
     .wideMem_request_bits_mask(wide_mask), .wideMem_request_bits_address(wide_address),
     .wideMem_request_bits_readLen(read_len), .wideMem_response_bits_last(wide_last),
+    .wideMem_response_ready(wide_resp_ready),
     .wideMem_writeBeat_ready(wide_write_beat_ready),
     .preReadValid(pre_read_valid), .preReadData(pre_read_data),
     .storeBeatReq_ready(store_beat_req_ready),
@@ -1196,12 +1206,35 @@ def make_lsu_wrapper(native: bool = False) -> str:
     native_checks = """
   wire [6:0] first_line = wide_address[11:6];
   reg [11:0] page_offset;
+  reg wide_pending, wide_pending_wr;
+  reg [2:0] wide_pending_rem;
+  always @(posedge clock) begin
+    if (reset || flush) begin
+      wide_pending <= 1'b0;
+      wide_pending_wr <= 1'b0;
+      wide_pending_rem <= 3'd0;
+    end else begin
+      if (wide_req_valid && wide_req_ready) begin
+        wide_pending <= 1'b1;
+        wide_pending_wr <= wide_req_write;
+        wide_pending_rem <= read_len;
+      end else if (wide_resp_valid && wide_resp_ready) begin
+        if (wide_pending_wr || wide_pending_rem == 3'd0 || wide_last || wide_resp_fault)
+          wide_pending <= 1'b0;
+        else
+          wide_pending_rem <= wide_pending_rem - 3'd1;
+      end
+    end
+  end
   always @(posedge clock) if (xlat_req_valid && xlat_req_ready) page_offset <= request_va[11:0];
   always @* if (xlat_resp_valid && !xlat_resp_fault) assume(xlat_resp_addr[11:0] == page_offset);
-  always @(posedge clock) if (!reset && wide_req_valid) begin
-    assert(!slow_req_valid && wide_address[5:0] == 0);
-    assert(first_line + read_len < 64);
-    if (wide_req_write) assert(wide_mask != 0 && read_len == 0);
+  always @(posedge clock) if (!reset) begin
+    if (wide_pending && resp_valid) assert(wide_resp_valid && wide_resp_ready);
+    if (wide_req_valid) begin
+      assert(!slow_req_valid && wide_address[5:0] == 0);
+      assert(first_line + read_len < 64);
+      if (wide_req_write) assert(wide_mask != 0 && read_len == 0);
+    end
   end""" if native else ""
     return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
@@ -1249,7 +1282,7 @@ module formal_vector_lsu(
     else assume(!reset);
   end
 
-  wire faultFree, req_ready, resp_valid;
+  wire faultFree, req_ready, resp_valid, wide_resp_ready;
   wire slow_req_valid, slow_req_write;
   wire wide_req_valid, wide_req_write;
   wire xlat_req_valid;
@@ -1905,6 +1938,106 @@ endmodule
                            [wide_rtl / src.name for src in lsu_svs], native_lsu_wrap, timeout=900)
 
         add_task("native_lsu_prove", run_native_lsu, parents=("native_rtl_build",))
+
+        def run_native_lsu_neg_bypass() -> dict[str, Any]:
+            src = wide_rtl / "DitDahA1VectorLsu.sv"
+            mut = args.output / "mut_native_lsu_bypass.sv"
+            txt = src.read_text()
+            m_fb = re.search(r"wire\s+fastRespBypass\s*=[^;]+;", txt)
+            assert m_fb is not None and "& wideMem_response_ready_0" in m_fb.group(0)
+            mut_block = m_fb.group(0).replace("& wideMem_response_ready_0", "", 1)
+            mut.write_text(txt.replace(m_fb.group(0), mut_block, 1))
+            return run_sby(args.output, "native_lsu_neg_bypass", "formal_vector_lsu", "bmc", 16,
+                           [mut, wide_rtl / "DitDahA1Pmp.sv"], native_lsu_wrap, expect_pass=False)
+
+        add_task("native_lsu_neg_bypass", run_native_lsu_neg_bypass, parents=("native_rtl_build",))
+
+        def make_vtop_stubs() -> list[Path]:
+            stub_dir = args.output / "vtop_ctrl_stubs"
+            stub_dir.mkdir(parents=True, exist_ok=True)
+            stubs: list[Path] = []
+            for mod in ("DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorVrf"):
+                src_p = wide_rtl / f"{mod}.sv"
+                if not src_p.exists():
+                    continue
+                hdr = module_header(src_p.read_text(), mod).group(0)
+                outs = [
+                    name
+                    for direction, _width, name in module_ports(src_p.read_text(), mod)
+                    if direction == "output"
+                ]
+                body = "\n".join(f"  assign {name} = $anyseq;" for name in outs)
+                out_p = stub_dir / f"{mod}.sv"
+                out_p.write_text(f"{hdr}\n{body}\nendmodule\n")
+                stubs.append(out_p)
+            return stubs
+
+        vtop_ctrl_checks = """
+`ifdef FORMAL
+  reg f_vtop_past = 0;
+  always @(posedge clock) begin
+    f_vtop_past <= 1;
+    if (!f_vtop_past) assume(reset); else assume(!reset);
+    if (!reset) begin
+      if (faultInFlight || (lsuCommitFire && _lsu_resp_bits_fault)) begin
+        assert(!lsuCanLaunch);
+        assert(!permCanLaunch);
+        assert(!canStreamChain);
+      end
+      if (|permR2Cnt) assert(!canStreamChain);
+      assert(!(canUseR1Req && decPopQ));
+      if (lsuActive && dispOlderLsuReg)
+        assert((sqPreLsuBusyOut & ~sqPreLsuBusy) == 32'd0);
+      if (lsuActive && permOlderLsuReg)
+        assert((allWrBeatBusy & ~sqPreLsuBusyOut) == 32'd0);
+    end
+  end
+`endif
+"""
+
+        def run_vtop_ctrl(tag: str, mut_fn: Any = None, expect_pass: bool = True, depth: int = 8) -> dict[str, Any]:
+            stubs = make_vtop_stubs()
+            design = (wide_rtl / "DitDahA1VectorTop.sv").read_text()
+            if mut_fn is not None:
+                mutated = mut_fn(design)
+                assert mutated != design, f"Mutation {tag} had no effect"
+                design = mutated
+            idx = design.rfind("endmodule")
+            wrapped = design[:idx] + vtop_ctrl_checks + "\nendmodule\n" + design[idx + len("endmodule"):]
+            return run_sby(args.output, tag, "DitDahA1VectorTop", "bmc", depth, stubs, wrapped, expect_pass=expect_pass)
+
+        add_task("vtop_ctrl_bmc", partial(run_vtop_ctrl, "vtop_ctrl_bmc", None, True, 9), parents=("native_rtl_build",))
+        add_task(
+            "vtop_ctrl_neg_fault",
+            partial(run_vtop_ctrl, "vtop_ctrl_neg_fault", lambda s: s.replace("& ~blockLaunchOnFault", ""), False, 6),
+            parents=("native_rtl_build",),
+        )
+        add_task(
+            "vtop_ctrl_neg_r2",
+            partial(
+                run_vtop_ctrl,
+                "vtop_ctrl_neg_r2",
+                lambda s: s.replace("& ~decPopQ;", ";", 1),
+                False,
+                9,
+            ),
+            parents=("native_rtl_build",),
+        )
+        add_task(
+            "vtop_ctrl_neg_prelsu",
+            partial(
+                run_vtop_ctrl,
+                "vtop_ctrl_neg_prelsu",
+                lambda s: s.replace(
+                    "assign sqPreLsuBusyOut = isBeatStreamReg ? allPreLsuBusyOut : 32'h0;",
+                    "assign sqPreLsuBusyOut = isBeatStreamReg ? allBusyOut : 32'h0;",
+                    1,
+                ),
+                False,
+                9,
+            ),
+            parents=("native_rtl_build",),
+        )
         cache_checks = """
   always @(posedge clock) begin
     if (!reset && probe_clean)

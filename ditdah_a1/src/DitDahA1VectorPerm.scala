@@ -532,8 +532,10 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     val dlenByteShift = Integer.numberOfTrailingZeros(dlenBytes)
     val nMaskBeats = math.max(1, vlen / (64 * lanes))
     val maskBeatBits = math.max(1, Integer.numberOfTrailingZeros(nMaskBeats))
-    val maxWinElems = math.min(64, 4 * dlenBytes)
+    val maxWinElems = math.max(dlenBytes, math.min(64, 4 * dlenBytes))
     val gatherIdxW = Integer.numberOfTrailingZeros(maxWinElems)
+    def gatherWinBeatsForSew(sewIdx: Int): Int =
+      math.max(1, math.min(4, maxWinElems / (dlenBytes >> sewIdx)))
 
     // One-hot FSM states (with compact 4-bit binary sub-state inside sParallel)
     val stateBits = 19
@@ -701,7 +703,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     val iotaRanks = Seq.fill(dlenBytes)(Reg(UInt(dlenByteShift + 1)))
     val iotaPop = Reg(UInt(dlenByteShift + 1))
     val iotaBeatActive = Seq.fill(dlenBytes)(Reg(Bool()))
-    val parTreeStep = RegInit(0.U(2))
+    val parTreeStep = RegInit(0.U(3))
     val redIntraByte = RegInit(false.B)
     val redLaneAcc = Seq.fill(lanes)(Reg(UInt(64)))
     val redStageValid = RegInit(false.B)
@@ -1050,7 +1052,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       parRdOutCnt := 0.U(2)
       parWrValid := false.B
       iotaPhase := false.B
-      parTreeStep := 0.U(2)
+      parTreeStep := 0.U(3)
       redIntraByte := false.B
       redStageValid := false.B
       redStageLast := false.B
@@ -1251,11 +1253,11 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
 
           when(goGatherPar) {
             val gwb = if dlenBytes == 8 then 4.U(3)
-              else VectorPermPar.muxTreeUInt(r.sew, Seq(1.U(3), 2.U(3), 4.U(3), 4.U(3)))
+              else VectorPermPar.muxTreeUInt(r.sew, (0 until 4).map(s => gatherWinBeatsForSew(s).U(3)))
             val gwbExt = (0.B(groupBeatBits + 1 - 3) ## gwb.asBits).asUInt
             val initCurLim = (rGroupBeats < gwbExt).?(rGroupBeats.asBits.bits(2, 0).asUInt, gwb)
             gatherWinBeats := gwb
-            regUseDualGather := (if lanes >= 8 then (rGroupBeats <= 4.U(groupBeatBits + 1)) & (rLastBeat <= 3.U(groupBeatBits)) else false.B)
+            regUseDualGather := (if lanes >= 8 then (rGroupBeats <= gwbExt) & (rGroupBeats <= 4.U(groupBeatBits + 1)) & (rLastBeat <= 3.U(groupBeatBits)) else false.B)
             regGatherCurLim := initCurLim
             gatherSrcAddr := baseLaneAddr(r.vs2)
             gatherIdxAddr := baseLaneAddr(r.vs1)
@@ -1787,14 +1789,14 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
             redAltWrEn(l) := true.B
             redAltWrVal(l) := VectorPermPar.segAdd64(redLaneAcc(l), redWidenPipe(l), regRedDestSew)
         }
-        val directSum32 = if lanes >= 8 then directSum & (reqBuf.sew === 2.U(2)) else false.B
+        val directSum32 = if lanes == 8 then directSum & (reqBuf.sew === 2.U(2)) else false.B
         val foldSum32Last = directSum32 & redStageLast
         when(redStageValid) {
           for l <- 0 until lanes do
             when(reqBuf.widening) {
               redWidenPipe(l) := VectorPermPar.widenPairSum64(redStageWord(l), reqBuf.sew, regIsWidenSgn)
             }.otherwise {
-              if lanes >= 8 then
+              if lanes == 8 then
                 when(foldSum32Last) {
                   if l < 2 then
                     val base = l * 4
@@ -1843,13 +1845,13 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
         }
         when(initReadyNow & (redConsumedBeat > parLastExt) & !parRdInFlight & !parRdFire &
             ((!redStageValid & !redWidenPipeValid) | (redStageValid & !reqBuf.widening & !redWidenPipeValid))) {
-          parTreeStep := 0.U(2)
+          parTreeStep := 0.U(3)
           parNextTable(5) := (if lanes == 1 then (regRedDestSew === 3.U(2)).?(pRedFoldInit, pRedIntra1) else pRedTree)
         }
       }
 
       when(regIsIntRed & (parState === pRedTree)) {
-        if lanes >= 8 then
+        if lanes == 8 then
           val sum3 = VectorPermPar.add3_32_ks(
             redLaneAcc(0).asBits.bits(31, 0).asUInt,
             redLaneAcc(1).asBits.bits(31, 0).asUInt,
@@ -1877,7 +1879,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
             }
           }.otherwise {
           when(isSumRed & (regRedDestSew === 2.U(2))) {
-            when(parTreeStep === 0.U(2)) {
+            when(parTreeStep === 0.U(3)) {
               for k <- 0 until 4 do
                 val s32 = VectorPermPar.add4_32_ks(
                   redLaneAcc(2 * k).asBits.bits(31, 0).asUInt,
@@ -1886,19 +1888,19 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
                   redLaneAcc(2 * k + 1).asBits.bits(63, 32).asUInt)
                 redAltWrEn(k) := true.B
                 redAltWrVal(k) := (0.B(32) ## s32.asBits).asUInt
-              parTreeStep := 1.U(2)
+              parTreeStep := 1.U(3)
             }.otherwise {
               parWrPushTable(6) := true.B
               currentNext := sDone
             }
           }.otherwise {
-            when(parTreeStep === 0.U(2)) {
+            when(parTreeStep === 0.U(3)) {
               for k <- 0 until 4 do redUnitWrEn(k) := true.B
-              parTreeStep := 1.U(2)
+              parTreeStep := 1.U(3)
             }.otherwise {
-              when(parTreeStep === 1.U(2)) {
+              when(parTreeStep === 1.U(3)) {
                 for k <- 0 until 2 do redUnitWrEn(k) := true.B
-                parTreeStep := 2.U(2)
+                parTreeStep := 2.U(3)
               }.otherwise {
                 redUnitWrEn(0) := true.B
                 parNextTable(6) := (regRedDestSew === 3.U(2)).?(pRedFoldInit, pRedIntra1)
@@ -1907,17 +1909,14 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
           }
           }
         else if lanes > 1 then
-          when(parTreeStep === 0.U(2)) {
-            for k <- 0 until (lanes / 2) do redUnitWrEn(k) := true.B
-          }
-          if lanes >= 4 then
-            when(parTreeStep === 1.U(2)) {
-              for k <- 0 until (lanes / 4) do redUnitWrEn(k) := true.B
+          for step <- 0 until lanesShift do
+            when(parTreeStep === step.U(3)) {
+              for k <- 0 until (lanes >> (step + 1)) do redUnitWrEn(k) := true.B
             }
-          when(parTreeStep === (lanesShift - 1).U(2)) {
+          when(parTreeStep === (lanesShift - 1).U(3)) {
             parNextTable(6) := (regRedDestSew === 3.U(2)).?(pRedFoldInit, pRedIntra1)
           }.otherwise {
-            parTreeStep := (parTreeStep + 1.U(2)).asBits.bits(1, 0).asUInt
+            parTreeStep := (parTreeStep + 1.U(3)).asBits.bits(2, 0).asUInt
           }
         else parNextTable(6) := (regRedDestSew === 3.U(2)).?(pRedFoldInit, pRedIntra1)
       }
@@ -2338,8 +2337,8 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
             val hiZero = if w > vlBits then bits.bits(w - 1, vlBits) === 0.B(w - vlBits) else true.B
             val loVal = if w >= vlBits then bits.bits(vlBits - 1, 0).asUInt else (0.B(vlBits - w) ## bits).asUInt
             val inRange = hiZero & (loVal < vlmaxReg)
-            val winSh = if dlenBytes == 8 then (5 - sewIdx) else (if sewIdx == 3 then 5 else 6)
-            val passHi = (0.B(winSh) ## loVal.asBits.bits(vlBits - 1, winSh)).asUInt
+            val winSh = Integer.numberOfTrailingZeros(gatherWinBeatsForSew(sewIdx) * (dlenBytes >> sewIdx))
+            val passHi = if winSh >= vlBits then 0.U(vlBits) else (0.B(winSh) ## loVal.asBits.bits(vlBits - 1, winSh)).asUInt
             val inWin = inRange & (passHi === gatherWinPass)
             val rel =
               if winSh >= gatherIdxW then loVal.asBits.bits(gatherIdxW - 1, 0).asUInt
