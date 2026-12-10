@@ -62,12 +62,19 @@ class ReservationPort extends Bundle:
   val mask = Aligned(UInt(8))
   val begin = Flipped(Bool())
   val invalidate = Flipped(Bool())
+class ReservationWatchPort extends Bundle:
+  val address = Flipped(UInt(64))
+  val mask = Flipped(UInt(8))
+  val invalidate = Aligned(Bool())
+class TimeSyncBundle extends Bundle:
+  val writeValid = Aligned(Bool())
+  val writeData = Aligned(UInt(64))
 class CacheProbeRequest extends Bundle:
   val address = Aligned(UInt(64))
   val invalidate = Aligned(Bool())
-class CacheProbeResponse extends Bundle:
-  val data = Aligned(UInt(64))
-  val mask = Aligned(UInt(8))
+class CacheProbeResponse(val dataBits: Int = 64) extends Bundle:
+  val data = Aligned(UInt(dataBits))
+  val mask = Aligned(UInt(dataBits / 8))
   val word = Aligned(UInt(3))
   val last = Aligned(Bool())
 class CacheProbePort(parameter: DitDahA1Parameter) extends Bundle:
@@ -76,7 +83,7 @@ class CacheProbePort(parameter: DitDahA1Parameter) extends Bundle:
   val dropSet = Option.when(direct)(Aligned(Bool()))
   val dropLen = Option.when(direct)(Aligned(UInt(3)))
   val request = Aligned(new Decoupled(new CacheProbeRequest))
-  val response = Flipped(new Decoupled(new CacheProbeResponse))
+  val response = Flipped(new Decoupled(new CacheProbeResponse(parameter.probeDataBits)))
 class InstructionCachePort(parameter: DitDahA1Parameter) extends Bundle:
   val request = Aligned(new Decoupled(new MemoryRequest(parameter)))
   val response = Flipped(new Decoupled(new MemoryResponse(math.max(64, 32 * parameter.fetchWords),
@@ -319,6 +326,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
   val maintenance = Option.when(parameter.enableZicbom && parameter.l2CacheBytes != 0)(Aligned(new Decoupled(UInt(64))))
   val writeEvent = Option.when(parameter.enableA)(Aligned(new MemoryWriteEvent(parameter)))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(UInt(64)))
+  val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(new TimeSyncBundle))
   val debugMemory = Option.when(parameter.enableDebugMemory)(Aligned(new MemoryPort(parameter)))
   val debugHart = Option.when(parameter.enableDebugMemory)(Aligned(UInt(4)))
   val probe = Option.when(parameter.dCacheBytes != 0)(Aligned(Vec(parameter.hartCount, new CacheProbePort(parameter))))

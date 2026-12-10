@@ -21,6 +21,9 @@ case class DitDahA1Parameter(
   dCacheRefillBytes: Int = 8,
   dCacheWriteback: Boolean = false,
   l2CacheBytes: Int = 262144,
+  l3CacheBytes: Int = 0,
+  clusterInterconnect: Boolean = false,
+  coherentDataBits: Int = 256,
   axiDataBits: Int = 128,
   pmpEntries: Int = 16,
   issueWidth: Int = 1,
@@ -94,6 +97,8 @@ case class DitDahA1Parameter(
   require(Set(1, 2).contains(dCacheWays), "dCacheWays must be one or two")
   require(Set(8, 64).contains(dCacheRefillBytes), "dCacheRefillBytes must be eight or sixty-four")
   require(l2CacheBytes == 0 || (powerOfTwo(l2CacheBytes) && l2CacheBytes >= 131072 && l2CacheBytes <= 8388608), "l2CacheBytes must be zero or a power of two between 131072 and 8388608")
+  require(l3CacheBytes == 0 || (powerOfTwo(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 4194304), "l3CacheBytes must be zero or a power of two between 524288 and 4194304")
+  require(Set(128, 256).contains(coherentDataBits), "coherentDataBits must be 128 or 256")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
   require(Set(0, 16, 64).contains(pmpEntries), "pmpEntries must be 0, 16 or 64")
 
@@ -178,7 +183,17 @@ case class DitDahA1Parameter(
     require(dCacheBytes != 0 || dCacheWays == 1, "Associativity requires a data cache")
 
   def validateSharedCache(): Unit =
-    require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
+    if clusterInterconnect then
+      require(dCacheBytes != 0 && dCacheWriteback, "Cluster interconnect requires a writeback data cache")
+      require(l2CacheBytes == 0 || Set(131072, 262144, 524288).contains(l2CacheBytes),
+        "Cluster L2 supports zero, 131072, 262144, or 524288 bytes per cluster")
+      require(l3CacheBytes == 0 || Set(524288, 1048576, 2097152).contains(l3CacheBytes),
+        "Cluster L3 supports zero, 524288, 1048576, or 2097152 total bytes")
+      require(l3CacheBytes == 0 || clusterCount >= 2,
+        "Cluster L3 requires at least two clusters")
+    else
+      require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
+      require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
 
   def validateReadSlots(): Unit =
     require(resolvedFabricReadSlots >= (if hartCount == 1 then 0 else 1) &&
@@ -228,8 +243,8 @@ case class DitDahA1Parameter(
   def vectorGroupBeatBits: Int = if enableVector then 3 + Integer.numberOfTrailingZeros(vectorWordsPerRegPerLane) else 1
   def vectorQueueIdBits: Int = if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorQueueEntries))) else 1
   def hasNativeVectorMemory: Boolean = enableVector && vectorMemBits > 64 && vectorMemBits <= axiDataBits
-  def vectorReadBursts: Boolean = hasNativeVectorMemory && vectorMemBits == axiDataBits && (!dCacheWriteback || vectorMemBits == 512)
-  def wideUncachedFetch: Boolean = iCacheBytes == 0 && hasNativeVectorMemory && !enableC && axiDataBits == 512
+  def vectorReadBursts: Boolean = !clusterInterconnect && hasNativeVectorMemory && vectorMemBits == axiDataBits && (!dCacheWriteback || vectorMemBits == 512)
+  def wideUncachedFetch: Boolean = !clusterInterconnect && iCacheBytes == 0 && hasNativeVectorMemory && !enableC && axiDataBits == 512
   def fabricRequesters: Int = hartCount * (if hasNativeVectorMemory then 3 else 2)
   def memoryPortBits: Int = if hasNativeVectorMemory then vectorMemBits else 64
   def vectorMemBytes: Int = if enableVector then vectorMemBits / 8 else 0
@@ -237,6 +252,9 @@ case class DitDahA1Parameter(
   def vectorVrfBanksPerLane: Int = if enableVector then 4 else 0
   val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(hartCount, resolvedFabricReadSlots) - 1))
   def axiParameter: AxiParameter = AxiParameter(physicalAddressBits, axiDataBits, axiIdBits)
+  def clusterCount: Int = if !clusterInterconnect then 0 else (hartCount + 3) / 4
+  def coherentLinkParameter: CoherentLinkParameter = CoherentLinkParameter(physicalAddressBits, coherentDataBits)
+  def probeDataBits: Int = if clusterInterconnect then coherentDataBits else 64
   val registerCount: Int = 32
   val pipelineStages: Int = 8
   val cacheLineBytes: Int = 64

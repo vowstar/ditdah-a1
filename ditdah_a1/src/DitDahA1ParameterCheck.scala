@@ -387,4 +387,30 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorFmaPipes = 3); () }
     rejects { rtl.copy(floatingPointBits = 64, enableZvfhmin = true); () }
     rejects { rtl.copy(floatingPointBits = 64, enableZvbb = true); () }
+    // Cluster interconnect and CoherentLink configuration contracts
+    assert(!baseline.clusterInterconnect && baseline.clusterCount == 0 && baseline.probeDataBits == 64)
+    for harts <- Seq(1, 2, 3, 4, 8, 15, 16); cbits <- Seq(128, 256); l2 <- Seq(0, 131072, 262144, 524288) do
+      val cl = rtl.copy(hartCount = harts, dCacheBytes = 8192, dCacheWriteback = true,
+        clusterInterconnect = true, coherentDataBits = cbits, l2CacheBytes = l2)
+      cl.validateRtl()
+      assert(cl.clusterCount == (harts + 3) / 4 && cl.probeDataBits == cbits)
+      assert(cl.coherentLinkParameter.lineBeats == 512 / cbits)
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(cl)) == cl)
+      assert(DitDahA1Config.document(cl)("implementation")("clusterCount").num == (harts + 3) / 4)
+    val l3Cfg = rtl.copy(hartCount = 16, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, l2CacheBytes = 262144, l3CacheBytes = 2097152)
+    l3Cfg.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(l3Cfg)) == l3Cfg)
+    rtl.copy(hartCount = 5, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, l3CacheBytes = 524288).validateRtl()
+    rejects { rtl.copy(coherentDataBits = 64); () }
+    rejects { rtl.copy(coherentDataBits = 512); () }
+    rejects { rtl.copy(l3CacheBytes = 524288).validateRtl() }
+    rejects { rtl.copy(clusterInterconnect = true).validateRtl() }
+    rejects { rtl.copy(dCacheBytes = 8192, clusterInterconnect = true).validateRtl() }
+    rejects { rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, l3CacheBytes = 524288).validateRtl() }
+    rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, l2CacheBytes = 1048576).validateRtl() }
+    rejects { rtl.copy(l3CacheBytes = 262144); () }
     println("Configuration contracts passed")

@@ -67,6 +67,10 @@ object DitDahA1Config:
         "vectorQueueEntries" -> (if parameter.enableVector then parameter.vectorQueueEntries else 0),
         "vectorMemBits" -> (if parameter.enableVector then parameter.vectorMemBits else 0),
         "vectorFmaPipes" -> (if parameter.enableVector then parameter.vectorFmaPipes else 0),
+        "clusterInterconnect" -> parameter.clusterInterconnect,
+        "clusterCount" -> parameter.clusterCount,
+        "coherentDataBits" -> (if parameter.clusterInterconnect then parameter.coherentDataBits else 0),
+        "l3CacheBytes" -> (if parameter.clusterInterconnect then parameter.l3CacheBytes else 0),
         "isaComplete" -> false
       ),
       "target" -> ujson.Obj(

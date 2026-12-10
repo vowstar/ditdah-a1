@@ -9,6 +9,7 @@ import me.jiuyang.zaozi.valuetpe.*
 
 class DitDahA1LocalInterruptsIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val timeValue = Option.when(parameter.enableCounters)(Aligned(UInt(64)))
+  val timeSync = Option.when(parameter.enableCounters)(Aligned(new TimeSyncBundle))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val timeTick = Flipped(Bool())
@@ -28,7 +29,12 @@ object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1Unit
     val pending = RegInit(false.B)
     val response = Reg(new MemoryResponse)
     val time = RegInit(0.U(64))
+    val timeWritePending = Option.when(parameter.enableCounters)(RegInit(false.B))
     io.timeValue.foreach(_ := time)
+    io.timeSync.foreach { sync =>
+      sync.writeValid := timeWritePending.get
+      sync.writeData := time
+    }
     val software = Seq.fill(parameter.hartCount)(RegInit(false.B))
     val compare = Seq.fill(parameter.hartCount)(RegInit(((BigInt(1) << 64) - 1).U(64)))
     val memory = io.memory
@@ -59,6 +65,7 @@ object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1Unit
     val timeAccess = (request.address === (base + 0xbff8).U(64)) & doubleword
     when(timeAccess) { valid := permitted; data := time }
     when(write & timeAccess) { time := request.data }
+    timeWritePending.foreach(_ := write & timeAccess)
     when(memory.response.valid & memory.response.ready) { pending := false.B }
     when(accepted) {
       pending := true.B

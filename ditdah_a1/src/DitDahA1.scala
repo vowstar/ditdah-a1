@@ -56,7 +56,20 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       core.io.clock := io.clock
       core.io.reset := processorReset
       core.io.hartId := hart.U(4)
-      core.io.timeValue.foreach(_ := (if parameter.localInterruptBase.nonEmpty then fabric.io.timeValue.get else io.timeValue.get))
+      core.io.timeValue.foreach { timePort =>
+        if parameter.localInterruptBase.nonEmpty then
+          given ClockScope = ClockScope.posedge(io.clock)
+          given ResetScope = ResetScope.syncActiveHigh(processorReset)
+          val localTime = RegInit(0.U(64))
+          val sync = fabric.io.timeSync.get
+          val tick = io.timeTick.get
+          val baseTime = sync.writeValid.?(sync.writeData, localTime)
+          when(sync.writeValid | tick) {
+            localTime := (baseTime + tick.?(1.U(64), 0.U(64))).asBits.bits(63, 0).asUInt
+          }
+          timePort := localTime
+        else timePort := io.timeValue.get
+      }
       if parameter.enableInterrupts then
         core.io.interrupts.get :<= io.interrupts.get(hart)
         if parameter.localInterruptBase.nonEmpty then
@@ -80,7 +93,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
           given ResetScope = ResetScope.syncActiveHigh(processorReset)
           cache.io.probe.request :<>= fabric.io.probe.get(hart).request
           val probeRespValid = RegInit(false.B)
-          val probeRespBits = Reg(new CacheProbeResponse)
+          val probeRespBits = Reg(new CacheProbeResponse(parameter.probeDataBits))
           val probeRespFire = probeRespValid & fabric.io.probe.get(hart).response.ready
           fabric.io.probe.get(hart).response.valid := probeRespValid
           fabric.io.probe.get(hart).response.bits :<= probeRespBits
@@ -107,10 +120,20 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       io.axi :<>= sharedCache.io.downstream
     writes.foreach { events =>
       events.head :<= fabric.io.writeEvent.get
+      // For hartCount > 1, arbiter/coherence serializes all write completions so events are mutually exclusive;
+      // reduce to one bus once at the root instead of fanning out 17 buses to 16 cores (272 -> 16 comparators).
+      val activeEvents: Seq[Referable[MemoryWriteEvent]] =
+        if parameter.hartCount > 1 && events.size > 1 then
+          val merged = Wire(new MemoryWriteEvent(parameter))
+          merged.valid := events.map[Referable[Bool]](_.valid).reduce(_ | _)
+          merged.address := events.map[Referable[Bits]](e => e.valid.?(e.address.asBits, 0.B(64))).reduce(_ | _).asUInt
+          merged.mask := events.map[Referable[Bits]](e => e.valid.?(e.mask.asBits, 0.B(parameter.memoryPortBits / 8))).reduce(_ | _).asUInt
+          Seq(merged)
+        else events
       for (core, hart) <- cores.zipWithIndex do
         val reservation = core.io.reservation.get
         reservation.begin := io.axi.ar.valid & io.axi.ar.ready & io.axi.ar.bits.lock & (io.axi.ar.bits.id === hart.U(parameter.axiIdBits))
-        val rawInvalidate = events.map { event =>
+        val rawInvalidate = activeEvents.map { event =>
           val overlap = (0 until parameter.memoryPortBits / 64).map { word =>
             val address = if word == 0 then event.address else (event.address + (word * 8).U(64)).asBits.bits(63, 0).asUInt
             (address === reservation.address) &
