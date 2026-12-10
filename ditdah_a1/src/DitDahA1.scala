@@ -13,6 +13,124 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
   def architecture(parameter: DitDahA1Parameter) =
     parameter.validateRtl()
     val io = summon[Interface[DitDahA1IO]]
+    if parameter.clusterInterconnect && parameter.clusterCount == 1 then
+      architectureSingleCluster(parameter, io)
+    else if parameter.clusterInterconnect && parameter.clusterCount >= 2 then
+      architectureClusterRing(parameter, io)
+    else
+      architectureLegacy(parameter, io)
+
+  private def architectureClusterRing(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
+    (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val ring = DitDahA1ClusterRing.instantiate(parameter)
+    val bridge = DitDahA1CoherentLinkAxiBridge.instantiate(parameter)
+    val processorReset = if !parameter.enableJtag then io.reset else
+      val dtm = DitDahA1JtagDtm.instantiate(parameter)
+      val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
+      val dm = DitDahA1DebugModule.instantiate(parameter)
+      val pins = io.jtag.get
+      dtm.io.tck := pins.tck
+      dtm.io.reset := io.reset
+      dtm.io.trstN := pins.trstN
+      dtm.io.tms := pins.tms
+      dtm.io.tdi := pins.tdi
+      pins.tdo := dtm.io.tdo
+      pins.tdoEnable := dtm.io.tdoEnable
+      dmiBridge.io.clock := io.clock
+      dmiBridge.io.tck := pins.tck
+      dmiBridge.io.reset := io.reset
+      dmiBridge.io.upstream :<>= dtm.io.dmi
+      dm.io.clock := io.clock
+      dm.io.reset := DebugReset.release(io.clock, io.reset)
+      dm.io.dmi :<>= dmiBridge.io.downstream
+      dm.io.memory :<>= bridge.io.debugMemory.get
+      dm.io.memoryHart := bridge.io.debugHart.get
+      val requestedReset = Wire(new DebugReset.Signal)
+      requestedReset.value := (io.reset.asBool | io.systemReset.get | dm.io.ndmreset).asReset
+      val reset = DebugReset.release(io.clock, requestedReset.value)
+      dm.io.hartsReset := reset.asBool
+      io.systemResetActive.get := reset.asBool
+      for h <- 0 until parameter.hartCount do
+        ring.io.debug.get(h).haltReq := dm.io.harts(h).haltReq
+        ring.io.debug.get(h).entryPc := dm.io.harts(h).entryPc
+        ring.io.debug.get(h).exceptionPc := dm.io.harts(h).exceptionPc
+        dm.io.harts(h).mode := ring.io.debug.get(h).mode
+      reset
+    ring.io.clock := io.clock
+    ring.io.reset := processorReset
+    bridge.io.clock := io.clock
+    bridge.io.reset := processorReset
+    bridge.io.link :<>= ring.io.mem
+    ring.io.timeTick.foreach(_ := io.timeTick.get)
+    bridge.io.timeTick.foreach(_ := io.timeTick.get)
+    ring.io.timeSync.foreach(_ :<= bridge.io.timeSync.get)
+    ring.io.timeValue.foreach(_ := io.timeValue.get)
+    if parameter.enableInterrupts then
+      for h <- 0 until parameter.hartCount do
+        ring.io.interrupts.get(h) :<= io.interrupts.get(h)
+        if parameter.localInterruptBase.nonEmpty then
+          ring.io.interrupts.get(h).software := io.interrupts.get(h).software | bridge.io.localInterrupts.get(h).software
+          ring.io.interrupts.get(h).timer := io.interrupts.get(h).timer | bridge.io.localInterrupts.get(h).timer
+    io.axi :<>= bridge.io.axi
+    io.status :<= ring.io.status
+
+  private def architectureSingleCluster(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
+    (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val cluster = DitDahA1Cluster.instantiate(parameter)
+    val bridge = DitDahA1CoherentLinkAxiBridge.instantiate(parameter)
+    val processorReset = if !parameter.enableJtag then io.reset else
+      val dtm = DitDahA1JtagDtm.instantiate(parameter)
+      val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
+      val dm = DitDahA1DebugModule.instantiate(parameter)
+      val pins = io.jtag.get
+      dtm.io.tck := pins.tck
+      dtm.io.reset := io.reset
+      dtm.io.trstN := pins.trstN
+      dtm.io.tms := pins.tms
+      dtm.io.tdi := pins.tdi
+      pins.tdo := dtm.io.tdo
+      pins.tdoEnable := dtm.io.tdoEnable
+      dmiBridge.io.clock := io.clock
+      dmiBridge.io.tck := pins.tck
+      dmiBridge.io.reset := io.reset
+      dmiBridge.io.upstream :<>= dtm.io.dmi
+      dm.io.clock := io.clock
+      dm.io.reset := DebugReset.release(io.clock, io.reset)
+      dm.io.dmi :<>= dmiBridge.io.downstream
+      dm.io.memory :<>= bridge.io.debugMemory.get
+      dm.io.memoryHart := bridge.io.debugHart.get
+      val requestedReset = Wire(new DebugReset.Signal)
+      requestedReset.value := (io.reset.asBool | io.systemReset.get | dm.io.ndmreset).asReset
+      val reset = DebugReset.release(io.clock, requestedReset.value)
+      dm.io.hartsReset := reset.asBool
+      io.systemResetActive.get := reset.asBool
+      for h <- 0 until parameter.hartCount do
+        cluster.io.debug.get(h).haltReq := dm.io.harts(h).haltReq
+        cluster.io.debug.get(h).entryPc := dm.io.harts(h).entryPc
+        cluster.io.debug.get(h).exceptionPc := dm.io.harts(h).exceptionPc
+        dm.io.harts(h).mode := cluster.io.debug.get(h).mode
+      reset
+    cluster.io.clock := io.clock
+    cluster.io.reset := processorReset
+    cluster.io.clusterId := 0.U(2)
+    bridge.io.clock := io.clock
+    bridge.io.reset := processorReset
+    bridge.io.link :<>= cluster.io.link
+    cluster.io.timeTick.foreach(_ := io.timeTick.get)
+    bridge.io.timeTick.foreach(_ := io.timeTick.get)
+    cluster.io.timeSync.foreach(_ :<= bridge.io.timeSync.get)
+    cluster.io.timeValue.foreach(_ := io.timeValue.get)
+    if parameter.enableInterrupts then
+      for h <- 0 until parameter.hartCount do
+        cluster.io.interrupts.get(h) :<= io.interrupts.get(h)
+        if parameter.localInterruptBase.nonEmpty then
+          cluster.io.interrupts.get(h).software := io.interrupts.get(h).software | bridge.io.localInterrupts.get(h).software
+          cluster.io.interrupts.get(h).timer := io.interrupts.get(h).timer | bridge.io.localInterrupts.get(h).timer
+    io.axi :<>= bridge.io.axi
+    io.status :<= cluster.io.status
+
+  private def architectureLegacy(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
+    (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
     val cores = Seq.tabulate(parameter.hartCount) { hart =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"core_$hart")
       DitDahA1Core.instantiate(parameter)

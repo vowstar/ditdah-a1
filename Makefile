@@ -687,6 +687,18 @@ verify-sv48-formal:
 	$(call run_dag,sv48-formal,$(SV48_OUTPUT))
 endif
 
-.PHONY: sv48-profile
+.PHONY: sv48-profile verify-interconnect verify-cluster verify-cluster-ring
 sv48-profile:
 	python3 test/sv48.py --formal --profile $(SV48_PROFILE) --output $(SV48_OUTPUT) --jobs $(FORMAL_JOBS)
+
+INTERCONNECT_OUTPUT ?= result/interconnect
+verify-cluster: config check
+	python3 test/cluster.py --output $(INTERCONNECT_OUTPUT)/cluster
+
+verify-cluster-ring: config check
+	python3 test/cluster_ring.py --output $(INTERCONNECT_OUTPUT)/ring
+
+verify-interconnect: config check
+	python3 test/interconnect.py --output $(INTERCONNECT_OUTPUT)
+	python3 test/cluster.py --output $(INTERCONNECT_OUTPUT)/cluster
+	python3 test/cluster_ring.py --output $(INTERCONNECT_OUTPUT)/ring

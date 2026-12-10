@@ -1,0 +1,495 @@
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+package com.vowstar.ditdah.a1
+
+import me.jiuyang.zaozi.*
+import me.jiuyang.zaozi.default.{*, given}
+import me.jiuyang.zaozi.reftpe.*
+import me.jiuyang.zaozi.valuetpe.*
+
+class DitDahA1ClusterCrossbarIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  private val localHarts = math.min(4, parameter.hartCount)
+  val clock = Flipped(Clock())
+  val reset = Flipped(Reset())
+  val clusterId = Flipped(UInt(2))
+  val instruction = Flipped(Vec(localHarts, new MemoryPort(parameter)))
+  val data = Flipped(Vec(localHarts, new MemoryPort(parameter)))
+  val wideMem = Option.when(parameter.hasNativeVectorMemory)(Flipped(Vec(localHarts, new VectorWideMemPort(parameter))))
+  val probe = Aligned(Vec(localHarts, new CacheProbePort(parameter)))
+  val reservationBegin = Option.when(parameter.enableA)(Aligned(Vec(localHarts, Bool())))
+  val bankReq = Aligned(Vec(4, new Decoupled(new ClusterBankReq(parameter))))
+  val bankResp = Flipped(Vec(4, new Decoupled(new ClusterBankResp(parameter))))
+  val bankProbe = Flipped(Vec(4, Vec(localHarts, new CacheProbePort(parameter))))
+  val bankLink = Flipped(Vec(4, new CoherentLinkPort(parameter.coherentLinkParameter)))
+  val link = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
+
+/** 4-core x 4-bank non-blocking cluster crossbar with per-core probe arbitration,
+  * uncached/MMIO bypass lane, and 4-bank CoherentLink mux/demux.
+  */
+@generator
+object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1ClusterCrossbarIO, DitDahA1UnitProbe]:
+  override def moduleName(parameter: DitDahA1Parameter): String =
+    val n = math.min(4, parameter.hartCount)
+    if n == 4 then "DitDahA1ClusterCrossbar" else s"DitDahA1ClusterCrossbar_${n}h"
+
+  def architecture(parameter: DitDahA1Parameter) =
+    require(parameter.clusterInterconnect, "DitDahA1ClusterCrossbar requires clusterInterconnect")
+    val io = summon[Interface[DitDahA1ClusterCrossbarIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val localHarts = math.min(4, parameter.hartCount)
+    val link = parameter.coherentLinkParameter
+    val dataBits = link.dataBits
+    val dataBytes = link.dataBytes
+
+    // -----------------------------------------------------------------------
+    // 1. Per-core client merge (I$, D$, optional WideMem -> 1 ClusterBankReq)
+    // -----------------------------------------------------------------------
+    val coreReqValid = Seq.fill(localHarts)(Wire(Bool()))
+    val coreReqReady = Seq.fill(localHarts)(Wire(Bool()))
+    val coreReqBits = Seq.fill(localHarts)(Wire(new ClusterBankReq(parameter)))
+    val coreIsCacheable = Seq.fill(localHarts)(Wire(Bool()))
+    val coreBankSel = Seq.fill(localHarts)(Wire(UInt(2)))
+
+    for h <- 0 until localHarts do
+      val rr = RegInit(0.U(2))
+      val lock = RegInit(false.B)
+      val lockSrc = RegInit(0.U(2))
+      val iPort = io.instruction(h)
+      val dPort = io.data(h)
+      val wValid = io.wideMem.map(_(h).request.valid).getOrElse(false.B)
+      val valids = Seq(iPort.request.valid, dPort.request.valid, wValid)
+      val rawSel = DitDahA1MemoryArbiter.select(valids, rr)
+      val sel = lock.?(lockSrc, rawSel)
+      val anyV = lock.?(
+        (0 until 3).map(k => (lockSrc === k.U(2)) & valids(k)).reduce(_ | _),
+        valids.reduce(_ | _))
+
+      coreReqValid(h) := anyV
+      coreReqBits(h).hartId := h.U(2)
+      coreReqBits(h).clientKind := sel
+      coreReqBits(h).mem :<= dPort.request.bits
+      coreReqBits(h).wideData.foreach(_ := io.wideMem.get(h).request.bits.data)
+      coreReqBits(h).wideMask.foreach(_ := io.wideMem.get(h).request.bits.mask)
+      when(sel === 0.U(2)) { coreReqBits(h).mem :<= iPort.request.bits }
+      io.wideMem.foreach { wp =>
+        when(sel === 2.U(2)) {
+          val wr = wp(h).request.bits
+          val b = coreReqBits(h).mem
+          b.address := wr.address
+          b.data := wr.data.asBits.bits(63, 0).asUInt
+          b.mask := (wr.mask =/= 0.U(parameter.vectorMemBytes)).?(255.U(8), 0.U(8))
+          b.write := wr.write
+          b.wide.foreach(_ := true.B)
+          b.size := Integer.numberOfTrailingZeros(parameter.vectorMemBytes).U(3)
+          b.tag := wr.tag
+          b.privileged := wr.privileged
+          b.fetch := false.B
+          b.atomic := false.B
+          b.scEligible := false.B
+          b.atomicOperation := 0.U(5)
+          b.cacheOperation := 0.U(2)
+          b.refillSize := 0.U(3)
+          b.pbmt.foreach(_ := wr.pbmt.get)
+          b.debug.foreach(_ := wr.debug.get)
+        }
+      }
+      iPort.request.ready := anyV & (sel === 0.U(2)) & coreReqReady(h)
+      dPort.request.ready := anyV & (sel === 1.U(2)) & coreReqReady(h)
+      io.wideMem.foreach { wp =>
+        wp(h).request.ready := anyV & (sel === 2.U(2)) & coreReqReady(h)
+        wp(h).writeBeat.foreach(_.ready := false.B)
+      }
+      when(anyV) {
+        when(coreReqReady(h)) {
+          lock := false.B
+          rr := (sel === 2.U(2)).?(0.U(2), (sel + 1.U(2)).asBits.bits(1, 0).asUInt)
+        }.otherwise {
+          lock := true.B
+          lockSrc := sel
+        }
+      }.otherwise {
+        lock := false.B
+      }
+
+      val mr = coreReqBits(h).mem
+      val pbmt = mr.pbmt.getOrElse(0.U(2))
+      val isDev = DitDahA1Memory.device(parameter, mr.address, pbmt)
+      val isDbg = DitDahA1Memory.debugWindow(parameter, mr.address, 0.U(3))
+      val isLoc = DitDahA1Memory.localInterruptWindow(parameter, mr.address)
+      val isCacheRam = DitDahA1Memory.dataCacheable(parameter, mr.address, 1)
+      val addrLow = mr.address.asBits.bits(5, 0)
+      val fastAligned = (mr.size === 0.U(3)) |
+        ((mr.size === 1.U(3)) & !addrLow.bit(0)) |
+        ((mr.size === 2.U(3)) & (addrLow.bits(1, 0) === 0.B(2))) |
+        ((mr.size === 3.U(3)) & (addrLow.bits(2, 0) === 0.B(3))) |
+        ((mr.size === 6.U(3)) & (addrLow === 0.B(6))) |
+        mr.wide.getOrElse(false.B)
+      val fastPerm = (mr.cacheOperation =/= 0.U(2)) | fastAligned
+      val pmaOk = (mr.cacheOperation === 2.U(2)) | DitDahA1Memory.permitted(parameter, mr)
+      val isCmoRam = (mr.cacheOperation === 3.U(2)) & isCacheRam & !isDbg & !isLoc & pmaOk
+      coreIsCacheable(h) := (isCacheRam & (pbmt === 0.U(2)) & !isDev & !isDbg & !isLoc & fastPerm & pmaOk) | isCmoRam
+      coreBankSel(h) := mr.address.asBits.bits(7, 6).asUInt
+
+    // -----------------------------------------------------------------------
+    // 2. Uncached / MMIO / PMA-Fault Bypass Lane (4-entry non-blocking queue)
+    // -----------------------------------------------------------------------
+    // States: 0=Idle, 1=SendReq, 2=SendWrDat, 3=WaitResp, 4=RespondUp
+    val bypState = RegInit(0.U(3))
+    val bypReq = Reg(new ClusterBankReq(parameter))
+    val bypFault = RegInit(false.B)
+    val bypData = RegInit(0.U(64))
+
+    val bypReqValids = (0 until localHarts).map(h => coreReqValid(h) & !coreIsCacheable(h))
+    val bypRr = RegInit(0.U(2))
+    val bypSel = if localHarts == 1 then 0.U(2) else DitDahA1MemoryArbiter.select(bypReqValids, bypRr)
+    val bypAny = bypReqValids.reduce(_ | _)
+    val bypAccept = (bypState === 0.U(3)) & bypAny
+
+    when(bypAccept) {
+      bypReq :<= coreReqBits(0)
+      for h <- 1 until localHarts do when(bypSel === h.U(2)) { bypReq :<= coreReqBits(h) }
+      val chosenMem = Wire(new MemoryRequest(parameter))
+      chosenMem :<= coreReqBits(0).mem
+      for h <- 1 until localHarts do when(bypSel === h.U(2)) { chosenMem :<= coreReqBits(h).mem }
+      val dbgAllowed = DitDahA1Memory.debugWindow(parameter, chosenMem.address, chosenMem.size) &
+        (chosenMem.cacheOperation === 0.U(2)) & (chosenMem.pbmt.getOrElse(0.U(2)) =/= 3.U(2))
+      val allowed = (DitDahA1Memory.permitted(parameter, chosenMem) | dbgAllowed) &
+        !chosenMem.atomic & (chosenMem.size <= 3.U(3))
+      bypFault := !allowed
+      bypData := 0.U(64)
+      bypState := (allowed & (chosenMem.cacheOperation =/= 3.U(2))).?(1.U(3), 4.U(3))
+      if localHarts > 1 then
+        bypRr := (bypSel === (localHarts - 1).U(2)).?(0.U(2), (bypSel + 1.U(2)).asBits.bits(1, 0).asUInt)
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. 4x4 Non-Blocking Bank Request Arbitration (PA[7:6] interleaved!)
+    // -----------------------------------------------------------------------
+    val bankGrant = Seq.tabulate(4) { b =>
+      val rr = RegInit(0.U(2))
+      val lock = RegInit(false.B)
+      val lockSrc = RegInit(0.U(2))
+      val valids = (0 until localHarts).map(h => coreReqValid(h) & coreIsCacheable(h) & (coreBankSel(h) === b.U(2)))
+      val rawSel = if localHarts == 1 then 0.U(2) else DitDahA1MemoryArbiter.select(valids, rr)
+      val sel = lock.?(lockSrc, rawSel)
+      val anyV = lock.?(
+        (0 until localHarts).map(h => (lockSrc === h.U(2)) & valids(h)).reduce(_ | _),
+        valids.reduce(_ | _))
+      io.bankReq(b).valid := anyV
+      io.bankReq(b).bits :<= coreReqBits(0)
+      for h <- 1 until localHarts do when(sel === h.U(2)) { io.bankReq(b).bits :<= coreReqBits(h) }
+      when(anyV) {
+        when(io.bankReq(b).ready) {
+          lock := false.B
+          if localHarts > 1 then
+            rr := (sel === (localHarts - 1).U(2)).?(0.U(2), (sel + 1.U(2)).asBits.bits(1, 0).asUInt)
+        }.otherwise {
+          lock := true.B
+          lockSrc := sel
+        }
+      }.otherwise {
+        lock := false.B
+      }
+      (sel, anyV & io.bankReq(b).ready)
+    }
+
+    for h <- 0 until localHarts do
+      val bankReady = (0 until 4).map(b => (coreBankSel(h) === b.U(2)) & (bankGrant(b)._1 === h.U(2)) & io.bankReq(b).ready).reduce(_ | _)
+      val bypReady = (bypState === 0.U(3)) & (bypSel === h.U(2))
+      coreReqReady(h) := coreIsCacheable(h).?(bankReady, bypReady)
+
+    // -----------------------------------------------------------------------
+    // 4. Per-Core Response Routing (4 Banks + Bypass -> I$/D$/WideMem)
+    // -----------------------------------------------------------------------
+    val bankRespReady = Seq.fill(4)(Wire(Bool()))
+    for b <- 0 until 4 do bankRespReady(b) := false.B
+    val bypRespReady = Wire(Bool())
+    bypRespReady := false.B
+
+    for h <- 0 until localHarts do
+      io.reservationBegin.foreach(_(h) := false.B)
+      val iPort = io.instruction(h)
+      val dPort = io.data(h)
+      iPort.response.valid := false.B
+      iPort.response.bits.data := 0.U(64)
+      iPort.response.bits.fault := false.B
+      iPort.response.bits.tag := 0.U(8)
+      iPort.response.bits.last := true.B
+      dPort.response.valid := false.B
+      dPort.response.bits.data := 0.U(64)
+      dPort.response.bits.fault := false.B
+      dPort.response.bits.tag := 0.U(8)
+      dPort.response.bits.last := true.B
+      io.wideMem.foreach { wp =>
+        wp(h).response.valid := false.B
+        wp(h).response.bits.data := 0.U(parameter.vectorMemBits)
+        wp(h).response.bits.fault := false.B
+        wp(h).response.bits.tag := 0.U(8)
+        wp(h).response.bits.last.foreach(_ := true.B)
+      }
+
+      // Hold multi-beat line response lock per (hart, clientKind) so 8-beat refills stay contiguous!
+      for kind <- 0 until (if parameter.hasNativeVectorMemory then 3 else 2) do
+        val lockValid = RegInit(false.B)
+        val lockSrc = RegInit(0.U(3)) // 0..3 = bank, 4 = bypass
+        val cands = (0 until 4).map(b =>
+          io.bankResp(b).valid & (io.bankResp(b).bits.hartId === h.U(2)) & (io.bankResp(b).bits.clientKind === kind.U(2))
+        ) :+ ((bypState === 4.U(3)) & (bypReq.hartId === h.U(2)) & (bypReq.clientKind === kind.U(2)))
+        val chosen = lockValid.?(lockSrc, DitDahA1MemoryArbiter.select(cands, 0.U(3)))
+        val anyC = lockValid.?(
+          (0 until 5).map(s => (lockSrc === s.U(3)) & cands(s)).reduce(_ | _),
+          cands.reduce(_ | _))
+
+        val respData = Wire(UInt(64)); respData := bypData
+        val respFault = Wire(Bool()); respFault := bypFault
+        val respTag = Wire(UInt(8)); respTag := bypReq.mem.tag
+        val respLast = Wire(Bool()); respLast := true.B
+        val respWide = Option.when(parameter.hasNativeVectorMemory)(Wire(UInt(parameter.vectorMemBits)))
+        respWide.foreach(_ := bypData)
+        val respResBegin = Option.when(parameter.enableA)(Wire(Bool()))
+        respResBegin.foreach(_ := false.B)
+
+        for b <- 0 until 4 do
+          when(chosen === b.U(3)) {
+            respData := io.bankResp(b).bits.mem.data
+            respFault := io.bankResp(b).bits.mem.fault
+            respTag := io.bankResp(b).bits.mem.tag
+            respLast := io.bankResp(b).bits.mem.last
+            respWide.foreach(_ := io.bankResp(b).bits.wideData.get)
+            respResBegin.foreach(_ := io.bankResp(b).bits.reservationBegin.get)
+          }
+
+        val sinkReady = Wire(Bool())
+        if kind == 0 then
+          iPort.response.valid := anyC
+          iPort.response.bits.data := respData
+          iPort.response.bits.fault := respFault
+          iPort.response.bits.tag := respTag
+          iPort.response.bits.last := respLast
+          sinkReady := iPort.response.ready
+        else if kind == 1 then
+          dPort.response.valid := anyC
+          dPort.response.bits.data := respData
+          dPort.response.bits.fault := respFault
+          dPort.response.bits.tag := respTag
+          dPort.response.bits.last := respLast
+          respResBegin.foreach(rb => when(anyC & rb & sinkReady) { io.reservationBegin.get(h) := true.B })
+          sinkReady := dPort.response.ready
+        else
+          val wp = io.wideMem.get(h)
+          wp.response.valid := anyC
+          wp.response.bits.data := respWide.get
+          wp.response.bits.fault := respFault
+          wp.response.bits.tag := respTag
+          wp.response.bits.last.foreach(_ := respLast)
+          sinkReady := wp.response.ready
+
+        for b <- 0 until 4 do
+          when(anyC & (chosen === b.U(3)) & sinkReady) { bankRespReady(b) := true.B }
+        when(anyC & (chosen === 4.U(3)) & sinkReady) { bypRespReady := true.B }
+
+        when(anyC) {
+          when(sinkReady & respLast) { lockValid := false.B }
+            .otherwise { lockValid := true.B; lockSrc := chosen }
+        }
+
+    for b <- 0 until 4 do io.bankResp(b).ready := bankRespReady(b)
+    when((bypState === 4.U(3)) & bypRespReady) { bypState := 0.U(3) }
+
+    // -----------------------------------------------------------------------
+    // 5. Per-Core Independent 4-to-1 Probe Arbiter (Bank 0..3 -> DataCache h)
+    // -----------------------------------------------------------------------
+    for h <- 0 until localHarts do
+      val pBusy = RegInit(false.B)
+      val pOwner = RegInit(0.U(2))
+      val pRr = RegInit(0.U(2))
+      val pLock = RegInit(false.B)
+      val pLockSrc = RegInit(0.U(2))
+      val pValids = (0 until 4).map[Referable[Bool]](b => io.bankProbe(b)(h).request.valid)
+      val pRawSel = DitDahA1MemoryArbiter.select(pValids, pRr)
+      val pSel = pLock.?(pLockSrc, pRawSel)
+      val pAny = pLock.?(
+        (0 until 4).map(b => (pLockSrc === b.U(2)) & pValids(b)).reduce(_ | _),
+        pValids.reduce(_ | _))
+
+      val cp = io.probe(h)
+      cp.clean.foreach(_ => ())
+      cp.dropSet.foreach(_ := false.B)
+      cp.dropLen.foreach(_ := 0.U(3))
+      cp.request.valid := !pBusy & pAny
+      cp.request.bits :<= io.bankProbe(0)(h).request.bits
+      for b <- 1 until 4 do when(pSel === b.U(2)) { cp.request.bits :<= io.bankProbe(b)(h).request.bits }
+
+      val ownerRespReady = Wire(Bool())
+      ownerRespReady := false.B
+      for b <- 0 until 4 do
+        val bp = io.bankProbe(b)(h)
+        bp.clean.foreach(_ := false.B)
+        bp.request.ready := !pBusy & pAny & (pSel === b.U(2)) & cp.request.ready
+        bp.response.valid := pBusy & (pOwner === b.U(2)) & cp.response.valid
+        bp.response.bits :<= cp.response.bits
+        when(pBusy & (pOwner === b.U(2))) { ownerRespReady := bp.response.ready }
+      cp.response.ready := pBusy & ownerRespReady
+
+      when(!pBusy & pAny) {
+        when(cp.request.ready) {
+          pLock := false.B
+          pBusy := true.B
+          pOwner := pSel
+          pRr := (pSel === 3.U(2)).?(0.U(2), (pSel + 1.U(2)).asBits.bits(1, 0).asUInt)
+        }.otherwise {
+          pLock := true.B
+          pLockSrc := pSel
+        }
+      }.otherwise {
+        when(!pBusy) { pLock := false.B }
+      }
+      when(pBusy & cp.response.valid & cp.response.ready & cp.response.bits.last) {
+        pBusy := false.B
+      }
+
+    // -----------------------------------------------------------------------
+    // 6. Cluster External CoherentLink 4-Bank + Bypass Mux / Demux
+    // -----------------------------------------------------------------------
+    // REQ (5-to-1 stall-locked RR: banks 0..3 + bypass=4; bypass uses txnId[5]=1)
+    val reqLock = RegInit(false.B)
+    val reqLockSrc = RegInit(0.U(3))
+    val reqRr = RegInit(0.U(3))
+    val reqCands = (0 until 4).map(b => io.bankLink(b).req.valid) :+ (bypState === 1.U(3))
+    val reqSel = reqLock.?(reqLockSrc, DitDahA1MemoryArbiter.select(reqCands, reqRr))
+    val reqAny = reqLock.?(
+      (0 until 5).map(s => (reqLockSrc === s.U(3)) & reqCands(s)).reduce(_ | _),
+      reqCands.reduce(_ | _))
+    io.link.req.valid := reqAny
+    io.link.req.bits :<= io.bankLink(0).req.bits
+    for b <- 1 until 4 do when(reqSel === b.U(3)) { io.link.req.bits :<= io.bankLink(b).req.bits }
+    when(reqSel === 4.U(3)) {
+      io.link.req.bits.opcode := bypReq.mem.write.?(CoherentReqOp.WriteNoSnp.U(4), CoherentReqOp.ReadNoSnp.U(4))
+      io.link.req.bits.addr := bypReq.mem.address
+      io.link.req.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
+      io.link.req.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+      io.link.req.bits.dstId := 4.U(link.nodeIdBits)
+      io.link.req.bits.size := bypReq.mem.size
+      io.link.req.bits.mask := bypReq.mem.mask
+      io.link.req.bits.data := bypReq.mem.data
+      io.link.req.bits.atomicOp := (0.B(2) ## bypReq.mem.debug.getOrElse(false.B).asBits ## bypReq.hartId.asBits).asUInt
+      io.link.req.bits.pbmt := bypReq.mem.pbmt.getOrElse(0.U(2))
+      io.link.req.bits.fetch := bypReq.mem.fetch
+      io.link.req.bits.privileged := bypReq.mem.privileged
+      io.link.req.bits.scEligible := bypReq.mem.scEligible
+      io.link.req.bits.write := bypReq.mem.write
+      io.link.req.bits.cacheOp := bypReq.mem.cacheOperation
+    }
+    for b <- 0 until 4 do io.bankLink(b).req.ready := reqAny & (reqSel === b.U(3)) & io.link.req.ready
+    when(reqAny) {
+      when(io.link.req.ready) {
+        reqLock := false.B
+        reqRr := (reqSel === 4.U(3)).?(0.U(3), (reqSel + 1.U(3)).asBits.bits(2, 0).asUInt)
+        when(reqSel === 4.U(3)) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
+      }.otherwise {
+        reqLock := true.B
+        reqLockSrc := reqSel
+      }
+    }
+
+    // SNP demux by addr[7:6] directly to target bank
+    val snpBank = io.link.snp.bits.addr.asBits.bits(7, 6).asUInt
+    val snpReady = Wire(Bool()); snpReady := false.B
+    for b <- 0 until 4 do
+      io.bankLink(b).snp.valid := io.link.snp.valid & (snpBank === b.U(2))
+      io.bankLink(b).snp.bits :<= io.link.snp.bits
+      when(snpBank === b.U(2)) { snpReady := io.bankLink(b).snp.ready }
+    io.link.snp.ready := snpReady
+
+    // RSP_OUT (4-to-1 stall-locked RR from banks 0..3)
+    val rspLock = RegInit(false.B)
+    val rspLockSrc = RegInit(0.U(2))
+    val rspRr = RegInit(0.U(2))
+    val rspCands = (0 until 4).map[Referable[Bool]](b => io.bankLink(b).rspOut.valid)
+    val rspSel = rspLock.?(rspLockSrc, DitDahA1MemoryArbiter.select(rspCands, rspRr))
+    val rspAny = rspLock.?(
+      (0 until 4).map(b => (rspLockSrc === b.U(2)) & rspCands(b)).reduce(_ | _),
+      rspCands.reduce(_ | _))
+    io.link.rspOut.valid := rspAny
+    io.link.rspOut.bits :<= io.bankLink(0).rspOut.bits
+    for b <- 1 until 4 do when(rspSel === b.U(2)) { io.link.rspOut.bits :<= io.bankLink(b).rspOut.bits }
+    for b <- 0 until 4 do io.bankLink(b).rspOut.ready := rspAny & (rspSel === b.U(2)) & io.link.rspOut.ready
+    when(rspAny) {
+      when(io.link.rspOut.ready) {
+        rspLock := false.B
+        rspRr := (rspSel + 1.U(2)).asBits.bits(1, 0).asUInt
+      }.otherwise {
+        rspLock := true.B
+        rspLockSrc := rspSel
+      }
+    }
+
+    // DAT_OUT (5-to-1 with frame lock until last: banks 0..3 + bypass write=4)
+    val datLock = RegInit(false.B)
+    val datLockSrc = RegInit(0.U(3))
+    val datRr = RegInit(0.U(3))
+    val datCands = (0 until 4).map(b => io.bankLink(b).datOut.valid) :+ (bypState === 2.U(3))
+    val datSel = datLock.?(datLockSrc, DitDahA1MemoryArbiter.select(datCands, datRr))
+    val datAny = datLock.?(
+      (0 until 5).map(s => (datLockSrc === s.U(3)) & datCands(s)).reduce(_ | _),
+      datCands.reduce(_ | _))
+    io.link.datOut.valid := datAny
+    io.link.datOut.bits :<= io.bankLink(0).datOut.bits
+    for b <- 1 until 4 do when(datSel === b.U(3)) { io.link.datOut.bits :<= io.bankLink(b).datOut.bits }
+    when(datSel === 4.U(3)) {
+      io.link.datOut.bits.opcode := CoherentDatOp.NonCopyBackWrData.U(3)
+      io.link.datOut.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
+      io.link.datOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+      io.link.datOut.bits.dstId := 4.U(link.nodeIdBits)
+      io.link.datOut.bits.beat := 0.U(link.beatBits)
+      io.link.datOut.bits.last := true.B
+      io.link.datOut.bits.data := (0.B(dataBits - 64) ## bypReq.mem.data.asBits).asUInt
+      io.link.datOut.bits.mask := (0.B(dataBytes - 8) ## bypReq.mem.mask.asBits).asUInt
+      io.link.datOut.bits.dirty := false.B
+      io.link.datOut.bits.fault := false.B
+      io.link.datOut.bits.exclusiveOk := false.B
+    }
+    for b <- 0 until 4 do io.bankLink(b).datOut.ready := (datSel === b.U(3)) & io.link.datOut.ready
+    when(datAny) {
+      when(io.link.datOut.ready) {
+        when(datSel === 4.U(3)) { bypState := 3.U(3) }
+        when(io.link.datOut.bits.last) {
+          datLock := false.B
+          datRr := (datSel === 4.U(3)).?(0.U(3), (datSel + 1.U(3)).asBits.bits(2, 0).asUInt)
+        }.otherwise {
+          datLock := true.B
+          datLockSrc := datSel
+        }
+      }.otherwise {
+        datLock := true.B
+        datLockSrc := datSel
+      }
+    }
+
+    // RSP_IN & DAT_IN demux by txnId (txnId[5]=1 -> bypass, else txnId[3:2] -> bankId)
+    val rspInIsByp = io.link.rspIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
+    val rspInBank = io.link.rspIn.bits.txnId.asBits.bits(3, 2).asUInt
+    io.link.rspIn.ready := true.B
+    for b <- 0 until 4 do
+      io.bankLink(b).rspIn.valid := io.link.rspIn.valid & !rspInIsByp & (rspInBank === b.U(2))
+      io.bankLink(b).rspIn.bits :<= io.link.rspIn.bits
+    when(io.link.rspIn.valid & rspInIsByp & (bypState === 3.U(3))) {
+      bypFault := io.link.rspIn.bits.fault
+      bypState := 4.U(3)
+    }
+
+    val datInIsByp = io.link.datIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
+    val datInBank = io.link.datIn.bits.txnId.asBits.bits(3, 2).asUInt
+    io.link.datIn.ready := true.B
+    for b <- 0 until 4 do
+      io.bankLink(b).datIn.valid := io.link.datIn.valid & !datInIsByp & (datInBank === b.U(2))
+      io.bankLink(b).datIn.bits :<= io.link.datIn.bits
+    when(io.link.datIn.valid & datInIsByp & (bypState === 3.U(3))) {
+      bypData := io.link.datIn.bits.data.asBits.bits(63, 0).asUInt
+      bypFault := io.link.datIn.bits.fault
+      bypState := 4.U(3)
+    }
+
+    DitDahA1InterconnectFormal.clusterCrossbar(parameter, io, bypAccept, bypState, bypReq, bypFault)
