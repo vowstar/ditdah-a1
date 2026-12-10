@@ -36,7 +36,7 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     channel.burst := 1.U(2)
     channel.lock := request.atomic
     channel.cache := 0.U(4)
-    if parameter.l2CacheBytes != 0 then
+    if parameter.l2CacheBytes != 0 || parameter.enableAxiWriteCombine then
       val scalarSizes = Seq(0, 1, 2, 3, 6)
       val vectorSize = Option.when(parameter.hasNativeVectorMemory)(Integer.numberOfTrailingZeros(parameter.vectorMemBytes))
       for size <- (scalarSizes ++ vectorSize).distinct do

@@ -22,6 +22,8 @@ class DitDahA1ClusterCrossbarIO(parameter: DitDahA1Parameter) extends HWBundle(p
   val bankProbe = Flipped(Vec(4, Vec(localHarts, new CacheProbePort(parameter))))
   val bankLink = Flipped(Vec(4, new CoherentLinkPort(parameter.coherentLinkParameter)))
   val link = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
+  val memLinks = Option.when(parameter.clusterCount == 1 && parameter.axiMemPorts > 1)(
+    Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
 
 /** 4-core x 4-bank non-blocking cluster crossbar with per-core probe arbitration,
   * uncached/MMIO bypass lane, and 4-bank CoherentLink mux/demux.
@@ -351,145 +353,339 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       }
 
     // -----------------------------------------------------------------------
-    // 6. Cluster External CoherentLink 4-Bank + Bypass Mux / Demux
+    // 6. Cluster External CoherentLink Bank + Bypass Mux / Demux
+    //    Single port (axiMemPorts==1 or ring): 4 banks + bypass -> io.link.
+    //    Multi-port single cluster (axiMemPorts in {2,4}): static bank-interleaved
+    //    memLinks(0..N-1) with bypass on port 0 for 2x/4x external AXI bandwidth!
     // -----------------------------------------------------------------------
-    // REQ (5-to-1 stall-locked RR: banks 0..3 + bypass=4; bypass uses txnId[5]=1)
-    val reqLock = RegInit(false.B)
-    val reqLockSrc = RegInit(0.U(3))
-    val reqRr = RegInit(0.U(3))
-    val reqCands = (0 until 4).map(b => io.bankLink(b).req.valid) :+ (bypState === 1.U(3))
-    val reqSel = reqLock.?(reqLockSrc, DitDahA1MemoryArbiter.select(reqCands, reqRr))
-    val reqAny = reqLock.?(
-      (0 until 5).map(s => (reqLockSrc === s.U(3)) & reqCands(s)).reduce(_ | _),
-      reqCands.reduce(_ | _))
-    io.link.req.valid := reqAny
-    io.link.req.bits :<= io.bankLink(0).req.bits
-    for b <- 1 until 4 do when(reqSel === b.U(3)) { io.link.req.bits :<= io.bankLink(b).req.bits }
-    when(reqSel === 4.U(3)) {
-      io.link.req.bits.opcode := bypReq.mem.write.?(CoherentReqOp.WriteNoSnp.U(4), CoherentReqOp.ReadNoSnp.U(4))
-      io.link.req.bits.addr := bypReq.mem.address
-      io.link.req.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
-      io.link.req.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
-      io.link.req.bits.dstId := 4.U(link.nodeIdBits)
-      io.link.req.bits.size := bypReq.mem.size
-      io.link.req.bits.mask := bypReq.mem.mask
-      io.link.req.bits.data := bypReq.mem.data
-      io.link.req.bits.atomicOp := (0.B(2) ## bypReq.mem.debug.getOrElse(false.B).asBits ## bypReq.hartId.asBits).asUInt
-      io.link.req.bits.pbmt := bypReq.mem.pbmt.getOrElse(0.U(2))
-      io.link.req.bits.fetch := bypReq.mem.fetch
-      io.link.req.bits.privileged := bypReq.mem.privileged
-      io.link.req.bits.scEligible := bypReq.mem.scEligible
-      io.link.req.bits.write := bypReq.mem.write
-      io.link.req.bits.cacheOp := bypReq.mem.cacheOperation
-    }
-    for b <- 0 until 4 do io.bankLink(b).req.ready := reqAny & (reqSel === b.U(3)) & io.link.req.ready
-    when(reqAny) {
-      when(io.link.req.ready) {
-        reqLock := false.B
-        reqRr := (reqSel === 4.U(3)).?(0.U(3), (reqSel + 1.U(3)).asBits.bits(2, 0).asUInt)
-        when(reqSel === 4.U(3)) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
-      }.otherwise {
-        reqLock := true.B
-        reqLockSrc := reqSel
+    if parameter.clusterCount == 1 && parameter.axiMemPorts > 1 then
+      // Tie off unused single io.link when multi-port memLinks is active
+      io.link.req.valid := false.B
+      io.link.req.bits.opcode := 0.U(4); io.link.req.bits.addr := 0.U(64); io.link.req.bits.txnId := 0.U(link.txnIdBits)
+      io.link.req.bits.srcId := 0.U(link.nodeIdBits); io.link.req.bits.dstId := 0.U(link.nodeIdBits); io.link.req.bits.size := 0.U(3)
+      io.link.req.bits.mask := 0.U(8); io.link.req.bits.data := 0.U(64); io.link.req.bits.atomicOp := 0.U(5)
+      io.link.req.bits.pbmt := 0.U(2); io.link.req.bits.fetch := false.B; io.link.req.bits.privileged := false.B
+      io.link.req.bits.scEligible := false.B; io.link.req.bits.write := false.B; io.link.req.bits.cacheOp := 0.U(2)
+      io.link.snp.ready := false.B
+      io.link.rspOut.valid := false.B
+      io.link.rspOut.bits.opcode := 0.U(3); io.link.rspOut.bits.txnId := 0.U(link.txnIdBits)
+      io.link.rspOut.bits.srcId := 0.U(link.nodeIdBits); io.link.rspOut.bits.dstId := 0.U(link.nodeIdBits)
+      io.link.rspOut.bits.fault := false.B; io.link.rspOut.bits.exclusiveOk := false.B; io.link.rspOut.bits.dirty := false.B
+      io.link.rspIn.ready := true.B
+      io.link.datOut.valid := false.B
+      io.link.datOut.bits.opcode := 0.U(3); io.link.datOut.bits.txnId := 0.U(link.txnIdBits)
+      io.link.datOut.bits.srcId := 0.U(link.nodeIdBits); io.link.datOut.bits.dstId := 0.U(link.nodeIdBits)
+      io.link.datOut.bits.beat := 0.U(link.beatBits); io.link.datOut.bits.last := true.B
+      io.link.datOut.bits.data := 0.U(dataBits); io.link.datOut.bits.mask := 0.U(dataBytes)
+      io.link.datOut.bits.dirty := false.B; io.link.datOut.bits.fault := false.B; io.link.datOut.bits.exclusiveOk := false.B
+      io.link.datIn.ready := true.B
+
+      val nPorts = parameter.axiMemPorts
+      val ports = io.memLinks.get
+      for p <- 0 until nPorts do
+        val banksHere = (0 until 4).filter(b => (b % nPorts) == p)
+        val hasByp = p == 0
+        val outPort = ports(p)
+        val nReqSrc = banksHere.size + (if hasByp then 1 else 0)
+        val srcBits = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, nReqSrc - 1)))
+
+        // REQ mux for port p
+        if nReqSrc == 1 then
+          val b0 = banksHere.head
+          outPort.req :<>= io.bankLink(b0).req
+        else
+          val pReqLock = RegInit(false.B)
+          val pReqLockSrc = RegInit(0.U(srcBits))
+          val pReqRr = RegInit(0.U(srcBits))
+          val pReqCands = banksHere.map[Referable[Bool]](b => io.bankLink(b).req.valid) ++
+            (if hasByp then Seq(bypState === 1.U(3)) else Seq.empty)
+          val pReqSel = pReqLock.?(pReqLockSrc, DitDahA1MemoryArbiter.select(pReqCands, pReqRr))
+          val pReqAny = pReqLock.?(
+            (0 until nReqSrc).map(i => (pReqLockSrc === i.U(srcBits)) & pReqCands(i)).reduce(_ | _),
+            pReqCands.reduce(_ | _))
+          outPort.req.valid := pReqAny
+          outPort.req.bits :<= io.bankLink(banksHere.head).req.bits
+          for (b, idx) <- banksHere.zipWithIndex.drop(1) do
+            when(pReqSel === idx.U(srcBits)) { outPort.req.bits :<= io.bankLink(b).req.bits }
+          if hasByp then
+            val bypIdx = banksHere.size
+            when(pReqSel === bypIdx.U(srcBits)) {
+              outPort.req.bits.opcode := bypReq.mem.write.?(CoherentReqOp.WriteNoSnp.U(4), CoherentReqOp.ReadNoSnp.U(4))
+              outPort.req.bits.addr := bypReq.mem.address
+              outPort.req.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
+              outPort.req.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+              outPort.req.bits.dstId := 4.U(link.nodeIdBits)
+              outPort.req.bits.size := bypReq.mem.size
+              outPort.req.bits.mask := bypReq.mem.mask
+              outPort.req.bits.data := bypReq.mem.data
+              outPort.req.bits.atomicOp := (0.B(2) ## bypReq.mem.debug.getOrElse(false.B).asBits ## bypReq.hartId.asBits).asUInt
+              outPort.req.bits.pbmt := bypReq.mem.pbmt.getOrElse(0.U(2))
+              outPort.req.bits.fetch := bypReq.mem.fetch
+              outPort.req.bits.privileged := bypReq.mem.privileged
+              outPort.req.bits.scEligible := bypReq.mem.scEligible
+              outPort.req.bits.write := bypReq.mem.write
+              outPort.req.bits.cacheOp := bypReq.mem.cacheOperation
+            }
+          for (b, idx) <- banksHere.zipWithIndex do
+            io.bankLink(b).req.ready := pReqAny & (pReqSel === idx.U(srcBits)) & outPort.req.ready
+          when(pReqAny) {
+            when(outPort.req.ready) {
+              pReqLock := false.B
+              pReqRr := (pReqSel === (nReqSrc - 1).U(srcBits)).?(0.U(srcBits), (pReqSel + 1.U(srcBits)).asBits.bits(srcBits - 1, 0).asUInt)
+              if hasByp then
+                when(pReqSel === banksHere.size.U(srcBits)) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
+            }.otherwise {
+              pReqLock := true.B
+              pReqLockSrc := pReqSel
+            }
+          }
+
+        // SNP demux by addr[7:6] to banks owned by port p
+        if banksHere.size == 1 then
+          io.bankLink(banksHere.head).snp :<>= outPort.snp
+        else
+          val pSnpBank = outPort.snp.bits.addr.asBits.bits(7, 6).asUInt
+          val pSnpReady = Wire(Bool()); pSnpReady := false.B
+          for b <- banksHere do
+            io.bankLink(b).snp.valid := outPort.snp.valid & (pSnpBank === b.U(2))
+            io.bankLink(b).snp.bits :<= outPort.snp.bits
+            when(pSnpBank === b.U(2)) { pSnpReady := io.bankLink(b).snp.ready }
+          outPort.snp.ready := pSnpReady
+
+        // RSP_OUT mux for banks owned by port p
+        if banksHere.size == 1 then
+          outPort.rspOut :<>= io.bankLink(banksHere.head).rspOut
+        else
+          val pRspLock = RegInit(false.B)
+          val pRspLockSrc = RegInit(false.B)
+          val pRspRr = RegInit(false.B)
+          val c0 = io.bankLink(banksHere(0)).rspOut.valid
+          val c1 = io.bankLink(banksHere(1)).rspOut.valid
+          val pRspSel = pRspLock.?(pRspLockSrc, (c0 & c1).?(pRspRr, c1))
+          val pRspAny = pRspLock.?(pRspLockSrc.?(c1, c0), c0 | c1)
+          outPort.rspOut.valid := pRspAny
+          outPort.rspOut.bits :<= io.bankLink(banksHere(0)).rspOut.bits
+          when(pRspSel) { outPort.rspOut.bits :<= io.bankLink(banksHere(1)).rspOut.bits }
+          io.bankLink(banksHere(0)).rspOut.ready := pRspAny & !pRspSel & outPort.rspOut.ready
+          io.bankLink(banksHere(1)).rspOut.ready := pRspAny & pRspSel & outPort.rspOut.ready
+          when(pRspAny) {
+            when(outPort.rspOut.ready) { pRspLock := false.B; pRspRr := !pRspSel }
+              .otherwise { pRspLock := true.B; pRspLockSrc := pRspSel }
+          }
+
+        // DAT_OUT frame-locked mux for port p
+        if nReqSrc == 1 then
+          outPort.datOut :<>= io.bankLink(banksHere.head).datOut
+        else
+          val pDatLock = RegInit(false.B)
+          val pDatLockSrc = RegInit(0.U(srcBits))
+          val pDatRr = RegInit(0.U(srcBits))
+          val pDatCands = banksHere.map[Referable[Bool]](b => io.bankLink(b).datOut.valid) ++
+            (if hasByp then Seq(bypState === 2.U(3)) else Seq.empty)
+          val pDatSel = pDatLock.?(pDatLockSrc, DitDahA1MemoryArbiter.select(pDatCands, pDatRr))
+          val pDatAny = pDatLock.?(
+            (0 until nReqSrc).map(i => (pDatLockSrc === i.U(srcBits)) & pDatCands(i)).reduce(_ | _),
+            pDatCands.reduce(_ | _))
+          outPort.datOut.valid := pDatAny
+          outPort.datOut.bits :<= io.bankLink(banksHere.head).datOut.bits
+          for (b, idx) <- banksHere.zipWithIndex.drop(1) do
+            when(pDatSel === idx.U(srcBits)) { outPort.datOut.bits :<= io.bankLink(b).datOut.bits }
+          if hasByp then
+            val bypIdx = banksHere.size
+            when(pDatSel === bypIdx.U(srcBits)) {
+              outPort.datOut.bits.opcode := CoherentDatOp.NonCopyBackWrData.U(3)
+              outPort.datOut.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
+              outPort.datOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+              outPort.datOut.bits.dstId := 4.U(link.nodeIdBits)
+              outPort.datOut.bits.beat := 0.U(link.beatBits)
+              outPort.datOut.bits.last := true.B
+              outPort.datOut.bits.data := (0.B(dataBits - 64) ## bypReq.mem.data.asBits).asUInt
+              outPort.datOut.bits.mask := (0.B(dataBytes - 8) ## bypReq.mem.mask.asBits).asUInt
+              outPort.datOut.bits.dirty := false.B
+              outPort.datOut.bits.fault := false.B
+              outPort.datOut.bits.exclusiveOk := false.B
+            }
+          for (b, idx) <- banksHere.zipWithIndex do
+            io.bankLink(b).datOut.ready := pDatAny & (pDatSel === idx.U(srcBits)) & outPort.datOut.ready
+          when(pDatAny) {
+            when(outPort.datOut.ready) {
+              if hasByp then when(pDatSel === banksHere.size.U(srcBits)) { bypState := 3.U(3) }
+              when(outPort.datOut.bits.last) {
+                pDatLock := false.B
+                pDatRr := (pDatSel === (nReqSrc - 1).U(srcBits)).?(0.U(srcBits), (pDatSel + 1.U(srcBits)).asBits.bits(srcBits - 1, 0).asUInt)
+              }.otherwise {
+                pDatLock := true.B
+                pDatLockSrc := pDatSel
+              }
+            }.otherwise {
+              pDatLock := true.B
+              pDatLockSrc := pDatSel
+            }
+          }
+
+        // RSP_IN & DAT_IN demux for port p
+        val pRspIsByp = if hasByp then outPort.rspIn.bits.txnId.asBits.bit(link.txnIdBits - 1) else false.B
+        val pRspBank = outPort.rspIn.bits.txnId.asBits.bits(3, 2).asUInt
+        outPort.rspIn.ready := true.B
+        for b <- banksHere do
+          io.bankLink(b).rspIn.valid := outPort.rspIn.valid & !pRspIsByp & (if banksHere.size == 1 then true.B else pRspBank === b.U(2))
+          io.bankLink(b).rspIn.bits :<= outPort.rspIn.bits
+        if hasByp then
+          when(outPort.rspIn.valid & pRspIsByp & (bypState === 3.U(3))) {
+            bypFault := outPort.rspIn.bits.fault
+            bypState := 4.U(3)
+          }
+
+        val pDatIsByp = if hasByp then outPort.datIn.bits.txnId.asBits.bit(link.txnIdBits - 1) else false.B
+        val pDatBank = outPort.datIn.bits.txnId.asBits.bits(3, 2).asUInt
+        outPort.datIn.ready := true.B
+        for b <- banksHere do
+          io.bankLink(b).datIn.valid := outPort.datIn.valid & !pDatIsByp & (if banksHere.size == 1 then true.B else pDatBank === b.U(2))
+          io.bankLink(b).datIn.bits :<= outPort.datIn.bits
+        if hasByp then
+          when(outPort.datIn.valid & pDatIsByp & (bypState === 3.U(3))) {
+            bypData := outPort.datIn.bits.data.asBits.bits(63, 0).asUInt
+            bypFault := outPort.datIn.bits.fault
+            bypState := 4.U(3)
+          }
+    else
+      // REQ (5-to-1 stall-locked RR: banks 0..3 + bypass=4; bypass uses txnId[5]=1)
+      val reqLock = RegInit(false.B)
+      val reqLockSrc = RegInit(0.U(3))
+      val reqRr = RegInit(0.U(3))
+      val reqCands = (0 until 4).map(b => io.bankLink(b).req.valid) :+ (bypState === 1.U(3))
+      val reqSel = reqLock.?(reqLockSrc, DitDahA1MemoryArbiter.select(reqCands, reqRr))
+      val reqAny = reqLock.?(
+        (0 until 5).map(s => (reqLockSrc === s.U(3)) & reqCands(s)).reduce(_ | _),
+        reqCands.reduce(_ | _))
+      io.link.req.valid := reqAny
+      io.link.req.bits :<= io.bankLink(0).req.bits
+      for b <- 1 until 4 do when(reqSel === b.U(3)) { io.link.req.bits :<= io.bankLink(b).req.bits }
+      when(reqSel === 4.U(3)) {
+        io.link.req.bits.opcode := bypReq.mem.write.?(CoherentReqOp.WriteNoSnp.U(4), CoherentReqOp.ReadNoSnp.U(4))
+        io.link.req.bits.addr := bypReq.mem.address
+        io.link.req.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
+        io.link.req.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+        io.link.req.bits.dstId := 4.U(link.nodeIdBits)
+        io.link.req.bits.size := bypReq.mem.size
+        io.link.req.bits.mask := bypReq.mem.mask
+        io.link.req.bits.data := bypReq.mem.data
+        io.link.req.bits.atomicOp := (0.B(2) ## bypReq.mem.debug.getOrElse(false.B).asBits ## bypReq.hartId.asBits).asUInt
+        io.link.req.bits.pbmt := bypReq.mem.pbmt.getOrElse(0.U(2))
+        io.link.req.bits.fetch := bypReq.mem.fetch
+        io.link.req.bits.privileged := bypReq.mem.privileged
+        io.link.req.bits.scEligible := bypReq.mem.scEligible
+        io.link.req.bits.write := bypReq.mem.write
+        io.link.req.bits.cacheOp := bypReq.mem.cacheOperation
       }
-    }
-
-    // SNP demux by addr[7:6] directly to target bank
-    val snpBank = io.link.snp.bits.addr.asBits.bits(7, 6).asUInt
-    val snpReady = Wire(Bool()); snpReady := false.B
-    for b <- 0 until 4 do
-      io.bankLink(b).snp.valid := io.link.snp.valid & (snpBank === b.U(2))
-      io.bankLink(b).snp.bits :<= io.link.snp.bits
-      when(snpBank === b.U(2)) { snpReady := io.bankLink(b).snp.ready }
-    io.link.snp.ready := snpReady
-
-    // RSP_OUT (4-to-1 stall-locked RR from banks 0..3)
-    val rspLock = RegInit(false.B)
-    val rspLockSrc = RegInit(0.U(2))
-    val rspRr = RegInit(0.U(2))
-    val rspCands = (0 until 4).map[Referable[Bool]](b => io.bankLink(b).rspOut.valid)
-    val rspSel = rspLock.?(rspLockSrc, DitDahA1MemoryArbiter.select(rspCands, rspRr))
-    val rspAny = rspLock.?(
-      (0 until 4).map(b => (rspLockSrc === b.U(2)) & rspCands(b)).reduce(_ | _),
-      rspCands.reduce(_ | _))
-    io.link.rspOut.valid := rspAny
-    io.link.rspOut.bits :<= io.bankLink(0).rspOut.bits
-    for b <- 1 until 4 do when(rspSel === b.U(2)) { io.link.rspOut.bits :<= io.bankLink(b).rspOut.bits }
-    for b <- 0 until 4 do io.bankLink(b).rspOut.ready := rspAny & (rspSel === b.U(2)) & io.link.rspOut.ready
-    when(rspAny) {
-      when(io.link.rspOut.ready) {
-        rspLock := false.B
-        rspRr := (rspSel + 1.U(2)).asBits.bits(1, 0).asUInt
-      }.otherwise {
-        rspLock := true.B
-        rspLockSrc := rspSel
+      for b <- 0 until 4 do io.bankLink(b).req.ready := reqAny & (reqSel === b.U(3)) & io.link.req.ready
+      when(reqAny) {
+        when(io.link.req.ready) {
+          reqLock := false.B
+          reqRr := (reqSel === 4.U(3)).?(0.U(3), (reqSel + 1.U(3)).asBits.bits(2, 0).asUInt)
+          when(reqSel === 4.U(3)) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
+        }.otherwise {
+          reqLock := true.B
+          reqLockSrc := reqSel
+        }
       }
-    }
 
-    // DAT_OUT (5-to-1 with frame lock until last: banks 0..3 + bypass write=4)
-    val datLock = RegInit(false.B)
-    val datLockSrc = RegInit(0.U(3))
-    val datRr = RegInit(0.U(3))
-    val datCands = (0 until 4).map(b => io.bankLink(b).datOut.valid) :+ (bypState === 2.U(3))
-    val datSel = datLock.?(datLockSrc, DitDahA1MemoryArbiter.select(datCands, datRr))
-    val datAny = datLock.?(
-      (0 until 5).map(s => (datLockSrc === s.U(3)) & datCands(s)).reduce(_ | _),
-      datCands.reduce(_ | _))
-    io.link.datOut.valid := datAny
-    io.link.datOut.bits :<= io.bankLink(0).datOut.bits
-    for b <- 1 until 4 do when(datSel === b.U(3)) { io.link.datOut.bits :<= io.bankLink(b).datOut.bits }
-    when(datSel === 4.U(3)) {
-      io.link.datOut.bits.opcode := CoherentDatOp.NonCopyBackWrData.U(3)
-      io.link.datOut.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
-      io.link.datOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
-      io.link.datOut.bits.dstId := 4.U(link.nodeIdBits)
-      io.link.datOut.bits.beat := 0.U(link.beatBits)
-      io.link.datOut.bits.last := true.B
-      io.link.datOut.bits.data := (0.B(dataBits - 64) ## bypReq.mem.data.asBits).asUInt
-      io.link.datOut.bits.mask := (0.B(dataBytes - 8) ## bypReq.mem.mask.asBits).asUInt
-      io.link.datOut.bits.dirty := false.B
-      io.link.datOut.bits.fault := false.B
-      io.link.datOut.bits.exclusiveOk := false.B
-    }
-    for b <- 0 until 4 do io.bankLink(b).datOut.ready := (datSel === b.U(3)) & io.link.datOut.ready
-    when(datAny) {
-      when(io.link.datOut.ready) {
-        when(datSel === 4.U(3)) { bypState := 3.U(3) }
-        when(io.link.datOut.bits.last) {
-          datLock := false.B
-          datRr := (datSel === 4.U(3)).?(0.U(3), (datSel + 1.U(3)).asBits.bits(2, 0).asUInt)
+      // SNP demux by addr[7:6] directly to target bank
+      val snpBank = io.link.snp.bits.addr.asBits.bits(7, 6).asUInt
+      val snpReady = Wire(Bool()); snpReady := false.B
+      for b <- 0 until 4 do
+        io.bankLink(b).snp.valid := io.link.snp.valid & (snpBank === b.U(2))
+        io.bankLink(b).snp.bits :<= io.link.snp.bits
+        when(snpBank === b.U(2)) { snpReady := io.bankLink(b).snp.ready }
+      io.link.snp.ready := snpReady
+
+      // RSP_OUT (4-to-1 stall-locked RR from banks 0..3)
+      val rspLock = RegInit(false.B)
+      val rspLockSrc = RegInit(0.U(2))
+      val rspRr = RegInit(0.U(2))
+      val rspCands = (0 until 4).map[Referable[Bool]](b => io.bankLink(b).rspOut.valid)
+      val rspSel = rspLock.?(rspLockSrc, DitDahA1MemoryArbiter.select(rspCands, rspRr))
+      val rspAny = rspLock.?(
+        (0 until 4).map(b => (rspLockSrc === b.U(2)) & rspCands(b)).reduce(_ | _),
+        rspCands.reduce(_ | _))
+      io.link.rspOut.valid := rspAny
+      io.link.rspOut.bits :<= io.bankLink(0).rspOut.bits
+      for b <- 1 until 4 do when(rspSel === b.U(2)) { io.link.rspOut.bits :<= io.bankLink(b).rspOut.bits }
+      for b <- 0 until 4 do io.bankLink(b).rspOut.ready := rspAny & (rspSel === b.U(2)) & io.link.rspOut.ready
+      when(rspAny) {
+        when(io.link.rspOut.ready) {
+          rspLock := false.B
+          rspRr := (rspSel + 1.U(2)).asBits.bits(1, 0).asUInt
+        }.otherwise {
+          rspLock := true.B
+          rspLockSrc := rspSel
+        }
+      }
+
+      // DAT_OUT (5-to-1 with frame lock until last: banks 0..3 + bypass write=4)
+      val datLock = RegInit(false.B)
+      val datLockSrc = RegInit(0.U(3))
+      val datRr = RegInit(0.U(3))
+      val datCands = (0 until 4).map(b => io.bankLink(b).datOut.valid) :+ (bypState === 2.U(3))
+      val datSel = datLock.?(datLockSrc, DitDahA1MemoryArbiter.select(datCands, datRr))
+      val datAny = datLock.?(
+        (0 until 5).map(s => (datLockSrc === s.U(3)) & datCands(s)).reduce(_ | _),
+        datCands.reduce(_ | _))
+      io.link.datOut.valid := datAny
+      io.link.datOut.bits :<= io.bankLink(0).datOut.bits
+      for b <- 1 until 4 do when(datSel === b.U(3)) { io.link.datOut.bits :<= io.bankLink(b).datOut.bits }
+      when(datSel === 4.U(3)) {
+        io.link.datOut.bits.opcode := CoherentDatOp.NonCopyBackWrData.U(3)
+        io.link.datOut.bits.txnId := (1.B(1) ## 0.B(link.txnIdBits - 1)).asUInt
+        io.link.datOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+        io.link.datOut.bits.dstId := 4.U(link.nodeIdBits)
+        io.link.datOut.bits.beat := 0.U(link.beatBits)
+        io.link.datOut.bits.last := true.B
+        io.link.datOut.bits.data := (0.B(dataBits - 64) ## bypReq.mem.data.asBits).asUInt
+        io.link.datOut.bits.mask := (0.B(dataBytes - 8) ## bypReq.mem.mask.asBits).asUInt
+        io.link.datOut.bits.dirty := false.B
+        io.link.datOut.bits.fault := false.B
+        io.link.datOut.bits.exclusiveOk := false.B
+      }
+      for b <- 0 until 4 do io.bankLink(b).datOut.ready := (datSel === b.U(3)) & io.link.datOut.ready
+      when(datAny) {
+        when(io.link.datOut.ready) {
+          when(datSel === 4.U(3)) { bypState := 3.U(3) }
+          when(io.link.datOut.bits.last) {
+            datLock := false.B
+            datRr := (datSel === 4.U(3)).?(0.U(3), (datSel + 1.U(3)).asBits.bits(2, 0).asUInt)
+          }.otherwise {
+            datLock := true.B
+            datLockSrc := datSel
+          }
         }.otherwise {
           datLock := true.B
           datLockSrc := datSel
         }
-      }.otherwise {
-        datLock := true.B
-        datLockSrc := datSel
       }
-    }
 
-    // RSP_IN & DAT_IN demux by txnId (txnId[5]=1 -> bypass, else txnId[3:2] -> bankId)
-    val rspInIsByp = io.link.rspIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
-    val rspInBank = io.link.rspIn.bits.txnId.asBits.bits(3, 2).asUInt
-    io.link.rspIn.ready := true.B
-    for b <- 0 until 4 do
-      io.bankLink(b).rspIn.valid := io.link.rspIn.valid & !rspInIsByp & (rspInBank === b.U(2))
-      io.bankLink(b).rspIn.bits :<= io.link.rspIn.bits
-    when(io.link.rspIn.valid & rspInIsByp & (bypState === 3.U(3))) {
-      bypFault := io.link.rspIn.bits.fault
-      bypState := 4.U(3)
-    }
+      // RSP_IN & DAT_IN demux by txnId (txnId[5]=1 -> bypass, else txnId[3:2] -> bankId)
+      val rspInIsByp = io.link.rspIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
+      val rspInBank = io.link.rspIn.bits.txnId.asBits.bits(3, 2).asUInt
+      io.link.rspIn.ready := true.B
+      for b <- 0 until 4 do
+        io.bankLink(b).rspIn.valid := io.link.rspIn.valid & !rspInIsByp & (rspInBank === b.U(2))
+        io.bankLink(b).rspIn.bits :<= io.link.rspIn.bits
+      when(io.link.rspIn.valid & rspInIsByp & (bypState === 3.U(3))) {
+        bypFault := io.link.rspIn.bits.fault
+        bypState := 4.U(3)
+      }
 
-    val datInIsByp = io.link.datIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
-    val datInBank = io.link.datIn.bits.txnId.asBits.bits(3, 2).asUInt
-    io.link.datIn.ready := true.B
-    for b <- 0 until 4 do
-      io.bankLink(b).datIn.valid := io.link.datIn.valid & !datInIsByp & (datInBank === b.U(2))
-      io.bankLink(b).datIn.bits :<= io.link.datIn.bits
-    when(io.link.datIn.valid & datInIsByp & (bypState === 3.U(3))) {
-      bypData := io.link.datIn.bits.data.asBits.bits(63, 0).asUInt
-      bypFault := io.link.datIn.bits.fault
-      bypState := 4.U(3)
-    }
+      val datInIsByp = io.link.datIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
+      val datInBank = io.link.datIn.bits.txnId.asBits.bits(3, 2).asUInt
+      io.link.datIn.ready := true.B
+      for b <- 0 until 4 do
+        io.bankLink(b).datIn.valid := io.link.datIn.valid & !datInIsByp & (datInBank === b.U(2))
+        io.bankLink(b).datIn.bits :<= io.link.datIn.bits
+      when(io.link.datIn.valid & datInIsByp & (bypState === 3.U(3))) {
+        bypData := io.link.datIn.bits.data.asBits.bits(63, 0).asUInt
+        bypFault := io.link.datIn.bits.fault
+        bypState := 4.U(3)
+      }
 
     DitDahA1InterconnectFormal.clusterCrossbar(parameter, io, bypAccept, bypState, bypReq, bypFault)

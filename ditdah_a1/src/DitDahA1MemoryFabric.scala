@@ -17,6 +17,78 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
     val memory = DitDahA1Memory.instantiate(parameter)
     val axi = DitDahA1Axi.instantiate(parameter)
     val readers = Option.when(parameter.resolvedFabricReadSlots > 0)(DitDahA1ReadQueue.instantiate(parameter))
+    // Independent non-blocking MMIO path when enableSplitMmioAxi is enabled (zero HoL on io.axi!)
+    val (effInstruction, effData) = if !parameter.enableSplitMmioAxi then (io.instruction, io.data) else
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      val mmioParam = parameter.copy(
+        enableVector = false,
+        enableBurstRefill = false,
+        dCacheRefillBytes = 8,
+        l2CacheBytes = 0,
+        localInterruptBase = None,
+        enableJtag = false,
+        debugBase = None,
+        enableSplitMmioAxi = false,
+        enableAxiWriteCombine = false
+      )
+      val mmioArb = DitDahA1MemoryArbiter.instantiate(mmioParam)
+      val mmioMem = DitDahA1Memory.instantiate(mmioParam)
+      val mmioAxi = DitDahA1Axi.instantiate(mmioParam)
+      mmioArb.io.clock := io.clock; mmioArb.io.reset := io.reset
+      mmioMem.io.clock := io.clock; mmioMem.io.reset := io.reset
+      mmioAxi.io.clock := io.clock; mmioAxi.io.reset := io.reset
+      mmioAxi.io.hartId := mmioArb.io.hartId
+      mmioMem.io.upstream :<>= mmioArb.io.downstream
+      mmioAxi.io.memory :<>= mmioMem.io.downstream
+      io.mmioAxi.get :<>= mmioAxi.io.axi
+      val memInst = Wire(Vec(parameter.hartCount, new MemoryPort(parameter)))
+      val memData = Wire(Vec(parameter.hartCount, new MemoryPort(parameter)))
+      for h <- 0 until parameter.hartCount do
+        for (isData, extPort, ramPort, mmIdx) <- Seq(
+          (false, io.instruction(h), memInst(h), 2 * h),
+          (true, io.data(h), memData(h), 2 * h + 1)
+        ) do
+          val mmPort = mmioArb.io.ports(mmIdx)
+          val mmPending = RegInit(false.B)
+          val ramInflight = RegInit(0.U(2))
+          val ramPending = ramInflight =/= 0.U(2)
+          val req = extPort.request.bits
+          val isPhysDev = DitDahA1Memory.physicalDevice(parameter, req.address)
+          val isDbg = DitDahA1Memory.debugWindow(parameter, req.address, 0.U(3))
+          val isLoc = DitDahA1Memory.localInterruptWindow(parameter, req.address)
+          val pbmtOk = req.pbmt.map(_ =/= 3.U(2)).getOrElse(true.B)
+          val goMmio = isPhysDev & pbmtOk & !isDbg & !isLoc & (req.cacheOperation === 0.U(2))
+          ramPort.request.bits :<= req
+          mmPort.request.bits.address := req.address
+          mmPort.request.bits.data := req.data
+          mmPort.request.bits.mask := req.mask
+          mmPort.request.bits.size := req.size
+          mmPort.request.bits.tag := req.tag
+          mmPort.request.bits.write := req.write
+          mmPort.request.bits.fetch := req.fetch
+          mmPort.request.bits.privileged := req.privileged
+          mmPort.request.bits.atomic := req.atomic
+          mmPort.request.bits.atomicOperation := req.atomicOperation
+          mmPort.request.bits.scEligible := req.scEligible
+          mmPort.request.bits.cacheOperation := req.cacheOperation
+          mmPort.request.bits.refillSize := 0.U(3)
+          mmPort.request.bits.pbmt.foreach(_ := req.pbmt.get)
+          ramPort.request.valid := extPort.request.valid & !goMmio & !mmPending
+          mmPort.request.valid := extPort.request.valid & goMmio & !ramPending & !mmPending
+          extPort.request.ready := goMmio.?(mmPort.request.ready & !ramPending & !mmPending, ramPort.request.ready & !mmPending)
+          when(mmPort.request.valid & mmPort.request.ready) { mmPending := true.B }
+          when(mmPort.response.valid & mmPort.response.ready & mmPort.response.bits.last) { mmPending := false.B }
+          val ramReqFire = ramPort.request.valid & ramPort.request.ready
+          val ramRespFire = ramPort.response.valid & ramPort.response.ready & ramPort.response.bits.last
+          when(ramReqFire & !ramRespFire) { ramInflight := (ramInflight + 1.U(2)).asBits.bits(1, 0).asUInt }
+          when(!ramReqFire & ramRespFire) { ramInflight := (ramInflight - 1.U(2)).asBits.bits(1, 0).asUInt }
+          extPort.response.valid := mmPending.?(mmPort.response.valid, ramPort.response.valid)
+          extPort.response.bits :<= ramPort.response.bits
+          when(mmPending) { extPort.response.bits :<= mmPort.response.bits }
+          ramPort.response.ready := extPort.response.ready & !mmPending
+          mmPort.response.ready := extPort.response.ready & mmPending
+      (memInst, memData)
     arbiter.io.clock := io.clock
     arbiter.io.reset := io.reset
     memory.io.clock := io.clock
@@ -123,7 +195,7 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       val preferRead = RegInit(true.B)
       queue.io.clock := io.clock
       queue.io.reset := io.reset
-      val ports = (0 until 2 * parameter.hartCount).map(i => if i % 2 == 0 then io.instruction(i / 2) else io.data(i / 2))
+      val ports = (0 until 2 * parameter.hartCount).map(i => if i % 2 == 0 then effInstruction(i / 2) else effData(i / 2))
       val ordinary = ports.map { port =>
         val request = port.request.bits
         val device = DitDahA1Memory.device(parameter, request.address, request.pbmt.getOrElse(0.U(2)))
@@ -172,8 +244,8 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
     }.getOrElse(true.B)
     if readers.isEmpty then
       for hart <- 0 until parameter.hartCount do
-        arbiter.io.ports(2 * hart) :<>= io.instruction(hart)
-        arbiter.io.ports(2 * hart + 1) :<>= io.data(hart)
+        arbiter.io.ports(2 * hart) :<>= effInstruction(hart)
+        arbiter.io.ports(2 * hart + 1) :<>= effData(hart)
     val serialized = if !parameter.enableDebugMemory then arbiter.io.downstream else
       given ClockScope = ClockScope.posedge(io.clock)
       given ResetScope = ResetScope.syncActiveHigh(io.reset)
