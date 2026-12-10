@@ -413,4 +413,29 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true,
       clusterInterconnect = true, l2CacheBytes = 1048576).validateRtl() }
     rejects { rtl.copy(l3CacheBytes = 262144); () }
+    // AXI split-MMIO, write-combining, multi-port interleaved memory, and coherent DMA contracts
+    assert(!baseline.enableSplitMmioAxi && !baseline.enableAxiWriteCombine &&
+      baseline.axiMemPorts == 1 && !baseline.enableCoherentDmaPort)
+    rejects { rtl.copy(axiDataBits = 1024); () }
+    rejects { rtl.copy(axiMemPorts = 3); () }
+    rejects { rtl.copy(axiMemPorts = 8); () }
+    rejects { rtl.copy(axiMemPorts = 2).validateRtl() }
+    rejects { rtl.copy(enableCoherentDmaPort = true).validateRtl() }
+    rejects { rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, axiMemPorts = 4).validateRtl() }
+    for mp <- Seq(1, 2, 4); width <- Seq(256, 512) do
+      val c4 = rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+        clusterInterconnect = true, axiDataBits = width, axiMemPorts = mp,
+        enableSplitMmioAxi = true, enableCoherentDmaPort = true)
+      c4.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(c4)) == c4)
+      val c16 = rtl.copy(hartCount = 16, dCacheBytes = 8192, dCacheWriteback = true,
+        clusterInterconnect = true, axiDataBits = width, axiMemPorts = mp,
+        enableSplitMmioAxi = true, enableCoherentDmaPort = true, l3CacheBytes = 2097152)
+      c16.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(c16)) == c16)
+    rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, axiDataBits = 512, axiMemPorts = 2,
+      enableSplitMmioAxi = true, enableCoherentDmaPort = true).validateRtl()
+    rtl.copy(enableSplitMmioAxi = true, enableAxiWriteCombine = true, axiDataBits = 256).validateRtl()
     println("Configuration contracts passed")

@@ -85,13 +85,22 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       up.ar.bits.addr.asBits.bits(capacityBits - 1, 6).asUInt, set, tag, publish, readAccepted, io.clock)
     val hit = cacheable & (storedTag === tag) & ((valid & requested) === requested)
     val maintaining = io.maintenance.map(_.valid).getOrElse(false.B)
-    val allowWrite = !maintaining | writing
+    val fastArLock = RegInit(false.B)
+    val awLock = RegInit(false.B)
+    val wLock = RegInit(false.B)
+    val allowWrite = !maintaining | writing | awLock | wLock
     val fastNative = parameter.hasNativeVectorMemory && sectors == 1
-    val fastBurst = fastNative.B & idle & !writing & !up.aw.valid & !up.w.valid & !maintaining & (up.ar.bits.len =/= 0.U(8))
+    val fastBurstRaw = fastNative.B & idle & !writing & !up.aw.valid & !up.w.valid & !maintaining & (up.ar.bits.len =/= 0.U(8))
+    val fastBurst = fastArLock | fastBurstRaw
     val fastHit = fastNative.B & (state === 1.U(3)) & hit & (address.len === 0.U(8))
-    up.ar.ready := idle & !writing & !up.aw.valid & !up.w.valid & !maintaining & (!fastBurst | down.ar.ready)
+    up.ar.ready := (fastArLock | (idle & !writing & !up.aw.valid & !up.w.valid & !maintaining)) & (!fastBurst | down.ar.ready)
     down.ar.valid := (state === 2.U(3)) | (fastBurst & up.ar.valid)
     down.ar.bits :<= fastBurst.?(up.ar.bits, address)
+    when(fastBurst & up.ar.valid) {
+      fastArLock := !down.ar.ready
+    }.otherwise {
+      fastArLock := false.B
+    }
     up.r.valid := (state === 4.U(3)) | fastHit | ((state === 3.U(3)) & down.r.valid)
     up.r.bits :<= down.r.bits
     when((state === 4.U(3)) | fastHit) {
@@ -101,12 +110,14 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       up.r.bits.last := beat === address.len
     }
     down.r.ready := (state === 3.U(3)) & up.r.ready
-    down.aw.valid := up.aw.valid & idle & !awDone & allowWrite
+    down.aw.valid := up.aw.valid & idle & !awDone & allowWrite & !fastArLock
     down.aw.bits :<= up.aw.bits
-    up.aw.ready := down.aw.ready & idle & !awDone & allowWrite
-    down.w.valid := up.w.valid & idle & !wDone & allowWrite
+    up.aw.ready := down.aw.ready & idle & !awDone & allowWrite & !fastArLock
+    when(down.aw.valid) { awLock := !down.aw.ready }.otherwise { awLock := false.B }
+    down.w.valid := up.w.valid & idle & !wDone & allowWrite & !fastArLock
     down.w.bits :<= up.w.bits
-    up.w.ready := down.w.ready & idle & !wDone & allowWrite
+    up.w.ready := down.w.ready & idle & !wDone & allowWrite & !fastArLock
+    when(down.w.valid) { wLock := !down.w.ready }.otherwise { wLock := false.B }
     up.b.valid := down.b.valid & awDone & wDone
     up.b.bits :<= down.b.bits
     down.b.ready := up.b.ready & awDone & wDone
@@ -128,23 +139,34 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     }
     when(writeAccepted) {
       writing := true.B; awDone := true.B
-      val writeSet = up.aw.bits.addr.asBits.bits(capacityBits - 1, 6).asUInt
-      val writeShift = if beatBits == 6 then writeSet else (writeSet.asBits ## 0.B(6 - beatBits)).asUInt
-      val mask = (((1 << sectors) - 1).U(rows) << writeShift).asBits.bits(rows - 1, 0)
-      if fastNative then
-        val burstMask = (0 until 8).map { k =>
-          val s = (writeSet + k.U(rowBits)).asBits.bits(rowBits - 1, 0).asUInt
-          (k.U(8) <= up.aw.bits.len).?((1.U(rows) << s).asBits.bits(rows - 1, 0), 0.B(rows))
-        }.reduce(_ | _)
-        valid := (up.aw.bits.len <= 7.U(8)).?(valid & ~burstMask, 0.B(rows))
-      else valid := (up.aw.bits.len === 0.U(8)).?(valid & ~mask, 0.B(rows))
+      val addrLow = up.aw.bits.addr.asBits.bits(capacityBits - 1, 0).asUInt
+      val wrAligned = Wire(Bool())
+      wrAligned := false.B
+      for sz <- 0 to beatBits do
+        when(up.aw.bits.size === sz.U(3)) {
+          wrAligned := (if sz == 0 then true.B else up.aw.bits.addr.asBits.bits(sz - 1, 0) === 0.B(sz))
+        }
+      val burstMask = (0 until 8).map { k =>
+        val stepOffset = Wire(UInt(capacityBits))
+        stepOffset := k.U(capacityBits)
+        for sz <- 1 to beatBits do
+          when(up.aw.bits.size === sz.U(3)) { stepOffset := (k << sz).U(capacityBits) }
+        val beatAddr = (addrLow + stepOffset).asBits.bits(capacityBits - 1, 0)
+        val beatSet = beatAddr.bits(capacityBits - 1, 6).asUInt
+        val beatShift = if beatBits == 6 then beatSet else (beatSet.asBits ## 0.B(6 - beatBits)).asUInt
+        val beatLineMask = (((1 << sectors) - 1).U(rows) << beatShift).asBits.bits(rows - 1, 0)
+        (k.U(8) <= up.aw.bits.len).?(beatLineMask, 0.B(rows))
+      }.reduce(_ | _)
+      val okBurst = (up.aw.bits.burst === 1.U(2)) & wrAligned & (up.aw.bits.len <= 7.U(8))
+      valid := okBurst.?(valid & ~burstMask, 0.B(rows))
     }
     when(dataAccepted) { writing := true.B; when(up.w.bits.last) { wDone := true.B } }
     when(up.b.valid & up.b.ready) { writing := false.B; awDone := false.B; wDone := false.B }
     io.maintenance.foreach { port =>
-      port.ready := idle & !writing
+      port.ready := idle & !writing & !fastArLock & !awLock & !wLock
       val set = port.bits.asBits.bits(capacityBits - 1, 6).asUInt
       val shift = if beatBits == 6 then set else (set.asBits ## 0.B(6 - beatBits)).asUInt
       val mask = (((1 << sectors) - 1).U(rows) << shift).asBits.bits(rows - 1, 0)
       when(port.valid & port.ready) { valid := valid & ~mask }
     }
+    DitDahA1InterconnectFormal.sharedCache(parameter, io, valid)

@@ -17,7 +17,9 @@ class DitDahA1ClusterRingIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(parameter.hartCount, new InterruptBundle)))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort)))
-  val mem = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
+  val mem = Option.when(parameter.axiMemPorts == 1)(Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
+  val memPorts = Option.when(parameter.axiMemPorts > 1)(Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
+  val dmaLink = Option.when(parameter.enableCoherentDmaPort)(Flipped(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val status = Aligned(new StatusBundle)
   val activeMshrs = Aligned(UInt(7))
 
@@ -124,7 +126,12 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
     // Instantiate active clusters (1..4 cores per cluster; identical 4-core macro reused across full clusters!)
     val clusters = Seq.tabulate(nClusters) { c =>
       val localHarts = math.min(4, parameter.hartCount - c * 4)
-      val cParam = if localHarts == parameter.hartCount then parameter else parameter.copy(hartCount = localHarts)
+      val cParam = parameter.copy(
+        hartCount = localHarts,
+        axiMemPorts = 1,
+        enableCoherentDmaPort = false,
+        enableSplitMmioAxi = false
+      )
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"cluster_$c")
       val cl = DitDahA1Cluster.instantiate(cParam)
       cl.io.clock := io.clock
@@ -156,16 +163,96 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
           cl.io.debug.get(h).exceptionPc := dbg(c * 4 + h).exceptionPc
           dbg(c * 4 + h).mode := cl.io.debug.get(h).mode
       }
-      routers(c).io.rn :<>= cl.io.link
-      if nStations == 2 then
-        // Map HN target PA[9:8] -> PA[8] (HN 0..1) cleanly while reusing the identical 4-core Cluster macro
-        routers(c).io.rn.req.bits.dstId := (cl.io.link.req.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## cl.io.link.req.bits.dstId.asBits.bit(0).asBits).asUInt
-        when(cl.io.link.datOut.bits.dstId.asBits.bit(2)) {
-          routers(c).io.rn.datOut.bits.dstId := (cl.io.link.datOut.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## cl.io.link.datOut.bits.dstId.asBits.bit(0).asBits).asUInt
+      val clLink = cl.io.link.get
+      if c == 0 && parameter.enableCoherentDmaPort then
+        // Station 0 shares its RN port between cluster_0 (srcId=0) and IO-coherent DMA (srcId=8, dstId[3]=1)
+        val dma = io.dmaLink.get
+        val rn = routers(0).io.rn
+        val cReq = clLink.req
+        val dReq = dma.req
+        val rLock = RegInit(false.B)
+        val rLockDma = RegInit(false.B)
+        val rRr = RegInit(false.B)
+        val rSelDma = rLock.?(rLockDma, (cReq.valid & dReq.valid).?(rRr, dReq.valid))
+        val rAny = rLock.?(rLockDma.?(dReq.valid, cReq.valid), cReq.valid | dReq.valid)
+        rn.req.valid := rAny
+        rn.req.bits :<= cReq.bits
+        when(rSelDma) { rn.req.bits :<= dReq.bits }
+        cReq.ready := rAny & !rSelDma & rn.req.ready
+        dReq.ready := rAny & rSelDma & rn.req.ready
+        when(rAny) {
+          when(rn.req.ready) { rLock := false.B; rRr := !rSelDma }
+            .otherwise { rLock := true.B; rLockDma := rSelDma }
         }
-        when(cl.io.link.rspOut.bits.dstId.asBits.bit(2)) {
-          routers(c).io.rn.rspOut.bits.dstId := (cl.io.link.rspOut.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## cl.io.link.rspOut.bits.dstId.asBits.bit(0).asBits).asUInt
+
+        val cDat = clLink.datOut
+        val dDat = dma.datOut
+        val dLock = RegInit(false.B)
+        val dLockDma = RegInit(false.B)
+        val dRr = RegInit(false.B)
+        val dSelDma = dLock.?(dLockDma, (cDat.valid & dDat.valid).?(dRr, dDat.valid))
+        val dAny = dLock.?(dLockDma.?(dDat.valid, cDat.valid), cDat.valid | dDat.valid)
+        rn.datOut.valid := dAny
+        rn.datOut.bits :<= cDat.bits
+        when(dSelDma) { rn.datOut.bits :<= dDat.bits }
+        cDat.ready := dAny & !dSelDma & rn.datOut.ready
+        dDat.ready := dAny & dSelDma & rn.datOut.ready
+        when(dAny) {
+          when(rn.datOut.ready) {
+            when(rn.datOut.bits.last) { dLock := false.B; dRr := !dSelDma }
+              .otherwise { dLock := true.B; dLockDma := dSelDma }
+          }.otherwise {
+            dLock := true.B
+            dLockDma := dSelDma
+          }
         }
+
+        // Snoops & rspOut belong exclusively to caching cluster_0
+        clLink.snp :<>= rn.snp
+        rn.rspOut :<>= clLink.rspOut
+        dma.snp.valid := false.B
+        dma.snp.bits.opcode := 0.U(3); dma.snp.bits.addr := 0.U(64)
+        dma.snp.bits.txnId := 0.U(lp.txnIdBits); dma.snp.bits.srcId := 0.U(lp.nodeIdBits)
+        dma.snp.bits.dstId := 0.U(lp.nodeIdBits); dma.snp.bits.fwdId := 0.U(lp.nodeIdBits)
+        dma.snp.bits.retToSrc := false.B; dma.snp.bits.invalidate := false.B
+        dma.rspOut.ready := true.B
+
+        // Demux returning DAT_IN and RSP_IN by dstId[3] (1 -> DMA, 0 -> cluster_0)
+        val datToDma = rn.datIn.bits.dstId.asBits.bit(3)
+        clLink.datIn.valid := rn.datIn.valid & !datToDma
+        clLink.datIn.bits :<= rn.datIn.bits
+        dma.datIn.valid := rn.datIn.valid & datToDma
+        dma.datIn.bits :<= rn.datIn.bits
+        rn.datIn.ready := datToDma.?(dma.datIn.ready, clLink.datIn.ready)
+
+        val rspToDma = rn.rspIn.bits.dstId.asBits.bit(3)
+        clLink.rspIn.valid := rn.rspIn.valid & !rspToDma
+        clLink.rspIn.bits :<= rn.rspIn.bits
+        dma.rspIn.valid := rn.rspIn.valid & rspToDma
+        dma.rspIn.bits :<= rn.rspIn.bits
+        rn.rspIn.ready := rspToDma.?(dma.rspIn.ready, clLink.rspIn.ready)
+
+        if nStations == 2 then
+          val rawReqDst = rSelDma.?(dReq.bits.dstId, cReq.bits.dstId)
+          val rawDatDst = dSelDma.?(dDat.bits.dstId, cDat.bits.dstId)
+          rn.req.bits.dstId := (rawReqDst.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## rawReqDst.asBits.bit(0).asBits).asUInt
+          when(rawDatDst.asBits.bit(2)) {
+            rn.datOut.bits.dstId := (rawDatDst.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## rawDatDst.asBits.bit(0).asBits).asUInt
+          }
+          when(clLink.rspOut.bits.dstId.asBits.bit(2)) {
+            rn.rspOut.bits.dstId := (clLink.rspOut.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## clLink.rspOut.bits.dstId.asBits.bit(0).asBits).asUInt
+          }
+      else
+        routers(c).io.rn :<>= clLink
+        if nStations == 2 then
+          // Map HN target PA[9:8] -> PA[8] (HN 0..1) cleanly while reusing the identical 4-core Cluster macro
+          routers(c).io.rn.req.bits.dstId := (clLink.req.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## clLink.req.bits.dstId.asBits.bit(0).asBits).asUInt
+          when(clLink.datOut.bits.dstId.asBits.bit(2)) {
+            routers(c).io.rn.datOut.bits.dstId := (clLink.datOut.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## clLink.datOut.bits.dstId.asBits.bit(0).asBits).asUInt
+          }
+          when(clLink.rspOut.bits.dstId.asBits.bit(2)) {
+            routers(c).io.rn.rspOut.bits.dstId := (clLink.rspOut.bits.dstId.asBits.bits(lp.nodeIdBits - 1, 2) ## 0.B(1) ## clLink.rspOut.bits.dstId.asBits.bit(0).asBits).asUInt
+          }
       cl
     }
 
@@ -173,79 +260,96 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
     for s <- nClusters until nStations do tieOffRn(routers(s).io.rn, lp)
 
     // -----------------------------------------------------------------------
-    // Home Node -> Memory Bridge Aggregator (REQ / DAT_OUT mux, DAT_IN / RSP_IN demux by txnId[3:2])
+    // Home Node -> Memory Bridge Port(s)
+    //   axiMemPorts == 1: single aggregated io.mem
+    //   axiMemPorts == 2 or 4: address-interleaved memPorts(0..N-1) (1:1 when N == nStations!)
     // -----------------------------------------------------------------------
-    val reqLock = RegInit(false.B)
-    val reqLockSrc = RegInit(0.U(2))
-    val reqRr = RegInit(0.U(2))
-    val reqCands = (0 until nStations).map[Referable[Bool]](s => homeNodes(s).io.mem.req.valid)
-    val reqSel = reqLock.?(reqLockSrc, DitDahA1MemoryArbiter.select(reqCands, reqRr))
-    val reqAny = reqLock.?(
-      (0 until nStations).map(s => (reqLockSrc === s.U(2)) & reqCands(s)).reduce(_ | _),
-      reqCands.reduce(_ | _))
-    io.mem.req.valid := reqAny
-    io.mem.req.bits :<= homeNodes(0).io.mem.req.bits
-    for s <- 1 until nStations do when(reqSel === s.U(2)) { io.mem.req.bits :<= homeNodes(s).io.mem.req.bits }
-    for s <- 0 until nStations do homeNodes(s).io.mem.req.ready := reqAny & (reqSel === s.U(2)) & io.mem.req.ready
-    when(reqAny) {
-      when(io.mem.req.ready) {
-        reqLock := false.B
-        reqRr := (reqSel === (nStations - 1).U(2)).?(0.U(2), (reqSel + 1.U(2)).asBits.bits(1, 0).asUInt)
-      }.otherwise {
-        reqLock := true.B
-        reqLockSrc := reqSel
-      }
-    }
-
-    // Frame-locked DAT_OUT mux across Home Nodes
-    val datLock = RegInit(false.B)
-    val datLockSrc = RegInit(0.U(2))
-    val datRr = RegInit(0.U(2))
-    val datCands = (0 until nStations).map[Referable[Bool]](s => homeNodes(s).io.mem.datOut.valid)
-    val datSel = datLock.?(datLockSrc, DitDahA1MemoryArbiter.select(datCands, datRr))
-    val datAny = datLock.?(
-      (0 until nStations).map(s => (datLockSrc === s.U(2)) & datCands(s)).reduce(_ | _),
-      datCands.reduce(_ | _))
-    io.mem.datOut.valid := datAny
-    io.mem.datOut.bits :<= homeNodes(0).io.mem.datOut.bits
-    for s <- 1 until nStations do when(datSel === s.U(2)) { io.mem.datOut.bits :<= homeNodes(s).io.mem.datOut.bits }
-    for s <- 0 until nStations do homeNodes(s).io.mem.datOut.ready := (datSel === s.U(2)) & io.mem.datOut.ready
-    when(datAny) {
-      when(io.mem.datOut.ready) {
-        when(io.mem.datOut.bits.last) {
-          datLock := false.B
-          datRr := (datSel === (nStations - 1).U(2)).?(0.U(2), (datSel + 1.U(2)).asBits.bits(1, 0).asUInt)
-        }.otherwise {
-          datLock := true.B
-          datLockSrc := datSel
+    def aggregateHomeNodes(hnIndices: Seq[Int], outPort: Ref[CoherentLinkPort]): Unit =
+      if hnIndices.size == 1 then
+        outPort :<>= homeNodes(hnIndices.head).io.mem
+      else
+        val n = hnIndices.size
+        val idxBits = math.max(1, 32 - Integer.numberOfLeadingZeros(n - 1))
+        val reqLock = RegInit(false.B)
+        val reqLockSrc = RegInit(0.U(idxBits))
+        val reqRr = RegInit(0.U(idxBits))
+        val reqCands = hnIndices.map[Referable[Bool]](s => homeNodes(s).io.mem.req.valid)
+        val reqSel = reqLock.?(reqLockSrc, DitDahA1MemoryArbiter.select(reqCands, reqRr))
+        val reqAny = reqLock.?(
+          (0 until n).map(i => (reqLockSrc === i.U(idxBits)) & reqCands(i)).reduce(_ | _),
+          reqCands.reduce(_ | _))
+        outPort.req.valid := reqAny
+        outPort.req.bits :<= homeNodes(hnIndices.head).io.mem.req.bits
+        for (s, i) <- hnIndices.zipWithIndex.drop(1) do
+          when(reqSel === i.U(idxBits)) { outPort.req.bits :<= homeNodes(s).io.mem.req.bits }
+        for (s, i) <- hnIndices.zipWithIndex do
+          homeNodes(s).io.mem.req.ready := reqAny & (reqSel === i.U(idxBits)) & outPort.req.ready
+        when(reqAny) {
+          when(outPort.req.ready) {
+            reqLock := false.B
+            reqRr := (reqSel === (n - 1).U(idxBits)).?(0.U(idxBits), (reqSel + 1.U(idxBits)).asBits.bits(idxBits - 1, 0).asUInt)
+          }.otherwise {
+            reqLock := true.B
+            reqLockSrc := reqSel
+          }
         }
-      }.otherwise {
-        datLock := true.B
-        datLockSrc := datSel
-      }
-    }
 
-    // Memory DAT_IN & RSP_IN demux by txnId[3:2] -> HN[0..nStations-1] (always ready!)
-    val datInHn = io.mem.datIn.bits.txnId.asBits.bits(3, 2).asUInt
-    val rspInHn = io.mem.rspIn.bits.txnId.asBits.bits(3, 2).asUInt
-    io.mem.datIn.ready := true.B
-    io.mem.rspIn.ready := true.B
-    io.mem.snp.ready := false.B
-    io.mem.rspOut.valid := false.B
-    io.mem.rspOut.bits.opcode := 0.U(3); io.mem.rspOut.bits.txnId := 0.U(lp.txnIdBits)
-    io.mem.rspOut.bits.srcId := 0.U(lp.nodeIdBits); io.mem.rspOut.bits.dstId := 0.U(lp.nodeIdBits)
-    io.mem.rspOut.bits.fault := false.B; io.mem.rspOut.bits.exclusiveOk := false.B; io.mem.rspOut.bits.dirty := false.B
-    for s <- 0 until nStations do
-      homeNodes(s).io.mem.datIn.valid := io.mem.datIn.valid & (datInHn === s.U(2))
-      homeNodes(s).io.mem.datIn.bits :<= io.mem.datIn.bits
-      homeNodes(s).io.mem.rspIn.valid := io.mem.rspIn.valid & (rspInHn === s.U(2))
-      homeNodes(s).io.mem.rspIn.bits :<= io.mem.rspIn.bits
-      homeNodes(s).io.mem.snp.valid := false.B
-      homeNodes(s).io.mem.snp.bits.opcode := 0.U(3); homeNodes(s).io.mem.snp.bits.addr := 0.U(64)
-      homeNodes(s).io.mem.snp.bits.txnId := 0.U(lp.txnIdBits); homeNodes(s).io.mem.snp.bits.srcId := 0.U(lp.nodeIdBits)
-      homeNodes(s).io.mem.snp.bits.dstId := 0.U(lp.nodeIdBits); homeNodes(s).io.mem.snp.bits.fwdId := 0.U(lp.nodeIdBits)
-      homeNodes(s).io.mem.snp.bits.retToSrc := false.B; homeNodes(s).io.mem.snp.bits.invalidate := false.B
-      homeNodes(s).io.mem.rspOut.ready := true.B
+        val datLock = RegInit(false.B)
+        val datLockSrc = RegInit(0.U(idxBits))
+        val datRr = RegInit(0.U(idxBits))
+        val datCands = hnIndices.map[Referable[Bool]](s => homeNodes(s).io.mem.datOut.valid)
+        val datSel = datLock.?(datLockSrc, DitDahA1MemoryArbiter.select(datCands, datRr))
+        val datAny = datLock.?(
+          (0 until n).map(i => (datLockSrc === i.U(idxBits)) & datCands(i)).reduce(_ | _),
+          datCands.reduce(_ | _))
+        outPort.datOut.valid := datAny
+        outPort.datOut.bits :<= homeNodes(hnIndices.head).io.mem.datOut.bits
+        for (s, i) <- hnIndices.zipWithIndex.drop(1) do
+          when(datSel === i.U(idxBits)) { outPort.datOut.bits :<= homeNodes(s).io.mem.datOut.bits }
+        for (s, i) <- hnIndices.zipWithIndex do
+          homeNodes(s).io.mem.datOut.ready := datAny & (datSel === i.U(idxBits)) & outPort.datOut.ready
+        when(datAny) {
+          when(outPort.datOut.ready) {
+            when(outPort.datOut.bits.last) {
+              datLock := false.B
+              datRr := (datSel === (n - 1).U(idxBits)).?(0.U(idxBits), (datSel + 1.U(idxBits)).asBits.bits(idxBits - 1, 0).asUInt)
+            }.otherwise {
+              datLock := true.B
+              datLockSrc := datSel
+            }
+          }.otherwise {
+            datLock := true.B
+            datLockSrc := datSel
+          }
+        }
+
+        val datInHn = outPort.datIn.bits.txnId.asBits.bits(3, 2).asUInt
+        val rspInHn = outPort.rspIn.bits.txnId.asBits.bits(3, 2).asUInt
+        outPort.datIn.ready := true.B
+        outPort.rspIn.ready := true.B
+        outPort.snp.ready := false.B
+        outPort.rspOut.valid := false.B
+        outPort.rspOut.bits.opcode := 0.U(3); outPort.rspOut.bits.txnId := 0.U(lp.txnIdBits)
+        outPort.rspOut.bits.srcId := 0.U(lp.nodeIdBits); outPort.rspOut.bits.dstId := 0.U(lp.nodeIdBits)
+        outPort.rspOut.bits.fault := false.B; outPort.rspOut.bits.exclusiveOk := false.B; outPort.rspOut.bits.dirty := false.B
+        for s <- hnIndices do
+          homeNodes(s).io.mem.datIn.valid := outPort.datIn.valid & (datInHn === s.U(2))
+          homeNodes(s).io.mem.datIn.bits :<= outPort.datIn.bits
+          homeNodes(s).io.mem.rspIn.valid := outPort.rspIn.valid & (rspInHn === s.U(2))
+          homeNodes(s).io.mem.rspIn.bits :<= outPort.rspIn.bits
+          homeNodes(s).io.mem.snp.valid := false.B
+          homeNodes(s).io.mem.snp.bits.opcode := 0.U(3); homeNodes(s).io.mem.snp.bits.addr := 0.U(64)
+          homeNodes(s).io.mem.snp.bits.txnId := 0.U(lp.txnIdBits); homeNodes(s).io.mem.snp.bits.srcId := 0.U(lp.nodeIdBits)
+          homeNodes(s).io.mem.snp.bits.dstId := 0.U(lp.nodeIdBits); homeNodes(s).io.mem.snp.bits.fwdId := 0.U(lp.nodeIdBits)
+          homeNodes(s).io.mem.snp.bits.retToSrc := false.B; homeNodes(s).io.mem.snp.bits.invalidate := false.B
+          homeNodes(s).io.mem.rspOut.ready := true.B
+
+    if parameter.axiMemPorts == 1 then
+      aggregateHomeNodes(0 until nStations, io.mem.get)
+    else
+      for p <- 0 until parameter.axiMemPorts do
+        val hnGroup = (0 until nStations).filter(s => (s % parameter.axiMemPorts) == p)
+        aggregateHomeNodes(hnGroup, io.memPorts.get(p))
 
     // Aggregate status & global cluster MSHR activity (up to 4 x 16 = 64!)
     io.status.trap := clusters.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)

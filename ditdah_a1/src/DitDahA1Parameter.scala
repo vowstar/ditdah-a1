@@ -25,6 +25,10 @@ case class DitDahA1Parameter(
   clusterInterconnect: Boolean = false,
   coherentDataBits: Int = 256,
   axiDataBits: Int = 128,
+  enableSplitMmioAxi: Boolean = false,
+  enableAxiWriteCombine: Boolean = false,
+  axiMemPorts: Int = 1,
+  enableCoherentDmaPort: Boolean = false,
   pmpEntries: Int = 16,
   issueWidth: Int = 1,
   loadQueueEntries: Int = 1,
@@ -100,6 +104,7 @@ case class DitDahA1Parameter(
   require(l3CacheBytes == 0 || (powerOfTwo(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 4194304), "l3CacheBytes must be zero or a power of two between 524288 and 4194304")
   require(Set(128, 256).contains(coherentDataBits), "coherentDataBits must be 128 or 256")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
+  require(Set(1, 2, 4).contains(axiMemPorts), "axiMemPorts must be 1, 2, or 4")
   require(Set(0, 16, 64).contains(pmpEntries), "pmpEntries must be 0, 16 or 64")
 
   require(Set(1, 2).contains(loadQueueEntries), "loadQueueEntries must be one or two")
@@ -191,9 +196,14 @@ case class DitDahA1Parameter(
         "Cluster L3 supports zero, 524288, 1048576, or 2097152 total bytes")
       require(l3CacheBytes == 0 || clusterCount >= 2,
         "Cluster L3 requires at least two clusters")
+      val maxMemPorts = if clusterCount == 2 then 2 else 4
+      require(axiMemPorts <= maxMemPorts,
+        "axiMemPorts must divide the cluster bank or home-node count")
     else
       require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
       require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
+      require(axiMemPorts == 1, "Multiple AXI memory ports require clusterInterconnect")
+      require(!enableCoherentDmaPort, "Coherent DMA port requires clusterInterconnect")
 
   def validateReadSlots(): Unit =
     require(resolvedFabricReadSlots >= (if hartCount == 1 then 0 else 1) &&
@@ -255,6 +265,7 @@ case class DitDahA1Parameter(
   def clusterCount: Int = if !clusterInterconnect then 0 else (hartCount + 3) / 4
   def coherentLinkParameter: CoherentLinkParameter = CoherentLinkParameter(physicalAddressBits, coherentDataBits)
   def probeDataBits: Int = if clusterInterconnect then coherentDataBits else 64
+  def axiInterleaveShift: Int = if clusterCount >= 2 then 8 else 6
   val registerCount: Int = 32
   val pipelineStages: Int = 8
   val cacheLineBytes: Int = 64

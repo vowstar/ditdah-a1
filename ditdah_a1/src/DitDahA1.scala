@@ -20,10 +20,40 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     else
       architectureLegacy(parameter, io)
 
+  private def tieOffAuxBridge(parameter: DitDahA1Parameter, br: Interface[DitDahA1CoherentLinkAxiBridgeIO])
+    (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    br.timeTick.foreach(_ := false.B)
+    br.debugMemory.foreach { dm =>
+      dm.request.ready := true.B
+      dm.response.valid := false.B
+      dm.response.bits.data := 0.U(64)
+      dm.response.bits.fault := false.B
+      dm.response.bits.tag := 0.U(8)
+      dm.response.bits.last := true.B
+    }
+    br.mmioAxi.foreach { mm =>
+      mm.ar.ready := true.B
+      mm.aw.ready := true.B
+      mm.w.ready := true.B
+      mm.r.valid := false.B
+      mm.r.bits.id := 0.U(parameter.axiIdBits)
+      mm.r.bits.data := 0.U(parameter.axiDataBits)
+      mm.r.bits.resp := 0.U(2)
+      mm.r.bits.last := true.B
+      mm.b.valid := false.B
+      mm.b.bits.id := 0.U(parameter.axiIdBits)
+      mm.b.bits.resp := 0.U(2)
+    }
+
   private def architectureClusterRing(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
     val ring = DitDahA1ClusterRing.instantiate(parameter)
-    val bridge = DitDahA1CoherentLinkAxiBridge.instantiate(parameter)
+    val bridges = Seq.tabulate(parameter.axiMemPorts) { p =>
+      given sourcecode.Name.Machine = sourcecode.Name.Machine(if p == 0 then "bridge" else s"bridge_$p")
+      DitDahA1CoherentLinkAxiBridge.instantiate(parameter)
+    }
+    val bridge = bridges.head
+    for br <- bridges.tail do tieOffAuxBridge(parameter, br.io)
     val processorReset = if !parameter.enableJtag then io.reset else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
@@ -58,9 +88,23 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       reset
     ring.io.clock := io.clock
     ring.io.reset := processorReset
-    bridge.io.clock := io.clock
-    bridge.io.reset := processorReset
-    bridge.io.link :<>= ring.io.mem
+    for (br, p) <- bridges.zipWithIndex do
+      br.io.clock := io.clock
+      br.io.reset := processorReset
+      if parameter.axiMemPorts == 1 then
+        br.io.link :<>= ring.io.mem.get
+        io.axi.get :<>= br.io.axi
+      else
+        br.io.link :<>= ring.io.memPorts.get(p)
+        io.axiMem.get(p) :<>= br.io.axi
+    io.mmioAxi.foreach(_ :<>= bridge.io.mmioAxi.get)
+    io.dmaAxi.foreach { dmaPort =>
+      val dmaBridge = DitDahA1DmaCoherenceBridge.instantiate(parameter)
+      dmaBridge.io.clock := io.clock
+      dmaBridge.io.reset := processorReset
+      dmaBridge.io.dmaAxi :<>= dmaPort
+      ring.io.dmaLink.get :<>= dmaBridge.io.link
+    }
     ring.io.timeTick.foreach(_ := io.timeTick.get)
     bridge.io.timeTick.foreach(_ := io.timeTick.get)
     ring.io.timeSync.foreach(_ :<= bridge.io.timeSync.get)
@@ -71,13 +115,17 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         if parameter.localInterruptBase.nonEmpty then
           ring.io.interrupts.get(h).software := io.interrupts.get(h).software | bridge.io.localInterrupts.get(h).software
           ring.io.interrupts.get(h).timer := io.interrupts.get(h).timer | bridge.io.localInterrupts.get(h).timer
-    io.axi :<>= bridge.io.axi
     io.status :<= ring.io.status
 
   private def architectureSingleCluster(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
     val cluster = DitDahA1Cluster.instantiate(parameter)
-    val bridge = DitDahA1CoherentLinkAxiBridge.instantiate(parameter)
+    val bridges = Seq.tabulate(parameter.axiMemPorts) { p =>
+      given sourcecode.Name.Machine = sourcecode.Name.Machine(if p == 0 then "bridge" else s"bridge_$p")
+      DitDahA1CoherentLinkAxiBridge.instantiate(parameter)
+    }
+    val bridge = bridges.head
+    for br <- bridges.tail do tieOffAuxBridge(parameter, br.io)
     val processorReset = if !parameter.enableJtag then io.reset else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
@@ -113,9 +161,32 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     cluster.io.clock := io.clock
     cluster.io.reset := processorReset
     cluster.io.clusterId := 0.U(2)
-    bridge.io.clock := io.clock
-    bridge.io.reset := processorReset
-    bridge.io.link :<>= cluster.io.link
+    for br <- bridges do
+      br.io.clock := io.clock
+      br.io.reset := processorReset
+    if parameter.enableCoherentDmaPort then
+      val dmaBridge = DitDahA1DmaCoherenceBridge.instantiate(parameter)
+      val dmaCoord = DitDahA1SingleClusterDmaCoord.instantiate(parameter)
+      dmaBridge.io.clock := io.clock
+      dmaBridge.io.reset := processorReset
+      dmaBridge.io.dmaAxi :<>= io.dmaAxi.get
+      dmaCoord.io.clock := io.clock
+      dmaCoord.io.reset := processorReset
+      dmaCoord.io.dmaLink :<>= dmaBridge.io.link
+      for p <- 0 until parameter.axiMemPorts do
+        if parameter.axiMemPorts == 1 then
+          dmaCoord.io.clusterLinks(0) :<>= cluster.io.link.get
+        else
+          dmaCoord.io.clusterLinks(p) :<>= cluster.io.memLinks.get(p)
+        bridges(p).io.link :<>= dmaCoord.io.memLinks(p)
+    else
+      for p <- 0 until parameter.axiMemPorts do
+        if parameter.axiMemPorts == 1 then bridges(0).io.link :<>= cluster.io.link.get
+        else bridges(p).io.link :<>= cluster.io.memLinks.get(p)
+    if parameter.axiMemPorts == 1 then io.axi.get :<>= bridge.io.axi
+    else
+      for p <- 0 until parameter.axiMemPorts do io.axiMem.get(p) :<>= bridges(p).io.axi
+    io.mmioAxi.foreach(_ :<>= bridge.io.mmioAxi.get)
     cluster.io.timeTick.foreach(_ := io.timeTick.get)
     bridge.io.timeTick.foreach(_ := io.timeTick.get)
     cluster.io.timeSync.foreach(_ :<= bridge.io.timeSync.get)
@@ -126,7 +197,6 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         if parameter.localInterruptBase.nonEmpty then
           cluster.io.interrupts.get(h).software := io.interrupts.get(h).software | bridge.io.localInterrupts.get(h).software
           cluster.io.interrupts.get(h).timer := io.interrupts.get(h).timer | bridge.io.localInterrupts.get(h).timer
-    io.axi :<>= bridge.io.axi
     io.status :<= cluster.io.status
 
   private def architectureLegacy(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
@@ -228,14 +298,23 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     fabric.io.clock := io.clock
     fabric.io.reset := processorReset
     if parameter.localInterruptBase.nonEmpty then fabric.io.timeTick.get := io.timeTick.get
-    if parameter.l2CacheBytes == 0 then io.axi :<>= fabric.io.axi
+    io.mmioAxi.foreach(_ :<>= fabric.io.mmioAxi.get)
+    val (mainAxi, maintPort) = if !parameter.enableAxiWriteCombine then (fabric.io.axi, fabric.io.maintenance) else
+      val wc = DitDahA1WriteCombiner.instantiate(parameter)
+      wc.io.clock := io.clock
+      wc.io.reset := processorReset
+      wc.io.upstream :<>= fabric.io.axi
+      if parameter.enableZicbom then
+        wc.io.maintenance.get :<>= fabric.io.maintenance.get
+      (wc.io.downstream, wc.io.maintenanceOut)
+    if parameter.l2CacheBytes == 0 then io.axi.get :<>= mainAxi
     else
       val sharedCache = DitDahA1SharedCache.instantiate(parameter)
       sharedCache.io.clock := io.clock
       sharedCache.io.reset := processorReset
-      sharedCache.io.upstream :<>= fabric.io.axi
-      sharedCache.io.maintenance.foreach(_ :<>= fabric.io.maintenance.get)
-      io.axi :<>= sharedCache.io.downstream
+      sharedCache.io.upstream :<>= mainAxi
+      sharedCache.io.maintenance.foreach(_ :<>= maintPort.get)
+      io.axi.get :<>= sharedCache.io.downstream
     writes.foreach { events =>
       events.head :<= fabric.io.writeEvent.get
       // For hartCount > 1, arbiter/coherence serializes all write completions so events are mutually exclusive;
@@ -250,7 +329,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         else events
       for (core, hart) <- cores.zipWithIndex do
         val reservation = core.io.reservation.get
-        reservation.begin := io.axi.ar.valid & io.axi.ar.ready & io.axi.ar.bits.lock & (io.axi.ar.bits.id === hart.U(parameter.axiIdBits))
+        reservation.begin := io.axi.get.ar.valid & io.axi.get.ar.ready & io.axi.get.ar.bits.lock & (io.axi.get.ar.bits.id === hart.U(parameter.axiIdBits))
         val rawInvalidate = activeEvents.map { event =>
           val overlap = (0 until parameter.memoryPortBits / 64).map { word =>
             val address = if word == 0 then event.address else (event.address + (word * 8).U(64)).asBits.bits(63, 0).asUInt

@@ -231,7 +231,10 @@ class DitDahA1IO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(parameter.hartCount, new InterruptBundle)))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val axi = Aligned(new AxiBundle(parameter.axiParameter))
+  val axi = Option.when(parameter.axiMemPorts == 1)(Aligned(new AxiBundle(parameter.axiParameter)))
+  val axiMem = Option.when(parameter.axiMemPorts > 1)(Aligned(Vec(parameter.axiMemPorts, new AxiBundle(parameter.axiParameter))))
+  val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))
+  val dmaAxi = Option.when(parameter.enableCoherentDmaPort)(Flipped(new AxiBundle(parameter.axiParameter)))
   val status = Aligned(new StatusBundle)
 class DitDahA1SystemProbe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1Layers](parameter)
 class DitDahA1Probe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1Layers](parameter):
@@ -323,7 +326,7 @@ class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(paramete
   val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
 
 class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
-  val maintenance = Option.when(parameter.enableZicbom && parameter.l2CacheBytes != 0)(Aligned(new Decoupled(UInt(64))))
+  val maintenance = Option.when(parameter.enableZicbom && (parameter.l2CacheBytes != 0 || parameter.enableAxiWriteCombine))(Aligned(new Decoupled(UInt(64))))
   val writeEvent = Option.when(parameter.enableA)(Aligned(new MemoryWriteEvent(parameter)))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(UInt(64)))
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(new TimeSyncBundle))
@@ -339,6 +342,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
   val data = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
   val wideMem = Option.when(parameter.hasNativeVectorMemory)(Flipped(Vec(parameter.hartCount, new VectorWideMemPort(parameter))))
   val axi = Aligned(new AxiBundle(parameter.axiParameter))
+  val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))

@@ -17,7 +17,10 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(localHarts, new InterruptBundle)))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort)))
-  val link = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
+  val link = Option.when(!(parameter.clusterCount == 1 && parameter.axiMemPorts > 1))(
+    Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
+  val memLinks = Option.when(parameter.clusterCount == 1 && parameter.axiMemPorts > 1)(
+    Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
   val status = Aligned(new StatusBundle)
   val activeMshrs = Aligned(UInt(5))
 
@@ -68,11 +71,39 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       bank
     }
 
-    val slice = DitDahA1CoherentLinkSlice.instantiate(parameter)
-    slice.io.clock := io.clock
-    slice.io.reset := io.reset
-    slice.io.upstream :<>= xbar.io.link
-    io.link :<>= slice.io.downstream
+    if parameter.clusterCount == 1 && parameter.axiMemPorts > 1 then
+      val lp = parameter.coherentLinkParameter
+      xbar.io.link.req.ready := false.B
+      xbar.io.link.snp.valid := false.B
+      xbar.io.link.snp.bits.opcode := 0.U(3); xbar.io.link.snp.bits.addr := 0.U(64)
+      xbar.io.link.snp.bits.txnId := 0.U(lp.txnIdBits); xbar.io.link.snp.bits.srcId := 0.U(lp.nodeIdBits)
+      xbar.io.link.snp.bits.dstId := 0.U(lp.nodeIdBits); xbar.io.link.snp.bits.fwdId := 0.U(lp.nodeIdBits)
+      xbar.io.link.snp.bits.retToSrc := false.B; xbar.io.link.snp.bits.invalidate := false.B
+      xbar.io.link.rspOut.ready := true.B
+      xbar.io.link.rspIn.valid := false.B
+      xbar.io.link.rspIn.bits.opcode := 0.U(3); xbar.io.link.rspIn.bits.txnId := 0.U(lp.txnIdBits)
+      xbar.io.link.rspIn.bits.srcId := 0.U(lp.nodeIdBits); xbar.io.link.rspIn.bits.dstId := 0.U(lp.nodeIdBits)
+      xbar.io.link.rspIn.bits.fault := false.B; xbar.io.link.rspIn.bits.exclusiveOk := false.B; xbar.io.link.rspIn.bits.dirty := false.B
+      xbar.io.link.datOut.ready := true.B
+      xbar.io.link.datIn.valid := false.B
+      xbar.io.link.datIn.bits.opcode := 0.U(3); xbar.io.link.datIn.bits.txnId := 0.U(lp.txnIdBits)
+      xbar.io.link.datIn.bits.srcId := 0.U(lp.nodeIdBits); xbar.io.link.datIn.bits.dstId := 0.U(lp.nodeIdBits)
+      xbar.io.link.datIn.bits.beat := 0.U(lp.beatBits); xbar.io.link.datIn.bits.last := true.B
+      xbar.io.link.datIn.bits.data := 0.U(lp.dataBits); xbar.io.link.datIn.bits.mask := 0.U(lp.dataBytes)
+      xbar.io.link.datIn.bits.dirty := false.B; xbar.io.link.datIn.bits.fault := false.B; xbar.io.link.datIn.bits.exclusiveOk := false.B
+      for p <- 0 until parameter.axiMemPorts do
+        given sourcecode.Name.Machine = sourcecode.Name.Machine(s"link_slice_$p")
+        val sl = DitDahA1CoherentLinkSlice.instantiate(parameter)
+        sl.io.clock := io.clock
+        sl.io.reset := io.reset
+        sl.io.upstream :<>= xbar.io.memLinks.get(p)
+        io.memLinks.get(p) :<>= sl.io.downstream
+    else
+      val slice = DitDahA1CoherentLinkSlice.instantiate(parameter)
+      slice.io.clock := io.clock
+      slice.io.reset := io.reset
+      slice.io.upstream :<>= xbar.io.link
+      io.link.get :<>= slice.io.downstream
 
     val cores = Seq.tabulate(localHarts) { h =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"core_$h")

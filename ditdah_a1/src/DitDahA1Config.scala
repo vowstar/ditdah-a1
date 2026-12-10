@@ -71,6 +71,10 @@ object DitDahA1Config:
         "clusterCount" -> parameter.clusterCount,
         "coherentDataBits" -> (if parameter.clusterInterconnect then parameter.coherentDataBits else 0),
         "l3CacheBytes" -> (if parameter.clusterInterconnect then parameter.l3CacheBytes else 0),
+        "enableSplitMmioAxi" -> parameter.enableSplitMmioAxi,
+        "enableAxiWriteCombine" -> parameter.enableAxiWriteCombine,
+        "axiMemPorts" -> parameter.axiMemPorts,
+        "enableCoherentDmaPort" -> parameter.enableCoherentDmaPort,
         "isaComplete" -> false
       ),
       "target" -> ujson.Obj(

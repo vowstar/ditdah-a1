@@ -37,6 +37,7 @@ object CoherentReqOp:
   val ReadNoSnp     = 5
   val Atomic        = 6
   val CmoCleanInv   = 7
+  val WriteUnique   = 8
 
 object CoherentSnpOp:
   val SnpShared       = 0

@@ -22,11 +22,14 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     (using Arena, Context, Block, InstanceContext): Referable[UInt] =
     if !parameter.enableSsnpm then address else
       enabled.?(((virtual & address.asBits.bit(56)).?(127.B(7), 0.B(7)) ## address.asBits.bits(56, 0)).asUInt, address)
-  def device(parameter: DitDahA1Parameter, address: Referable[UInt], pbmt: Referable[UInt])
+  def physicalDevice(parameter: DitDahA1Parameter, address: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[Bool] =
-    val physical = parameter.memoryRegions.filter(_.device).foldLeft[Referable[Bool]](false.B) { (selected, region) =>
+    parameter.memoryRegions.filter(_.device).foldLeft[Referable[Bool]](false.B) { (selected, region) =>
       selected | ((address >= region.base.U(64)) & (address < (region.base + region.size).U(64)))
     }
+  def device(parameter: DitDahA1Parameter, address: Referable[UInt], pbmt: Referable[UInt])
+    (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val physical = physicalDevice(parameter, address)
     (pbmt === 2.U(2)) | ((pbmt === 0.U(2)) & physical)
   def localInterruptWindow(parameter: DitDahA1Parameter, address: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[Bool] =
