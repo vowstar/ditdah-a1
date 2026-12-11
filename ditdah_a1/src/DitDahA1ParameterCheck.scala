@@ -469,4 +469,15 @@ object DitDahA1ParameterCheck:
     )
     platformOpts.validateRtl()
     assert(DitDahA1Config.parameter(DitDahA1Config.document(platformOpts)) == platformOpts)
+    for tc <- Seq(0, 2, 4, 8) do
+      val selected = rtl.copy(triggerCount = tc, enableHwTrace = tc != 0)
+      selected.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
+      assert(DitDahA1Config.document(selected)("implementation")("extensions").arr.exists(_.str == "Sdtrig") == (tc > 0))
+    for bad <- Seq(-1, 1, 3, 6, 16) do rejects { rtl.copy(triggerCount = bad); () }
+    rejects { rtl.copy(enableDebugSba = true); () }
+    val debugFull = debugWindow.copy(enableJtag = true, jtagIdcode = Some(1L),
+      triggerCount = 4, enableDebugSba = true, enableHwTrace = true)
+    debugFull.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(debugFull)) == debugFull)
     println("Configuration contracts passed")

@@ -16,12 +16,14 @@ class DebugCsrPort extends Bundle:
   val dret = Flipped(Bool())
   val mode = Aligned(Bool())
   val step = Aligned(Bool())
+  val stepie = Aligned(Bool())
   val ebreak = Aligned(Bool())
 
 class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
   val retiredCount = Option.when(parameter.enableCounters)(Flipped(UInt(parameter.issueCountBits)))
   val debug = Option.when(parameter.enableJtag)(Aligned(new DebugCsrPort))
+  val triggerCsr = Option.when(parameter.triggerCount > 0)(Aligned(new TriggerCsrPort))
   val fpEnabled = Option.when(parameter.floatingPointBits != 0)(Aligned(Bool()))
   val roundingMode = Option.when(parameter.floatingPointBits != 0)(Aligned(UInt(3)))
   val fpDirty = Option.when(parameter.floatingPointBits != 0)(Flipped(Bool()))
@@ -93,6 +95,10 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val status = RegInit(0.U(64))
     val debugMode = Option.when(parameter.enableJtag)(RegInit(false.B))
     val debugging = debugMode.getOrElse(false.B)
+    val debugStopCount = Wire(Bool())
+    val debugStopTime = Wire(Bool())
+    debugStopCount := false.B
+    debugStopTime := false.B
     val virtualState = Option.when(parameter.enableHypervisorMode)(RegInit(false.B))
     val virtualMode = virtualState.getOrElse(false.B) & !debugging
     io.virtualMode.foreach(_ := virtualMode)
@@ -290,7 +296,17 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val vstimecmp = Option.when(parameter.enableHypervisorMode && parameter.enableSstc)(RegInit(((BigInt(1) << 64) - 1).U(64)))
     val hcounteren = Option.when(parameter.enableHypervisorMode && parameter.enableCounters)(RegInit(0.U(32)))
     val htimedelta = Option.when(parameter.enableHypervisorMode && parameter.enableCounters)(RegInit(0.U(64)))
-    val guestTime = (io.timeValue.getOrElse(0.U(64)) + htimedelta.getOrElse(0.U(64))).asBits.bits(63, 0).asUInt
+    val effectiveTime: Referable[UInt] = if parameter.enableCounters && parameter.enableJtag then
+      val prevRawTime = RegInit(0.U(64))
+      val timeOffset = RegInit(0.U(64))
+      val rawTime = io.timeValue.get
+      val delta = (rawTime - prevRawTime).asBits.bits(63, 0).asUInt
+      val nextOffset = debugStopTime.?((timeOffset + delta).asBits.bits(63, 0).asUInt, timeOffset)
+      prevRawTime := rawTime
+      timeOffset := nextOffset
+      (rawTime - nextOffset).asBits.bits(63, 0).asUInt
+    else io.timeValue.getOrElse(0.U(64))
+    val guestTime = (effectiveTime + htimedelta.getOrElse(0.U(64))).asBits.bits(63, 0).asUInt
     val guestTimerEnabled = hstce.getOrElse(false.B) & stce.getOrElse(false.B)
     val sv48 = parameter.virtualAddressBits == 48
     def storedMode(mode: Referable[Bits])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
@@ -343,7 +359,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         when(readAddress === address.U(12)) { io.readData := register; implementedLegal := true.B }
         when(io.write & (writeAddress === address.U(12))) { register := (io.writeData.asBits.bits(31, 0) & mask.B(32)).asUInt }
       for (index, register, delta) <- Seq((0, cycle, 1.U(parameter.issueCountBits)), (2, instret, io.retiredCount.get)) do
-        when(!inhibit.asBits.bit(index)) { register := (register + delta).asBits.bits(63, 0).asUInt }
+        when(!inhibit.asBits.bit(index) & !debugStopCount) { register := (register + delta).asBits.bits(63, 0).asUInt }
         when(io.write & (writeAddress === (0xb00 + index).U(12))) { register := io.writeData }
       val requests = (0 until parameter.hpmCounters).map { index =>
         val filtering = filters(index).asBits
@@ -357,7 +373,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         val writingEvent = io.write & (writeAddress === (0x323 + index).U(12))
         val request = Wire(Bool())
         request := false.B
-        when(!inhibit.asBits.bit(index + 3) & !blocked & !writing) {
+        when(!inhibit.asBits.bit(index + 3) & !debugStopCount & !blocked & !writing) {
           hpm(index) := total.bits(63, 0).asUInt
           when(total.bit(64)) { flags(index) := true.B; request := !flags(index) & !writingEvent }
         }
@@ -372,7 +388,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         request
       }
       overflowRequest.foreach(_ := requests.foldLeft[Referable[Bool]](false.B)(_ | _))
-      val values: Seq[Referable[UInt]] = Seq(cycle, virtualMode.?(guestTime, io.timeValue.get), instret) ++ hpm ++ Seq.fill(29 - parameter.hpmCounters)(0.U(64))
+      val values: Seq[Referable[UInt]] = Seq(cycle, virtualMode.?(guestTime, effectiveTime), instret) ++ hpm ++ Seq.fill(29 - parameter.hpmCounters)(0.U(64))
       for index <- 0 until 32 do
         val machineAllowed = mcounteren.map(_.asBits.bit(index)).getOrElse(false.B)
         val supervisorAllowed = if parameter.enableSupervisorMode then (privilege =/= 0.U(2)) | scounteren.get.asBits.bit(index) else true.B
@@ -502,6 +518,9 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val dscratch1 = Option.when(parameter.debugBase.nonEmpty)(RegInit(0.U(64)))
       debug.mode := debugging
       debug.step := dcsr.asBits.bit(2) & !debugging
+      debug.stepie := dcsr.asBits.bit(11)
+      debugStopCount := debugging & dcsr.asBits.bit(10)
+      debugStopTime := debugging & dcsr.asBits.bit(9)
       val hostEbreak = (savedPrivilege === 3.U(2)).?(dcsr.asBits.bit(15),
         (savedPrivilege === 1.U(2)).?(dcsr.asBits.bit(13), dcsr.asBits.bit(12)))
       debug.ebreak := (if parameter.enableHypervisorMode then virtualMode.?(
@@ -515,7 +534,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           val prv = io.writeData.asBits.bits(1, 0)
           val legalPrv = (prv === 3.B(2)) | (parameter.enableUserMode.B & (prv === 0.B(2))) |
             (parameter.enableSupervisorMode.B & (prv === 1.B(2)))
-          val mask = 0x8004 | (if parameter.enableUserMode then 0x1000 else 0) |
+          val mask = 0x8e04 | (if parameter.enableUserMode then 0x1000 else 0) |
             (if parameter.enableSupervisorMode then 0x2000 else 0) | (if parameter.enableHypervisorMode then 0x30000 else 0)
           val virtual = parameter.enableHypervisorMode.B & legalPrv & (prv =/= 3.B(2)) & io.writeData.asBits.bit(5)
           dcsr := ((dcsr.asBits & 0x1c0.B(dcsrBits)) | (io.writeData.asBits.bits(dcsrBits - 1, 0) & mask.B(dcsrBits)) |
@@ -712,7 +731,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val machineLevels = 0.B(2) ## inputs.external.asBits ## 0.B(3) ## inputs.timer.asBits ## 0.B(3) ## inputs.software.asBits ## 0.B(3)
       val supervisorLevels = if parameter.enableSupervisorMode then
         val software = softwarePending.get.asBits
-        val timer = if parameter.enableSstc then stce.get.?((io.timeValue.get >= stimecmp.get), software.bit(1)) else software.bit(1)
+        val timer = if parameter.enableSstc then stce.get.?((effectiveTime >= stimecmp.get), software.bit(1)) else software.bit(1)
         val supExt = software.bit(2) | hwSeip
         mipSwSeipWire := software.bit(2)
         0.B(4) ## supExt.asBits ## 0.B(3) ## timer.asBits ## 0.B(3) ## software.bits(0, 0) ## 0.B(1)
@@ -813,6 +832,21 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         when(io.write & (writeAddress === (0x3b0 + index).U(12)) & !locked & !predecessorLocked) {
           address(index) := io.writeData.asBits.bits(width - 1, 0).asUInt
         }
+    io.triggerCsr.foreach { tc =>
+      tc.readAddress := readAddress
+      tc.write := io.write
+      tc.writeAddress := writeAddress
+      tc.writeData := io.writeData
+      tc.debugMode := debugging
+      tc.mTrap := io.trap & !supervisorTrap
+      tc.mret := io.mret
+      tc.trapDestPriv := supervisorTrap.?(1.U(2), 3.U(2))
+      tc.trapDestVirt := guestTrap
+      when(tc.csrHit) {
+        io.readData := tc.csrReadData
+        implementedLegal := true.B
+      }
+    }
     if parameter.enableUserMode then
       Seq(0x306, 0x30a).foreach { address =>
         when(readAddress === address.U(12)) { implementedLegal := true.B }
@@ -848,8 +882,10 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         hypervisorStateAllowed := !virtualMode | (io.readAddress =/= 0x10a.U(12)) |
           (machineStateen.get(0).asBits.bit(0) & hypervisorStateen.get(0).asBits.bit(0))
       }
-    io.legal := implementedLegal & privilegeAllowed & !hostTvm & !guestTvm & machineStateAllowed & hypervisorStateAllowed
+    val guestScontext = parameter.enableHypervisorMode.B & (parameter.triggerCount > 0).B &
+      parameter.enableSupervisorMode.B & virtualMode & (io.readAddress === 0x5a8.U(12))
+    io.legal := implementedLegal & privilegeAllowed & !hostTvm & !guestTvm & !guestScontext & machineStateAllowed & hypervisorStateAllowed
     io.virtualInstruction.foreach(_ := virtualAccess | (virtualMode & implementedLegal & machineStateAllowed &
-      (requiredPrivilege =/= 3.U(2)) & (!privilegeAllowed | guestTvm | !hypervisorStateAllowed)))
+      (requiredPrivilege =/= 3.U(2)) & (!privilegeAllowed | guestTvm | guestScontext | !hypervisorStateAllowed)))
 
     DitDahA1CoreFormal.csr(parameter, io, hgatp, mipPendingWire, mipSwSeipWire)

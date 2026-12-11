@@ -75,6 +75,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dm.io.dmi :<>= dmiBridge.io.downstream
       dm.io.memory :<>= bridge.io.debugMemory.get
       dm.io.memoryHart := bridge.io.debugHart.get
+      dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
       requestedReset.value := (io.reset.asBool | io.systemReset.get | dm.io.ndmreset).asReset
       val reset = DebugReset.release(io.clock, requestedReset.value)
@@ -119,6 +120,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     ring.io.setSupervisorSoftware.foreach(_ :<= bridge.io.setSupervisorSoftware.get)
     ring.io.resetVector.foreach(_ :<= io.resetVector.get)
     io.hartSleep.foreach(_ :<= ring.io.hartSleep.get)
+    io.hwTrace.foreach(_ :<>= ring.io.hwTrace.get)
     io.status :<= ring.io.status
 
   private def architectureSingleCluster(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
@@ -151,6 +153,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dm.io.dmi :<>= dmiBridge.io.downstream
       dm.io.memory :<>= bridge.io.debugMemory.get
       dm.io.memoryHart := bridge.io.debugHart.get
+      dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
       requestedReset.value := (io.reset.asBool | io.systemReset.get | dm.io.ndmreset).asReset
       val reset = DebugReset.release(io.clock, requestedReset.value)
@@ -205,6 +208,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     cluster.io.setSupervisorSoftware.foreach(_ :<= bridge.io.setSupervisorSoftware.get)
     cluster.io.resetVector.foreach(_ :<= io.resetVector.get)
     io.hartSleep.foreach(_ :<= cluster.io.hartSleep.get)
+    io.hwTrace.foreach(_ :<>= cluster.io.hwTrace.get)
     io.status :<= cluster.io.status
 
   private def architectureLegacy(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
@@ -237,6 +241,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dm.io.dmi :<>= bridge.io.downstream
       dm.io.memory :<>= fabric.io.debugMemory.get
       dm.io.memoryHart := fabric.io.debugHart.get
+      dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
       requestedReset.value := (io.reset.asBool | io.systemReset.get | dm.io.ndmreset).asReset
       val reset = DebugReset.release(io.clock, requestedReset.value)
@@ -274,6 +279,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       core.io.supervisorExternal.foreach(_ := io.supervisorExternal.get(hart))
       core.io.setSupervisorSoftware.foreach(_ := fabric.io.setSupervisorSoftware.get(hart))
       core.io.resetVector.foreach(_ := io.resetVector.get(hart))
+      io.hwTrace.foreach(_(hart) :<>= core.io.hwTrace.get)
       io.hartSleep.foreach(_(hart) := core.io.status.sleep)
       fabric.io.wideMem.foreach(_(hart) :<>= core.io.wideMem.get)
       fabric.io.instruction(hart) :<>= core.io.instruction

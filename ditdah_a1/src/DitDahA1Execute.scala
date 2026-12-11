@@ -70,6 +70,9 @@ object DitDahA1Alu:
     out.fpWrite.foreach(_ := in.decoded.fpWrite.get)
     out.fpFlags.foreach(_ := 0.U)
     out.vector.foreach(_ := false.B)
+    out.triggerDebug.foreach(_ := false.B)
+    out.triggerMask.foreach(_ := 0.U(parameter.triggerCount))
+    out.branchTaken.foreach(_ := false.B)
     out.vectorCsrUpdate.foreach { u =>
       u.valid := false.B
       u.writeVtypeVl := false.B
@@ -119,6 +122,7 @@ object DitDahA1Alu:
     val npc1 = t1.?(tgt1, seqPc1)
     when(isCtrl1) {
       out1.nextPc := npc1
+      out1.branchTaken.foreach(_ := t1)
       when(isJal1) { out1.value := seqPc1 }
     }
     val predT1 = if parameter.enableBranchPrediction then pkt1.decoded.instruction.predictedTaken else false.B
@@ -289,6 +293,7 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     val target = (op === Jalr.U(operationBits)).?((addImm.asBits.bits(63, 1) ## 0.B(1)).asUInt, pcImm)
     io.jumpTarget := target
     when(taken) { out.nextPc := target }
+    out.branchTaken.foreach(_ := taken)
     val predictedTaken = if parameter.enableBranchPrediction then insn.predictedTaken else false.B
     io.conditionalRedirect := (if parameter.branchPredictorEntries == 0 then
       (taken ^ predictedTaken) & (d.immediate =/= insn.length)
