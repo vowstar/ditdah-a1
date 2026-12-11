@@ -108,7 +108,7 @@ def main() -> int:
     dcache_sv = dcache_rtl / "DitDahA1DataCache.sv"
     dcache_mut = _mutate_first(
         dcache_sv,
-        r"(wire\s+earlyLoad_respValid_0\s*=\s*earlyPending & ~\(invalidating & probeRequest_address\[12:6\] == earlyLineIdx\)\s*)& _GEN_\d+_layerCapture (& hit;)",
+        r"(wire\s+earlyLoad_respValid_0\s*=\s*earlyPending & ~\(invalidating & (?:probeRequest_address\[12:6\]|invalidateIndex_layerCapture) == earlyLineIdx\)\s*)& _GEN_\d+_layerCapture (& hit;)",
         r"\g<1>\g<2>",
     )
     rq_sv = rq_rtl / "DitDahA1ReadQueue.sv"
@@ -140,7 +140,7 @@ def main() -> int:
         dict(work_dir=out_root / "sby", rtl_dir=dcache_rtl, top="DitDahA1DataCache",
              tag="dcache_bmc", mode="bmc", depth=8, expect_pass=True),
         dict(work_dir=out_root / "sby", rtl_dir=dcache_rtl, top="DitDahA1DataCache",
-             tag="dcache_cover", mode="cover", depth=10, include_safety=False, include_cover=True, expect_pass=True),
+             tag="dcache_cover", mode="cover", depth=14, include_safety=False, include_cover=True, expect_pass=True),
         dict(work_dir=out_root / "sby", rtl_dir=rq_rtl, top="DitDahA1ReadQueue",
              tag="rq_bmc", mode="bmc", depth=12, expect_pass=True),
         dict(work_dir=out_root / "sby", rtl_dir=rq_rtl, top="DitDahA1ReadQueue",

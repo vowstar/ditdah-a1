@@ -33,8 +33,10 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val io = summon[Interface[DitDahA1InstructionCacheIO]]
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
-    val indexBits = Integer.numberOfTrailingZeros(parameter.iCacheBytes) - 6
+    val ways = parameter.iCacheWays
+    val indexBits = Integer.numberOfTrailingZeros(parameter.iCacheBytes / ways) - 6
     val lines = parameter.iCacheBytes / 64
+    val wayLines = lines / ways
     val tagBits = parameter.physicalAddressBits - indexBits - 6
     val banks = parameter.fetchWords
     val bankBits = Integer.numberOfTrailingZeros(banks)
@@ -49,6 +51,10 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val wide = Option.when(banks > 1)(Reg(Bool()))
     val fault = Reg(Bool())
     val valid = RegInit(0.B(lines))
+    val way = Option.when(ways == 2)(RegInit(0.U(1)))
+    val selectedWay = Wire(UInt(1))
+    selectedWay := way.getOrElse(0.U(1))
+    val lru = Option.when(ways == 2)(RegInit(0.B(wayLines)))
     val word = Reg(UInt(4))
     val bypass = Reg(Bool())
     val halfword = Option.when(parameter.enableC)(Reg(Bool()))
@@ -95,7 +101,8 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       }
     }
     val index = address.asBits.bits(indexBits + 5, 6).asUInt
-    val mask = (1.U(lines) << index).asBits.bits(lines - 1, 0)
+    val lineIndex = if ways == 1 then index else (selectedWay.asBits ## index.asBits).asUInt
+    val mask = (1.U(lines) << lineIndex).asBits.bits(lines - 1, 0)
     val demandWord = address.asBits.bits(5, 2).asUInt
     val burst = if parameter.enableBurstRefill then !bypass else false.B
     val refillWord = if parameter.enableBurstRefill then 0.U(4) else word
@@ -137,27 +144,45 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val complete = word === 15.U(4)
     val refillPair = if banks == 2 && parameter.enableBurstRefill then wide.get & !address.asBits.bit(2) else false.B
 
-    val wordReads = (0 until banks).map { bank =>
-      val selected = if banks == 1 then true.B else offered.address.asBits.bits(bankBits + 1, 2).asUInt === bank.U(bankBits)
-      val writing = if banks == 1 then filling else filling & (word.asBits.bits(bankBits - 1, 0).asUInt === bank.U(bankBits))
-      val writeWord = if banks == 1 then word else word.asBits.bits(3, bankBits).asUInt
-      StorageArray("instructions", parameter.iCacheBytes / (4 * banks), 32,
-        offered.address.asBits.bits(indexBits + 5, bankBits + 2).asUInt,
-        (index.asBits ## writeWord.asBits).asUInt, writeData, writing, readArray & (fullRead | selected), io.clock)
+    val wayWordReads = (0 until ways).map { w =>
+      val wayWr = if ways == 1 then filling else filling & (selectedWay === w.U(1))
+      val bankReads = (0 until banks).map { bank =>
+        val selected = if banks == 1 then true.B else offered.address.asBits.bits(bankBits + 1, 2).asUInt === bank.U(bankBits)
+        val writing = if banks == 1 then wayWr else wayWr & (word.asBits.bits(bankBits - 1, 0).asUInt === bank.U(bankBits))
+        val writeWord = if banks == 1 then word else word.asBits.bits(3, bankBits).asUInt
+        StorageArray("instructions", parameter.iCacheBytes / (4 * banks * ways), 32,
+          offered.address.asBits.bits(indexBits + 5, bankBits + 2).asUInt,
+          (index.asBits ## writeWord.asBits).asUInt, writeData, writing, readArray & (fullRead | selected), io.clock)
+      }
+      if banks == 1 then bankReads.head
+      else
+        val block = bankReads.reverse.map(_.asBits).reduce(_ ## _).asUInt
+        val shift = (address.asBits.bits(bankBits + 1, 2) ## 0.B(5)).asUInt
+        val suffix = (block >> shift).asBits.bits(32 * banks - 1, 0).asUInt
+        wide.get.?(suffix, suffix.asBits.bits(31, 0).asUInt)
     }
-    val wordRead = if banks == 1 then wordReads.head else
-      val block = wordReads.reverse.map(_.asBits).reduce(_ ## _).asUInt
-      val shift = (address.asBits.bits(bankBits + 1, 2) ## 0.B(5)).asUInt
-      val suffix = (block >> shift).asBits.bits(32 * banks - 1, 0).asUInt
-      wide.get.?(suffix, suffix.asBits.bits(31, 0).asUInt)
+    val tagReads = (0 until ways).map { w =>
+      val wayTagWr = if ways == 1 then filling & complete else filling & complete & (selectedWay === w.U(1))
+      StorageArray("tags", wayLines, tagBits,
+        offered.address.asBits.bits(indexBits + 5, 6).asUInt, index,
+        address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt, wayTagWr, readArray, io.clock)
+    }
+    val addrTag = address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt
+    val wayValids = (0 until ways).map(w => (valid.asUInt >> index).asBits.bit(w * wayLines))
+    val wayMatches = (0 until ways).map(w => wayValids(w) & (tagReads(w) === addrTag))
+    val cacheAllowed = (pbmt.getOrElse(0.U(2)) === 0.U(2)) & !DitDahA1Memory.debugWindow(parameter, address, 0.U(3))
+    val hit = cacheAllowed & wayMatches.reduce(_ | _)
+    if ways == 2 then
+      val hitWay = wayMatches(0).?(0.U(1), 1.U(1))
+      val victimWay = (!wayValids(0)).?(0.U(1), (!wayValids(1)).?(1.U(1), (lru.get.asUInt >> index).asBits.bit(0).?(1.U(1), 0.U(1))))
+      when(lookup) {
+        selectedWay := hit.?(hitWay, victimWay)
+        way.get := selectedWay
+      }
+    val wordRead = if ways == 1 then wayWordReads.head else (selectedWay === 0.U(1)).?(wayWordReads.head, wayWordReads(1))
     val lookupCount = if banks == 1 then 1.U(1) else wide.get.?(
       (banks.U(parameter.fetchCountBits) - address.asBits.bits(bankBits + 1, 2).asUInt).asBits.bits(parameter.fetchCountBits - 1, 0).asUInt,
       1.U(parameter.fetchCountBits))
-    val tagRead = StorageArray("tags", lines, tagBits,
-      offered.address.asBits.bits(indexBits + 5, 6).asUInt, index,
-      address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt, filling & complete, readArray, io.clock)
-    val hit = (pbmt.getOrElse(0.U(2)) === 0.U(2)) & !DitDahA1Memory.debugWindow(parameter, address, 0.U(3)) & (valid.asUInt >> index).asBits.bit(0) &
-      (tagRead === address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt)
     val lookupHit = lookup & hit & !abort
     localLookupHit := lookup & hit & !killed
     up.response.valid := lookupHit | (state === 5.U(3))
@@ -170,6 +195,14 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       val localPromote = pendingValid.get & (idle | (readAhead & io.localResponseValid.get & io.localResponseReady.get))
       ready := !pendingValid.get | localPromote
     }
+
+    val refillCompleteNonBurst = received & !burst & !abort & !responseFault & !bypass & complete
+    val refillCompleteBurst = if parameter.enableBurstRefill then (state === 6.U(3)) & terminal.get & !abort & !fault else false.B
+    if ways == 2 then
+      val lruBit = (1.U(wayLines) << index).asBits.bits(wayLines - 1, 0)
+      when(lookupHit | refillCompleteNonBurst | refillCompleteBurst) {
+        lru.get := (lru.get & ~lruBit) | (selectedWay === 0.U(1)).?(lruBit, 0.B(wayLines))
+      }
 
     when(lookup) {
       when(abort) { state := 5.U(3) }.otherwise {

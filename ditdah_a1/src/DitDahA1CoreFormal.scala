@@ -22,13 +22,134 @@ object DitDahA1CoreFormal:
     probeState: Option[Referable[UInt]],
     parkedValid: Option[Referable[Bool]],
     replayValid: Option[Referable[Bool]],
-    earlyPending: Option[Referable[Bool]]
+    earlyPending: Option[Referable[Bool]],
+    dataRdEn: Referable[Bool],
+    dataWrEnPerWay: Seq[Referable[Bool]],
+    dataRdAddr: Referable[UInt],
+    dataWrAddr: Referable[UInt],
+    tagRdEn: Referable[Bool],
+    tagWrEnPerWay: Seq[Referable[Bool]],
+    tagRdAddr: Referable[UInt],
+    tagWrAddr: Referable[UInt],
+    dirtyRdEn: Referable[Bool],
+    dirtyWrEnPerWay: Seq[Referable[Bool]],
+    dirtyRdAddr: Referable[UInt],
+    dirtyWrAddr: Referable[UInt],
+    parkedValidVec: Seq[Referable[Bool]],
+    parkedCtxVec: Seq[Referable[DataCacheContext]],
+    activeRequest: Referable[MemoryRequest],
+    hitResponse: Referable[Bool],
+    storeCommitEvent: Referable[Bool],
+    parkSignal: Option[Referable[Bool]],
+    offeredSignal: Option[Referable[Bool]],
+    probeMshrInvalidating: Referable[Bool],
+    probeMatch: Option[Referable[Bool]],
+    invalidateIndex: Referable[UInt],
+    activeInvalidated: Referable[Bool],
+    switchSignal: Option[Referable[Bool]],
+    restoreSignal: Option[Referable[Bool]],
+    matchSelVec: Seq[Referable[Bool]],
+    firstSelVec: Seq[Referable[Bool]]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
+    val ways = parameter.dCacheWays
+    // READ_FIRST SRAM zero-RUW invariants across all ways and arrays.
+    DitDahA1Formal.safety(parameter):
+      for w <- 0 until ways do
+        DitDahA1Formal.assertActive(
+          !(dataRdEn & dataWrEnPerWay(w) & (dataRdAddr === dataWrAddr)),
+          s"dcache_no_ruw_data_way_$w"
+        )
+        DitDahA1Formal.assertActive(
+          !(tagRdEn & tagWrEnPerWay(w) & (tagRdAddr === tagWrAddr)),
+          s"dcache_no_ruw_tag_way_$w"
+        )
+        if parameter.dCacheWriteback then
+          DitDahA1Formal.assertActive(
+            !(dirtyRdEn & dirtyWrEnPerWay(w) & (dirtyRdAddr === dirtyWrAddr)),
+            s"dcache_no_ruw_dirty_way_$w"
+          )
+      if parkedValidVec.nonEmpty then
+        val activeIdx = activeRequest.address.asBits.bits(indexBits + 5, 6).asUInt
+        val activeBusy = state =/= 0.U(3)
+        for p <- parkedValidVec.indices do
+          val pIdx = parkedCtxVec(p).request.address.asBits.bits(indexBits + 5, 6).asUInt
+          DitDahA1Formal.assertActive(
+            !(activeBusy & parkedValidVec(p)) | (activeRequest.tag =/= parkedCtxVec(p).request.tag),
+            s"dcache_mshr_distinct_tag_active_p$p"
+          )
+          DitDahA1Formal.assertActive(
+            !(activeBusy & parkedValidVec(p)) | (activeIdx =/= pIdx),
+            s"dcache_mshr_distinct_set_active_p$p"
+          )
+          for q <- (p + 1) until parkedValidVec.size do
+            val qIdx = parkedCtxVec(q).request.address.asBits.bits(indexBits + 5, 6).asUInt
+            DitDahA1Formal.assertActive(
+              !(parkedValidVec(p) & parkedValidVec(q)) | (parkedCtxVec(p).request.tag =/= parkedCtxVec(q).request.tag),
+              s"dcache_mshr_distinct_tag_p${p}_p$q"
+            )
+            DitDahA1Formal.assertActive(
+              !(parkedValidVec(p) & parkedValidVec(q)) | (pIdx =/= qIdx),
+              s"dcache_mshr_distinct_set_p${p}_p$q"
+            )
+        // Never park while a downstream offer is pending.
+        parkSignal.foreach { p =>
+          offeredSignal.foreach { o =>
+            DitDahA1Formal.assertActive(!p | !o, "dcache_park_requires_not_offered")
+          }
+        }
+        // Invalidating probe matching an in-flight or parked MSHR line sets invalidated even when probeMatch is false.
+        val probeMissInv = probeMshrInvalidating & !probeMatch.getOrElse(false.B)
+        val waitingActive = (state === 3.U(3)) | (if parameter.enableDataBurstRefill then state === 5.U(3) else false.B)
+        val activeMatchInv = probeMissInv & waitingActive & (activeIdx === invalidateIndex)
+        val sw = switchSignal.getOrElse(false.B)
+        val rst = restoreSignal.getOrElse(false.B)
+        val prevActiveHitNoSw = RegInit(false.B)
+        val noActChange = !sw & !(io.upstream.request.valid & io.upstream.request.ready) & !(io.downstream.response.valid & io.downstream.response.ready)
+        prevActiveHitNoSw := activeMatchInv & noActChange
+        DitDahA1Formal.assertActive(!prevActiveHitNoSw | activeInvalidated, "dcache_probe_miss_invalidates_active_mshr")
+        for p <- parkedValidVec.indices do
+          val pIdx = parkedCtxVec(p).request.address.asBits.bits(indexBits + 5, 6).asUInt
+          val parkedMatchInv = probeMissInv & parkedValidVec(p) & (pIdx === invalidateIndex)
+          val prevParkedStay = RegInit(false.B)
+          prevParkedStay := parkedMatchInv & !(sw & matchSelVec(p)) & !(rst & firstSelVec(p))
+          DitDahA1Formal.assertActive(!prevParkedStay | parkedCtxVec(p).invalidated, s"dcache_probe_miss_invalidates_parked_mshr_$p")
+          val prevSwToParked = RegInit(false.B)
+          prevSwToParked := activeMatchInv & sw & matchSelVec(p)
+          DitDahA1Formal.assertActive(!prevSwToParked | parkedCtxVec(p).invalidated, s"dcache_probe_miss_invalidates_switched_to_parked_$p")
+          val prevSwToActive = RegInit(false.B)
+          prevSwToActive := parkedMatchInv & sw & matchSelVec(p)
+          DitDahA1Formal.assertActive(!prevSwToActive | activeInvalidated, s"dcache_probe_miss_invalidates_switched_to_active_$p")
+        // Downstream request handshake stability under backpressure.
+        val prevDownStall = RegInit(false.B)
+        val prevDownAddr = Reg(UInt(64))
+        val prevDownTag = Reg(UInt(8))
+        val prevDownWr = Reg(Bool())
+        prevDownStall := io.downstream.request.valid & !io.downstream.request.ready
+        prevDownAddr := io.downstream.request.bits.address
+        prevDownTag := io.downstream.request.bits.tag
+        prevDownWr := io.downstream.request.bits.write
+        DitDahA1Formal.assertActive(!prevDownStall | io.downstream.request.valid, "dcache_down_req_valid_stable")
+        DitDahA1Formal.assertActive(
+          !prevDownStall | ((io.downstream.request.bits.address === prevDownAddr) &
+            (io.downstream.request.bits.tag === prevDownTag) &
+            (io.downstream.request.bits.write === prevDownWr)),
+          "dcache_down_req_bits_stable"
+        )
+    if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate then
+      DitDahA1Formal.cover(parameter):
+        if parkedValidVec.nonEmpty then
+          DitDahA1Formal.coverActive(parkedValidVec.foldLeft[Referable[Bool]](false.B)(_ | _) & hitResponse, "dcache_cover_hit_under_miss")
+          val activeIdxCov = activeRequest.address.asBits.bits(indexBits + 5, 6).asUInt
+          val waitingCov = (state === 3.U(3)) | (if parameter.enableDataBurstRefill then state === 5.U(3) else false.B)
+          val probeMissCov = probeMshrInvalidating & !probeMatch.getOrElse(false.B) & waitingCov & (activeIdxCov === invalidateIndex)
+          DitDahA1Formal.coverActive(probeMissCov, "dcache_cover_probe_miss_invalidates_mshr")
+        if parameter.dCacheWriteAllocate then
+          DitDahA1Formal.coverActive(storeCommitEvent, "dcache_cover_write_allocate_commit")
+
     io.probe.clean.foreach { clean =>
-      val ways = parameter.dCacheWays
       val wayWords = words / ways
       DitDahA1Formal.safety(parameter):
         val cleanOk = (dirtyLines.map(_ === 0.B(words / 8)).getOrElse(true.B)) &
@@ -242,6 +363,98 @@ object DitDahA1CoreFormal:
           val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
           DitDahA1Formal.coverActive(active, "translation_cover_implicit_guest_exec_only_with_mxr")
 
+  def lsu(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1LsuIO],
+    sbValid: Seq[Referable[Bool]],
+    sbAddr: Seq[Referable[UInt]],
+    sbData: Seq[Referable[UInt]],
+    sbMask: Seq[Referable[UInt]],
+    sbHead: Referable[UInt],
+    sbCount: Referable[UInt],
+    sbDraining: Referable[Bool],
+    sbSnoopDrain: Referable[Bool],
+    demandLocked: Referable[Bool],
+    demandReqSelected: Referable[Bool],
+    demandFire: Referable[Bool],
+    stlfFire: Referable[Bool],
+    stlfPartialHit: Referable[Bool],
+    sbEnqFire: Referable[Bool],
+    sbCoalesceFire: Referable[Bool],
+    sbDrainFire: Referable[Bool],
+    ldDw: Referable[UInt],
+    ldReqMask: Referable[UInt],
+    fwdMask: Referable[UInt],
+    fwdData: Referable[UInt],
+    currentAtomic: Referable[Bool],
+    block: Referable[Bool],
+    curDevice: Referable[Bool],
+    curPbmt: Referable[UInt]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    val sbN = parameter.storeBufferEntries
+    val sbBits = Integer.numberOfTrailingZeros(sbN)
+    val sbEmpty = (sbCount === 0.U(sbBits + 1)) & !sbDraining
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(sbCount <= sbN.U(sbBits + 1), "lsu_sb_count_bounded")
+      val popCount = sbValid.map(v => (0.B(sbBits) ## v.asBits).asUInt).reduce((a, b) => (a + b).asBits.bits(sbBits, 0).asUInt)
+      DitDahA1Formal.assertActive(popCount === sbCount, "lsu_sb_valid_matches_count")
+      val headValid = Wire(Bool()); headValid := sbValid(0)
+      for i <- 1 until sbN do when(sbHead === i.U(sbBits)) { headValid := sbValid(i) }
+      DitDahA1Formal.assertActive(!sbDraining | ((sbCount > 0.U(sbBits + 1)) & headValid), "lsu_sb_draining_head_valid")
+      for i <- 0 until sbN do
+        DitDahA1Formal.assertActive(!sbValid(i) | (sbMask(i) =/= 0.U(8)), s"lsu_sb_entry_nonzero_mask_$i")
+
+      // STLF byte-mask consistency: full hit covers every requested byte and never leaks to memory.
+      DitDahA1Formal.assertActive(!stlfFire | ((fwdMask.asBits & ldReqMask.asBits).asUInt === ldReqMask), "lsu_stlf_mask_covers_load")
+      DitDahA1Formal.assertActive(!stlfFire | !demandFire, "lsu_stlf_suppresses_mem_req")
+      for b <- 0 until 8 do
+        val anyByteSource = (0 until sbN).map(i => sbValid(i) & (sbAddr(i) === ldDw) & sbMask(i).asBits.bit(b)).reduce(_ | _)
+        DitDahA1Formal.assertActive(!(stlfFire & ldReqMask.asBits.bit(b)) | anyByteSource, s"lsu_stlf_byte_${b}_has_sb_source")
+
+      // Drain-before-AMO / LR-SC / cbo / Device / NC / partial-STLF invariants.
+      val orderedDemand = demandFire & (currentAtomic | block | curDevice | (curPbmt =/= 0.U(2)))
+      DitDahA1Formal.assertActive(!orderedDemand | sbEmpty, "lsu_sb_drained_before_ordered_op")
+      val loadDemand = demandFire & !io.memory.request.bits.write & !io.memory.request.bits.atomic & (io.memory.request.bits.cacheOperation === 0.U(2))
+      DitDahA1Formal.assertActive(!loadDemand | ((fwdMask.asBits & ldReqMask.asBits).asUInt === 0.U(8)), "lsu_sb_no_stlf_overlap_on_mem_load")
+
+      // External snoop address match forces SB drain priority over new unlocked demand requests.
+      DitDahA1Formal.assertActive(
+        !(sbSnoopDrain & (sbCount > 0.U(sbBits + 1)) & !sbDraining & !demandLocked) | !demandReqSelected,
+        "lsu_sb_snoop_prioritizes_drain"
+      )
+
+      // Memory request channel handshake stability under stall.
+      val prevStall = RegInit(false.B)
+      val prevAddr = Reg(UInt(64))
+      val prevWr = Reg(Bool())
+      val prevMask = Reg(UInt(8))
+      val prevData = Reg(UInt(64))
+      val prevTag = Reg(UInt(8))
+      prevStall := io.memory.request.valid & !io.memory.request.ready
+      prevAddr := io.memory.request.bits.address
+      prevWr := io.memory.request.bits.write
+      prevMask := io.memory.request.bits.mask
+      prevData := io.memory.request.bits.data
+      prevTag := io.memory.request.bits.tag
+      DitDahA1Formal.assertActive(!prevStall | io.memory.request.valid, "lsu_mem_req_valid_stable")
+      DitDahA1Formal.assertActive(
+        !prevStall | ((io.memory.request.bits.address === prevAddr) &
+          (io.memory.request.bits.write === prevWr) &
+          (io.memory.request.bits.mask === prevMask) &
+          (io.memory.request.bits.data === prevData) &
+          (io.memory.request.bits.tag === prevTag)),
+        "lsu_mem_req_bits_stable"
+      )
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(sbEnqFire, "lsu_cover_sb_enq")
+      DitDahA1Formal.coverActive(sbCoalesceFire, "lsu_cover_sb_coalesce")
+      DitDahA1Formal.coverActive(stlfFire, "lsu_cover_stlf_full_hit")
+      DitDahA1Formal.coverActive(stlfPartialHit, "lsu_cover_stlf_partial_overlap")
+      DitDahA1Formal.coverActive(sbSnoopDrain & sbDrainFire, "lsu_cover_sb_snoop_drain")
+
   def backend(
     parameter: DitDahA1Parameter,
     memoryValid: Referable[Bool],
@@ -256,7 +469,10 @@ object DitDahA1CoreFormal:
     enterDebug: Referable[Bool],
     debugBreakPending: Option[Referable[Bool]],
     haltReq: Referable[Bool],
-    debugCause: Option[Referable[UInt]]
+    debugCause: Option[Referable[UInt]],
+    issued: Referable[Bool],
+    decodedPacket0: Referable[DecodedPacket],
+    sbEmpty: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -284,3 +500,8 @@ object DitDahA1CoreFormal:
         DitDahA1Formal.assertActive(!(enterDebug & debugBreakPending.get & haltReq) | (debugCause.get === 1.U(3)), "backend_debug_ebreak_beats_haltreq")
       DitDahA1Formal.cover(parameter):
         DitDahA1Formal.coverActive(enterDebug & debugBreakPending.get & haltReq, "backend_cover_debug_ebreak_with_haltreq")
+    if parameter.storeBufferEntries > 0 then
+      DitDahA1Formal.safety(parameter):
+        val isFence = (decodedPacket0.operation === DitDahA1Isa.Fence.U(DitDahA1Isa.operationBits)) |
+          (decodedPacket0.operation === DitDahA1Isa.FenceI.U(DitDahA1Isa.operationBits))
+        DitDahA1Formal.assertActive(!(issued & isFence & !decodedPacket0.instruction.fault) | sbEmpty, "backend_fence_requires_sb_empty")

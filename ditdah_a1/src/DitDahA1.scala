@@ -284,7 +284,9 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       fabric.io.wideMem.foreach(_(hart) :<>= core.io.wideMem.get)
       fabric.io.instruction(hart) :<>= core.io.instruction
       core.io.fetchLine.foreach(_ := fabric.io.fetchLine.get)
-      if parameter.dCacheBytes == 0 then fabric.io.data(hart) :<>= core.io.data
+      if parameter.dCacheBytes == 0 then
+        fabric.io.data(hart) :<>= core.io.data
+        core.io.snoopAlert.foreach { s => s.valid := false.B; s.lineAddr := 0.U(58) }
       else
         val cache =
           given sourcecode.Name.Machine = sourcecode.Name.Machine(s"data_cache_$hart")
@@ -293,6 +295,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         cache.io.reset := processorReset
         cache.io.upstream :<>= core.io.data
         cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
+        core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
         fabric.io.data(hart) :<>= cache.io.downstream
         if parameter.dCacheWriteback && parameter.hartCount > 1 then
           given ClockScope = ClockScope.posedge(io.clock)
