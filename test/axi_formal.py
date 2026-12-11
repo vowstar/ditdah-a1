@@ -101,6 +101,24 @@ def main() -> int:
     # 6. HomeNode with enableCoherentDmaPort=true (16-hart ring, snoop filter)
     hn_rtl, gen_times["HomeNodeDma"] = build_unit(cfg_dma, "DitDahA1HomeNode", out_root / "hn_dma")
 
+    # 7. ClusterL2Bank (4-hart single cluster, 128 KiB L2: stale Release + single-cluster WB-snoop)
+    cfg_l2 = base_cluster_config(harts=4, l2_bytes=131072, vector=False)
+    l2_rtl, gen_times["ClusterL2Bank"] = build_unit(cfg_l2, "DitDahA1ClusterL2Bank", out_root / "l2_bank")
+
+    # 8. ClusterCrossbar with executable non-dataCacheable Boot ROM (64B I$ burst fetch routing)
+    cfg_xbar = base_cluster_config(harts=4, l2_bytes=131072, vector=False)
+    cfg_xbar["memoryRegions"] = list(cfg_xbar["memoryRegions"]) + [
+        {"base": "268435456", "size": "65536", "readable": True, "writable": False,
+         "executable": True, "atomic": False, "device": False, "dataCacheable": False},
+    ]
+    cfg_xbar.update(
+        coherentDataBits=128, axiDataBits=64, enableBurstRefill=True,
+        enableUserMode=True, enableSupervisorMode=True,
+        virtualAddressBits=39, enableSvpbmt=True, enableJtag=True, jtagIdcode=0xA126AFFF,
+        debugBase="67108864",
+    )
+    xbar_rtl, gen_times["ClusterCrossbarBootRom"] = build_unit(cfg_xbar, "DitDahA1ClusterCrossbar", out_root / "xbar_bootrom")
+
     # Negative-control mutations (each must be caught with rc==2 + trace*.yw!)
     wc_sv = wc_rtl / "DitDahA1WriteCombiner.sv"
     wc_mut = _mutate_first(
@@ -119,6 +137,34 @@ def main() -> int:
         dma_sv,
         r"wire \[63:0\]\s+link_req_bits_addr_0 = curLineAddr;",
         "wire [63:0] link_req_bits_addr_0 = {curLineAddr[63:1], 1'b1};",
+    )
+    scdma_sv = scdma_rtl / "DitDahA1SingleClusterDmaCoord.sv"
+    scdma_mut_snplock = _mutate_first(
+        scdma_sv,
+        r"inflightZero & ~clReqLocked",
+        "inflightZero",
+    )
+    scdma_mut_drain = _mutate_first(
+        scdma_sv,
+        r"wire\s+drainBlock\s*=\s*[^;]+;",
+        "wire drainBlock = 1'h0;",
+    )
+    scdma_mut_wait_stale_wb = _mutate_first(
+        scdma_sv,
+        r"gotSnpRsp & \(~expectSnpDat \| gotSnpDat\)\s*& drainBlock_layerCapture_0 & ~\(setWaitStaleWb_\d+ \| setWaitStaleWb_\d+\)",
+        "gotSnpRsp & (~expectSnpDat | gotSnpDat)",
+    )
+    l2_sv = l2_rtl / "DitDahA1ClusterL2Bank.sv"
+    l2_mut_rel = _mutate_first(
+        l2_sv,
+        r"~\(cIsRelease_layerCapture & ~cReleaseOwnsL1_layerCapture\)",
+        "~(cIsRelease_layerCapture & ~cHit_layerCapture)",
+    )
+    xbar_sv = xbar_rtl / "DitDahA1ClusterCrossbar.sv"
+    xbar_mut_bootrom = _mutate_first(
+        xbar_sv,
+        r"coreReqBits_mem_fetch & ~coreReqBits_mem_write",
+        "1'h0 & coreReqBits_mem_fetch & ~coreReqBits_mem_write",
     )
 
     tasks = [
@@ -145,6 +191,14 @@ def main() -> int:
              tag="scdma_cover", mode="cover", depth=12, include_safety=False, include_cover=True, expect_pass=True),
         dict(work_dir=out_root / "sby", rtl_dir=hn_rtl, top="DitDahA1HomeNode",
              tag="hn_dma_bmc", mode="bmc", depth=10, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=l2_rtl, top="DitDahA1ClusterL2Bank",
+             tag="l2_bmc", mode="bmc", depth=16, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=l2_rtl, top="DitDahA1ClusterL2Bank",
+             tag="l2_cover", mode="cover", depth=14, include_safety=False, include_cover=True, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=xbar_rtl, top="DitDahA1ClusterCrossbar",
+             tag="xbar_bootrom_bmc", mode="bmc", depth=10, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=xbar_rtl, top="DitDahA1ClusterCrossbar",
+             tag="xbar_bootrom_cover", mode="cover", depth=8, include_safety=False, include_cover=True, expect_pass=True),
         # Negative controls (must fail with rc==2 + counterexample trace)
         dict(work_dir=out_root / "sby", rtl_dir=wc_rtl, top="DitDahA1WriteCombiner",
              tag="wc_neg_raw", mode="bmc", depth=8, mutated_files={"DitDahA1WriteCombiner.sv": wc_mut}, expect_pass=False),
@@ -152,6 +206,16 @@ def main() -> int:
              tag="br_split_neg_mmio_cache", mode="bmc", depth=8, mutated_files={"DitDahA1CoherentLinkAxiBridge.sv": br_mut}, expect_pass=False),
         dict(work_dir=out_root / "sby", rtl_dir=dma_rtl, top="DitDahA1DmaCoherenceBridge",
              tag="dma_neg_srcid", mode="bmc", depth=8, mutated_files={"DitDahA1DmaCoherenceBridge.sv": dma_mut}, expect_pass=False),
+        dict(work_dir=out_root / "sby", rtl_dir=scdma_rtl, top="DitDahA1SingleClusterDmaCoord",
+             tag="scdma_neg_snp_cllock", mode="prove", depth=8, mutated_files={"DitDahA1SingleClusterDmaCoord.sv": scdma_mut_snplock}, expect_pass=False),
+        dict(work_dir=out_root / "sby", rtl_dir=scdma_rtl, top="DitDahA1SingleClusterDmaCoord",
+             tag="scdma_neg_drain_block", mode="bmc", depth=10, mutated_files={"DitDahA1SingleClusterDmaCoord.sv": scdma_mut_drain}, expect_pass=False),
+        dict(work_dir=out_root / "sby", rtl_dir=scdma_rtl, top="DitDahA1SingleClusterDmaCoord",
+             tag="scdma_neg_wait_stale_wb", mode="bmc", depth=8, mutated_files={"DitDahA1SingleClusterDmaCoord.sv": scdma_mut_wait_stale_wb}, expect_pass=False),
+        dict(work_dir=out_root / "sby", rtl_dir=l2_rtl, top="DitDahA1ClusterL2Bank",
+             tag="l2_neg_stale_release", mode="bmc", depth=14, mutated_files={"DitDahA1ClusterL2Bank.sv": l2_mut_rel}, expect_pass=False),
+        dict(work_dir=out_root / "sby", rtl_dir=xbar_rtl, top="DitDahA1ClusterCrossbar",
+             tag="xbar_neg_bootrom_bypass", mode="bmc", depth=6, mutated_files={"DitDahA1ClusterCrossbar.sv": xbar_mut_bootrom}, expect_pass=False),
     ]
 
     results = run_slang_sby_parallel(tasks, max_workers=args.jobs)
