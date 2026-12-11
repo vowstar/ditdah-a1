@@ -42,6 +42,7 @@ case class DitDahA1Parameter(
   floatingPointBits: Int = 0,
   enableZba: Boolean = false,
   enableZbb: Boolean = false,
+  enableZbc: Boolean = false,
   enableZbs: Boolean = false,
   enableZicond: Boolean = false,
   enableZimop: Boolean = false,
@@ -49,6 +50,8 @@ case class DitDahA1Parameter(
   enableZcmop: Boolean = false,
   enableZfa: Boolean = false,
   enableZfhmin: Boolean = false,
+  enableZfh: Boolean = false,
+  enableZfbfmin: Boolean = false,
   enableVector: Boolean = false,
   vectorVlen: Int = 512,
   vectorDlen: Int = 512,
@@ -56,6 +59,9 @@ case class DitDahA1Parameter(
   vectorMemBits: Int = 256,
   vectorFmaPipes: Int = 1,
   enableZvfhmin: Boolean = false,
+  enableZvfh: Boolean = false,
+  enableZvfbfmin: Boolean = false,
+  enableZvfbfwma: Boolean = false,
   enableZvbb: Boolean = false,
   enableCounters: Boolean = false,
   hpmCounters: Int = 0,
@@ -124,7 +130,7 @@ case class DitDahA1Parameter(
   require(Set(0, 32, 64).contains(floatingPointBits), "floatingPointBits must be zero, 32 or 64")
   require(!(enableZcb || enableZcmop) || enableC, "Compressed extensions require C")
   require(!enableZawrs || enableA, "Zawrs requires A")
-  require(!(enableZfa || enableZfhmin) || floatingPointBits != 0, "Floating extensions require F")
+  require(!(enableZfa || enableZfhmin || enableZfh || enableZfbfmin) || floatingPointBits != 0, "Floating extensions require F")
   require(Set(128, 256, 512, 1024, 2048).contains(vectorVlen), "vectorVlen must be 128, 256, 512, 1024, or 2048")
   require(Set(64, 128, 256, 512, 1024, 2048).contains(vectorDlen), "vectorDlen must be 64, 128, 256, 512, 1024, or 2048")
   require(vectorDlen <= vectorVlen, "vectorDlen must not exceed vectorVlen")
@@ -133,6 +139,9 @@ case class DitDahA1Parameter(
   require(Set(1, 2).contains(vectorFmaPipes), "vectorFmaPipes must be 1 or 2")
   require(!enableVector || vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
   require(!enableZvfhmin || enableVector, "Zvfhmin requires V")
+  require(!enableZvfh || enableVector, "Zvfh requires V")
+  require(!enableZvfbfmin || enableVector, "Zvfbfmin requires V")
+  require(!enableZvfbfwma || enableVector, "Zvfbfwma requires V")
   require(!enableZvbb || enableVector, "Zvbb requires V")
   require(issueWidth >= 1 && issueWidth <= 3, "issueWidth must be between 1 and 3")
   require(Set(0, 8, 16, 64, 128, 256, 512).contains(branchPredictorEntries), "branchPredictorEntries must be zero, 8, 16, 64, 128, 256 or 512")

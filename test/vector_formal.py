@@ -1658,7 +1658,7 @@ def main() -> None:
         print(f"[3/7] VectorZvktFpSlide ({FP_SLIDE_DIEL_ARCH_COUNT}/2 DIEL opcodes)", flush=True)
         # Sound idle stubs for units unused by vfslide1{up,down}.vf (each asserts !req_valid)
         fpu_stub = args.output / "DitDahA1VectorFpu_stub.sv"
-        fpu_stub.write_text("""module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
+        fpu_stub.write_text("""module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, ZVFH = 0, ZVFBFMIN = 0, ZVFBFWMA = 0)(
   input clock, reset, flush,
   output req_ready, input req_valid,
   input [3:0] req_bits_tag, input [5:0] req_bits_op, input [1:0] req_bits_sew, input [2:0] req_bits_frm,

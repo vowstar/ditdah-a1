@@ -563,11 +563,13 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val isCvt = isFvv & (f6 === 0x12.U(6))
     val isUnary = isFvv & (f6 === 0x13.U(6))
     val sew = vtype.asBits.bits(5, 3).asUInt
-    val sew32Or64 = (sew === 2.U(3)) | (sew === 3.U(3))
-    val sew32Only = sew === 2.U(3)
-    val sew16Or32 = (sew === 1.U(3)) | (sew === 2.U(3))
-    val sewZvfhmin = sew32Only | (parameter.enableZvfhmin.B & (sew === 1.U(3)))
-    val sewCats = Seq(sew32Or64, sew32Only, sew16Or32, sewZvfhmin)
+    val sewFp = (sew === 2.U(3)) | (sew === 3.U(3)) | (parameter.enableZvfh.B & (sew === 1.U(3)))
+    val sewWidenFp = (sew === 2.U(3)) | (parameter.enableZvfh.B & (sew === 1.U(3)))
+    val sewIntToFp = (sew === 1.U(3)) | (sew === 2.U(3)) | (parameter.enableZvfh.B & (sew === 0.U(3)))
+    val sewZvfhmin = (sew === 2.U(3)) | ((parameter.enableZvfhmin || parameter.enableZvfh).B & (sew === 1.U(3)))
+    val sewBf16Cvt = parameter.enableZvfbfmin.B & (sew === 1.U(3))
+    val sewBf16Wma = parameter.enableZvfbfwma.B & (sew === 1.U(3))
+    val sewCats = Seq(sewFp, sewWidenFp, sewIntToFp, sewZvfhmin, sewBf16Cvt, sewBf16Wma, false.B, false.B)
 
     // Primary f6 tables (64 entries)
     val pOp = Array.fill(64)(0); val pKind = Array.fill(64)(0)
@@ -597,6 +599,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     putP(0x34, AddW, true, true, wid = true, wVs2 = true, sc = 1)
     putP(0x36, SubW, true, true, wid = true, wVs2 = true, sc = 1)
     putP(0x38, Mul, true, true, wid = true, sc = 1)
+    putP(0x3b, WmaccBf16, true, true, wid = true, rVd = true, sc = 5)
     putP(0x3c, Macc, true, true, wid = true, rVd = true, sc = 1)
     putP(0x3d, Nmacc, true, true, wid = true, rVd = true, sc = 1)
     putP(0x3e, Msac, true, true, wid = true, rVd = true, sc = 1)
@@ -624,11 +627,13 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     putC(0x06, CvtRtzXuF); putC(0x07, CvtRtzXF)
     putC(0x08, CvtXuF, wid = true, sc = 1); putC(0x09, CvtXF, wid = true, sc = 1)
     putC(0x0a, CvtFXu, wid = true, sc = 2); putC(0x0b, CvtFX, wid = true, sc = 2)
-    putC(0x0c, CvtFF, wid = true, sc = 3); putC(0x0e, CvtRtzXuF, wid = true, sc = 1); putC(0x0f, CvtRtzXF, wid = true, sc = 1)
+    putC(0x0c, CvtFF, wid = true, sc = 3); putC(0x0d, CvtBf16W, wid = true, sc = 4)
+    putC(0x0e, CvtRtzXuF, wid = true, sc = 1); putC(0x0f, CvtRtzXF, wid = true, sc = 1)
     putC(0x10, CvtXuF, nar = true, sc = 2); putC(0x11, CvtXF, nar = true, sc = 2)
     putC(0x12, CvtFXu, nar = true, sc = 1); putC(0x13, CvtFX, nar = true, sc = 1)
     putC(0x14, CvtFF, nar = true, sc = 3); putC(0x15, CvtRodFF, nar = true, sc = 1)
     putC(0x16, CvtRtzXuF, nar = true, sc = 2); putC(0x17, CvtRtzXF, nar = true, sc = 2)
+    putC(0x1d, CvtBf16N, nar = true, sc = 4)
 
     // Unary vs1 tables (32 entries)
     val uHit = Array.fill(32)(false); val uOp = Array.fill(32)(0)
@@ -644,12 +649,12 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val f17Block = isFvf & (f6 === 0x17.U(6)) & vm & (vs2 =/= 0.U(5))
 
     val pHit = ((isFvv & lutBool(f6, pVFvv.toSeq)) | (isFvf & lutBool(f6, pVFvf.toSeq))) & !f17Block
-    val pSewOk = muxTreeBool(lutUInt(f6, 2, pSewCat.toSeq), sewCats)
+    val pSewOk = muxTreeBool(lutUInt(f6, 3, pSewCat.toSeq), sewCats)
     val cvtHit = isCvt & lutBool(vs1, cHit.toSeq)
-    val cvtSewOk = muxTreeBool(lutUInt(vs1, 2, cSC.toSeq), sewCats)
+    val cvtSewOk = muxTreeBool(lutUInt(vs1, 3, cSC.toSeq), sewCats)
     val unHit = isUnary & lutBool(vs1, uHit.toSeq)
 
-    val hitWithSew = (pHit & pSewOk) | (cvtHit & cvtSewOk) | ((unHit | cMvFS | cMvSF) & sew32Or64)
+    val hitWithSew = (pHit & pSewOk) | (cvtHit & cvtSewOk) | ((unHit | cMvFS | cMvSF) & sewFp)
     val op = isCvt.?(lutUInt(vs1, 6, cOp.toSeq),
       isUnary.?(lutUInt(vs1, 6, uOp.toSeq),
         (cMvFS | cMvSF).?(MoveBits.U(6), lutUInt(f6, 6, pOp.toSeq))))
@@ -936,6 +941,11 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     DitDahA1VectorFormal.vectorTopDecodeLegality(
       parameter, d1Valid, idxEmulLt1Ov, indexedLegal, lsuLegal,
       vlrOnVill, vmv1rOnVill, permLegal, fpOnReservedFrm, fpLegal
+    )
+    val isBf16Cvt = d0FpIsOpcode & ((fpOpReg === VectorFpOp.CvtBf16W.U(6)) | (fpOpReg === VectorFpOp.CvtBf16N.U(6)))
+    val isBf16Wma = d0FpIsOpcode & (fpOpReg === VectorFpOp.WmaccBf16.U(6))
+    DitDahA1VectorFormal.vectorTopFpExtLegality(
+      parameter, d1Valid, isBf16Cvt, isBf16Wma, cOldSew === 1.U(3), cOldLmul === 3.U(3), fpLegal
     )
 
     val vecEn = disp.csr.vectorEnabled
@@ -1606,7 +1616,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val vdMaskDirty = Seq.fill(vlenBytes)(RegInit(false.B))
     val beatV0Mask = Seq.fill(lanes)(RegInit(0.U(8)))
     val beatActMask = Seq.fill(lanes)(RegInit(0.U(8)))
-    val fpParActReg = Seq.fill(lanes)(RegInit(0.U(2)))
+    val fpParActReg = Seq.fill(lanes)(RegInit(0.U(4)))
     val fpParBmReg = Seq.fill(lanes)(RegInit(0.U(8)))
 
     // Unified registered FP aux VRF port (breaks deep auxRead/auxWrite muxes)
@@ -1639,7 +1649,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val fpSlidePhase    = RegInit(0.U(3))
     val fpCurMaskBit    = RegInit(false.B)
     val fpSlideEdgeReg  = RegInit(false.B)
-    val fpSlideSrcOdd   = RegInit(false.B)
+    val fpSlideSrcIdx   = RegInit(0.U(2))
 
     // Tag-indexed in-order Commit Reorder Buffer (supports concurrent LSU / Perm / Stream completion)
     val qDepth = parameter.vectorQueueEntries
@@ -1927,7 +1937,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val cOldLmul = disp.vtypeLo.asBits.bits(2, 0).asUInt
     val cSew = disp.vtypeLo.asBits.bits(4, 3).asUInt
     val cVstartExt = (0.B(vlBits - vstartBits) ## disp.vstart.asBits).asUInt
-    val fpScalarSplat = VectorFpOp.unboxAndSplat(disp.scalar1, cSew)
+    val fpScalarSplat = VectorFpOp.unboxAndSplat(disp.scalar1, cSew, fpOpReg === VectorFpOp.WmaccBf16.U(6))
 
     // Registered decQOnlyHead fields for concurrent LSU & Perm launch (breaks D1->LSU timing path)
     val hDisp = decQOnlyHead.disp
@@ -2036,7 +2046,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     auxAddrWrites += ((d2FpMvFS, 0.U(laneBits), baseLaneAddr(cVs2)))
     auxWrSets += d2FpMvSFDo
     auxAddrWrites += ((d2FpMvSFDo, 0.U(laneBits), baseLaneAddr(cVd)))
-    auxWrDataWrites += ((d2FpMvSFDo, fpScalarSplat, (cSew === 2.U(2)).?(0x0f.U(8), 0xff.U(8))))
+    auxWrDataWrites += ((d2FpMvSFDo, fpScalarSplat, (cSew === 1.U(2)).?(0x03.U(8), (cSew === 2.U(2)).?(0x0f.U(8), 0xff.U(8)))))
     auxRdSets += d2FpRedDo
     auxAddrWrites += ((d2FpRedDo, 0.U(laneBits), baseLaneAddr(cVs1)))
 
@@ -2922,7 +2932,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       fpAuxRdReady, fpAuxRdValid, fpAuxRdData, fpAuxWrReady,
       auxRdSets, auxWrSets, auxAddrWrites, auxWrDataWrites,
       fpOpReg, fpKindReg, fpWidenRedReg, fpFlagsAcc, fpMaskSnap, decVstartNonZero, vlMinus1Reg,
-      fpElem, fpRedAcc, fpRedPhase, fpSlidePhase, fpTmp, fpCurMaskBit, fpSlideEdgeReg, fpSlideSrcOdd,
+      fpElem, fpRedAcc, fpRedPhase, fpSlidePhase, fpTmp, fpCurMaskBit, fpSlideEdgeReg, fpSlideSrcIdx,
       fpScalarSplat, cVd, cVs2, cVm, cSew, stdCommitPulses, stdCommitFpPulses)
 
     // Balanced SR / one-hot updates for FP aux VRF port registers
@@ -3412,10 +3422,10 @@ private[a1] object DitDahA1VectorTopEngines:
         val active = beatActMask(l).asBits & cVm.?(255.B(8), beatV0Mask(l).asBits)
         def bytes(bits: Seq[Int], width: Int): Referable[UInt] =
           bits.reverse.map(i => active.bit(i).?(((1 << width) - 1).B(width), 0.B(width))).reduce(_ ## _).asUInt
-        val half = cSew === 1.U(2)
-        val lo = intWidReg.?(half.?(bytes(Seq(0, 1), 4), bytes(Seq(0), 8)),
-          half.?(bytes(0 until 4, 2), bytes(Seq(0, 1), 4)))
-        val hi = half.?(bytes(Seq(2, 3), 4), bytes(Seq(1), 8))
+        val lo = intWidReg.?(
+          muxTreeUInt(cSew, Seq(bytes(0 until 4, 2), bytes(Seq(0, 1), 4), bytes(Seq(0), 8), bytes(Seq(0), 8))),
+          muxTreeUInt(cSew, Seq(bytes(0 until 8, 1), bytes(0 until 4, 2), bytes(Seq(0, 1), 4), bytes(Seq(0), 8))))
+        val hi = muxTreeUInt(cSew, Seq(bytes(4 until 8, 2), bytes(Seq(2, 3), 4), bytes(Seq(1), 8), 0.U(8)))
         floating.valid := want & fp
         floating.bits.op := fpOp
         floating.bits.sew := cSew
@@ -3737,7 +3747,7 @@ private[a1] object DitDahA1VectorTopEngines:
     val opWrAddr1 = Option.when(dualFma)(Reg(UInt(addrBits)))
     val opWrVreg1 = Option.when(dualFma)(Reg(UInt(5)))
     val beatV0Mask2 = Option.when(dualFma)(Seq.fill(lanes)(Reg(UInt(8))))
-    val fpParActReg2 = Option.when(dualFma)(Seq.fill(lanes)(Reg(UInt(2))))
+    val fpParActReg2 = Option.when(dualFma)(Seq.fill(lanes)(Reg(UInt(4))))
     val fpParBmReg2 = Option.when(dualFma)(Seq.fill(lanes)(Reg(UInt(8))))
 
     // 16-entry in-flight beat metadata FIFO + 1-bit per-address busy scoreboard
@@ -4059,10 +4069,13 @@ private[a1] object DitDahA1VectorTopEngines:
       }
       when(reading) {
         for l <- 0 until lanes do
+          val is16 = cSew === 1.U(2)
           val is32 = cSew === 2.U(2)
           val mask = sharedBeatV0(l).asBits
-          val act0 = is32.?(sharedBeatAct(2*l), sharedBeatAct(l)) & (fpIsMergeReg | cVm | mask.bit(0))
-          val act1 = is32 & sharedBeatAct(2*l+1) & (fpIsMergeReg | cVm | mask.bit(1))
+          val act0 = (is16.?(sharedBeatAct(4*l), is32.?(sharedBeatAct(2*l), sharedBeatAct(l)))) & (fpIsMergeReg | cVm | mask.bit(0))
+          val act1 = (is16.?(sharedBeatAct(4*l+1), is32 & sharedBeatAct(2*l+1))) & (fpIsMergeReg | cVm | mask.bit(1))
+          val act2 = is16 & sharedBeatAct(4*l+2) & (fpIsMergeReg | cVm | mask.bit(2))
+          val act3 = is16 & sharedBeatAct(4*l+3) & (fpIsMergeReg | cVm | mask.bit(3))
           val active: Seq[Referable[Bits]] = (0 until 8).reverse.map { e =>
             muxTreeBool(cSew, Seq(sharedBeatAct(l * 8 + e),
               if e < 4 then sharedBeatAct(l * 4 + e) else false.B,
@@ -4071,18 +4084,22 @@ private[a1] object DitDahA1VectorTopEngines:
           }
           intActive(l) := active.reduce(_ ## _).asUInt
           beatV0Mask(l) := sharedBeatV0(l)
-          fpParActReg(l) := (act1.asBits ## act0.asBits).asUInt
-          fpParBmReg(l) := is32.?((act1.?(15.B(4), 0.B(4)) ## act0.?(15.B(4), 0.B(4))).asUInt,
-            act0.?(255.U(8), 0.U(8)))
+          fpParActReg(l) := (act3.asBits ## act2.asBits ## act1.asBits ## act0.asBits).asUInt
+          val bm16 = (act3.?(3.B(2), 0.B(2)) ## act2.?(3.B(2), 0.B(2)) ## act1.?(3.B(2), 0.B(2)) ## act0.?(3.B(2), 0.B(2))).asUInt
+          val bm32 = (act1.?(15.B(4), 0.B(4)) ## act0.?(15.B(4), 0.B(4))).asUInt
+          fpParBmReg(l) := is16.?(bm16, is32.?(bm32, act0.?(255.U(8), 0.U(8))))
           if dualFma then
             val m1 = sharedBeatV0_1.get(l).asBits
             val sa1 = sharedBeatAct1.get
-            val a10 = is32.?(sa1(2*l), sa1(l)) & (fpIsMergeReg | cVm | m1.bit(0))
-            val a11 = is32 & sa1(2*l+1) & (fpIsMergeReg | cVm | m1.bit(1))
+            val a10 = (is16.?(sa1(4*l), is32.?(sa1(2*l), sa1(l)))) & (fpIsMergeReg | cVm | m1.bit(0))
+            val a11 = (is16.?(sa1(4*l+1), is32 & sa1(2*l+1))) & (fpIsMergeReg | cVm | m1.bit(1))
+            val a12 = is16 & sa1(4*l+2) & (fpIsMergeReg | cVm | m1.bit(2))
+            val a13 = is16 & sa1(4*l+3) & (fpIsMergeReg | cVm | m1.bit(3))
             beatV0Mask2.get(l) := sharedBeatV0_1.get(l)
-            fpParActReg2.get(l) := (a11.asBits ## a10.asBits).asUInt
-            fpParBmReg2.get(l) := is32.?((a11.?(15.B(4), 0.B(4)) ## a10.?(15.B(4), 0.B(4))).asUInt,
-              a10.?(255.U(8), 0.U(8)))
+            fpParActReg2.get(l) := (a13.asBits ## a12.asBits ## a11.asBits ## a10.asBits).asUInt
+            val bm1_16 = (a13.?(3.B(2), 0.B(2)) ## a12.?(3.B(2), 0.B(2)) ## a11.?(3.B(2), 0.B(2)) ## a10.?(3.B(2), 0.B(2))).asUInt
+            val bm1_32 = (a11.?(15.B(4), 0.B(4)) ## a10.?(15.B(4), 0.B(4))).asUInt
+            fpParBmReg2.get(l) := is16.?(bm1_16, is32.?(bm1_32, a10.?(255.U(8), 0.U(8))))
       }
 
       // Streaming mask-compare bit packing across all 8 lanes (for lanes == 8, VLEN == DLEN)
@@ -4171,7 +4188,7 @@ private[a1] object DitDahA1VectorTopEngines:
         u.req.bits.vs2 := lane.read(1).resp.bits.data
         u.req.bits.vd := lane.read(2).resp.bits.data
         u.req.bits.mask := beatV0Mask(l).asBits.bits(3, 0).asUInt
-        u.req.bits.elemActive := (0.B(2) ## fpParActReg(l).asBits).asUInt
+        u.req.bits.elemActive := fpParActReg(l)
         u.req.bits.byteMask := fpParBmReg(l)
         u.resp.ready := complete & !streamIntMode
         val baseMask = streamIntMode.?(integer.resp.bits.byteMask, u.resp.bits.byteMask)
@@ -4206,7 +4223,7 @@ private[a1] object DitDahA1VectorTopEngines:
           u2.req.bits.vs2 := r2(1).resp.bits.data
           u2.req.bits.vd := r2(2).resp.bits.data
           u2.req.bits.mask := beatV0Mask2.get(l).asBits.bits(3, 0).asUInt
-          u2.req.bits.elemActive := (0.B(2) ## fpParActReg2.get(l).asBits).asUInt
+          u2.req.bits.elemActive := fpParActReg2.get(l)
           u2.req.bits.byteMask := fpParBmReg2.get(l)
           u2.resp.ready := complete & !streamIntMode & sqDualHead
           val mask2 = streamIntMode.?(integer.resp.bits.byteMask, u2.resp.bits.byteMask)
@@ -4327,7 +4344,7 @@ private[a1] object DitDahA1VectorTopEngines:
       fpFlagsAcc: Reg[UInt], fpMaskSnap: Reg[UInt], decVstartNonZero: Reg[Bool], vlMinus1Reg: Reg[UInt],
       fpElem: Reg[UInt], fpRedAcc: Reg[UInt], fpRedPhase: Reg[UInt],
       fpSlidePhase: Reg[UInt], fpTmp: Reg[UInt], fpCurMaskBit: Reg[Bool],
-      fpSlideEdgeReg: Reg[Bool], fpSlideSrcOdd: Reg[Bool],
+      fpSlideEdgeReg: Reg[Bool], fpSlideSrcIdx: Reg[UInt],
       fpScalarSplat: Referable[UInt], cVd: Referable[UInt], cVs2: Referable[UInt],
       cVm: Referable[Bool], cSew: Referable[UInt],
       stdCommitPulses: ArrayBuffer[Referable[Bool]], stdCommitFpPulses: ArrayBuffer[Referable[Bool]])
@@ -4358,7 +4375,8 @@ private[a1] object DitDahA1VectorTopEngines:
       }
     }
 
-    val redWordIdx = (cSew === 2.U(2)).?((0.B(1) ## fpElem.asBits.bits(vlBits - 1, 1)).asUInt, fpElem)
+    val redWordIdx = (cSew === 1.U(2)).?((0.B(2) ## fpElem.asBits.bits(vlBits - 1, 2)).asUInt,
+      (cSew === 2.U(2)).?((0.B(1) ## fpElem.asBits.bits(vlBits - 1, 1)).asUInt, fpElem))
     val (redLane, redAddr) = wordToLaneAndAddr(cVs2, redWordIdx, lanes, lanesShift, wordsShift, addrBits, wordBits)
     val isRedStep = state === SRedStep.U(6)
     val redPh0Done = isRedStep & (fpRedPhase === 0.U(3)) & (fpElem >= disp.vl)
@@ -4366,9 +4384,11 @@ private[a1] object DitDahA1VectorTopEngines:
     val redPh1Rd = isRedStep & (fpRedPhase === 1.U(3)) & fpCurMaskBit
     val redPh5Commit = isRedStep & (fpRedPhase === 5.U(3)) & fpAuxWrReady
 
+    val redWrMask = ((cSew === 1.U(2)) & !fpWidenRedReg).?(0x03.U(8),
+      (((cSew === 1.U(2)) & fpWidenRedReg) | ((cSew === 2.U(2)) & !fpWidenRedReg)).?(0x0f.U(8), 0xff.U(8)))
     auxWrSets += redPh0Done
     auxAddrWrites += ((redPh0Done, 0.U(laneBits), baseAddr0(cVd)))
-    auxWrDataWrites += ((redPh0Done, fpRedAcc, ((cSew === 2.U(2)) & !fpWidenRedReg).?(0x0f.U(8), 0xff.U(8))))
+    auxWrDataWrites += ((redPh0Done, fpRedAcc, redWrMask))
     auxAddrWrites += ((redPh0Cont, redLane, redAddr))
     auxRdSets += redPh1Rd
     stdCommitPulses += redPh5Commit
@@ -4396,8 +4416,12 @@ private[a1] object DitDahA1VectorTopEngines:
       }
       when(fpRedPhase === 3.U(3)) {
         when(fpAuxRdValid) {
+          val elem16 = muxTreeUInt(fpElem.asBits.bits(1, 0).asUInt, Seq(
+            fpAuxRdData.asBits.bits(15, 0).asUInt, fpAuxRdData.asBits.bits(31, 16).asUInt,
+            fpAuxRdData.asBits.bits(47, 32).asUInt, fpAuxRdData.asBits.bits(63, 48).asUInt))
           val elem32 = fpElem.asBits.bit(0).?(fpAuxRdData.asBits.bits(63, 32), fpAuxRdData.asBits.bits(31, 0))
-          fpTmp := (cSew === 2.U(2)).?((0.B(32) ## elem32).asUInt, fpAuxRdData)
+          fpTmp := (cSew === 1.U(2)).?((0.B(48) ## elem16.asBits).asUInt,
+            (cSew === 2.U(2)).?((0.B(32) ## elem32).asUInt, fpAuxRdData))
           fpRedPhase := 4.U(3)
         }
       }
@@ -4438,8 +4462,10 @@ private[a1] object DitDahA1VectorTopEngines:
       (fpElem === 0.U(vlBits)).?(0.U(vlBits), (fpElem - 1.U(vlBits)).asBits.bits(vlBits - 1, 0).asUInt),
       (fpElem === vlMinus1Reg).?(fpElem, (fpElem + 1.U(vlBits)).asBits.bits(vlBits - 1, 0).asUInt)
     )
-    val slSrcWord = (cSew === 2.U(2)).?((0.B(1) ## slideSrcElem.asBits.bits(vlBits - 1, 1)).asUInt, slideSrcElem)
-    val slDstWord = (cSew === 2.U(2)).?((0.B(1) ## fpElem.asBits.bits(vlBits - 1, 1)).asUInt, fpElem)
+    val slSrcWord = (cSew === 1.U(2)).?((0.B(2) ## slideSrcElem.asBits.bits(vlBits - 1, 2)).asUInt,
+      (cSew === 2.U(2)).?((0.B(1) ## slideSrcElem.asBits.bits(vlBits - 1, 1)).asUInt, slideSrcElem))
+    val slDstWord = (cSew === 1.U(2)).?((0.B(2) ## fpElem.asBits.bits(vlBits - 1, 2)).asUInt,
+      (cSew === 2.U(2)).?((0.B(1) ## fpElem.asBits.bits(vlBits - 1, 1)).asUInt, fpElem))
     val (slRdLane, slRdAddr) = wordToLaneAndAddr(cVs2, slSrcWord, lanes, lanesShift, wordsShift, addrBits, wordBits)
     val (slWrLane, slWrAddr) = wordToLaneAndAddr(cVd, slDstWord, lanes, lanesShift, wordsShift, addrBits, wordBits)
 
@@ -4449,8 +4475,9 @@ private[a1] object DitDahA1VectorTopEngines:
     val slPh0Done = slActive & (fpSlidePhase === 0.U(3)) & (fpElem >= disp.vl)
     val slPh0Rd = slActive & (fpSlidePhase === 0.U(3)) & !(fpElem >= disp.vl)
     val slWaitFire = (state === SMvSlideWait.U(6)) & fp0.io.resp.valid
+    val slWrMask16 = muxTreeUInt(fpElem.asBits.bits(1, 0).asUInt, Seq(0x03.U(8), 0x0c.U(8), 0x30.U(8), 0xc0.U(8)))
     val slWrMask = fpCurMaskBit.?(
-      (cSew === 2.U(2)).?(fpElem.asBits.bit(0).?(0xf0.U(8), 0x0f.U(8)), 0xff.U(8)),
+      (cSew === 1.U(2)).?(slWrMask16, (cSew === 2.U(2)).?(fpElem.asBits.bit(0).?(0xf0.U(8), 0x0f.U(8)), 0xff.U(8))),
       0.U(8)
     )
     auxRdSets += slPh0Rd
@@ -4467,7 +4494,8 @@ private[a1] object DitDahA1VectorTopEngines:
         }
         when(fpSlidePhase === 1.U(3)) {
           when(fpAuxRdValid) {
-            val boxed = (cSew === 2.U(2)).?((BigInt("ffffffff", 16).B(32) ## fpAuxRdData.asBits.bits(31, 0)).asUInt, fpAuxRdData)
+            val boxed = (cSew === 1.U(2)).?((BigInt("ffffffffffff", 16).B(48) ## fpAuxRdData.asBits.bits(15, 0)).asUInt,
+              (cSew === 2.U(2)).?((BigInt("ffffffff", 16).B(32) ## fpAuxRdData.asBits.bits(31, 0)).asUInt, fpAuxRdData))
             initCommit(parameter, commitBuf, disp.tag, cVd)
             commitBuf.fpWrite.foreach(_ := true.B)
             commitBuf.scalarResult := boxed
@@ -4487,7 +4515,7 @@ private[a1] object DitDahA1VectorTopEngines:
             }.otherwise {
               fpCurMaskBit := cVm | elemMaskBit
               fpSlideEdgeReg := slideIsEdge
-              fpSlideSrcOdd := slideSrcElem.asBits.bit(0)
+              fpSlideSrcIdx := slideSrcElem.asBits.bits(1, 0).asUInt
               fpSlidePhase := 1.U(3)
             }
           }
@@ -4496,8 +4524,12 @@ private[a1] object DitDahA1VectorTopEngines:
           }
           when(fpSlidePhase === 2.U(3)) {
             when(fpAuxRdValid) {
-              val e32 = fpSlideSrcOdd.?(fpAuxRdData.asBits.bits(63, 32), fpAuxRdData.asBits.bits(31, 0))
-              val srcVal = (cSew === 2.U(2)).?((e32 ## e32).asUInt, fpAuxRdData)
+              val e16 = muxTreeUInt(fpSlideSrcIdx, Seq(
+                fpAuxRdData.asBits.bits(15, 0).asUInt, fpAuxRdData.asBits.bits(31, 16).asUInt,
+                fpAuxRdData.asBits.bits(47, 32).asUInt, fpAuxRdData.asBits.bits(63, 48).asUInt)).asBits
+              val e32 = fpSlideSrcIdx.asBits.bit(0).?(fpAuxRdData.asBits.bits(63, 32), fpAuxRdData.asBits.bits(31, 0))
+              val srcVal = (cSew === 1.U(2)).?((e16 ## e16 ## e16 ## e16).asUInt,
+                (cSew === 2.U(2)).?((e32 ## e32).asUInt, fpAuxRdData))
               fpTmp := fpSlideEdgeReg.?(fpScalarSplat, srcVal)
               fpSlidePhase := 3.U(3)
             }

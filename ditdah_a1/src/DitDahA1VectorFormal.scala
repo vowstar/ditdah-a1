@@ -188,6 +188,114 @@ object DitDahA1VectorFormal:
       DitDahA1Formal.coverActive(d1Valid & vmv1rOnVill & !permLegal, "vec_cover_vmvr_traps_on_vill")
       DitDahA1Formal.coverActive(d1Valid & fpOnReservedFrm & !fpLegal, "vec_cover_fp_traps_on_reserved_frm")
 
+  def vectorTopFpExtLegality(
+    parameter: DitDahA1Parameter,
+    d1Valid: Referable[Bool],
+    isBf16Cvt: Referable[Bool],
+    isBf16Wma: Referable[Bool],
+    sewIs16: Referable[Bool],
+    lmulIs8: Referable[Bool],
+    fpLegal: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(
+        !(d1Valid & isBf16Cvt & (!parameter.enableZvfbfmin.B | !sewIs16 | lmulIs8)) | !fpLegal,
+        "vec_zvfbfmin_requires_ext_sew16_lmul_lt8"
+      )
+      DitDahA1Formal.assertActive(
+        !(d1Valid & isBf16Wma & (!parameter.enableZvfbfwma.B | !sewIs16 | lmulIs8)) | !fpLegal,
+        "vec_zvfbfwma_requires_ext_sew16_lmul_lt8"
+      )
+
+    DitDahA1Formal.cover(parameter):
+      if parameter.enableZvfbfmin then
+        DitDahA1Formal.coverActive(d1Valid & isBf16Cvt & fpLegal, "vec_cover_zvfbfmin_legal")
+      if parameter.enableZvfbfwma then
+        DitDahA1Formal.coverActive(d1Valid & isBf16Wma & fpLegal, "vec_cover_zvfbfwma_legal")
+
+  def vectorFpTiming(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1VectorFpIO]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA1Formal.safety(parameter):
+      val accept = io.req.valid & io.req.ready & !io.flush
+      val op = io.req.bits.op
+      val sew = io.req.bits.sew
+      val wid = io.req.bits.widening
+      val sewOk = (sew === 2.U(2)) | (sew === 3.U(2)) | (parameter.enableZvfh.B & (sew === 1.U(2)))
+      val isStream = !wid & sewOk &
+        ((op <= VectorFpOp.Mul.U(6)) | ((op >= VectorFpOp.Macc.U(6)) & (op <= VectorFpOp.Nmsub.U(6))))
+      val isCvt = ((op >= VectorFpOp.CvtXuF.U(6)) & (op <= VectorFpOp.CvtRodFF.U(6))) |
+        (parameter.enableZvfbfmin.B & ((op === VectorFpOp.CvtBf16W.U(6)) | (op === VectorFpOp.CvtBf16N.U(6))))
+      val isWidenFmaCore = (op <= VectorFpOp.Mul.U(6)) | ((op >= VectorFpOp.Macc.U(6)) & (op <= VectorFpOp.Nmsac.U(6))) |
+        (op === VectorFpOp.AddW.U(6)) | (op === VectorFpOp.SubW.U(6))
+      val isWidenFma = wid & (
+        ((sew === 2.U(2)) & isWidenFmaCore) |
+        (parameter.enableZvfh.B & (sew === 1.U(2)) & isWidenFmaCore) |
+        (parameter.enableZvfbfwma.B & (sew === 1.U(2)) & (op === VectorFpOp.WmaccBf16.U(6)))
+      )
+      val isDiv = !wid & sewOk &
+        ((op === VectorFpOp.Div.U(6)) | (op === VectorFpOp.RDiv.U(6)) | (op === VectorFpOp.Sqrt.U(6)))
+      val isEstOrCmp = !wid & sewOk &
+        ((op === VectorFpOp.Rsqrt7.U(6)) | (op === VectorFpOp.Rec7.U(6)) |
+          (op === VectorFpOp.Min.U(6)) | (op === VectorFpOp.Max.U(6)) |
+          ((op >= VectorFpOp.CmpEq.U(6)) & (op <= VectorFpOp.CmpGe.U(6))))
+      val isFastMiscOrMove = !wid & sewOk &
+        ((op === VectorFpOp.Sgnj.U(6)) | (op === VectorFpOp.Sgnjn.U(6)) |
+          (op === VectorFpOp.Sgnjx.U(6)) | (op === VectorFpOp.Class.U(6)) |
+          (op === VectorFpOp.Merge.U(6)) | (op === VectorFpOp.MoveBits.U(6)))
+      val legalNonStream = isCvt | isWidenFma | isDiv | isEstOrCmp | isFastMiscOrMove
+
+      // Track non-streaming single-outstanding request for data-independent completion latency.
+      val trackActive = RegInit(false.B)
+      val trackCnt = RegInit(0.U(6))
+      val trackTarget = RegInit(0.U(6))
+      val nonStreamTarget = isCvt.?(6.U(6),
+        isWidenFma.?(10.U(6),
+          isDiv.?((sew === 1.U(2)).?(13.U(6), (sew === 2.U(2)).?(19.U(6), 34.U(6))),
+            isEstOrCmp.?(4.U(6), 3.U(6)))))
+
+      when(io.flush) {
+        trackActive := false.B
+        trackCnt := 0.U(6)
+      }.otherwise {
+        when(accept & !isStream & legalNonStream) {
+          trackActive := true.B
+          trackCnt := 1.U(6)
+          trackTarget := nonStreamTarget
+        }.otherwise {
+          when(trackActive) {
+            when(io.resp.valid) {
+              when(io.resp.ready) { trackActive := false.B }
+            }.otherwise {
+              trackCnt := (trackCnt + 1.U(6)).asBits.bits(5, 0).asUInt
+            }
+          }
+        }
+      }
+      DitDahA1Formal.assertActive(
+        !trackActive | !io.resp.valid | (trackCnt === trackTarget),
+        "vfp_zvkt_nonstream_exact_latency"
+      )
+      DitDahA1Formal.assertActive(
+        !trackActive | (trackCnt <= trackTarget),
+        "vfp_zvkt_nonstream_no_late_completion"
+      )
+
+    DitDahA1Formal.cover(parameter):
+      val accept = io.req.valid & io.req.ready & !io.flush
+      val op = io.req.bits.op
+      DitDahA1Formal.coverActive(accept & (op === VectorFpOp.CvtBf16W.U(6)), "vfp_cover_bf16_widen_cvt")
+      DitDahA1Formal.coverActive(accept & (op === VectorFpOp.CvtBf16N.U(6)), "vfp_cover_bf16_narrow_cvt")
+      DitDahA1Formal.coverActive(accept & (op === VectorFpOp.WmaccBf16.U(6)), "vfp_cover_bf16_wmacc")
+      DitDahA1Formal.coverActive(accept & (io.req.bits.sew === 1.U(2)), "vfp_cover_fp16_req")
+
   def vectorLsu(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1VectorLsuIO],

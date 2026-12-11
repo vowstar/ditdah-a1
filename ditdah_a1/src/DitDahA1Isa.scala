@@ -28,9 +28,15 @@ object DitDahA1Isa:
     (if p.enableZfa then (if p.floatingPointBits == 64 then Seq("s", "d") else Seq("s")).flatMap(f =>
       Seq("fli", "fminm", "fmaxm", "fround", "froundnx", "fleq", "fltq").map(_ + "." + f)) ++
       (if p.floatingPointBits == 64 then Seq("fcvtmod.w.d") else Seq.empty) ++
-      (if p.enableZfhmin then Seq("fli.h") else Seq.empty) else Seq.empty) ++
-    (if p.enableZfhmin then Seq("flh", "fsh", "fmv.x.h", "fmv.h.x", "fcvt.s.h", "fcvt.h.s") ++
-      (if p.floatingPointBits == 64 then Seq("fcvt.d.h", "fcvt.h.d") else Seq.empty) else Seq.empty)
+      (if p.enableZfhmin || p.enableZfh then Seq("fli.h") else Seq.empty) ++
+      (if p.enableZfh then Seq("fminm.h", "fmaxm.h", "fround.h", "froundnx.h", "fleq.h", "fltq.h") else Seq.empty) else Seq.empty) ++
+    (if p.enableZfhmin || p.enableZfh || p.enableZfbfmin then Seq("flh", "fsh", "fmv.x.h", "fmv.h.x") else Seq.empty) ++
+    (if p.enableZfhmin || p.enableZfh then Seq("fcvt.s.h", "fcvt.h.s") ++
+      (if p.floatingPointBits == 64 then Seq("fcvt.d.h", "fcvt.h.d") else Seq.empty) else Seq.empty) ++
+    (if p.enableZfh then
+      Seq("fmadd", "fmsub", "fnmsub", "fnmadd", "fadd", "fsub", "fmul", "fdiv", "fsqrt", "fsgnj", "fsgnjn", "fsgnjx", "fmin", "fmax", "feq", "flt", "fle", "fclass").map(_ + ".h") ++
+      Seq("w", "wu", "l", "lu").flatMap(integer => Seq(s"fcvt.$integer.h", s"fcvt.h.$integer")) else Seq.empty) ++
+    (if p.enableZfbfmin then Seq("fcvt.s.bf16", "fcvt.bf16.s") else Seq.empty)
   val atomicOperations = Seq(0, 1, 4, 8, 12, 16, 20, 24, 28)
   val atomicInstructions = for size <- Seq("w", "d"); name <- Seq("lr", "sc", "amoadd", "amoswap", "amoxor", "amoor", "amoand", "amomin", "amomax", "amominu", "amomaxu") yield s"$name.$size"
   def instructions(parameter: DitDahA1Parameter) = Seq("lui", "auipc", "addi", "add", "beq", "jal", "jalr",

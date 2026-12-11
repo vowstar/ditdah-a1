@@ -21,9 +21,15 @@ class DitDahA1FpuIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val reset = Flipped(Reset())
   val input = Flipped(new Decoupled(new FloatingRequest))
   val output = Aligned(new Decoupled(new FloatingResult))
-case class DitDahA1FpuParameters(FLEN: Int, ZFA: Int = 0, ZFHMIN: Int = 0) extends VerilogParameter
+case class DitDahA1FpuParameters(FLEN: Int, ZFA: Int = 0, ZFHMIN: Int = 0, ZFH: Int = 0, ZFBFMIN: Int = 0) extends VerilogParameter
 
 @generator
 object DitDahA1Fpu extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1FpuIO, DitDahA1NoProbe, DitDahA1FpuParameters]:
   def verilogModuleName(parameter: DitDahA1Parameter) = "DitDahA1Fpu"
-  def verilogParameter(parameter: DitDahA1Parameter) = DitDahA1FpuParameters(parameter.floatingPointBits, if parameter.enableZfa then 1 else 0, if parameter.enableZfhmin then 1 else 0)
+  def verilogParameter(parameter: DitDahA1Parameter) = DitDahA1FpuParameters(
+    parameter.floatingPointBits,
+    if parameter.enableZfa then 1 else 0,
+    if parameter.enableZfhmin || parameter.enableZfh then 1 else 0,
+    if parameter.enableZfh then 1 else 0,
+    if parameter.enableZfbfmin then 1 else 0
+  )
