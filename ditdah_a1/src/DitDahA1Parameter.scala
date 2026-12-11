@@ -16,10 +16,14 @@ case class DitDahA1Parameter(
   dTlbEntries: Int = 0,
   asidBits: Int = 0,
   iCacheBytes: Int = 32768,
+  iCacheWays: Int = 1,
   dCacheBytes: Int = 32768,
   dCacheWays: Int = 1,
   dCacheRefillBytes: Int = 8,
   dCacheWriteback: Boolean = false,
+  dCacheWriteAllocate: Boolean = false,
+  dCacheMshrs: Int = 1,
+  storeBufferEntries: Int = 0,
   l2CacheBytes: Int = 262144,
   l3CacheBytes: Int = 0,
   clusterInterconnect: Boolean = false,
@@ -115,9 +119,12 @@ case class DitDahA1Parameter(
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits), "resetVector must fit the physical address space")
   require((resetVector & 1) == 0, "resetVector must be halfword aligned")
   require(iCacheBytes == 0 || (powerOfTwo(iCacheBytes) && iCacheBytes >= 8192 && iCacheBytes <= 65536), "iCacheBytes must be a power of two between 8192 and 65536")
+  require(Set(1, 2).contains(iCacheWays), "iCacheWays must be one or two")
   require(dCacheBytes == 0 || (powerOfTwo(dCacheBytes) && dCacheBytes >= 8192 && dCacheBytes <= 65536), "dCacheBytes must be a power of two between 8192 and 65536")
-  require(Set(1, 2).contains(dCacheWays), "dCacheWays must be one or two")
+  require(Set(1, 2, 4).contains(dCacheWays), "dCacheWays must be one, two or four")
   require(Set(8, 64).contains(dCacheRefillBytes), "dCacheRefillBytes must be eight or sixty-four")
+  require(Set(1, 2, 4).contains(dCacheMshrs), "dCacheMshrs must be one, two or four")
+  require(Set(0, 4, 8).contains(storeBufferEntries), "storeBufferEntries must be zero, four or eight")
   require(l2CacheBytes == 0 || (powerOfTwo(l2CacheBytes) && l2CacheBytes >= 131072 && l2CacheBytes <= 8388608), "l2CacheBytes must be zero or a power of two between 131072 and 8388608")
   require(l3CacheBytes == 0 || (powerOfTwo(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 4194304), "l3CacheBytes must be zero or a power of two between 524288 and 4194304")
   require(Set(128, 256).contains(coherentDataBits), "coherentDataBits must be 128 or 256")
@@ -159,6 +166,7 @@ case class DitDahA1Parameter(
     validateProtection()
     validatePrediction()
     require(!enableBurstRefill || iCacheBytes != 0, "Burst refill requires an instruction cache")
+    require(iCacheBytes != 0 || iCacheWays == 1, "Instruction cache associativity requires an instruction cache")
     require((resetVector & (if enableC then 1 else 3)) == 0, "Frontend resetVector must satisfy IALIGN")
 
   def validateBackend(): Unit =
@@ -212,6 +220,8 @@ case class DitDahA1Parameter(
 
   def validateDataCache(): Unit =
     require(dCacheBytes != 0 || dCacheWays == 1, "Associativity requires a data cache")
+    require(dCacheBytes != 0 || dCacheMshrs == 1, "Multiple MSHRs require a data cache")
+    require(!dCacheWriteAllocate || (dCacheBytes != 0 && dCacheWriteback), "Write-allocate requires a writeback data cache")
 
   def validateSharedCache(): Unit =
     if clusterInterconnect then
@@ -234,7 +244,7 @@ case class DitDahA1Parameter(
 
   def validateReadSlots(): Unit =
     require(resolvedFabricReadSlots >= (if hartCount == 1 then 0 else 1) &&
-      resolvedFabricReadSlots <= (loadQueueEntries + 1) * hartCount,
+      resolvedFabricReadSlots <= (math.max(loadQueueEntries, dCacheMshrs) + 1) * hartCount,
       "Read slots must fit the instruction and data clients")
 
   def validateFabric(): Unit =
@@ -262,7 +272,7 @@ case class DitDahA1Parameter(
   def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || atomicTranslationEntries != 0
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
-  def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
+  def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && storeBufferEntries == 0 && dCacheMshrs == 1 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
 
   val xlen: Int = 64
   val vectorElen: Int = 64

@@ -72,6 +72,9 @@ class TimeSyncBundle extends Bundle:
 class CacheProbeRequest extends Bundle:
   val address = Aligned(UInt(64))
   val invalidate = Aligned(Bool())
+class SnoopAlertPort extends Bundle:
+  val valid = Aligned(Bool())
+  val lineAddr = Aligned(UInt(58))
 class CacheProbeResponse(val dataBits: Int = 64) extends Bundle:
   val data = Aligned(UInt(dataBits))
   val mask = Aligned(UInt(dataBits / 8))
@@ -322,6 +325,7 @@ class EarlyLoadPort extends Bundle:
 
 class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
+  val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
   val debug = Option.when(parameter.enableJtag)(Aligned(new DebugHartPort))
@@ -383,6 +387,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
+  val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val idle = Option.when(parameter.enableSvpbmt)(Aligned(Bool()))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))

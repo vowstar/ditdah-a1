@@ -151,8 +151,11 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val torFull = lastBelow & (if index == 0 then true.B else !comparisons(index - 1)._1)
       val hit = (tor & torHit) | (naturallyAligned & alignedHit)
       val full = naturallyAligned.?(alignedFull, torFull)
+      val writeAllocLinePerm = if parameter.dCacheWriteAllocate && parameter.dCacheWriteback && parameter.enableDataBurstRefill then
+        io.write & (io.size === 6.U(3))
+      else false.B
       val permission = io.executeRead.getOrElse(false.B).?(config.bit(0) & config.bit(2), io.management.getOrElse(false.B).?(config.bit(0) | config.bit(1),
-        io.atomic.?(config.bit(0) & config.bit(1), io.fetch.?(config.bit(2), io.write.?(config.bit(1), config.bit(0))))))
+        (io.atomic | writeAllocLinePerm).?(config.bit(0) & config.bit(1), io.fetch.?(config.bit(2), io.write.?(config.bit(1), config.bit(0))))))
       val grant = full & ((machine & !config.bit(7)) | permission)
       val (selectedGrant, selectedPerm) = if index == points.size - 1 then
         (hit.?(grant, machine), hit.?(config.bits(2, 0), 7.B(3)))
@@ -170,7 +173,9 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.permissions.foreach(_ := hasLast.?(permissions, 7.B(3)).asUInt)
     val pageCheck = io.pageSize.map(_ =/= 0.U(3)).getOrElse(false.B)
     val fetchSize = fetchSizes.map(size => io.size === size.U(3)).reduceOption(_ | _).getOrElse(false.B)
-    val dataLine = if parameter.enableDataBurstRefill then !io.fetch & !io.write & !io.atomic & (io.size === 6.U(3)) else false.B
+    val dataLine = if parameter.enableDataBurstRefill then
+      !io.fetch & ((parameter.dCacheWriteAllocate && parameter.dCacheWriteback).B | !io.write) & !io.atomic & (io.size === 6.U(3))
+    else false.B
     val positiveFits = !startHigh & !address.bit(physicalBits) & !addressCarry(physicalBits)
     val fits = if checkEmpty then empty.?(io.address <= (BigInt(1) << physicalBits).U(64), positiveFits) else positiveFits
     val range = fits & (pageCheck | (io.size <= 3.U(3)) | (io.fetch & !io.write & !io.atomic & fetchSize) | dataLine)

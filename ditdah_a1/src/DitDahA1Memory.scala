@@ -25,7 +25,12 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
   def physicalDevice(parameter: DitDahA1Parameter, address: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[Bool] =
     parameter.memoryRegions.filter(_.device).foldLeft[Referable[Bool]](false.B) { (selected, region) =>
-      selected | ((address >= region.base.U(64)) & (address < (region.base + region.size).U(64)))
+      val sz = region.size
+      if sz > 0 && (sz & (sz - 1)) == 0 && (region.base & (sz - 1)) == 0 then
+        val lo = sz.bitLength - 1
+        selected | (address.asBits.bits(63, lo) === (region.base >> lo).B(64 - lo))
+      else
+        selected | ((address >= region.base.U(64)) & (address < (region.base + region.size).U(64)))
     }
   def device(parameter: DitDahA1Parameter, address: Referable[UInt], pbmt: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[Bool] =
@@ -51,7 +56,14 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     }
   def dataCacheable(parameter: DitDahA1Parameter, address: Referable[UInt], bytes: Int)(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device && r.size >= bytes).foldLeft[Referable[Bool]](false.B) { (selected, region) =>
-      selected | ((address >= region.base.U(64)) & (address <= (region.base + region.size - bytes).U(64)))
+      val sz = region.size
+      if sz > 0 && (sz & (sz - 1)) == 0 && (region.base & (sz - 1)) == 0 && bytes <= sz then
+        val lo = sz.bitLength - 1
+        val inPrefix = address.asBits.bits(63, lo) === (region.base >> lo).B(64 - lo)
+        val inTail = if bytes == 1 then true.B else address.asBits.bits(lo - 1, 0).asUInt <= (sz - bytes).U(lo)
+        selected | (inPrefix & inTail)
+      else
+        selected | ((address >= region.base.U(64)) & (address <= (region.base + region.size - bytes).U(64)))
     }
   def managementPermitted(parameter: DitDahA1Parameter, request: Referable[MemoryRequest])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     val region = parameter.blockMemoryRegions.filter(r => (r.readable || r.writable) && (!r.writable || r.readable) && r.size >= 64)

@@ -140,6 +140,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       cache.io.reset := io.reset
       cache.io.upstream :<>= core.io.data
       cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
+      core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
       xbar.io.data(h) :<>= cache.io.downstream
       cache.io.probe :<>= xbar.io.probe(h)
 

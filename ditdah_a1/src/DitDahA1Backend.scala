@@ -1309,10 +1309,13 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get & vectorIdle else false.B
     io.idle.foreach(_ := (instructionCount === 0.U) & !decodedValid & !issuedValid & !resultValid &
       !memoryValid & !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
-      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle & !sleeping & !stopDispatch)
+      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle & !sleeping & !stopDispatch &
+      lsu.io.storeBufferEmpty.getOrElse(true.B))
     io.debug.foreach(_.mode := debugging)
     execute.io.debugMode.foreach(_ := debugging)
     lsu.io.debugMode.foreach(_ := debugging)
+    lsu.io.snoopAlert.foreach(_ :<= io.snoopAlert.get)
+    val sbEmpty = lsu.io.storeBufferEmpty.getOrElse(true.B)
     connectExecuteAndLsu(parameter, io, execute, csr, lsu, gpr, mulDiv, fpu, vector, issuedPacket, commitCsr, commitPacket)
     val (triggersActive, trigHold, resultTrigFire, postTriggerDebug, icountFlush) =
       DitDahA1BackendDebug.connectTriggers(parameter, io, csr, triggers, debugging, resultValid, resultPacket,
@@ -1336,7 +1339,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         (if concurrent then extraValid & extraPackets.get(0).vector.get else false.B) |
         (commitValid & commitPacket.vector.get)
     else false.B
-    val takeInterrupt = interruptEligible & !traceStall & !memoryPending & vectorIdle & !vecInPipe &
+    val takeInterrupt = interruptEligible & !traceStall & !memoryPending & vectorIdle & !vecInPipe & sbEmpty &
       (if concurrent then !extraValid & !(memoryValid & (memoryPacket.load | memoryPacket.store | memoryLane1Mem | memoryLane2Mem))
        else !memorySplitFault.getOrElse(false.B)) &
       !(commitValid & (commitPacket.load | commitPacket.store | commitLane1Mem | commitLane2Mem | commitPacket.instruction.fault))
@@ -1554,7 +1557,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         memoryLane1Mem, memoryLane2Mem, memoryActiveMem, completion,
         extraValid, commitValid, retired, commitPacket, vecCommitConsume, vecQEmpty,
         redirect, lateRedirect, interruptEligible, triggersActive)
-    val older = issuedValid | resultValid | memoryValid | commitValid | !vecQEmpty
+    val older = issuedValid | resultValid | memoryValid | commitValid | !vecQEmpty | !sbEmpty
     val independentFma = computeIndependentFma(parameter, decodedPackets(0), extraValid, memoryPending,
       issuedCount, issuedPacket, resultCount, resultPacket, memoryCount, memoryPacket, commitCount, commitPacket)
     // Back-to-back vector ops with stable VL and vstart stream into the vector queue.
@@ -1563,7 +1566,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       vecEnqueue, robScalarEnqueue, vecCanPipeAfter, vecCommitConsume, vecCommitResults(0),
       resultValid, memoryValid, memorySafeScalar, extraValid, commitValid, commitPacket, commitSafeScalar, retired,
       interruptEligible, stepping, debugging)
-    val allowSerialOverlap = independentFma | vectorOverlap
+    val allowSerialOverlap = (independentFma | vectorOverlap) & sbEmpty
     val csrBlocked = csrInFlight & !(vectorOverlap & commitSafeScalar & !issuedValid & !resultValid & !memoryValid)
     val executionAvailable = !executePending.getOrElse(false.B) | (executed & allowSerialOverlap)
     val available = (!issuedValid | executed | vecEnqueue) & !vecBlockScalar & !csrBlocked & executionAvailable & !flushYounger & !sleeping & !stopDispatch &
@@ -1651,6 +1654,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     DitDahA1CoreFormal.backend(
       parameter, memoryValid, memoryCount, memoryPackets, memoryPending, memoryClear,
       memoryActiveMem, memoryFaultReg, completion, laneMemFault,
-      enterDebug, debugBreakPending, haltReq, csr.io.debug.map(_.cause)
+      enterDebug, debugBreakPending, haltReq, csr.io.debug.map(_.cause),
+      issued, decodedPackets(0), sbEmpty
     )
 

@@ -12,6 +12,8 @@ class DitDahA1LsuIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val reservationValid = Option.when(parameter.enableZawrs)(Aligned(Bool()))
   val debugMode = Option.when(parameter.enableDebugMemory)(Flipped(Bool()))
   val idle = Option.when(parameter.enableJtag)(Aligned(Bool()))
+  val storeBufferEmpty = Option.when(parameter.storeBufferEntries > 0)(Aligned(Bool()))
+  val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val pmp = Option.when(parameter.pmpEntries != 0)(Flipped(new PmpState(parameter)))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
@@ -57,7 +59,26 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val tail = Option.when(concurrent)(RegInit(0.U(1)))
     val contexts = Option.when(concurrent)(Seq.fill(2)(RegInit(0.U(2))))
     val live = contexts.map(_.map(_ =/= 0.U(2)))
-    io.idle.foreach(_ := (state === 0.U(stateBits)) & !live.map(_.reduce(_ | _)).getOrElse(false.B))
+    val hasStoreBuffer = parameter.storeBufferEntries > 0
+    val sbN = parameter.storeBufferEntries
+    val sbBits = if hasStoreBuffer then Integer.numberOfTrailingZeros(sbN) else 1
+    val sbValid = Option.when(hasStoreBuffer)(Seq.fill(sbN)(RegInit(false.B)))
+    val sbAddr = Option.when(hasStoreBuffer)(Seq.fill(sbN)(Reg(UInt(61))))
+    val sbData = Option.when(hasStoreBuffer)(Seq.fill(sbN)(Reg(UInt(64))))
+    val sbMask = Option.when(hasStoreBuffer)(Seq.fill(sbN)(Reg(UInt(8))))
+    val sbPriv = Option.when(hasStoreBuffer)(Seq.fill(sbN)(Reg(Bool())))
+    val sbLineAlloc = Option.when(hasStoreBuffer)(Seq.fill(sbN)(RegInit(false.B)))
+    val sbHead = Option.when(hasStoreBuffer)(RegInit(0.U(sbBits)))
+    val sbTail = Option.when(hasStoreBuffer)(RegInit(0.U(sbBits)))
+    val sbCount = Option.when(hasStoreBuffer)(RegInit(0.U(sbBits + 1)))
+    val sbDraining = Option.when(hasStoreBuffer)(RegInit(false.B))
+    val sbDrainOffered = Option.when(hasStoreBuffer)(RegInit(false.B))
+    val sbSnoopDrain = Option.when(hasStoreBuffer)(RegInit(false.B))
+    val demandOffered = Option.when(hasStoreBuffer && !concurrent)(RegInit(false.B))
+    val sbEmpty = if hasStoreBuffer then (sbCount.get === 0.U(sbBits + 1)) & !sbDraining.get else true.B
+    val sbFull = if hasStoreBuffer then sbCount.get === sbN.U(sbBits + 1) else false.B
+    io.storeBufferEmpty.foreach(_ := sbEmpty)
+    io.idle.foreach(_ := (state === 0.U(stateBits)) & !live.map(_.reduce(_ | _)).getOrElse(false.B) & sbEmpty)
     val pending = contexts.map(_.map(_ === 2.U(2)))
     val done = contexts.map(_.map(_ === 3.U(2)))
     val killed = Option.when(concurrent)(Seq.fill(2)(RegInit(false.B)))
@@ -119,26 +140,39 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val split = splitting.getOrElse(false.B)
     val baseAddress = block.?((currentAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt, currentAddress)
     val serviceAddress = DitDahA1Memory.maskedAddress(parameter,
-      offset.map(n => (baseAddress + n).asBits.bits(63, 0).asUInt).getOrElse(currentAddress),
+      offset.map(n => if !parameter.enableMisaligned then
+        block.?((currentAddress.asBits.bits(63, 6) ## n.asBits.bits(5, 0)).asUInt, currentAddress)
+      else
+        (baseAddress + n).asBits.bits(63, 0).asUInt).getOrElse(currentAddress),
       pointerMask.getOrElse(false.B), virtualPointers.getOrElse(false.B))
     val faultAddress = block.?(currentAddress, serviceAddress)
     val serviceSize = Wire(UInt(3))
     serviceSize := currentSize
-    val ordinaryBytes = (1.U(offsetBits + 1) << currentSize).asBits.bits(offsetBits, 0).asUInt
-    val fragmentBytes = if cacheBlocks then block.?(64.U(7), ordinaryBytes) else ordinaryBytes
     val nextOffset = Option.when(fragments) {
-      val remaining = fragmentBytes - offset.get
-      when(split) {
-        serviceSize := 0.U(3)
-        for size <- 1 to 2 do
-          when((remaining >= (1 << size).U(4)) & (serviceAddress.asBits.bits(size - 1, 0) === 0.B(size))) {
-            serviceSize := size.U(3)
-          }
-      }
-      when(block) { serviceSize := 3.U(3) }
-      offset.get + (1.U(offsetBits + 1) << serviceSize)
+      if !parameter.enableMisaligned then
+        when(block) { serviceSize := 3.U(3) }
+        (offset.get + 8.U(offsetBits)).asBits.bits(offsetBits - 1, 0).asUInt
+      else
+        val ordinaryBytes = (1.U(offsetBits + 1) << currentSize).asBits.bits(offsetBits, 0).asUInt
+        val fragmentBytes = if cacheBlocks then block.?(64.U(7), ordinaryBytes) else ordinaryBytes
+        val remaining = fragmentBytes - offset.get
+        when(split) {
+          serviceSize := 0.U(3)
+          for size <- 1 to 2 do
+            when((remaining >= (1 << size).U(4)) & (serviceAddress.asBits.bits(size - 1, 0) === 0.B(size))) {
+              serviceSize := size.U(3)
+            }
+        }
+        when(block) { serviceSize := 3.U(3) }
+        offset.get + (1.U(offsetBits + 1) << serviceSize)
     }
-    val finalFragment = nextOffset.map(_ === fragmentBytes).getOrElse(true.B)
+    val finalFragment = nextOffset.map { next =>
+      if !parameter.enableMisaligned then offset.get === 56.U(offsetBits)
+      else
+        val ordinaryBytes = (1.U(offsetBits + 1) << currentSize).asBits.bits(offsetBits, 0).asUInt
+        val fragmentBytes = if cacheBlocks then block.?(64.U(7), ordinaryBytes) else ordinaryBytes
+        next === fragmentBytes
+    }.getOrElse(true.B)
     val alignment = Wire(UInt(64))
     alignment := 7.U(64)
     for size <- 0 to 2 do
@@ -188,8 +222,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       (demandPbmt === 0.U(2)) & !executeRead & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize < 3.U(3)) &
         DitDahA1Memory.dataCacheable(parameter, (demandAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
     else false.B
-    val singleHartWriteAlloc = false
-    val storeLineCandidate = if singleHartWriteAlloc then
+    val writeAllocLine = parameter.dCacheWriteAllocate && parameter.dCacheWriteback && lineRefill
+    val storeLineCandidate = if writeAllocLine then
       (demandPbmt === 0.U(2)) & !executeRead & !demandLoad & demandStore & !demandAtomic & !block & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize <= 3.U(3)) &
         DitDahA1Memory.dataCacheable(parameter, (demandAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
     else false.B
@@ -212,7 +246,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       pmp.io.address := checkedAddress
       pmp.io.size := checkedSize
       pmp.io.pageSize.foreach(_ := 0.U(3))
-      pmp.io.write := !refilling & (!storeLineCandidate | exact) & demandStore
+      pmp.io.write := !refilling & demandStore
       pmp.io.fetch := false.B
       pmp.io.alignedAccess.foreach(_ := false.B)
       pmp.io.executeRead.foreach(_ := executeRead)
@@ -221,7 +255,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       pmp.io.privilege := (if parameter.enableTranslation then privilege.get
         else if checkRefill || fragments then (refilling | exact | preparing).?(privilege.get, io.privilege) else io.privilege)
       pmp.io.permissions.foreach(pmpPermissions := _)
-      pmp.io.allowed & (!storeLineCandidate | refilling | exact | pmpPermissions.asBits.bit(1))
+      pmp.io.allowed
     val debugging = if parameter.enableTranslation then debugOrigin.getOrElse(false.B)
       else if checkRefill || fragments then (refilling | exact | preparing).?(debugOrigin.getOrElse(false.B), io.debugMode.getOrElse(false.B))
       else io.debugMode.getOrElse(false.B)
@@ -249,9 +283,23 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.input.ready := (state === 0.U(stateBits)) & (io.input.bits.instruction.fault | !io.input.bits.store | io.storeAllowed)
     io.output.valid := state === 3.U(stateBits)
     io.output.bits :<= packet
-    request.valid := state === 1.U(stateBits)
+    val normalReqValidWire = Wire(Bool())
+    normalReqValidWire := state === 1.U(stateBits)
+    val demandReqSelected = Wire(Bool())
+    demandReqSelected := true.B
+    val demandFireWire = Wire(Bool())
+    demandFireWire := request.valid & request.ready
+    val sbEnqFireWire = Wire(Bool()); sbEnqFireWire := false.B
+    val stlfFireWire = Wire(Bool()); stlfFireWire := false.B
+    val sbDrainRespWire = Wire(Bool()); sbDrainRespWire := false.B
+    val sbDrainReqValidWire = Wire(Bool()); sbDrainReqValidWire := false.B
     val headRespBypass = Wire(Bool())
     headRespBypass := false.B
+    val cancelledWire = Wire(Bool()); cancelledWire := false.B
+    val aliasWire = Wire(Bool()); aliasWire := false.B
+    val allowedWire = Wire(Bool()); allowedWire := io.storeAllowed
+    val bareCanIssueWire = Wire(Bool()); bareCanIssueWire := true.B
+    request.valid := normalReqValidWire
     if concurrent then
       val busy = live.get.foldLeft[Referable[Bool]](false.B)(_ | _)
       val serial = (0 until 2).map(n => live.get(n) & (packets(n).atomic | (packets(n).store & (contexts.get(n) === 1.U(2))))).reduce(_ | _)
@@ -318,19 +366,25 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         (address.map(_(n)).getOrElse(packets(n).address.asBits.bits(63, 3).asUInt) === heldAddress.asBits.bits(63, 3).asUInt)).reduce(_ | _)
       val allowed = (0 until 2).map(n => (owner.get === n.U(1)) & effect.get(n)).reduce(_ | _)
       val bareCanIssue = !bareCheck | (!denied & (initialState === 1.U(stateBits)))
+      cancelledWire := cancelled
+      aliasWire := alias
+      allowedWire := allowed
+      bareCanIssueWire := bareCanIssue
       val normalReqValid = (state === 1.U(stateBits)) & bareCanIssue & (offered.get |
         (!cancelled & !poisoned.get & !alias & (!(device | currentStore) | ((owner.get === head.get) & (allowed | io.storeAllowed)))))
+      normalReqValidWire := normalReqValid
       if fastBareMode then
         val bareAdmitHere = admitted & io.bare.get & !io.input.bits.instruction.fault & !misaligned & !inputSplit & !inputBlock & !io.cancel.get & !poisoned.get
         val fastAlias = (0 until 2).map(n => pending.get(n) & (tail.get =/= n.U(1)) &
           (address.map(_(n)).getOrElse(packets(n).address.asBits.bits(63, 3).asUInt) === inputAddress.asBits.bits(63, 3).asUInt)).reduce(_ | _)
         val fastDevice = DitDahA1Memory.device(parameter, inputAddress, 0.U(2))
-        bareFastIssue := bareAdmitHere & !io.input.bits.atomic & (io.privilege === 3.U(2)) & !pmpAnyLocked & !fastAlias &
+        val bareStoreOk = if hasStoreBuffer then !io.input.bits.store & sbEmpty else true.B
+        bareFastIssue := bareAdmitHere & bareStoreOk & !io.input.bits.atomic & (io.privilege === 3.U(2)) & !pmpAnyLocked & !fastAlias &
           (!(fastDevice | io.input.bits.store) | ((!busy | (headRespBypass & io.output.ready)) & io.storeAllowed))
         request.valid := normalReqValid | bareFastIssue
       else
         request.valid := normalReqValid
-      when(request.valid & !request.ready) { offered.get := true.B }
+      when(demandReqSelected & request.valid & !request.ready) { offered.get := true.B }
       if fastBareMode then
         when(bareCheck) {
           barePending.get := false.B
@@ -352,7 +406,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         faultUpdate.foreach(_ := true.B)
         updated.instruction.fault := true.B; updated.instruction.cause := 5.U(64); updated.instruction.tval := currentAddress
       }
-      when(request.valid & request.ready) { offered.get := false.B }
+      when(demandFireWire) { offered.get := false.B }
       when(state === 3.U(stateBits)) { offered.get := false.B }
     val inputMask = Wire(UInt(8))
     inputMask := 0.U(8)
@@ -366,7 +420,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       io.input.bits.atomic & (inputOperation === 3.U(5)) & reserved.get & !io.reservation.get.invalidate &
         (inputAddress === reservedAddress) & (io.input.bits.memorySize === reservedDoubleword.get.?(3.U(3), 2.U(3)))
     else false.B
-    val fastLineCand = lineRefill.B & !io.input.bits.atomic & (io.input.bits.load | (singleHartWriteAlloc.B & io.input.bits.store)) &
+    val fastLineCand = lineRefill.B & !io.input.bits.atomic & (io.input.bits.load | (writeAllocLine.B & io.input.bits.store)) &
       (io.input.bits.memorySize <= 3.U(3)) & fastCacheable64
     val fastWordCand = (parameter.dCacheBytes != 0).B & io.input.bits.load & !io.input.bits.store & !io.input.bits.atomic &
       (io.input.bits.memorySize < 3.U(3)) & fastCacheable8
@@ -432,9 +486,9 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val doubleword = lr.?(currentSize === 3.U(3), reservedDoubleword.get)
       port.address := (watched.asBits.bits(63, 3) ## 0.B(3)).asUInt
       port.mask := (doubleword.?(255.U(8), 15.U(8)) << watched.asBits.bits(2, 0).asUInt).asBits.bits(7, 0).asUInt
-      val live = if !concurrent then (state === 2.U(stateBits)) | (request.valid & request.ready) else
+      val live = if !concurrent then (state === 2.U(stateBits)) | (request.valid & request.ready & sbEmpty) else
         (0 until 2).map(n => (owner.get === n.U(1)) & !killed.get(n) &
-          (pending.get(n) | (request.valid & request.ready))).reduce(_ | _)
+          (pending.get(n) | (request.valid & request.ready & sbEmpty))).reduce(_ | _)
       when(port.begin & lr & live & !current.instruction.fault & !poisoned.getOrElse(false.B) & !io.cancel.getOrElse(false.B)) {
         reserved.get := true.B
         reservedWord.get := watched.asBits.bits(parameter.physicalAddressBits - 1, 2).asUInt
@@ -528,7 +582,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             updated.instruction.fault := true.B; updated.instruction.cause := currentStore.?(7.U(64), 5.U(64)); updated.instruction.tval := currentAddress
           }
         }
-    when(request.valid & request.ready) {
+    when(demandFireWire) {
       state := (if concurrent then (if fastBareMode then (!bareFastIssue & split).?(2.U(stateBits), 0.U(stateBits)) else split.?(2.U(stateBits), 0.U(stateBits))) else 2.U(stateBits))
       if concurrent then
         val reqSlot = if fastBareMode then bareFastIssue.?(tail.get, owner.get) else owner.get
@@ -536,13 +590,14 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           when(reqSlot === n.U(1)) { contexts.get(n) := 2.U(2); address.foreach(_(n) := request.bits.address.asBits.bits(63, 3).asUInt) }
     }
     if concurrent then
-      response.ready := pending.get.foldLeft[Referable[Bool]](false.B)(_ | _)
-      val known = (0 until 2).map(n => pending.get(n) & (response.bits.tag === n.U(8))).reduce(_ | _)
+      val sbDrainMatch = if hasStoreBuffer then sbDraining.get & (response.bits.tag === 3.U(8)) else false.B
+      response.ready := pending.get.foldLeft[Referable[Bool]](false.B)(_ | _) | (if hasStoreBuffer then sbDraining.get else false.B)
+      val known = (0 until 2).map(n => pending.get(n) & (response.bits.tag === n.U(8))).reduce(_ | _) | sbDrainMatch
       when(response.valid & response.ready & !known) { poisoned.get := true.B; reserved.foreach(_ := false.B) }
     for n <- packets.indices do
       val completed = packets(n)
       val identity = if concurrent then n.U(8) else completed.instruction.tag
-      val matching = if concurrent then pending.get(n) & (response.bits.tag === identity) else true.B
+      val matching = if concurrent then pending.get(n) & (response.bits.tag === identity) else !sbDrainRespWire
       when(response.valid & response.ready & matching) {
         val value = if !parameter.enableMisaligned then response.bits.data else
           val fragment = Wire(UInt(64))
@@ -557,7 +612,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             val bits = 8 << size
             val low = value.asBits.bits(bits - 1, 0)
             val high = ((if parameter.floatingPointBits > bits then completed.fpWrite.get else false.B) | (!completed.unsignedLoad & low.bit(bits - 1))).?(((BigInt(1) << (64 - bits)) - 1).B(64 - bits), 0.B(64 - bits))
-            when((!split | finalFragment) & (completed.memorySize === size.U(3))) { completed.value := (high ## low).asUInt }
+            val signDone = if parameter.enableMisaligned then !split | finalFragment else true.B
+            when(signDone & (completed.memorySize === size.U(3))) { completed.value := (high ## low).asUInt }
         }
         when(response.bits.fault | poisoned.getOrElse(false.B) | (if concurrent then !response.bits.last else false.B) | (response.bits.tag =/= identity)) {
           completed.instruction.fault := true.B
@@ -590,3 +646,251 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     else
       when(io.cancel.get) { reserved.foreach(_ := false.B) }
     io.reservation.foreach(port => when(port.invalidate) { reserved.get := false.B; scEligible.get := false.B })
+    if hasStoreBuffer then
+      def muxTreeBool(sel: Referable[UInt], items: Seq[Referable[Bool]], bitIdx: Int): Referable[Bool] =
+        if items.length == 1 then items.head
+        else
+          val half = items.length / 2
+          sel.asBits.bit(bitIdx).?(muxTreeBool(sel, items.drop(half), bitIdx - 1), muxTreeBool(sel, items.take(half), bitIdx - 1))
+      def muxTreeBits(sel: Referable[UInt], items: Seq[Referable[Bits]], bitIdx: Int): Referable[Bits] =
+        if items.length == 1 then items.head
+        else
+          val half = items.length / 2
+          sel.asBits.bit(bitIdx).?(muxTreeBits(sel, items.drop(half), bitIdx - 1), muxTreeBits(sel, items.take(half), bitIdx - 1))
+      def muxTreeUInt(sel: Referable[UInt], items: Seq[Referable[UInt]], bitIdx: Int): Referable[UInt] =
+        if items.length == 1 then items.head
+        else
+          val half = items.length / 2
+          sel.asBits.bit(bitIdx).?(muxTreeUInt(sel, items.drop(half), bitIdx - 1), muxTreeUInt(sel, items.take(half), bitIdx - 1))
+
+      val vArr = sbValid.get
+      val aArr = sbAddr.get
+      val dArr = sbData.get
+      val mArr = sbMask.get
+      val pArr = sbPriv.get
+      val lArr = sbLineAlloc.get
+      val headIdx = sbHead.get
+      val tailIdx = sbTail.get
+      val countReg = sbCount.get
+      val draining = sbDraining.get
+      val drainOffered = sbDrainOffered.get
+      val snoopDrain = sbSnoopDrain.get
+      val demandLocked = if concurrent then offered.get else demandOffered.get
+
+      // Parallel per-slot address compare and direct byte-mask decode.
+      val sbBaseAddr = physicalAddress.getOrElse(currentAddress)
+      val ldDw = sbBaseAddr.asBits.bits(63, 3).asUInt
+      val ldOff = sbBaseAddr.asBits.bits(2, 0).asUInt
+      val isSz0 = currentSize === 0.U(3)
+      val isSz1 = currentSize === 1.U(3)
+      val isSz2 = currentSize === 2.U(3)
+      val isSz3 = !(isSz0 | isSz1 | isSz2)
+      val offEq = (0 until 8).map(k => ldOff === k.U(3))
+      val ldReqBits = (0 until 8).map { b =>
+        val m0 = offEq(b)
+        val m1 = (math.max(0, b - 1) to b).map(offEq).reduce(_ | _)
+        val m2 = (math.max(0, b - 3) to b).map(offEq).reduce(_ | _)
+        val m3 = (0 to b).map(offEq).reduce(_ | _)
+        (isSz0 & m0) | (isSz1 & m1) | (isSz2 & m2) | (isSz3 & m3)
+      }
+      val ldReqMask = ldReqBits.reverse.map[Referable[Bits]](_.asBits).reduce(_ ## _).asUInt
+
+      val slotHit = (0 until sbN).map(i => vArr(i) & (aArr(i) === ldDw))
+      val slotByteHit = (0 until sbN).map(i => (0 until 8).map(b => slotHit(i) & mArr(i).asBits.bit(b)))
+      val fwdByteMasks = (0 until 8).map(b => (0 until sbN).map(i => slotByteHit(i)(b)).reduce(_ | _))
+      val fwdMask = fwdByteMasks.reverse.map[Referable[Bits]](_.asBits).reduce(_ ## _).asUInt
+
+      val ageHit = (0 until sbN).map { age =>
+        (0 until 8).map { b =>
+          muxTreeBool(headIdx, (0 until sbN).map(h => slotByteHit((h + age) % sbN)(b)), sbBits - 1)
+        }
+      }
+      val youngestAge = (0 until sbN).map { age =>
+        (0 until 8).map { b =>
+          if age == sbN - 1 then ageHit(age)(b)
+          else ageHit(age)(b) & !(age + 1 until sbN).map(k => ageHit(k)(b)).reduce(_ | _)
+        }
+      }
+      val youngestSlot = (0 until sbN).map { i =>
+        (0 until 8).map { b =>
+          muxTreeBool(headIdx, (0 until sbN).map(h => youngestAge((i - h + sbN) % sbN)(b)), sbBits - 1)
+        }
+      }
+      val fwdByteDatas = (0 until 8).map { b =>
+        (0 until sbN).map(i => youngestSlot(i)(b).?(dArr(i).asBits.bits(8 * b + 7, 8 * b), 0.B(8))).reduce(_ | _)
+      }
+      val fwdData = fwdByteDatas.reverse.reduce(_ ## _).asUInt
+      val stlfAnyHit = (0 until 8).map(b => ldReqBits(b) & fwdByteMasks(b)).reduce(_ | _)
+      val stlfFullHit = (0 until 8).map(b => !ldReqBits(b) | fwdByteMasks(b)).reduce(_ & _)
+      val stlfPartialHit = stlfAnyHit & !stlfFullHit
+
+      val curAligned8 = (sbBaseAddr.asBits.bits(63, 3) ## 0.B(3)).asUInt
+      val curPbmt = pbmt.getOrElse(0.U(2))
+      val curDevice = DitDahA1Memory.device(parameter, sbBaseAddr, curPbmt)
+      val curDebugWin = debugging & DitDahA1Memory.debugWindow(parameter, sbBaseAddr, currentSize)
+      val curWritableCacheable = parameter.memoryRegions
+        .filter(r => r.readable && r.writable && r.dataCacheable && !r.device && r.size >= 8)
+        .foldLeft[Referable[Bool]](false.B) { (ok, r) =>
+          val sz = r.size
+          if sz > 0 && (sz & (sz - 1)) == 0 && (r.base & (sz - 1)) == 0 then
+            val lo = sz.bitLength - 1
+            ok | (sbBaseAddr.asBits.bits(63, lo) === (r.base >> lo).B(64 - lo))
+          else
+            ok | ((curAligned8 >= r.base.U(64)) & (curAligned8 <= (r.base + r.size - 8).U(64)))
+        }
+      val curStoreCommitOk = if concurrent then (owner.get === head.get) & (allowedWire | io.storeAllowed) else true.B
+      val curNotCancelled = if concurrent then !cancelledWire & !poisoned.get else true.B
+      val curReady = (state === 1.U(stateBits)) & bareCanIssueWire & curNotCancelled & !demandLocked
+      val stBufEligible = curReady & currentStore & !currentLoad & !currentAtomic & !block & !split &
+        (currentSize <= 3.U(3)) & (curPbmt === 0.U(2)) & !curDevice & !curDebugWin & curWritableCacheable & curStoreCommitOk
+      val ldIsOrdinaryCacheable = (state === 1.U(stateBits)) & bareCanIssueWire & curNotCancelled &
+        currentLoad & !currentStore & !currentAtomic & !block & !split & !executeRead &
+        (currentSize <= 3.U(3)) & (curPbmt === 0.U(2)) & !curDevice & !curDebugWin & !aliasWire &
+        DitDahA1Memory.dataCacheable(parameter, curAligned8, 8)
+      val ldStlfEligible = ldIsOrdinaryCacheable & !demandLocked
+      val stlfFire = ldStlfEligible & stlfFullHit
+      stlfFireWire := stlfFire
+
+      val ldOffBits = ldOff.asBits
+      val sb0 = muxTreeBits(ldOff, fwdByteDatas, 2)
+      val sb1 = muxTreeBits(ldOffBits.bits(2, 1).asUInt, Seq(fwdByteDatas(1), fwdByteDatas(3), fwdByteDatas(5), fwdByteDatas(7)), 1)
+      val sb2 = ldOffBits.bit(2).?(fwdByteDatas(6), fwdByteDatas(2))
+      val sb3 = ldOffBits.bit(2).?(fwdByteDatas(7), fwdByteDatas(3))
+      val stlfShifted = (fwdByteDatas(7) ## fwdByteDatas(6) ## fwdByteDatas(5) ## fwdByteDatas(4) ## sb3 ## sb2 ## sb1 ## sb0).asUInt
+      val stlfSized = (0 to 2).map { size =>
+        val bits = 8 << size
+        val low = stlfShifted.asBits.bits(bits - 1, 0)
+        val high = ((if parameter.floatingPointBits > bits then current.fpWrite.get else false.B) |
+          (!current.unsignedLoad & low.bit(bits - 1))).?(((BigInt(1) << (64 - bits)) - 1).B(64 - bits), 0.B(64 - bits))
+        (high ## low).asUInt
+      } :+ stlfShifted
+      val stlfValue = muxTreeUInt(currentSize.asBits.bits(1, 0).asUInt, stlfSized, 1)
+
+      val stPrivVal = privilege.map(_ =/= 0.U(2)).getOrElse(privileged.getOrElse(true.B))
+      val sbLast = (tailIdx - 1.U(sbBits)).asBits.bits(sbBits - 1, 0).asUInt
+      val lastHit = (0 until sbN).map(i => (sbLast === i.U(sbBits)) & slotHit(i) & (pArr(i) === stPrivVal)).reduce(_ | _)
+      // Never coalesce into sbHead so drain payload is immutable on Cycle T and while draining.
+      val canCoalesce = (countReg > 1.U(sbBits + 1)) & lastHit & (sbLast =/= headIdx) & !snoopDrain
+      val sbEnqFire = stBufEligible & (canCoalesce | !sbFull)
+      val sbAllocNew = sbEnqFire & !canCoalesce
+      val sbCoalesceFire = sbEnqFire & canCoalesce
+      sbEnqFireWire := sbEnqFire
+
+      val stMask8 = ldReqMask
+      val stData64 = (current.storeData << (ldOff.asBits ## 0.B(3)).asUInt).asBits.bits(63, 0).asUInt
+      val stLineAllocVal = (if fastBareMode then bareCheck.?(initialGrant, refillSize.getOrElse(0.U(3))) else refillSize.getOrElse(0.U(3))) === 6.U(3)
+
+      // Only ordinary cacheable loads with zero STLF overlap may bypass a non-empty store buffer.
+      val demandIssueNormal = normalReqValidWire & !stBufEligible &
+        (sbEmpty | (ldIsOrdinaryCacheable & !stlfAnyHit)) & (if !concurrent then !draining else true.B)
+      val demandIssueAny = demandIssueNormal | (if fastBareMode then bareFastIssue else false.B)
+      val sbDrainCanStart = (countReg =/= 0.U(sbBits + 1)) & !draining & (if !concurrent then (state =/= 2.U(stateBits)) else true.B)
+      val sbBlocksDemand = sbDrainCanStart & (snoopDrain | sbFull)
+      val selectSbDrain = drainOffered | (!demandLocked & sbDrainCanStart & (snoopDrain | sbFull | !demandIssueAny))
+      val sbDrainReqValid = selectSbDrain & (drainOffered | sbDrainCanStart)
+      val demandReqValid = demandLocked | (!drainOffered & !sbBlocksDemand & demandIssueAny)
+      sbDrainReqValidWire := sbDrainReqValid
+      demandReqSelected := !selectSbDrain
+      request.valid := sbDrainReqValid | demandReqValid
+      demandFireWire := demandReqValid & request.ready
+      val sbDrainFire = sbDrainReqValid & request.ready
+
+      val headAddr = muxTreeUInt(headIdx, aArr, sbBits - 1)
+      val headData = muxTreeUInt(headIdx, dArr, sbBits - 1)
+      val headMask = muxTreeUInt(headIdx, mArr, sbBits - 1)
+      val headPriv = muxTreeBool(headIdx, pArr, sbBits - 1)
+      val headLine = muxTreeBool(headIdx, lArr, sbBits - 1)
+      when(selectSbDrain) {
+        request.bits.address := (headAddr.asBits ## 0.B(3)).asUInt
+        request.bits.data := headData
+        request.bits.size := 3.U(3)
+        request.bits.mask := headMask
+        request.bits.tag := 3.U(8)
+        request.bits.write := true.B
+        request.bits.fetch := false.B
+        request.bits.privileged := headPriv
+        request.bits.atomic := false.B
+        request.bits.atomicOperation := 0.U(5)
+        request.bits.cacheOperation := 0.U(2)
+        request.bits.scEligible := false.B
+        request.bits.wide.foreach(_ := false.B)
+        request.bits.refillSize := headLine.?(6.U(3), 0.U(3))
+        request.bits.pbmt.foreach(_ := 0.U(2))
+        request.bits.debug.foreach(_ := false.B)
+      }
+
+      if !concurrent then
+        response.ready := (state === 2.U(stateBits)) | draining
+        when(demandReqValid & !request.ready) { demandOffered.get := true.B }
+        when(demandFireWire) { demandOffered.get := false.B }
+      val sbDrainResp = response.valid & response.ready & draining &
+        (if concurrent then response.bits.tag === 3.U(8) else true.B)
+      sbDrainRespWire := sbDrainResp
+      val sbDrainPop = sbDrainResp & response.bits.last
+
+      when(sbDrainReqValid & !request.ready) { drainOffered := true.B }
+      when(sbDrainFire) { drainOffered := false.B; draining := true.B }
+      when(sbDrainPop) {
+        draining := false.B
+        headIdx := (headIdx + 1.U(sbBits)).asBits.bits(sbBits - 1, 0).asUInt
+        for i <- 0 until sbN do when(headIdx === i.U(sbBits)) { vArr(i) := false.B }
+      }
+
+      when(sbAllocNew) {
+        tailIdx := (tailIdx + 1.U(sbBits)).asBits.bits(sbBits - 1, 0).asUInt
+        for i <- 0 until sbN do
+          when(tailIdx === i.U(sbBits)) {
+            vArr(i) := true.B
+            aArr(i) := ldDw
+            dArr(i) := stData64
+            mArr(i) := stMask8
+            pArr(i) := stPrivVal
+            lArr(i) := stLineAllocVal
+          }
+      }
+      when(sbCoalesceFire) {
+        for i <- 0 until sbN do
+          when(sbLast === i.U(sbBits)) {
+            val merged = (0 until 8).reverse.map { b =>
+              stMask8.asBits.bit(b).?(stData64.asBits.bits(8 * b + 7, 8 * b), dArr(i).asBits.bits(8 * b + 7, 8 * b))
+            }.reduce(_ ## _).asUInt
+            dArr(i) := merged
+            mArr(i) := (mArr(i).asBits | stMask8.asBits).asUInt
+            lArr(i) := lArr(i) | stLineAllocVal
+          }
+      }
+      when(sbAllocNew & !sbDrainPop) { countReg := (countReg + 1.U(sbBits + 1)).asBits.bits(sbBits, 0).asUInt }
+      when(!sbAllocNew & sbDrainPop) { countReg := (countReg - 1.U(sbBits + 1)).asBits.bits(sbBits, 0).asUInt }
+
+      val snoopHitAny = io.snoopAlert.get.valid &
+        (0 until sbN).map(i => vArr(i) & (aArr(i).asBits.bits(60, 3) === io.snoopAlert.get.lineAddr.asBits)).reduce(_ | _)
+      val willBeEmpty = ((countReg === 0.U(sbBits + 1)) | ((countReg === 1.U(sbBits + 1)) & sbDrainPop)) & !sbAllocNew
+      when(willBeEmpty) { snoopDrain := false.B }
+      when(snoopHitAny & !willBeEmpty) { snoopDrain := true.B }
+
+      when(sbEnqFire) {
+        if !concurrent then state := 3.U(stateBits)
+        else
+          state := 0.U(stateBits)
+          for n <- 0 until 2 do when(owner.get === n.U(1)) { contexts.get(n) := 3.U(2) }
+        if parameter.enableA then
+          when(reserved.get & (ldDw === reservedAddress.asBits.bits(63, 3).asUInt)) { reserved.get := false.B }
+      }
+      when(stlfFire) {
+        if !concurrent then
+          packet.value := stlfValue
+          state := 3.U(stateBits)
+        else
+          state := 0.U(stateBits)
+          for n <- 0 until 2 do
+            when(owner.get === n.U(1)) {
+              packets(n).value := stlfValue
+              contexts.get(n) := 3.U(2)
+            }
+      }
+      DitDahA1CoreFormal.lsu(
+        parameter, io, vArr, aArr, dArr, mArr, headIdx, countReg, draining, snoopDrain,
+        demandLocked, demandReqSelected, demandFireWire, stlfFire, stlfPartialHit,
+        sbEnqFire, sbCoalesceFire, sbDrainFire, ldDw, ldReqMask, fwdMask, fwdData,
+        currentAtomic, block, curDevice, curPbmt
+      )

@@ -22,6 +22,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     backend.io.reset := io.reset
     backend.io.hartId := io.hartId
     io.earlyLoad.foreach(_ :<>= backend.io.earlyLoad.get)
+    io.snoopAlert.foreach(s => backend.io.snoopAlert.get :<= s)
     io.reservation.foreach(_ :<>= backend.io.reservation.get)
     backend.io.timeValue.foreach(_ := io.timeValue.get)
     backend.io.debug.foreach { debug =>

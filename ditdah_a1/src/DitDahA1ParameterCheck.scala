@@ -335,7 +335,7 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(pmpEntries = 64).validateFrontend() }
     rejects { rtl.copy(pmpEntries = 64).validateBackend() }
     for bytes <- Seq(0, 8192, 16384, 32768, 65536) do rtl.copy(iCacheBytes = bytes).validateRtl()
-    for bytes <- Seq(8192, 16384, 32768, 65536); ways <- Seq(1, 2); writeback <- Seq(false, true) do
+    for bytes <- Seq(8192, 16384, 32768, 65536); ways <- Seq(1, 2, 4); writeback <- Seq(false, true) do
       val cached = rtl.copy(dCacheBytes = bytes, dCacheWays = ways, dCacheWriteback = writeback)
       cached.validateRtl()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
@@ -343,11 +343,40 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(dCacheBytes = 4096); () }
     rejects { rtl.copy(dCacheBytes = 131072); () }
     rejects { rtl.copy(dCacheWriteback = true).validateFabric() }
-    for ways <- Seq(0, 3, 4) do rejects { rtl.copy(dCacheWays = ways); () }
+    for ways <- Seq(0, 3, 5, 8) do rejects { rtl.copy(dCacheWays = ways); () }
     rejects { rtl.copy(dCacheWays = 2).validateRtl() }
+    rejects { rtl.copy(dCacheWays = 4).validateRtl() }
     rtl.copy(dCacheWays = 2).validateFrontend()
     rtl.copy(dCacheWays = 2).validateBackend()
     rtl.copy(dCacheWays = 2).validateFabric()
+    // Store buffer, write-allocate, L1D MSHRs, and 2-way L1I contracts
+    for sb <- Seq(0, 4, 8) do
+      val selected = rtl.copy(storeBufferEntries = sb)
+      selected.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
+      assert(DitDahA1Config.document(selected)("implementation")("storeBufferEntries").num == sb)
+    for sb <- Seq(-1, 1, 2, 3, 16) do rejects { rtl.copy(storeBufferEntries = sb); () }
+    for ways <- Seq(1, 2) do
+      val selected = rtl.copy(iCacheBytes = 8192, iCacheWays = ways)
+      selected.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
+      assert(DitDahA1Config.document(selected)("implementation")("iCacheWays").num == ways)
+    for ways <- Seq(0, 3, 4) do rejects { rtl.copy(iCacheWays = ways); () }
+    rejects { rtl.copy(iCacheWays = 2).validateFrontend() }
+    for mshrs <- Seq(1, 2, 4) do
+      val selected = rtl.copy(dCacheBytes = 8192, dCacheWays = 4, dCacheWriteback = true,
+        dCacheWriteAllocate = true, dCacheMshrs = mshrs, storeBufferEntries = 4)
+      selected.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
+      assert(DitDahA1Config.document(selected)("implementation")("dCacheMshrs").num == mshrs)
+      assert(DitDahA1Config.document(selected)("implementation")("dCacheWriteAllocate").bool)
+      assert(!selected.enableEarlyLoad)
+    for mshrs <- Seq(0, 3, 5, 8) do rejects { rtl.copy(dCacheMshrs = mshrs); () }
+    rejects { rtl.copy(dCacheMshrs = 2).validateDataCache() }
+    rejects { rtl.copy(dCacheWriteAllocate = true).validateDataCache() }
+    rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteAllocate = true).validateDataCache() }
+    assert(!rtl.copy(dCacheBytes = 8192, loadQueueEntries = 2, storeBufferEntries = 4).enableEarlyLoad)
+    assert(!rtl.copy(dCacheBytes = 8192, loadQueueEntries = 2, dCacheMshrs = 2).enableEarlyLoad)
     rejects { MemoryRegion(device = true, executable = false, dataCacheable = true); () }
     assert(DitDahA1Config.parameter(DitDahA1Config.document(rtl.copy(memoryRegions = Seq(MemoryRegion(dataCacheable = true))))).memoryRegions.head.dataCacheable)
     for bytes <- Seq(0, 131072) do rtl.copy(l2CacheBytes = bytes).validateRtl()
