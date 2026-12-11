@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
-module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
+module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0, ZFBFMIN=0)(
   input clock, reset, divideValid,
   input [31:0] instruction,
   input [63:0] a,b,c,
@@ -17,12 +17,15 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
   output [63:0] conversionResult,
   output [4:0] conversionFlags
 );
-  localparam E=W==32?8:11, S=W-E;
+  localparam E=W==16?5:W==32?8:11, S=W-E;
   localparam [W-1:0] NAN=({W{1'b1}} >> 1) ^ ((1 << (S-2))-1);
   localparam [W-1:0] ONE=((1 << (E-1))-1) << (S-1);
-  wire [W-1:0] av=W==32 && FLEN==64 && a[63:32]!=32'hffffffff ? NAN : a[W-1:0];
-  wire [W-1:0] bv=W==32 && FLEN==64 && b[63:32]!=32'hffffffff ? NAN : b[W-1:0];
-  wire [W-1:0] cv=W==32 && FLEN==64 && c[63:32]!=32'hffffffff ? NAN : c[W-1:0];
+  wire [W-1:0] av=W==16 ? ((FLEN==64 ? a[63:16]!=48'hffffffffffff : a[31:16]!=16'hffff) ? NAN : a[15:0]) :
+                  W==32 && FLEN==64 && a[63:32]!=32'hffffffff ? NAN : a[W-1:0];
+  wire [W-1:0] bv=W==16 ? ((FLEN==64 ? b[63:16]!=48'hffffffffffff : b[31:16]!=16'hffff) ? NAN : b[15:0]) :
+                  W==32 && FLEN==64 && b[63:32]!=32'hffffffff ? NAN : b[W-1:0];
+  wire [W-1:0] cv=W==16 ? ((FLEN==64 ? c[63:16]!=48'hffffffffffff : c[31:16]!=16'hffff) ? NAN : c[15:0]) :
+                  W==32 && FLEN==64 && c[63:32]!=32'hffffffff ? NAN : c[W-1:0];
   wire [4:0] operation=instruction[31:27];
   wire fused=instruction[6:0]!=7'h53;
   wire add=operation<=1 && !fused, multiply=operation==2 && !fused;
@@ -74,7 +77,7 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
     end
   end
 
-  wire roundInteger=ZFA && convOp==8 && convInsn[4:1]==2 && !convInsn[6];
+  wire roundInteger=ZFA && convOp==8 && convInsn[4:1]==2 && (W==16 ? convInsn[6:5]==2'b10 : !convInsn[6]);
   wire modularInteger=ZFA && W==64 && convOp==24 && convInsn[4:0]==8;
   wire [2:0] integerRounding=modularInteger?3'd1:convRm;
   roundAnyRawFNToRecFN #(7,64,E,S,5) roundIntegerResult(
@@ -88,7 +91,7 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
   compareRecFN #(E,S) compare(ar,br,operation==20 && instruction[14:12]!=2 && !(ZFA && instruction[14]),less,equal,greater,unordered,compareFlags);
   wire [W-1:0] convertedRaw;
   wire [4:0] convFormatFlags;
-  generate if(FLEN==64) begin
+  generate if(FLEN==64 && W!=16) begin
     localparam OW=W==32?64:32, OE=OW==32?8:11, OS=OW-OE;
     wire [OW-1:0] other=W==64 && a[63:32]!=32'hffffffff ? 32'h7fc00000 : a[OW-1:0];
     wire [OW:0] recoded;
@@ -105,12 +108,15 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
   wire [W-1:0] roundedRaw,halfWidened;
   wire [15:0] halfNarrowed;
   wire [4:0] halfWidenFlags,halfNarrowFlags;
+  wire [31:0] bfWidened;
+  wire [15:0] bfNarrowed;
+  wire [4:0] bfWidenFlags,bfNarrowFlags;
   generate if(ZFA) begin
     wire [W:0] roundedRecoded;
     iNToRecFN #(64,E,S) roundedInteger(1'b1,1'b1,longInteger,convRm,roundedRecoded,);
     recFNToFN #(E,S) decodeRounded(roundedRecoded,roundedRaw);
   end else assign roundedRaw=0;
-  if(ZFHMIN) begin
+  if(ZFHMIN && W!=16) begin
     wire [15:0] halfOperand=(FLEN==64 ? a[63:16]!=48'hffffffffffff : a[31:16]!=16'hffff)?16'h7e00:a[15:0];
     wire [16:0] halfRecoded,narrowRecoded;
     reg [16:0] convHalfRecoded;
@@ -123,6 +129,41 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
     recFNToFN #(5,11) decodeNarrowed(narrowRecoded,halfNarrowed);
   end else begin
     assign halfWidened=0; assign halfNarrowed=0; assign halfWidenFlags=0; assign halfNarrowFlags=0;
+  end
+  if(ZFBFMIN && W==32) begin
+    wire [15:0] bfOperand=(FLEN==64 ? a[63:16]!=48'hffffffffffff : a[31:16]!=16'hffff)?16'h7fc0:a[15:0];
+    reg [15:0] convBfOperand;
+    always @(posedge clock) if(conversionValid) convBfOperand<=bfOperand;
+    wire bfWidenNan=(&convBfOperand[14:7]) && (|convBfOperand[6:0]);
+    assign bfWidened=bfWidenNan ? 32'h7fc00000 : {convBfOperand,16'h0000};
+    assign bfWidenFlags={bfWidenNan && !convBfOperand[6],4'b0};
+    wire bfSign=convAv[31];
+    wire [7:0] bfExp=convAv[30:23];
+    wire [22:0] bfFrac=convAv[22:0];
+    wire bfExpOnes=&bfExp;
+    wire bfExpZero=bfExp==8'b0;
+    wire bfFracZero=bfFrac==23'b0;
+    wire bfIsNan=bfExpOnes && !bfFracZero;
+    wire bfIsInf=bfExpOnes && bfFracZero;
+    wire bfIsZero=bfExpZero && bfFracZero;
+    wire bfLsb=bfFrac[16];
+    wire bfGuard=bfFrac[15];
+    wire bfSticky=|bfFrac[14:0];
+    wire bfInexact=bfGuard || bfSticky;
+    wire bfInc=(convRm==3'd0 && bfGuard && (bfSticky || bfLsb)) ||
+               (convRm==3'd2 && bfSign && bfInexact) ||
+               (convRm==3'd3 && !bfSign && bfInexact) ||
+               (convRm==3'd4 && bfGuard);
+    wire [14:0] bfMagSum={bfExp,bfFrac[22:16]} + {14'b0,bfInc};
+    wire bfOvf=&bfMagSum[14:7];
+    wire bfNotTiny=(bfFrac[22:16]==7'h7f) && bfInc && bfGuard &&
+                   (((convRm==3'd0 || convRm==3'd4) && bfFrac[14]) ||
+                    (((convRm==3'd2 && bfSign) || (convRm==3'd3 && !bfSign)) && (|bfFrac[14:0])));
+    wire bfUf=bfExpZero && !bfNotTiny && bfInexact;
+    assign bfNarrowed=bfIsNan ? 16'h7fc0 : (bfIsInf || bfIsZero) ? {bfSign,bfExp,7'b0} : {bfSign,bfMagSum};
+    assign bfNarrowFlags=bfIsNan ? {!bfFrac[22],4'b0} : (bfIsInf || bfIsZero) ? 5'b0 : bfOvf ? 5'b00101 : {3'b0,bfUf,bfInexact};
+  end else begin
+    assign bfWidened=0; assign bfNarrowed=0; assign bfWidenFlags=0; assign bfNarrowFlags=0;
   end endgenerate
   function automatic [W-1:0] immediateValue(input [4:0] index);
     integer exponent;
@@ -200,6 +241,24 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
   wire [9:0] classification={expOnes&&!fractionZero&&av[S-2],expOnes&&!fractionZero&&!av[S-2],
     !av[W-1]&&expOnes&&fractionZero,!av[W-1]&&!expZero&&!expOnes,!av[W-1]&&expZero&&!fractionZero,!av[W-1]&&zeroA,
     av[W-1]&&zeroA,av[W-1]&&expZero&&!fractionZero,av[W-1]&&!expZero&&!expOnes,av[W-1]&&expOnes&&fractionZero};
+  wire [63:0] bfWidenedExt = {32'b0, bfWidened};
+  function automatic [W-1:0] boxHalf(input [15:0] v);
+    reg [63:0] full;
+    begin
+      full = {48'hffffffffffff, v};
+      boxHalf = full[W-1:0];
+    end
+  endfunction
+  function automatic [63:0] boxResult(input [W-1:0] v);
+    reg [63:0] full;
+    begin
+      full = {64{1'b0}};
+      full[W-1:0] = v;
+      if(W==16) boxResult=FLEN==64?{48'hffffffffffff,full[15:0]}:{32'b0,16'hffff,full[15:0]};
+      else if(W==32) boxResult=FLEN==64?{32'hffffffff,full[31:0]}:{32'b0,full[31:0]};
+      else boxResult=full;
+    end
+  endfunction
   reg [W-1:0] floating;
   reg [63:0] selected;
   reg [4:0] exceptions;
@@ -209,12 +268,12 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
       4: begin floating=injected; exceptions=0; end
       5: begin floating=ZFA && instruction[13] && (nanA||nanB)?NAN:instruction[12]?maximum:minimum; exceptions=compareFlags; end
       20: begin selected=instruction[14:12]==2?equal:instruction[12]?less:less||equal; exceptions=compareFlags; end
-      28: begin selected=instruction[12]?{54'b0,classification}:ZFHMIN&&instruction[26:25]==2?{{48{a[15]}},a[15:0]}:W==32?{{32{a[31]}},a[31:0]}:a; exceptions=0; end
-      30: begin floating=ZFA&&instruction[24:20]==1?(ZFHMIN&&instruction[26:25]==2?{{(W-16){1'b1}},halfImmediateValue(instruction[19:15])}:immediateValue(instruction[19:15])):ZFHMIN&&instruction[26:25]==2?{{(W-16){1'b1}},a[15:0]}:a[W-1:0]; exceptions=0; end
+      28: begin selected=instruction[12]?{54'b0,classification}:(ZFHMIN||ZFBFMIN)&&instruction[26:25]==2?{{48{a[15]}},a[15:0]}:W==32?{{32{a[31]}},a[31:0]}:a; exceptions=0; end
+      30: begin floating=ZFA&&instruction[24:20]==1?(ZFHMIN&&instruction[26:25]==2?boxHalf(halfImmediateValue(instruction[19:15])):W==16?boxHalf(halfImmediateValue(instruction[19:15])):immediateValue(instruction[19:15])):(ZFHMIN||ZFBFMIN)&&instruction[26:25]==2?boxHalf(a[15:0]):a[W-1:0]; exceptions=0; end
       default: begin end
     endcase
     if(fused || !(operation==20 || operation==28))
-      selected=W==32 && FLEN==64?{32'hffffffff,floating}:floating;
+      selected=boxResult(floating);
   end
   reg [W-1:0] convFloating;
   reg [63:0] convSelected;
@@ -225,8 +284,10 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
     case(convOp)
       8: begin
         convFloating=convertedRaw; convExceptions=convFormatFlags;
-        if(ZFHMIN && convInsn[6:5]==2) begin convFloating={{(W-16){1'b1}},halfNarrowed}; convExceptions=halfNarrowFlags; end
-        else if(ZFHMIN && convInsn[4:0]==2) begin convFloating=halfWidened; convExceptions=halfWidenFlags; end
+        if(ZFBFMIN && W==32 && convInsn==7'b10_01000) begin convFloating=boxHalf(bfNarrowed); convExceptions=bfNarrowFlags; end
+        else if(ZFBFMIN && W==32 && convInsn==7'b00_00110) begin convFloating=bfWidenedExt[W-1:0]; convExceptions=bfWidenFlags; end
+        else if(ZFHMIN && W!=16 && convInsn[6:5]==2) begin convFloating=boxHalf(halfNarrowed); convExceptions=halfNarrowFlags; end
+        else if(ZFHMIN && W!=16 && convInsn[4:0]==2) begin convFloating=halfWidened; convExceptions=halfWidenFlags; end
         else if(roundInteger) begin
           convFloating=convNanA?NAN:integralMagnitude?convAv:roundedRaw[W-2:0]==0?{convAv[W-1],{(W-1){1'b0}}}:roundedRaw;
           convExceptions={convNanA&&!convAv[S-2],3'b0,convInsn[0]&&!integralMagnitude&&longFlags[0]};
@@ -241,11 +302,11 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
       default: begin end
     endcase
     if(convOp!=24)
-      convSelected=W==32 && FLEN==64?{32'hffffffff,convFloating}:convFloating;
+      convSelected=boxResult(convFloating);
   end
   assign result=selected;
   assign flags=exceptions;
-  assign divideResult=W==32 && FLEN==64?{32'hffffffff,divideRaw}:divideRaw;
+  assign divideResult=boxResult(divideRaw);
   assign arithmeticResult=fmaRaw;
   assign arithmeticFlags=fmaFlags;
   assign conversionDone=convValid;
@@ -341,7 +402,7 @@ module DitDahA1FmaPipeline #(parameter E=11, S=53)(
     normExponent,normSignificand,normRounding,result,flags);
 endmodule
 
-module DitDahA1Fpu #(parameter FLEN=64, ZFA=0, ZFHMIN=0)(
+module DitDahA1Fpu #(parameter FLEN=64, ZFA=0, ZFHMIN=0, ZFH=0, ZFBFMIN=0)(
   input clock, reset, input_valid,
   output input_ready,
   input [31:0] input_bits_instruction,
@@ -352,36 +413,50 @@ module DitDahA1Fpu #(parameter FLEN=64, ZFA=0, ZFHMIN=0)(
   output [63:0] output_bits_value,
   output [4:0] output_bits_flags
 );
+  localparam HAS_ZFHMIN = (ZFHMIN != 0 || ZFH != 0) ? 1 : 0;
   reg busy,valid;
   reg arithmeticPending,conversionPending;
   reg [63:0] value;
   reg [4:0] flags;
-  wire doublePrecision=input_bits_instruction[26:25]==1 || (ZFHMIN && input_bits_instruction[26:25]==2 && input_bits_instruction[31:27]==8 && input_bits_instruction[24:20]==1);
+  wire isHalfFmt=input_bits_instruction[26:25]==2'd2;
+  wire isHalfCrossCvt=isHalfFmt && input_bits_instruction[6:0]==7'h53 &&
+    input_bits_instruction[31:27]==5'd8 &&
+    (input_bits_instruction[24:20]==5'd0 || input_bits_instruction[24:20]==5'd1 || input_bits_instruction[24:20]==5'd8);
+  wire isHalfMoveOrFli=isHalfFmt && input_bits_instruction[6:0]==7'h53 &&
+    ((input_bits_instruction[31:27]==5'd28 && input_bits_instruction[14:12]==3'd0) ||
+     (input_bits_instruction[31:27]==5'd30));
+  wire halfPrecision=(ZFH!=0) && isHalfFmt && !isHalfCrossCvt && !isHalfMoveOrFli;
+  wire doublePrecision=input_bits_instruction[26:25]==2'd1 ||
+    (HAS_ZFHMIN && isHalfFmt && input_bits_instruction[6:0]==7'h53 &&
+     input_bits_instruction[31:27]==5'd8 && input_bits_instruction[24:20]==5'd1);
   wire division=input_bits_instruction[6:0]==7'h53 && (input_bits_instruction[31:27]==3 || input_bits_instruction[31:27]==11);
   wire multiplyAdd=input_bits_instruction[6:0]!=7'h53 || input_bits_instruction[31:27]<=2;
   wire conversion=input_bits_instruction[6:0]==7'h53 && (input_bits_instruction[31:27]==8 || input_bits_instruction[31:27]==24 || input_bits_instruction[31:27]==26);
-  wire singleArithmetic=multiplyAdd && input_bits_instruction[26:25]==0;
-  wire doubleArithmetic=FLEN==64 && multiplyAdd && input_bits_instruction[26:25]==1;
-  wire arithmetic=singleArithmetic || doubleArithmetic;
-  wire singleConversion=conversion && !doublePrecision;
+  wire singleArithmetic=multiplyAdd && !doublePrecision && !halfPrecision;
+  wire doubleArithmetic=FLEN==64 && multiplyAdd && doublePrecision;
+  wire halfArithmetic=(ZFH!=0) && multiplyAdd && halfPrecision;
+  wire arithmetic=singleArithmetic || doubleArithmetic || halfArithmetic;
+  wire singleConversion=conversion && !doublePrecision && !halfPrecision;
   wire doubleConversion=FLEN==64 && conversion && doublePrecision;
-  wire singleArithmeticDone,doubleArithmeticDone;
+  wire halfConversion=(ZFH!=0) && conversion && halfPrecision;
+  wire singleArithmeticDone,doubleArithmeticDone,halfArithmeticDone;
   wire [31:0] singleArithmeticResult;
   wire [63:0] doubleArithmeticResult;
-  wire [4:0] singleArithmeticFlags,doubleArithmeticFlags;
-  wire singleConversionDone,doubleConversionDone;
-  wire [63:0] singleConversionResult,doubleConversionResult;
-  wire [4:0] singleConversionFlags,doubleConversionFlags;
-  wire [63:0] singleResult,doubleResult,singleDivide,doubleDivide;
-  wire [4:0] singleFlags,doubleFlags,singleDivideFlags,doubleDivideFlags;
-  wire singleReady,doubleReady,singleDone,doubleDone;
+  wire [15:0] halfArithmeticResult;
+  wire [4:0] singleArithmeticFlags,doubleArithmeticFlags,halfArithmeticFlags;
+  wire singleConversionDone,doubleConversionDone,halfConversionDone;
+  wire [63:0] singleConversionResult,doubleConversionResult,halfConversionResult;
+  wire [4:0] singleConversionFlags,doubleConversionFlags,halfConversionFlags;
+  wire [63:0] singleResult,doubleResult,halfResult,singleDivide,doubleDivide,halfDivide;
+  wire [4:0] singleFlags,doubleFlags,halfFlags,singleDivideFlags,doubleDivideFlags,halfDivideFlags;
+  wire singleReady,doubleReady,halfReady,singleDone,doubleDone,halfDone;
   wire accept=input_valid&&input_ready;
-  DitDahA1FloatFormat #(32,FLEN,ZFA,ZFHMIN) singleUnit(clock,reset,accept&&division&&!doublePrecision,input_bits_instruction,input_bits_a,input_bits_b,input_bits_c,input_bits_roundingMode,
+  DitDahA1FloatFormat #(32,FLEN,ZFA,HAS_ZFHMIN,ZFBFMIN) singleUnit(clock,reset,accept&&division&&!doublePrecision&&!halfPrecision,input_bits_instruction,input_bits_a,input_bits_b,input_bits_c,input_bits_roundingMode,
     singleResult,singleDivide,singleFlags,singleDivideFlags,singleReady,singleDone,
     accept&&singleArithmetic,singleArithmeticDone,singleArithmeticResult,singleArithmeticFlags,
     accept&&singleConversion,singleConversionDone,singleConversionResult,singleConversionFlags);
   generate if(FLEN==64) begin
-    DitDahA1FloatFormat #(64,FLEN,ZFA,ZFHMIN) doubleUnit(clock,reset,accept&&division&&doublePrecision,input_bits_instruction,input_bits_a,input_bits_b,input_bits_c,input_bits_roundingMode,
+    DitDahA1FloatFormat #(64,FLEN,ZFA,HAS_ZFHMIN,0) doubleUnit(clock,reset,accept&&division&&doublePrecision,input_bits_instruction,input_bits_a,input_bits_b,input_bits_c,input_bits_roundingMode,
       doubleResult,doubleDivide,doubleFlags,doubleDivideFlags,doubleReady,doubleDone,
       accept&&doubleArithmetic,doubleArithmeticDone,doubleArithmeticResult,doubleArithmeticFlags,
       accept&&doubleConversion,doubleConversionDone,doubleConversionResult,doubleConversionFlags);
@@ -393,8 +468,22 @@ module DitDahA1Fpu #(parameter FLEN=64, ZFA=0, ZFHMIN=0)(
     assign doubleConversionDone=0;
     assign doubleConversionResult=0;
     assign doubleConversionFlags=0;
+  end
+  if(ZFH!=0) begin
+    DitDahA1FloatFormat #(16,FLEN,ZFA,0,0) halfUnit(clock,reset,accept&&division&&halfPrecision,input_bits_instruction,input_bits_a,input_bits_b,input_bits_c,input_bits_roundingMode,
+      halfResult,halfDivide,halfFlags,halfDivideFlags,halfReady,halfDone,
+      accept&&halfArithmetic,halfArithmeticDone,halfArithmeticResult,halfArithmeticFlags,
+      accept&&halfConversion,halfConversionDone,halfConversionResult,halfConversionFlags);
+  end else begin
+    assign halfResult=0; assign halfDivide=0; assign halfFlags=0; assign halfDivideFlags=0; assign halfReady=0; assign halfDone=0;
+    assign halfArithmeticDone=0;
+    assign halfArithmeticResult=0;
+    assign halfArithmeticFlags=0;
+    assign halfConversionDone=0;
+    assign halfConversionResult=0;
+    assign halfConversionFlags=0;
   end endgenerate
-  assign input_ready=!busy&&!valid&&(!division||(doublePrecision?doubleReady:singleReady));
+  assign input_ready=!busy&&!valid&&(!division||(doublePrecision?doubleReady:halfPrecision?halfReady:singleReady));
   assign output_valid=valid;
   assign output_bits_value=value;
   assign output_bits_flags=flags;
@@ -404,20 +493,24 @@ module DitDahA1Fpu #(parameter FLEN=64, ZFA=0, ZFHMIN=0)(
       if(valid&&output_ready)valid<=0;
       if(accept) begin
         if(division||arithmetic||conversion) begin busy<=1;arithmeticPending<=arithmetic;conversionPending<=conversion;end
-        else begin valid<=1;value<=doublePrecision?doubleResult:singleResult;flags<=doublePrecision?doubleFlags:singleFlags;end
+        else begin valid<=1;value<=doublePrecision?doubleResult:halfPrecision?halfResult:singleResult;flags<=doublePrecision?doubleFlags:halfPrecision?halfFlags:singleFlags;end
       end
-      if(busy&&arithmeticPending&&(singleArithmeticDone||doubleArithmeticDone)) begin
+      if(busy&&arithmeticPending&&(singleArithmeticDone||doubleArithmeticDone||halfArithmeticDone)) begin
         busy<=0;valid<=1;arithmeticPending<=0;
-        value<=doubleArithmeticDone?doubleArithmeticResult:{FLEN==64?32'hffffffff:32'h0,singleArithmeticResult};
-        flags<=doubleArithmeticDone?doubleArithmeticFlags:singleArithmeticFlags;
+        value<=doubleArithmeticDone?doubleArithmeticResult:
+               halfArithmeticDone?(FLEN==64?{48'hffffffffffff,halfArithmeticResult}:{32'h0,16'hffff,halfArithmeticResult}):
+               {FLEN==64?32'hffffffff:32'h0,singleArithmeticResult};
+        flags<=doubleArithmeticDone?doubleArithmeticFlags:halfArithmeticDone?halfArithmeticFlags:singleArithmeticFlags;
       end
-      if(busy&&conversionPending&&(singleConversionDone||doubleConversionDone)) begin
+      if(busy&&conversionPending&&(singleConversionDone||doubleConversionDone||halfConversionDone)) begin
         busy<=0;valid<=1;conversionPending<=0;
-        value<=doubleConversionDone?doubleConversionResult:singleConversionResult;
-        flags<=doubleConversionDone?doubleConversionFlags:singleConversionFlags;
+        value<=doubleConversionDone?doubleConversionResult:halfConversionDone?halfConversionResult:singleConversionResult;
+        flags<=doubleConversionDone?doubleConversionFlags:halfConversionDone?halfConversionFlags:singleConversionFlags;
       end
-      if(busy&&!arithmeticPending&&!conversionPending&&(singleDone||doubleDone)) begin
-        busy<=0;valid<=1;value<=doubleDone?doubleDivide:singleDivide;flags<=doubleDone?doubleDivideFlags:singleDivideFlags;
+      if(busy&&!arithmeticPending&&!conversionPending&&(singleDone||doubleDone||halfDone)) begin
+        busy<=0;valid<=1;
+        value<=doubleDone?doubleDivide:halfDone?halfDivide:singleDivide;
+        flags<=doubleDone?doubleDivideFlags:halfDone?halfDivideFlags:singleDivideFlags;
       end
     end
   end

@@ -95,33 +95,38 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         out.operation := (if unary then AluImmediate else AluRegister).U(operationBits)
       }
     if parameter.floatingPointBits != 0 then
-      val format = (insn.bits(26, 25) === 0.B(2)) | ((parameter.floatingPointBits == 64).B & (insn.bits(26, 25) === 1.B(2)))
+      val hasHalfMem = parameter.enableZfhmin || parameter.enableZfh || parameter.enableZfbfmin
+      val hasHalfCvt = parameter.enableZfhmin || parameter.enableZfh
+      val halfFormat = insn.bits(26, 25) === 2.B(2)
+      val sdFormat = (insn.bits(26, 25) === 0.B(2)) | ((parameter.floatingPointBits == 64).B & (insn.bits(26, 25) === 1.B(2)))
+      val format = sdFormat | (parameter.enableZfh.B & halfFormat)
       val function = insn.bits(31, 27)
       val rounding = (funct3.asUInt <= 4.U(3)) | (funct3 === 7.B(3))
       val unary = out.rs2 === 0.U(5)
       val conversion = ((function === 24.B(5)) | (function === 26.B(5))) & (out.rs2 <= 3.U(5)) & rounding
       val formatConversion = (parameter.floatingPointBits == 64).B & (function === 8.B(5)) & rounding &
-        (insn.bit(25).?((out.rs2 === 0.U(5)), (out.rs2 === 1.U(5))))
+        (((insn.bits(26, 25) === 1.B(2)) & (out.rs2 === 0.U(5))) | ((insn.bits(26, 25) === 0.B(2)) & (out.rs2 === 1.U(5))))
       val supported = ((function.asUInt <= 3.U(5)) & rounding) | ((function === 11.B(5)) & unary & rounding) |
         (((function === 4.B(5)) | (function === 20.B(5))) & (funct3.asUInt <= 2.U(3))) |
         ((function === 5.B(5)) & (funct3.asUInt <= 1.U(3))) | conversion | formatConversion |
         ((function === 28.B(5)) & unary & (funct3.asUInt <= 1.U(3))) | ((function === 30.B(5)) & unary & (funct3 === 0.B(3)))
       val fused = Seq(0x43, 0x47, 0x4b, 0x4f).map(op => opcode === op.B(7)).reduce(_ | _)
-      val halfFormat = insn.bits(26, 25) === 2.B(2)
-      val halfConversion = parameter.enableZfhmin.B & (function === 8.B(5)) & rounding &
-        ((format & (out.rs2 === 2.U(5))) | (halfFormat & ((out.rs2 === 0.U(5)) | ((parameter.floatingPointBits == 64).B & (out.rs2 === 1.U(5))))))
-      val halfMove = parameter.enableZfhmin.B & halfFormat & unary & (funct3 === 0.B(3)) &
+      val halfConversion = hasHalfCvt.B & (function === 8.B(5)) & rounding &
+        ((sdFormat & (out.rs2 === 2.U(5))) | (halfFormat & ((out.rs2 === 0.U(5)) | ((parameter.floatingPointBits == 64).B & (out.rs2 === 1.U(5))))))
+      val bf16Conversion = parameter.enableZfbfmin.B & (function === 8.B(5)) & rounding &
+        (((insn.bits(26, 25) === 0.B(2)) & (out.rs2 === 6.U(5))) | (halfFormat & (out.rs2 === 8.U(5))))
+      val halfMove = hasHalfMem.B & halfFormat & unary & (funct3 === 0.B(3)) &
         ((function === 28.B(5)) | (function === 30.B(5)))
       val additional = parameter.enableZfa.B & (
-        ((format | (parameter.enableZfhmin.B & halfFormat)) & (function === 30.B(5)) & (out.rs2 === 1.U(5)) & (funct3 === 0.B(3))) |
+        ((format | (hasHalfCvt.B & halfFormat)) & (function === 30.B(5)) & (out.rs2 === 1.U(5)) & (funct3 === 0.B(3))) |
         (format & (
           ((function === 5.B(5)) & ((funct3 === 2.B(3)) | (funct3 === 3.B(3)))) |
           ((function === 20.B(5)) & ((funct3 === 4.B(3)) | (funct3 === 5.B(3)))) |
           ((function === 8.B(5)) & ((out.rs2 === 4.U(5)) | (out.rs2 === 5.U(5))) & rounding) |
-          ((function === 24.B(5)) & insn.bit(25) & (out.rs2 === 8.U(5)) & (funct3 === 1.B(3))))))
+          ((function === 24.B(5)) & (insn.bits(26, 25) === 1.B(2)) & (out.rs2 === 8.U(5)) & (funct3 === 1.B(3))))))
       val arithmetic = (format & (((opcode === 0x53.B(7)) & supported) | (fused & rounding))) |
-        ((opcode === 0x53.B(7)) & (halfConversion | halfMove | additional))
-      val memory = ((funct3 === 2.B(3)) | ((parameter.floatingPointBits == 64).B & (funct3 === 3.B(3)))) | (parameter.enableZfhmin.B & (funct3 === 1.B(3)))
+        ((opcode === 0x53.B(7)) & (halfConversion | bf16Conversion | halfMove | additional))
+      val memory = ((funct3 === 2.B(3)) | ((parameter.floatingPointBits == 64).B & (funct3 === 3.B(3)))) | (hasHalfMem.B & (funct3 === 1.B(3)))
       val load = (opcode === 0x07.B(7)) & memory
       val store = (opcode === 0x27.B(7)) & memory
       out.floating.get := arithmetic | load | store

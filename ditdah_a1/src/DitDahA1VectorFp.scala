@@ -51,6 +51,9 @@ object VectorFpOp:
   val CvtRodFF   = 38
   val Merge      = 39
   val MoveBits   = 40
+  val CvtBf16W   = 41
+  val CvtBf16N   = 42
+  val WmaccBf16  = 43
 
   // High-level execution kind for VectorTop / VectorPerm routing
   val KindLane       = 0
@@ -60,13 +63,17 @@ object VectorFpOp:
   val KindSlide1Up   = 4
   val KindSlide1Down = 5
 
-  // Check NaN-boxing of an FLEN=64 scalar FP operand at SEW=32 and splat across 64 bits.
-  def unboxAndSplat(fpScalar: Referable[UInt], sew: Referable[UInt])
+  // Check NaN-boxing of an FLEN=64 scalar FP operand at SEW=16/32 and splat across 64 bits.
+  def unboxAndSplat(fpScalar: Referable[UInt], sew: Referable[UInt], isBf16: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val boxed16 = fpScalar.asBits.bits(63, 16) === BigInt("ffffffffffff", 16).B(48)
+    val nan16 = isBf16.?(BigInt("7fc0", 16).B(16), BigInt("7e00", 16).B(16))
+    val val16 = boxed16.?(fpScalar.asBits.bits(15, 0), nan16)
+    val splat16 = (val16 ## val16 ## val16 ## val16).asUInt
     val boxed32 = fpScalar.asBits.bits(63, 32) === BigInt("ffffffff", 16).B(32)
     val val32 = boxed32.?(fpScalar.asBits.bits(31, 0), BigInt("7fc00000", 16).B(32))
     val splat32 = (val32 ## val32).asUInt
-    (sew === 2.U(2)).?(splat32, fpScalar)
+    (sew === 1.U(2)).?(splat16, (sew === 2.U(2)).?(splat32, fpScalar))
 
 case class DecodedVectorFp(
   isFpOpcode: Referable[Bool],
@@ -109,7 +116,7 @@ object VectorFpDecode:
     out
 
   private def decodeCvt(funct6: Referable[Bits], vs1: Referable[UInt], isFvv: Referable[Bool],
-      sew: Referable[UInt], enableZvfhmin: Boolean)
+      sew: Referable[UInt], parameter: DitDahA1Parameter)
       (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt], Referable[Bool], Referable[Bool], Referable[Bool]) =
     val isCvt = isFvv & (funct6 === 0x12.B(6))
     val hit = Wire(Bool())
@@ -123,41 +130,45 @@ object VectorFpDecode:
     nar := false.B
     sewOk := false.B
 
-    val sew32Or64 = (sew === 2.U(3)) | (sew === 3.U(3))
-    val sew16Or32 = (sew === 1.U(3)) | (sew === 2.U(3))
-    val sew32Only = sew === 2.U(3)
-    val sewZvfhmin = sew32Only | (enableZvfhmin.B & (sew === 1.U(3)))
+    val sewFp = (sew === 2.U(3)) | (sew === 3.U(3)) | (parameter.enableZvfh.B & (sew === 1.U(3)))
+    val sewWidenFp = (sew === 2.U(3)) | (parameter.enableZvfh.B & (sew === 1.U(3)))
+    val sewIntToFp = (sew === 1.U(3)) | (sew === 2.U(3)) | (parameter.enableZvfh.B & (sew === 0.U(3)))
+    val sewZvfhmin = (sew === 2.U(3)) | ((parameter.enableZvfhmin || parameter.enableZvfh).B & (sew === 1.U(3)))
+    val sewBf16 = parameter.enableZvfbfmin.B & (sew === 1.U(3))
 
     when(isCvt) {
-      // Single-width vfcvt.* (SEW=32, 64)
-      when(vs1 === 0x00.U(5)) { hit := true.B; op := VectorFpOp.CvtXuF.U(6);    sewOk := sew32Or64 }
-      when(vs1 === 0x01.U(5)) { hit := true.B; op := VectorFpOp.CvtXF.U(6);     sewOk := sew32Or64 }
-      when(vs1 === 0x02.U(5)) { hit := true.B; op := VectorFpOp.CvtFXu.U(6);    sewOk := sew32Or64 }
-      when(vs1 === 0x03.U(5)) { hit := true.B; op := VectorFpOp.CvtFX.U(6);     sewOk := sew32Or64 }
-      when(vs1 === 0x06.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXuF.U(6); sewOk := sew32Or64 }
-      when(vs1 === 0x07.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXF.U(6);  sewOk := sew32Or64 }
+      // Single-width vfcvt.* (SEW=16 if Zvfh, 32, 64)
+      when(vs1 === 0x00.U(5)) { hit := true.B; op := VectorFpOp.CvtXuF.U(6);    sewOk := sewFp }
+      when(vs1 === 0x01.U(5)) { hit := true.B; op := VectorFpOp.CvtXF.U(6);     sewOk := sewFp }
+      when(vs1 === 0x02.U(5)) { hit := true.B; op := VectorFpOp.CvtFXu.U(6);    sewOk := sewFp }
+      when(vs1 === 0x03.U(5)) { hit := true.B; op := VectorFpOp.CvtFX.U(6);     sewOk := sewFp }
+      when(vs1 === 0x06.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXuF.U(6); sewOk := sewFp }
+      when(vs1 === 0x07.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXF.U(6);  sewOk := sewFp }
       // Widening vfwcvt.* (dest = 2*SEW)
-      when(vs1 === 0x08.U(5)) { hit := true.B; op := VectorFpOp.CvtXuF.U(6);    wid := true.B; sewOk := sew32Only }
-      when(vs1 === 0x09.U(5)) { hit := true.B; op := VectorFpOp.CvtXF.U(6);     wid := true.B; sewOk := sew32Only }
-      when(vs1 === 0x0a.U(5)) { hit := true.B; op := VectorFpOp.CvtFXu.U(6);    wid := true.B; sewOk := sew16Or32 }
-      when(vs1 === 0x0b.U(5)) { hit := true.B; op := VectorFpOp.CvtFX.U(6);     wid := true.B; sewOk := sew16Or32 }
+      when(vs1 === 0x08.U(5)) { hit := true.B; op := VectorFpOp.CvtXuF.U(6);    wid := true.B; sewOk := sewWidenFp }
+      when(vs1 === 0x09.U(5)) { hit := true.B; op := VectorFpOp.CvtXF.U(6);     wid := true.B; sewOk := sewWidenFp }
+      when(vs1 === 0x0a.U(5)) { hit := true.B; op := VectorFpOp.CvtFXu.U(6);    wid := true.B; sewOk := sewIntToFp }
+      when(vs1 === 0x0b.U(5)) { hit := true.B; op := VectorFpOp.CvtFX.U(6);     wid := true.B; sewOk := sewIntToFp }
       when(vs1 === 0x0c.U(5)) { hit := true.B; op := VectorFpOp.CvtFF.U(6);     wid := true.B; sewOk := sewZvfhmin }
-      when(vs1 === 0x0e.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXuF.U(6); wid := true.B; sewOk := sew32Only }
-      when(vs1 === 0x0f.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXF.U(6);  wid := true.B; sewOk := sew32Only }
+      when(vs1 === 0x0d.U(5)) { hit := true.B; op := VectorFpOp.CvtBf16W.U(6);  wid := true.B; sewOk := sewBf16 }
+      when(vs1 === 0x0e.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXuF.U(6); wid := true.B; sewOk := sewWidenFp }
+      when(vs1 === 0x0f.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXF.U(6);  wid := true.B; sewOk := sewWidenFp }
       // Narrowing vfncvt.* (src = 2*SEW)
-      when(vs1 === 0x10.U(5)) { hit := true.B; op := VectorFpOp.CvtXuF.U(6);    nar := true.B; sewOk := sew16Or32 }
-      when(vs1 === 0x11.U(5)) { hit := true.B; op := VectorFpOp.CvtXF.U(6);     nar := true.B; sewOk := sew16Or32 }
-      when(vs1 === 0x12.U(5)) { hit := true.B; op := VectorFpOp.CvtFXu.U(6);    nar := true.B; sewOk := sew32Only }
-      when(vs1 === 0x13.U(5)) { hit := true.B; op := VectorFpOp.CvtFX.U(6);     nar := true.B; sewOk := sew32Only }
+      when(vs1 === 0x10.U(5)) { hit := true.B; op := VectorFpOp.CvtXuF.U(6);    nar := true.B; sewOk := sewIntToFp }
+      when(vs1 === 0x11.U(5)) { hit := true.B; op := VectorFpOp.CvtXF.U(6);     nar := true.B; sewOk := sewIntToFp }
+      when(vs1 === 0x12.U(5)) { hit := true.B; op := VectorFpOp.CvtFXu.U(6);    nar := true.B; sewOk := sewWidenFp }
+      when(vs1 === 0x13.U(5)) { hit := true.B; op := VectorFpOp.CvtFX.U(6);     nar := true.B; sewOk := sewWidenFp }
       when(vs1 === 0x14.U(5)) { hit := true.B; op := VectorFpOp.CvtFF.U(6);     nar := true.B; sewOk := sewZvfhmin }
-      when(vs1 === 0x15.U(5)) { hit := true.B; op := VectorFpOp.CvtRodFF.U(6);  nar := true.B; sewOk := sew32Only }
-      when(vs1 === 0x16.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXuF.U(6); nar := true.B; sewOk := sew16Or32 }
-      when(vs1 === 0x17.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXF.U(6);  nar := true.B; sewOk := sew16Or32 }
+      when(vs1 === 0x15.U(5)) { hit := true.B; op := VectorFpOp.CvtRodFF.U(6);  nar := true.B; sewOk := sewWidenFp }
+      when(vs1 === 0x16.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXuF.U(6); nar := true.B; sewOk := sewIntToFp }
+      when(vs1 === 0x17.U(5)) { hit := true.B; op := VectorFpOp.CvtRtzXF.U(6);  nar := true.B; sewOk := sewIntToFp }
+      when(vs1 === 0x1d.U(5)) { hit := true.B; op := VectorFpOp.CvtBf16N.U(6);  nar := true.B; sewOk := sewBf16 }
     }
     (hit, op, wid, nar, sewOk)
 
   private def decodePrimary(funct6: Referable[Bits], isFvv: Referable[Bool], isFvf: Referable[Bool],
-      vs1: Referable[UInt], vs2: Referable[UInt], vm: Referable[Bool], sew: Referable[UInt])
+      vs1: Referable[UInt], vs2: Referable[UInt], vm: Referable[Bool], sew: Referable[UInt],
+      parameter: DitDahA1Parameter)
       (using Arena, Context, Block, InstanceContext) =
     val hit        = Wire(Bool());    hit        := false.B
     val op         = Wire(UInt(6));   op         := VectorFpOp.Add.U(6)
@@ -171,7 +182,10 @@ object VectorFpDecode:
     val writesFpr  = Wire(Bool());    writesFpr  := false.B
     val isWidenRed = Wire(Bool());    isWidenRed := false.B
     val isMerge    = Wire(Bool());    isMerge    := false.B
-    val sewOk      = Wire(Bool());    sewOk      := (sew === 2.U(3)) | (sew === 3.U(3))
+    val sewFp      = (sew === 2.U(3)) | (sew === 3.U(3)) | (parameter.enableZvfh.B & (sew === 1.U(3)))
+    val sewWidenFp = (sew === 2.U(3)) | (parameter.enableZvfh.B & (sew === 1.U(3)))
+    val sewBf16Wma = parameter.enableZvfbfwma.B & (sew === 1.U(3))
+    val sewOk      = Wire(Bool());    sewOk      := sewFp
 
     val both = isFvv | isFvf
     when(both) {
@@ -196,16 +210,17 @@ object VectorFpDecode:
       when(funct6 === 0x2d.B(6)) { hit := true.B; op := VectorFpOp.Nmacc.U(6); readsVd := true.B }
       when(funct6 === 0x2e.B(6)) { hit := true.B; op := VectorFpOp.Msac.U(6);  readsVd := true.B }
       when(funct6 === 0x2f.B(6)) { hit := true.B; op := VectorFpOp.Nmsac.U(6); readsVd := true.B }
-      // Widening arithmetic & FMA (SEW=32 -> 64)
-      when(funct6 === 0x30.B(6)) { hit := true.B; op := VectorFpOp.Add.U(6);   wid := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x32.B(6)) { hit := true.B; op := VectorFpOp.Sub.U(6);   wid := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x34.B(6)) { hit := true.B; op := VectorFpOp.AddW.U(6);  wid := true.B; wideVs2 := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x36.B(6)) { hit := true.B; op := VectorFpOp.SubW.U(6);  wid := true.B; wideVs2 := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x38.B(6)) { hit := true.B; op := VectorFpOp.Mul.U(6);   wid := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x3c.B(6)) { hit := true.B; op := VectorFpOp.Macc.U(6);  wid := true.B; readsVd := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x3d.B(6)) { hit := true.B; op := VectorFpOp.Nmacc.U(6); wid := true.B; readsVd := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x3e.B(6)) { hit := true.B; op := VectorFpOp.Msac.U(6);  wid := true.B; readsVd := true.B; sewOk := sew === 2.U(3) }
-      when(funct6 === 0x3f.B(6)) { hit := true.B; op := VectorFpOp.Nmsac.U(6); wid := true.B; readsVd := true.B; sewOk := sew === 2.U(3) }
+      // Widening arithmetic & FMA (SEW=16->32 if Zvfh, SEW=32->64)
+      when(funct6 === 0x30.B(6)) { hit := true.B; op := VectorFpOp.Add.U(6);   wid := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x32.B(6)) { hit := true.B; op := VectorFpOp.Sub.U(6);   wid := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x34.B(6)) { hit := true.B; op := VectorFpOp.AddW.U(6);  wid := true.B; wideVs2 := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x36.B(6)) { hit := true.B; op := VectorFpOp.SubW.U(6);  wid := true.B; wideVs2 := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x38.B(6)) { hit := true.B; op := VectorFpOp.Mul.U(6);   wid := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x3b.B(6)) { hit := true.B; op := VectorFpOp.WmaccBf16.U(6); wid := true.B; readsVd := true.B; sewOk := sewBf16Wma }
+      when(funct6 === 0x3c.B(6)) { hit := true.B; op := VectorFpOp.Macc.U(6);  wid := true.B; readsVd := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x3d.B(6)) { hit := true.B; op := VectorFpOp.Nmacc.U(6); wid := true.B; readsVd := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x3e.B(6)) { hit := true.B; op := VectorFpOp.Msac.U(6);  wid := true.B; readsVd := true.B; sewOk := sewWidenFp }
+      when(funct6 === 0x3f.B(6)) { hit := true.B; op := VectorFpOp.Nmsac.U(6); wid := true.B; readsVd := true.B; sewOk := sewWidenFp }
     }
     when(isFvf) {
       when(funct6 === 0x0e.B(6)) { hit := true.B; op := VectorFpOp.MoveBits.U(6); kind := VectorFpOp.KindSlide1Up.U(3) }
@@ -231,10 +246,10 @@ object VectorFpDecode:
       when(funct6 === 0x05.B(6)) { hit := true.B; op := VectorFpOp.Min.U(6); kind := VectorFpOp.KindReduction.U(3) }
       when(funct6 === 0x07.B(6)) { hit := true.B; op := VectorFpOp.Max.U(6); kind := VectorFpOp.KindReduction.U(3) }
       when(funct6 === 0x31.B(6)) {
-        hit := true.B; op := VectorFpOp.AddW.U(6); kind := VectorFpOp.KindReduction.U(3); isWidenRed := true.B; sewOk := sew === 2.U(3)
+        hit := true.B; op := VectorFpOp.AddW.U(6); kind := VectorFpOp.KindReduction.U(3); isWidenRed := true.B; sewOk := sewWidenFp
       }
       when(funct6 === 0x33.B(6)) {
-        hit := true.B; op := VectorFpOp.AddW.U(6); kind := VectorFpOp.KindReduction.U(3); isWidenRed := true.B; sewOk := sew === 2.U(3)
+        hit := true.B; op := VectorFpOp.AddW.U(6); kind := VectorFpOp.KindReduction.U(3); isWidenRed := true.B; sewOk := sewWidenFp
       }
       // vfmv.f.s
       when((funct6 === 0x10.B(6)) & vm & (vs1 === 0.U(5))) {
@@ -329,10 +344,10 @@ object VectorFpDecode:
     val wideLmul = wideLmulOf(lmul)
 
     val (cvtHit, cvtOp, cvtWid, cvtNar, cvtSewOk) =
-      decodeCvt(funct6, vs1, isFvv, sew, parameter.enableZvfhmin)
+      decodeCvt(funct6, vs1, isFvv, sew, parameter)
     val (pHit, pOp, pKind, pWid, pWideVs2, pReadsVs1, pReadsVs2, pReadsVd,
       pWritesMask, pWritesFpr, pIsWidenRed, pIsMerge, pSewOk) =
-      decodePrimary(funct6, isFvv, isFvf, vs1, vs2, vm, sew)
+      decodePrimary(funct6, isFvv, isFvf, vs1, vs2, vm, sew, parameter)
 
     val hit        = cvtHit | pHit
     val op         = cvtHit.?(cvtOp, pOp)
@@ -371,21 +386,36 @@ object VectorFpDecode:
       isMerge    = isMerge
     )
 
-case class DitDahA1VectorFpuParameters(ZVFHMIN: Int = 1) extends VerilogParameter
+case class DitDahA1VectorFpuParameters(
+  ZVFHMIN: Int = 1,
+  ZVFH: Int = 0,
+  ZVFBFMIN: Int = 0,
+  ZVFBFWMA: Int = 0
+) extends VerilogParameter
 
 @generator
 object DitDahA1VectorFpu
     extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe, DitDahA1VectorFpuParameters]:
   def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFpu"
   def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
-    DitDahA1VectorFpuParameters(if parameter.enableZvfhmin then 1 else 0)
+    DitDahA1VectorFpuParameters(
+      if parameter.enableZvfhmin || parameter.enableZvfh then 1 else 0,
+      if parameter.enableZvfh then 1 else 0,
+      if parameter.enableZvfbfmin then 1 else 0,
+      if parameter.enableZvfbfwma then 1 else 0
+    )
 
 @generator
 object DitDahA1VectorFmaOnly
     extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe, DitDahA1VectorFpuParameters]:
   def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFmaOnly"
   def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
-    DitDahA1VectorFpuParameters(if parameter.enableZvfhmin then 1 else 0)
+    DitDahA1VectorFpuParameters(
+      if parameter.enableZvfhmin || parameter.enableZvfh then 1 else 0,
+      if parameter.enableZvfh then 1 else 0,
+      if parameter.enableZvfbfmin then 1 else 0,
+      if parameter.enableZvfbfwma then 1 else 0
+    )
 
 @generator
 object DitDahA1VectorFp
@@ -395,9 +425,12 @@ object DitDahA1VectorFp
   def architecture(parameter: DitDahA1Parameter) =
     parameter.validateVectorUnit()
     val io = summon[Interface[DitDahA1VectorFpIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
     val core = DitDahA1VectorFpu.instantiate(parameter)
     core.io.clock := io.clock
     core.io.reset := io.reset
     core.io.flush := io.flush
     core.io.req :<>= io.req
     io.resp :<>= core.io.resp
+    DitDahA1VectorFormal.vectorFpTiming(parameter, io)

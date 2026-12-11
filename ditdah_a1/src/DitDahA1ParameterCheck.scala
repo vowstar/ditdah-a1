@@ -58,6 +58,9 @@ object DitDahA1ParameterCheck:
       (scalar.copy(enableZcmop = true), "Zcmop", "c.mop.15"),
       (scalar.copy(enableZfa = true), "Zfa", "fcvtmod.w.d"),
       (scalar.copy(enableZfhmin = true), "Zfhmin", "fcvt.h.d"),
+      (scalar.copy(enableZfh = true), "Zfh", "fmadd.h"),
+      (scalar.copy(enableZfbfmin = true), "Zfbfmin", "fcvt.bf16.s"),
+      (scalar.copy(enableZbc = true), "Zbc", "clmulh"),
       (scalar.copy(enableZfa = true, enableZfhmin = true), "Zfa", "fli.h")) do
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
       assert(DitDahA1Config.document(selected)("implementation")("extensions").arr.exists(_.str == name))
@@ -68,6 +71,8 @@ object DitDahA1ParameterCheck:
     rejects { baseline.copy(enableZcmop = true); () }
     rejects { baseline.copy(enableZfa = true); () }
     rejects { baseline.copy(enableZfhmin = true); () }
+    rejects { baseline.copy(enableZfh = true); () }
+    rejects { baseline.copy(enableZfbfmin = true); () }
     for enabled <- Seq(false, true) do
       val selected = baseline.copy(enableM = enabled)
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
@@ -366,8 +371,8 @@ object DitDahA1ParameterCheck:
     vecDualFma.validateRtl()
     assert(DitDahA1Config.parameter(DitDahA1Config.document(vecDualFma)) == vecDualFma)
     assert(DitDahA1Config.document(vecDualFma)("implementation")("vectorFmaPipes").num == 2)
-    val vecExts = DitDahA1Config.document(vecBase.copy(enableZvfhmin = true, enableZvbb = true))("implementation")("extensions").arr.map(_.str).toSet
-    assert(Set("V", "Zvkt", "Zvfhmin", "Zvbb").subsetOf(vecExts))
+    val vecExts = DitDahA1Config.document(vecBase.copy(enableZvfhmin = true, enableZvfh = true, enableZvfbfmin = true, enableZvfbfwma = true, enableZvbb = true))("implementation")("extensions").arr.map(_.str).toSet
+    assert(Set("V", "Zvkt", "Zvfhmin", "Zvfh", "Zvfbfmin", "Zvfbfwma", "Zvbb").subsetOf(vecExts))
     for vlen <- Seq(128, 256, 512, 1024, 2048); dlen <- Seq(64, 128, 256, 512, 1024, 2048) if dlen <= vlen do
       val memBits = Seq(64, 128, 256, 512).filter(_ <= dlen).last
       for q <- Seq(1, 4, 8) do
@@ -389,6 +394,9 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorFmaPipes = 0); () }
     rejects { rtl.copy(floatingPointBits = 64, enableVector = true, vectorFmaPipes = 3); () }
     rejects { rtl.copy(floatingPointBits = 64, enableZvfhmin = true); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableZvfh = true); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableZvfbfmin = true); () }
+    rejects { rtl.copy(floatingPointBits = 64, enableZvfbfwma = true); () }
     rejects { rtl.copy(floatingPointBits = 64, enableZvbb = true); () }
     // Cluster interconnect and CoherentLink configuration contracts
     assert(!baseline.clusterInterconnect && baseline.clusterCount == 0 && baseline.probeDataBits == 64)
