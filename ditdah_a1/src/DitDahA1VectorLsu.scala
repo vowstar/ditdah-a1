@@ -1144,6 +1144,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         fastPendReadLen := reqBuf.isStore.?(0.U(3), fastReadLen)
         io.wideMem.request.bits.writeLen.get := reqBuf.isStore.?(fastLaunchLenReg.get, 0.U(3))
       }
+    val groupRead = Option.when(parameter.hasNativeVectorMemory && lanes >= 2 && wideBytes >= 16)(RegInit(false.B))
     step(sIdle) {
       elem := incomingVstartExt
       sbSetInit := true.B
@@ -1167,6 +1168,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         respBuf.implicitRead.foreach(_ := false.B)
         respBuf.gva.foreach(_ := false.B)
         val incoming = io.req.bits
+        groupRead.foreach(_ := false.B)
         gather.foreach(_ := false.B)
         stopGather.foreach(_ := false.B)
         indexPageValid.foreach(_ := false.B)
@@ -2004,6 +2006,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                 gatherMask.get := 0.U(64)
                 wideRdSent.foreach(_ := false.B)
                 wideRdGot.foreach(_ := false.B)
+                groupRead.foreach(_ := false.B)
                 go(sGatherIdxRd)
               }
               when(remElems === elemsPerWide) {
@@ -2019,7 +2022,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     // -------------------------------------------------------------------------
     // Element-Exact Slow Path (Unit, Strided, Indexed, Segment, FOF, Mask, Whole)
     // -------------------------------------------------------------------------
-    val groupRead = Option.when(parameter.hasNativeVectorMemory && lanes >= 2 && wideBytes >= 16)(RegInit(false.B))
     val groupCandidate = !reqBuf.isStore & !effMasked & (effNf === 0.U(3)) &
       (effDataEew === 2.U(2)) & (elem.asBits.bits(1, 0) === 0.B(2)) & (remElems >= 4.U(vlBits))
     val groupIndices = groupRead.map(_ => Seq.fill(4)(Reg(UInt(32))))
@@ -2462,6 +2464,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
             }.otherwise {
               when(!okNow) {
                 active := false.B
+                groupRead.foreach(_ := false.B)
                 go(sFieldOffset)
               }.otherwise {
                 val basePage = reqBuf.baseAddr.asBits.bits(63, 12).asUInt
@@ -2766,7 +2769,10 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           savedEew.get := effDataEew
         }
       }
-      when(io.resp.valid & io.resp.ready) { go(sIdle) }
+      when(io.resp.valid & io.resp.ready) {
+        groupRead.foreach(_ := false.B)
+        go(sIdle)
+      }
     }
 
     def treeOr[T](xs: Seq[T])(op: (T, T) => T): T =
@@ -2785,9 +2791,9 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 
     wireFlushAndFormal(
       parameter, io, fast512Burst, gatherLines,
-      state, sIdle, sWideWriteStream, sGatherResponse, sSlowXlatResp, sWideXlatResp,
+      state, sIdle, sWideWriteStream, sGatherIdxRd, sGatherResponse, sSlowXlatResp, sWideXlatResp,
       sSlowMemResp, sWideMemResp, sWideVrfWr, sResp,
-      firstSent, secondSent, wideBeatFault, wideBeatFaultCaptured, wideBeatFaultLineValid,
+      groupRead, firstSent, secondSent, wideBeatFault, wideBeatFaultCaptured, wideBeatFaultLineValid,
       wideBeatFaultDone, vrfDrainCnt, wStreamCur, wStreamLast, blockPending, readBurst,
       flushed, fragChecking, laActive, fastRespBypass, reqBuf, respBuf
     )
@@ -2800,6 +2806,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     state: Reg[UInt],
     sIdle: Referable[UInt],
     sWideWriteStream: Referable[UInt],
+    sGatherIdxRd: Referable[UInt],
     sGatherResponse: Referable[UInt],
     sSlowXlatResp: Referable[UInt],
     sWideXlatResp: Referable[UInt],
@@ -2807,6 +2814,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     sWideMemResp: Referable[UInt],
     sWideVrfWr: Referable[UInt],
     sResp: Referable[UInt],
+    groupRead: Option[Reg[Bool]],
     firstSent: Option[Reg[Bool]],
     secondSent: Option[Reg[Bool]],
     wideBeatFault: Option[Reg[Bool]],
@@ -2833,6 +2841,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         (wStreamCur.get === wStreamLast.get)
     else false.B
     when(io.flush) {
+      groupRead.foreach(_ := false.B)
       firstSent.foreach(_ := false.B)
       secondSent.foreach(_ := false.B)
       wideBeatFault.foreach(_ := false.B)
@@ -2863,6 +2872,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 
     DitDahA1VectorFormal.vectorLsu(
       parameter, io, fastRespBypass, vrfDrainCnt,
-      state === sWideVrfWr, state === sResp, state === sWideMemResp, wStreamLastFire,
-      reqBuf.isStore, respBuf.setVsDirty
+      state === sWideVrfWr, state === sResp, state === sWideMemResp, state === sGatherIdxRd,
+      wStreamLastFire, reqBuf.isStore, respBuf.setVsDirty, groupRead.getOrElse(false.B)
     )

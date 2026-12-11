@@ -196,9 +196,11 @@ object DitDahA1VectorFormal:
     inWideVrfWr: Referable[Bool],
     inResp: Referable[Bool],
     inWideMemResp: Referable[Bool],
+    inGatherIdxRd: Referable[Bool],
     wStreamLastFire: Referable[Bool],
     reqIsStore: Referable[Bool],
-    respSetVsDirty: Referable[Bool]
+    respSetVsDirty: Referable[Bool],
+    groupReadActive: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -227,6 +229,10 @@ object DitDahA1VectorFormal:
       DitDahA1Formal.assertActive(
         !prevFlushWStreamLast | inWideMemResp,
         "vlsu_flush_wstream_last_advances_resp"
+      )
+      DitDahA1Formal.assertActive(
+        !(inGatherIdxRd & groupReadActive),
+        "vlsu_no_stale_group_read_in_gather"
       )
 
     DitDahA1Formal.cover(parameter):

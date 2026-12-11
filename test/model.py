@@ -566,6 +566,7 @@ class Model:
             extensions = dict(I=True, A=self._enable_a, M=self._enable_m,
                 C=self._enable_c, F=bool(self.fp_registers), D=self._fp_bits == 64,
                 H=self._enable_h, S=self._enable_s, U=self._enable_u,
+                V=bool(config.get('enableVector')),
                 B=all(config.get('enable'+name) for name in ('Zba', 'Zbb', 'Zbs')))
             self.csrs[0x301] = (2 << 62) | sum(1 << (ord(letter)-ord('A')) for letter, enabled in extensions.items() if enabled)
         if self.fp_registers:

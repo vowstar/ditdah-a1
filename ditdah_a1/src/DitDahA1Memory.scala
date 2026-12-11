@@ -44,6 +44,11 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     parameter.memoryRegions.filter(r => r.executable && (!requireRead || r.readable) && !r.device && r.size >= bytes).foldLeft[Referable[Bool]](false.B) { (allowed, region) =>
       allowed | ((address >= region.base.U(64)) & (address <= (region.base + region.size - bytes).U(64)))
     }
+  def readOnlyExecLine(parameter: DitDahA1Parameter, address: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val lineBase = (address.asBits.bits(63, 6) ## 0.B(6)).asUInt
+    parameter.memoryRegions.filter(r => r.executable && !r.writable && !r.device && r.size >= 64).foldLeft[Referable[Bool]](false.B) { (allowed, region) =>
+      allowed | ((lineBase >= region.base.U(64)) & (lineBase <= (region.base + region.size - 64).U(64)))
+    }
   def dataCacheable(parameter: DitDahA1Parameter, address: Referable[UInt], bytes: Int)(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device && r.size >= bytes).foldLeft[Referable[Bool]](false.B) { (selected, region) =>
       selected | ((address >= region.base.U(64)) & (address <= (region.base + region.size - bytes).U(64)))

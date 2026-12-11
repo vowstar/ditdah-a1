@@ -365,6 +365,8 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           mWaitMemWbRsp(idx) := false.B
           mNeedDirCommit(idx) := false.B
           mSnpIsL3ReadNext(idx) := false.B
+          mSnpInv(idx) := false.B
+          mSnpFwd(idx) := false.B
 
           when(isWbFull | isWrUn) {
             // Wait for CopyBackWrData / NonCopyBackWrData beats from cluster or DMA
@@ -399,7 +401,8 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
                 mSnpSent(idx) := 0.B(4)
                 mSnpDone(idx) := 0.B(4)
                 mSnpInv(idx) := !isRdSh
-                mSnpFwd(idx) := !isDmaReq & (isRdSh | isRdUn) & peerIsOwner
+                // Direct C2C forward on ReadUnique is safe only when the owner is the sole peer sharer.
+                mSnpFwd(idx) := !isDmaReq & peerIsOwner & (isRdSh | (isRdUn & (peerSharers === ownerMask)))
                 mSnpFwdTarget(idx) := curOwner
                 mSnpAddr(idx) := lineBase(lkReq.addr)
                 mSnpTxnId(idx) := lkReq.txnId
@@ -1035,7 +1038,7 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
                   mOwner(m) := reqCluster
                   mL3Dirty(m) := false.B
                   when(nextFault) {
-                    mNeedDirCommit(m) := mEvictActive(m)
+                    mNeedDirCommit(m) := mEvictActive(m) | (mHit(m) & mSnpInv(m))
                     mState(m) := 10.U(4)
                   }.otherwise {
                     if hasL3 then mState(m) := 11.U(4) // Install fetched line into L3 slice, then SEND_DAT!
@@ -1072,10 +1075,11 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val l3RdCap = RegInit(false.B)
       val l3RdCapIdx = RegInit(0.U(2))
       val l3RdCapBeat = RegInit(0.U(beatBits))
-      l3RdCap := anyL3Rd
+      val l3RdGo = anyL3Rd & !anyL3Wr
+      l3RdCap := l3RdGo
       l3RdCapIdx := l3RdIdx
       for m <- 0 until mshrCount do
-        when(anyL3Rd & (l3RdIdx === m.U(2))) {
+        when(l3RdGo & (l3RdIdx === m.U(2))) {
           val rdAddr = (mMemWbDoneNext(m) === 4.U(4)).?(mEvictAddr(m), mReq(m).addr)
           l3RdEn := true.B
           l3RdWay := mWay(m)
@@ -1309,4 +1313,7 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         mState(m) := 0.U(4)
       }
 
-    DitDahA1InterconnectFormal.homeNode(parameter, io, mState, mReq, mUncached, mHasOwner, mOwner, mEvictActive, mEvictAddr)
+    DitDahA1InterconnectFormal.homeNode(
+      parameter, io, mState, mReq, mUncached, mHasOwner, mOwner, mEvictActive, mEvictAddr,
+      mSnpFwd, mSnpNeed, mSnpFwdTarget, l3RdEn, l3WrEn
+    )

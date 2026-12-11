@@ -296,8 +296,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       else if fastC then preparedDemand | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
       else preparedDemand | newDemand
     request.valid := (if wide then localRequestValidToCache & !flush else localRequestValidToCache)
-    when(request.valid & !request.ready) { reqOffered := true.B }
-    when((request.valid & request.ready) | (state === 0.U(stateBits))) { reqOffered := false.B }
+    when(state === 0.U(stateBits)) { reqOffered := false.B }
+    when(request.valid & !request.ready & !flush) { reqOffered := true.B }
+    when(request.valid & request.ready) { reqOffered := false.B }
     val directOrWide = fastDirect || wideUncached
     request.bits.address := (if wide && pipelined then idleData.?(io.translation.map(_.response.bits.address).getOrElse(io.request.bits.pc), physicalAddress.getOrElse(parcelAddress))
       else if wideUncached then (newDemand.?(lineOk, lineFetch.get)).?(lineBaseAddr, demandAddress)

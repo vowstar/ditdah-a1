@@ -357,7 +357,7 @@ object DitDahA1InterconnectFormal:
       val isDev = DitDahA1Memory.device(parameter, bm.address, pbmt)
       val legalExecFetch = bm.fetch & !bm.write & !bm.atomic & (bm.cacheOperation === 0.U(2)) &
         (pbmt === 0.U(2)) & !isDev & !inDebug & !inClint &
-        DitDahA1Memory.permitted(parameter, bm) & DitDahA1Memory.executable(parameter, bm.address, 1)
+        DitDahA1Memory.permitted(parameter, bm) & DitDahA1Memory.readOnlyExecLine(parameter, bm.address)
       DitDahA1Formal.assertActive(
         !(prevBypAccept & legalExecFetch),
         "xbar_exec_fetch_never_bypass"
@@ -580,6 +580,7 @@ object DitDahA1InterconnectFormal:
     mReleaseOwnsL1: Seq[Referable[Bool]],
     mHit: Seq[Referable[Bool]],
     mSnpInv: Seq[Referable[Bool]],
+    mSendCompAck: Seq[Referable[Bool]],
     mVictimAddr: Seq[Referable[UInt]],
     doCommit: Referable[Bool],
     cIsRelease: Referable[Bool],
@@ -668,8 +669,12 @@ object DitDahA1InterconnectFormal:
         staleClUnRetry := (mState(m) === 3.U(3)) & !mWaitWbRsp(m) & rspHitsM &
           mHit(m) & mSnpInv(m) & !io.link.rspIn.bits.fault & (mReq(m).mem.cacheOperation =/= 3.U(2))
         DitDahA1Formal.assertActive(
-          !staleClUnRetry | ((mState(m) === 2.U(3)) & !mHit(m)),
+          !staleClUnRetry | ((mState(m) === 2.U(3)) & !mHit(m) & mSendCompAck(m)),
           s"l2_stale_clun_retries_read_unique_$m"
+        )
+        DitDahA1Formal.assertActive(
+          !(io.link.req.valid & (io.link.req.bits.txnId.asBits.bits(1, 0).asUInt === m.U(2)) & mSendCompAck(m)),
+          s"l2_no_req_while_comp_ack_pending_$m"
         )
 
       DitDahA1Formal.assertActive(
@@ -794,7 +799,12 @@ object DitDahA1InterconnectFormal:
     mHasOwner: Seq[Referable[Bool]],
     mOwner: Seq[Referable[UInt]],
     mEvictActive: Seq[Referable[Bool]],
-    mEvictAddr: Seq[Referable[UInt]]
+    mEvictAddr: Seq[Referable[UInt]],
+    mSnpFwd: Seq[Referable[Bool]],
+    mSnpNeed: Seq[Referable[Bits]],
+    mSnpFwdTarget: Seq[Referable[UInt]],
+    l3RdEn: Referable[Bool],
+    l3WrEn: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -831,6 +841,11 @@ object DitDahA1InterconnectFormal:
         val cleanUniqueComp = (mState(m) === 6.U(4)) & (mReq(m).opcode === CoherentReqOp.CleanUnique.U(4))
         val peerOwns = mHasOwner(m) & (mOwner(m) =/= mReq(m).srcId.asBits.bits(1, 0).asUInt)
         DitDahA1Formal.assertActive(!cleanUniqueComp | !peerOwns, s"hn_clean_unique_no_peer_owner_$m")
+        val rdUnFwd = (mState(m) === 2.U(4)) & mSnpFwd(m) & (mReq(m).opcode === CoherentReqOp.ReadUnique.U(4))
+        val fwdOwnerMask = (1.U(4) << mSnpFwdTarget(m)).asBits.bits(3, 0)
+        DitDahA1Formal.assertActive(!rdUnFwd | (mSnpNeed(m) === fwdOwnerMask), s"hn_rdun_fwd_sole_sharer_$m")
+
+      DitDahA1Formal.assertActive(!(l3RdEn & l3WrEn), "hn_l3_no_simul_rd_wr")
 
       val (snpKey, snpW) = packCoherentSnp(lp, io.rn.snp.bits)
       DitDahA1Formal.assertDecoupledStable(

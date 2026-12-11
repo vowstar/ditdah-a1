@@ -122,7 +122,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       val isLoc = DitDahA1Memory.localInterruptWindow(parameter, mr.address)
       val isCacheRam = DitDahA1Memory.dataCacheable(parameter, mr.address, 1)
       val isExecFetch = mr.fetch & !mr.write & !mr.atomic & (mr.cacheOperation === 0.U(2)) &
-        DitDahA1Memory.executable(parameter, mr.address, 1)
+        DitDahA1Memory.readOnlyExecLine(parameter, mr.address)
       val isCacheableRegion = isCacheRam | isExecFetch
       val addrLow = mr.address.asBits.bits(5, 0)
       val fastAligned = (mr.size === 0.U(3)) |

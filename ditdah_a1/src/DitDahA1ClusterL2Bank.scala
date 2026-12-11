@@ -847,7 +847,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     // -----------------------------------------------------------------------
     val reqOutLock = RegInit(false.B)
     val reqOutLockIdx = RegInit(0.U(2))
-    val reqMshrs = (0 until mshrCount).map(m => (mState(m) === 2.U(3)) | (mState(m) === 6.U(3)))
+    val reqMshrs = (0 until mshrCount).map(m => ((mState(m) === 2.U(3)) | (mState(m) === 6.U(3))) & !mSendCompAck(m))
     val anyReqMshr = reqOutLock.?(
       (0 until mshrCount).map(m => (reqOutLockIdx === m.U(2)) & reqMshrs(m)).reduce(_ | _),
       reqMshrs.reduce(_ | _))
@@ -1070,7 +1070,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             mState(m) := mAfterWb(m)
           }.otherwise {
             when(mHit(m) & mSnpInv(m) & !io.link.rspIn.bits.fault & (mReq(m).mem.cacheOperation =/= 3.U(2))) {
-              // CleanUnique raced with SnpCleanInvalid -> cached mLine is stale; re-issue ReadUnique for fresh data!
+              // CleanUnique raced with SnpCleanInvalid -> send CompAck, then re-issue ReadUnique for fresh data!
+              mSendCompAck(m) := true.B
               mHit(m) := false.B
               mSnpInv(m) := false.B
               mState(m) := 2.U(3)
@@ -1493,7 +1494,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       parameter, io, setBits,
       tagRdEn, tagWrEn, metaWrEn, dataRdEn, dataRdAllWays, dataRdWay, dataWrEn, dataWrWay,
       lkValid, lkNeedMshr, lkHitAny, lkVictimWay, lkUseWay, lkReq,
-      mState, mReq, mWay, mOwnsWay, mWaitWbRsp, mFault, mReleaseOwnsL1, mHit, mSnpInv, mVictimAddr,
+      mState, mReq, mWay, mOwnsWay, mWaitWbRsp, mFault, mReleaseOwnsL1, mHit, mSnpInv, mSendCompAck, mVictimAddr,
       doCommit, cIsRelease, cReleaseOwnsL1, cHit, snpUncancelledWb,
       snpState, snpHit, snpWay, snpReg, snpProbeNeed, rspOutLock, rspOutLockSnp
     )
