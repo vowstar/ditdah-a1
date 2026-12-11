@@ -19,6 +19,9 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val supervisorExternal = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(Vec(localHarts, Bool())))
   val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Vec(localHarts, Bool())))
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(localHarts, UInt(64))))
+  val rnmi = Option.when(parameter.enableSmrnmi)(Flipped(Vec(localHarts, new RnmiPort)))
+  val hartReset = Option.when(parameter.enablePerHartReset)(Flipped(Vec(localHarts, Bool())))
+  val dft = Option.when(parameter.enableDft)(Flipped(new DftPort))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort)))
   val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(localHarts, new HwTracePort)))
   val link = Option.when(!(parameter.clusterCount == 1 && parameter.axiMemPorts > 1))(
@@ -28,6 +31,7 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val status = Aligned(new StatusBundle)
   val hartSleep = Option.when(parameter.enableHartStatusPins)(Aligned(Vec(localHarts, Bool())))
   val activeMshrs = Aligned(UInt(5))
+  val fabricIdle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 /** Self-contained 4-core Cluster tile: up to 4 cores + private L1 D-caches +
   * 4x4 banked crossbar + 4-bank non-blocking writeback L2 + boundary CoherentLinkSlice.
@@ -110,17 +114,31 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       slice.io.upstream :<>= xbar.io.link
       io.link.get :<>= slice.io.downstream
 
-    val cores = Seq.tabulate(localHarts) { h =>
+    val corePairs = Seq.tabulate(localHarts) { h =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"core_$h")
       val core = DitDahA1Core.instantiate(parameter)
       val cache =
         given sourcecode.Name.Machine = sourcecode.Name.Machine(s"data_cache_$h")
         DitDahA1DataCache.instantiate(parameter)
+      val fence = Option.when(parameter.enablePerHartReset) {
+        given sourcecode.Name.Machine = sourcecode.Name.Machine(s"reset_fence_$h")
+        val f = DitDahA1HartResetFence.instantiate(parameter)
+        f.io.clock := io.clock
+        f.io.reset := io.reset
+        f.io.hartResetReq := io.hartReset.get(h)
+        f
+      }
       core.io.clock := io.clock
-      core.io.reset := io.reset
+      if parameter.enablePerHartReset then
+        val hartRst = Wire(new DebugReset.Signal)
+        hartRst.value := (io.reset.asBool | fence.get.io.coreResetOut).asReset
+        core.io.reset := hartRst.value
+      else core.io.reset := io.reset
       core.io.hartId := (io.clusterId.asBits ## h.U(2).asBits).asUInt
       core.io.timeValue.foreach(_ := clusterTime.getOrElse(io.timeValue.get))
       io.interrupts.foreach(ints => core.io.interrupts.get :<= ints(h))
+      io.rnmi.foreach(r => core.io.rnmi.get :<= r(h))
+      io.dft.foreach(d => core.io.dft.get :<= d)
       io.supervisorExternal.foreach(seip => core.io.supervisorExternal.get := seip(h))
       io.setSupervisorSoftware.foreach(sswi => core.io.setSupervisorSoftware.get := sswi(h))
       io.resetVector.foreach(rv => core.io.resetVector.get := rv(h))
@@ -132,14 +150,33 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         dbg(h).mode := core.io.debug.get.mode
       }
       io.hwTrace.foreach(_(h) :<>= core.io.hwTrace.get)
-      xbar.io.instruction(h) :<>= core.io.instruction
       core.io.fetchLine.foreach(_ := 0.U(512))
-      xbar.io.wideMem.foreach(_(h) :<>= core.io.wideMem.get)
 
       cache.io.clock := io.clock
       cache.io.reset := io.reset
-      cache.io.upstream :<>= core.io.data
-      cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
+      fence match
+        case Some(f) =>
+          f.io.upInst :<>= core.io.instruction
+          xbar.io.instruction(h) :<>= f.io.downInst
+          f.io.upData :<>= core.io.data
+          cache.io.upstream :<>= f.io.downData
+          f.io.upWide.foreach(_ :<>= core.io.wideMem.get)
+          xbar.io.wideMem.foreach(_(h) :<>= f.io.downWide.get)
+          cache.io.earlyLoad.foreach { ce =>
+            val ue = core.io.earlyLoad.get
+            ce.reqValid := !f.io.coreResetOut & ue.reqValid
+            ce.reqAddr := ue.reqAddr
+            ue.reqReady := !f.io.coreResetOut & ce.reqReady
+            ue.respValid := !f.io.coreResetOut & ce.respValid
+            ue.respWordValid := ce.respWordValid
+            ue.respTag := ce.respTag
+            ue.respData := ce.respData
+          }
+        case None =>
+          xbar.io.instruction(h) :<>= core.io.instruction
+          xbar.io.wideMem.foreach(_(h) :<>= core.io.wideMem.get)
+          cache.io.upstream :<>= core.io.data
+          cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
       core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
       xbar.io.data(h) :<>= cache.io.downstream
       cache.io.probe :<>= xbar.io.probe(h)
@@ -155,10 +192,17 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         invReg := watch.invalidate | bankResInv
         res.invalidate := invReg
       }
-      core
+      (core, cache)
     }
+    val cores = corePairs.map(_._1)
+    val caches = corePairs.map(_._2)
 
+    val totalActiveMshrs = banks.map(b => (0.B(2) ## b.io.activeMshrs.asBits).asUInt).reduce((a, b) => (a + b).asBits.bits(4, 0).asUInt)
     io.status.trap := cores.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
     io.status.busy := cores.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
     io.status.sleep := cores.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
-    io.activeMshrs := banks.map(b => (0.B(2) ## b.io.activeMshrs.asBits).asUInt).reduce((a, b) => (a + b).asBits.bits(4, 0).asUInt)
+    io.activeMshrs := totalActiveMshrs
+    io.fabricIdle.foreach { fi =>
+      val cachesIdle = caches.map[Referable[Bool]](_.io.idle.get).reduce(_ & _)
+      fi := xbar.io.idle.get & (totalActiveMshrs === 0.U(5)) & cachesIdle
+    }

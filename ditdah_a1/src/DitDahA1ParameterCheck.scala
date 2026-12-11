@@ -517,4 +517,23 @@ object DitDahA1ParameterCheck:
       triggerCount = 4, enableDebugSba = true, enableHwTrace = true)
     debugFull.validateRtl()
     assert(DitDahA1Config.parameter(DitDahA1Config.document(debugFull)) == debugFull)
+    // RAS, ECC, RERI, Smrnmi, power control, per-hart reset, and DFT contracts
+    assert(!baseline.enableSmrnmi && !baseline.enableCacheEcc && baseline.reriRecords == 0 &&
+      !baseline.enablePowerControl && !baseline.enablePerHartReset && !baseline.enableDft)
+    for recs <- Seq(0, 1, 4, 8) do
+      val ras = rtl.copy(enableSmrnmi = true, rnmiVector = 0x100, enableCacheEcc = true,
+        reriRecords = recs, enablePowerControl = true, enablePerHartReset = true, enableDft = true)
+      ras.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(ras)) == ras)
+      assert(DitDahA1Config.document(ras)("implementation")("extensions").arr.exists(_.str == "Smrnmi"))
+      assert(DitDahA1Config.document(ras)("implementation")("instructions").arr.exists(_.str == "mnret"))
+      assert(DitDahA1Config.document(ras)("implementation")("reriRecords").num == recs)
+    rejects { rtl.copy(reriRecords = -1); () }
+    rejects { rtl.copy(reriRecords = 9); () }
+    rejects { rtl.copy(rnmiVector = -4); () }
+    rejects { rtl.copy(rnmiVector = 1); () }
+    rejects { rtl.copy(enableSmrnmi = true, rnmiVector = 2).validateCore() }
+    rtl.copy(enableC = true, enableSmrnmi = true, rnmiVector = 2).validateCore()
+    rejects { rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, enableSmrnmi = true).validateRtl() }
     println("Configuration contracts passed")

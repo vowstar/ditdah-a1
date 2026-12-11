@@ -4,7 +4,6 @@ package com.vowstar.ditdah.a1
 
 import me.jiuyang.zaozi.Parameter
 
-@upickle.implicits.serializeDefaults(true)
 case class DitDahA1Parameter(
   resetVector: BigInt = BigInt(0),
   hartCount: Int = 1,
@@ -95,6 +94,13 @@ case class DitDahA1Parameter(
   asyncTimeTick: Boolean = false,
   enableExternalResetVector: Boolean = false,
   enableHartStatusPins: Boolean = false,
+  enableSmrnmi: Boolean = false,
+  rnmiVector: BigInt = BigInt(0),
+  enableCacheEcc: Boolean = false,
+  reriRecords: Int = 0,
+  enablePowerControl: Boolean = false,
+  enablePerHartReset: Boolean = false,
+  enableDft: Boolean = false,
   plicSources: Int = 16,
   plicPriorityBits: Int = 3,
   memoryRegions: Seq[MemoryRegion] = Seq(MemoryRegion())
@@ -157,6 +163,9 @@ case class DitDahA1Parameter(
   require(!asyncTimeTick || localInterruptBase.nonEmpty, "asyncTimeTick requires localInterruptBase")
   require(plicSources >= 1 && plicSources <= 1023, "plicSources must be between 1 and 1023")
   require(plicPriorityBits >= 1 && plicPriorityBits <= 8, "plicPriorityBits must be between 1 and 8")
+  require(rnmiVector >= 0 && rnmiVector < (BigInt(1) << physicalAddressBits), "rnmiVector must fit the physical address space")
+  require((rnmiVector & 1) == 0, "rnmiVector must be halfword aligned")
+  require(reriRecords >= 0 && reriRecords <= 8, "reriRecords must be between zero and eight")
   memoryRegions.foreach(r => require(r.base + r.size <= (BigInt(1) << physicalAddressBits), "Memory region exceeds physical address space"))
   memoryRegions.sortBy(_.base).sliding(2).filter(_.size == 2).foreach { pair =>
     require(pair.head.base + pair.head.size <= pair.last.base, "Memory regions must not overlap")
@@ -168,9 +177,11 @@ case class DitDahA1Parameter(
     require(!enableBurstRefill || iCacheBytes != 0, "Burst refill requires an instruction cache")
     require(iCacheBytes != 0 || iCacheWays == 1, "Instruction cache associativity requires an instruction cache")
     require((resetVector & (if enableC then 1 else 3)) == 0, "Frontend resetVector must satisfy IALIGN")
+    require(!enableSmrnmi || (rnmiVector & (if enableC then 1 else 3)) == 0, "rnmiVector must satisfy IALIGN")
 
   def validateBackend(): Unit =
     require(asidBits == 0 || enableTranslation, "ASID requires paged translation")
+    require(!enableSmrnmi || (rnmiVector & (if enableC then 1 else 3)) == 0, "rnmiVector must satisfy IALIGN")
     validateProtection()
     validatePrediction()
     validateCounters()
@@ -236,6 +247,8 @@ case class DitDahA1Parameter(
       val maxMemPorts = if clusterCount == 2 then 2 else 4
       require(axiMemPorts <= maxMemPorts,
         "axiMemPorts must divide the cluster bank or home-node count")
+      require(clusterCount == 1 || (!enableSmrnmi && !enablePerHartReset && !enableDft),
+        "Per-hart RNMI, per-hart reset, and cluster DFT require single-cluster or legacy topology")
     else
       require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
       require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
@@ -321,7 +334,229 @@ case class DitDahA1Parameter(
   val maxInflight: Int = backendCapacity + frontendCapacity
   val productName: String = "DitDah-A1"
 
-given upickle.default.ReadWriter[DitDahA1Parameter] = upickle.default.macroRW
+given upickle.default.ReadWriter[DitDahA1Parameter] =
+  import upickle.default.{read, writeJs}
+  def readBigInt(v: ujson.Value): BigInt = v match
+    case ujson.Str(s) => BigInt(s)
+    case ujson.Num(n) if n.isWhole => BigInt(n.toLong)
+    case other => read[BigInt](other)
+  def readOpt[T: upickle.default.Reader](v: ujson.Value): Option[T] =
+    if v.isNull then None else Some(read[T](v))
+  def readOptBigInt(v: ujson.Value): Option[BigInt] =
+    if v.isNull then None else Some(readBigInt(v))
+  def writeOpt[T: upickle.default.Writer](v: Option[T]): ujson.Value =
+    v.map(writeJs(_)).getOrElse(ujson.Null)
+  def writeOptBigInt(v: Option[BigInt]): ujson.Value =
+    v.map(x => ujson.Str(x.toString)).getOrElse(ujson.Null)
+
+  upickle.default.readwriter[ujson.Value].bimap[DitDahA1Parameter](
+    p => ujson.Obj(
+      "resetVector" -> ujson.Str(p.resetVector.toString),
+      "hartCount" -> writeJs(p.hartCount),
+      "fabricReadSlots" -> writeOpt(p.fabricReadSlots),
+      "physicalAddressBits" -> writeJs(p.physicalAddressBits),
+      "virtualAddressBits" -> writeJs(p.virtualAddressBits),
+      "tlbEntries" -> writeJs(p.tlbEntries),
+      "iTlbEntries" -> writeJs(p.iTlbEntries),
+      "dTlbEntries" -> writeJs(p.dTlbEntries),
+      "asidBits" -> writeJs(p.asidBits),
+      "iCacheBytes" -> writeJs(p.iCacheBytes),
+      "iCacheWays" -> writeJs(p.iCacheWays),
+      "dCacheBytes" -> writeJs(p.dCacheBytes),
+      "dCacheWays" -> writeJs(p.dCacheWays),
+      "dCacheRefillBytes" -> writeJs(p.dCacheRefillBytes),
+      "dCacheWriteback" -> writeJs(p.dCacheWriteback),
+      "dCacheWriteAllocate" -> writeJs(p.dCacheWriteAllocate),
+      "dCacheMshrs" -> writeJs(p.dCacheMshrs),
+      "storeBufferEntries" -> writeJs(p.storeBufferEntries),
+      "l2CacheBytes" -> writeJs(p.l2CacheBytes),
+      "l3CacheBytes" -> writeJs(p.l3CacheBytes),
+      "clusterInterconnect" -> writeJs(p.clusterInterconnect),
+      "coherentDataBits" -> writeJs(p.coherentDataBits),
+      "axiDataBits" -> writeJs(p.axiDataBits),
+      "enableSplitMmioAxi" -> writeJs(p.enableSplitMmioAxi),
+      "enableAxiWriteCombine" -> writeJs(p.enableAxiWriteCombine),
+      "axiMemPorts" -> writeJs(p.axiMemPorts),
+      "enableCoherentDmaPort" -> writeJs(p.enableCoherentDmaPort),
+      "pmpEntries" -> writeJs(p.pmpEntries),
+      "issueWidth" -> writeJs(p.issueWidth),
+      "loadQueueEntries" -> writeJs(p.loadQueueEntries),
+      "enableM" -> writeJs(p.enableM),
+      "enableA" -> writeJs(p.enableA),
+      "enableZawrs" -> writeJs(p.enableZawrs),
+      "enableZicboz" -> writeJs(p.enableZicboz),
+      "enableZicbom" -> writeJs(p.enableZicbom),
+      "enableMisaligned" -> writeJs(p.enableMisaligned),
+      "enableC" -> writeJs(p.enableC),
+      "floatingPointBits" -> writeJs(p.floatingPointBits),
+      "enableZba" -> writeJs(p.enableZba),
+      "enableZbb" -> writeJs(p.enableZbb),
+      "enableZbc" -> writeJs(p.enableZbc),
+      "enableZbs" -> writeJs(p.enableZbs),
+      "enableZicond" -> writeJs(p.enableZicond),
+      "enableZimop" -> writeJs(p.enableZimop),
+      "enableZcb" -> writeJs(p.enableZcb),
+      "enableZcmop" -> writeJs(p.enableZcmop),
+      "enableZfa" -> writeJs(p.enableZfa),
+      "enableZfhmin" -> writeJs(p.enableZfhmin),
+      "enableZfh" -> writeJs(p.enableZfh),
+      "enableZfbfmin" -> writeJs(p.enableZfbfmin),
+      "enableVector" -> writeJs(p.enableVector),
+      "vectorVlen" -> writeJs(p.vectorVlen),
+      "vectorDlen" -> writeJs(p.vectorDlen),
+      "vectorQueueEntries" -> writeJs(p.vectorQueueEntries),
+      "vectorMemBits" -> writeJs(p.vectorMemBits),
+      "vectorFmaPipes" -> writeJs(p.vectorFmaPipes),
+      "enableZvfhmin" -> writeJs(p.enableZvfhmin),
+      "enableZvfh" -> writeJs(p.enableZvfh),
+      "enableZvfbfmin" -> writeJs(p.enableZvfbfmin),
+      "enableZvfbfwma" -> writeJs(p.enableZvfbfwma),
+      "enableZvbb" -> writeJs(p.enableZvbb),
+      "enableCounters" -> writeJs(p.enableCounters),
+      "hpmCounters" -> writeJs(p.hpmCounters),
+      "enableSstc" -> writeJs(p.enableSstc),
+      "enableInterrupts" -> writeJs(p.enableInterrupts),
+      "enableUserMode" -> writeJs(p.enableUserMode),
+      "enableSupervisorMode" -> writeJs(p.enableSupervisorMode),
+      "enableHypervisorMode" -> writeJs(p.enableHypervisorMode),
+      "enableSvinval" -> writeJs(p.enableSvinval),
+      "enableSvpbmt" -> writeJs(p.enableSvpbmt),
+      "enableSvnapot" -> writeJs(p.enableSvnapot),
+      "enableSsnpm" -> writeJs(p.enableSsnpm),
+      "enableBurstRefill" -> writeJs(p.enableBurstRefill),
+      "enableBranchPrediction" -> writeJs(p.enableBranchPrediction),
+      "branchPredictorEntries" -> writeJs(p.branchPredictorEntries),
+      "enableTrace" -> writeJs(p.enableTrace),
+      "enableFormalLayers" -> writeJs(p.enableFormalLayers),
+      "enableJtag" -> writeJs(p.enableJtag),
+      "triggerCount" -> writeJs(p.triggerCount),
+      "enableDebugSba" -> writeJs(p.enableDebugSba),
+      "enableHwTrace" -> writeJs(p.enableHwTrace),
+      "jtagIdcode" -> writeOpt(p.jtagIdcode),
+      "debugBase" -> writeOptBigInt(p.debugBase),
+      "localInterruptBase" -> writeOptBigInt(p.localInterruptBase),
+      "enableSupervisorExternalInterrupt" -> writeJs(p.enableSupervisorExternalInterrupt),
+      "enableAclintSswi" -> writeJs(p.enableAclintSswi),
+      "asyncTimeTick" -> writeJs(p.asyncTimeTick),
+      "enableExternalResetVector" -> writeJs(p.enableExternalResetVector),
+      "enableHartStatusPins" -> writeJs(p.enableHartStatusPins),
+      "enableSmrnmi" -> writeJs(p.enableSmrnmi),
+      "rnmiVector" -> ujson.Str(p.rnmiVector.toString),
+      "enableCacheEcc" -> writeJs(p.enableCacheEcc),
+      "reriRecords" -> writeJs(p.reriRecords),
+      "enablePowerControl" -> writeJs(p.enablePowerControl),
+      "enablePerHartReset" -> writeJs(p.enablePerHartReset),
+      "enableDft" -> writeJs(p.enableDft),
+      "plicSources" -> writeJs(p.plicSources),
+      "plicPriorityBits" -> writeJs(p.plicPriorityBits),
+      "memoryRegions" -> writeJs(p.memoryRegions)
+    ),
+    v =>
+      val o = v.obj
+      val d = DitDahA1Parameter()
+      def get[T: upickle.default.Reader](k: String, default: T): T = o.get(k).map(read[T](_)).getOrElse(default)
+      DitDahA1Parameter(
+        resetVector = o.get("resetVector").map(readBigInt).getOrElse(d.resetVector),
+        hartCount = get("hartCount", d.hartCount),
+        fabricReadSlots = o.get("fabricReadSlots").map(readOpt[Int]).getOrElse(d.fabricReadSlots),
+        physicalAddressBits = get("physicalAddressBits", d.physicalAddressBits),
+        virtualAddressBits = get("virtualAddressBits", d.virtualAddressBits),
+        tlbEntries = get("tlbEntries", d.tlbEntries),
+        iTlbEntries = get("iTlbEntries", d.iTlbEntries),
+        dTlbEntries = get("dTlbEntries", d.dTlbEntries),
+        asidBits = get("asidBits", d.asidBits),
+        iCacheBytes = get("iCacheBytes", d.iCacheBytes),
+        iCacheWays = get("iCacheWays", d.iCacheWays),
+        dCacheBytes = get("dCacheBytes", d.dCacheBytes),
+        dCacheWays = get("dCacheWays", d.dCacheWays),
+        dCacheRefillBytes = get("dCacheRefillBytes", d.dCacheRefillBytes),
+        dCacheWriteback = get("dCacheWriteback", d.dCacheWriteback),
+        dCacheWriteAllocate = get("dCacheWriteAllocate", d.dCacheWriteAllocate),
+        dCacheMshrs = get("dCacheMshrs", d.dCacheMshrs),
+        storeBufferEntries = get("storeBufferEntries", d.storeBufferEntries),
+        l2CacheBytes = get("l2CacheBytes", d.l2CacheBytes),
+        l3CacheBytes = get("l3CacheBytes", d.l3CacheBytes),
+        clusterInterconnect = get("clusterInterconnect", d.clusterInterconnect),
+        coherentDataBits = get("coherentDataBits", d.coherentDataBits),
+        axiDataBits = get("axiDataBits", d.axiDataBits),
+        enableSplitMmioAxi = get("enableSplitMmioAxi", d.enableSplitMmioAxi),
+        enableAxiWriteCombine = get("enableAxiWriteCombine", d.enableAxiWriteCombine),
+        axiMemPorts = get("axiMemPorts", d.axiMemPorts),
+        enableCoherentDmaPort = get("enableCoherentDmaPort", d.enableCoherentDmaPort),
+        pmpEntries = get("pmpEntries", d.pmpEntries),
+        issueWidth = get("issueWidth", d.issueWidth),
+        loadQueueEntries = get("loadQueueEntries", d.loadQueueEntries),
+        enableM = get("enableM", d.enableM),
+        enableA = get("enableA", d.enableA),
+        enableZawrs = get("enableZawrs", d.enableZawrs),
+        enableZicboz = get("enableZicboz", d.enableZicboz),
+        enableZicbom = get("enableZicbom", d.enableZicbom),
+        enableMisaligned = get("enableMisaligned", d.enableMisaligned),
+        enableC = get("enableC", d.enableC),
+        floatingPointBits = get("floatingPointBits", d.floatingPointBits),
+        enableZba = get("enableZba", d.enableZba),
+        enableZbb = get("enableZbb", d.enableZbb),
+        enableZbc = get("enableZbc", d.enableZbc),
+        enableZbs = get("enableZbs", d.enableZbs),
+        enableZicond = get("enableZicond", d.enableZicond),
+        enableZimop = get("enableZimop", d.enableZimop),
+        enableZcb = get("enableZcb", d.enableZcb),
+        enableZcmop = get("enableZcmop", d.enableZcmop),
+        enableZfa = get("enableZfa", d.enableZfa),
+        enableZfhmin = get("enableZfhmin", d.enableZfhmin),
+        enableZfh = get("enableZfh", d.enableZfh),
+        enableZfbfmin = get("enableZfbfmin", d.enableZfbfmin),
+        enableVector = get("enableVector", d.enableVector),
+        vectorVlen = get("vectorVlen", d.vectorVlen),
+        vectorDlen = get("vectorDlen", d.vectorDlen),
+        vectorQueueEntries = get("vectorQueueEntries", d.vectorQueueEntries),
+        vectorMemBits = get("vectorMemBits", d.vectorMemBits),
+        vectorFmaPipes = get("vectorFmaPipes", d.vectorFmaPipes),
+        enableZvfhmin = get("enableZvfhmin", d.enableZvfhmin),
+        enableZvfh = get("enableZvfh", d.enableZvfh),
+        enableZvfbfmin = get("enableZvfbfmin", d.enableZvfbfmin),
+        enableZvfbfwma = get("enableZvfbfwma", d.enableZvfbfwma),
+        enableZvbb = get("enableZvbb", d.enableZvbb),
+        enableCounters = get("enableCounters", d.enableCounters),
+        hpmCounters = get("hpmCounters", d.hpmCounters),
+        enableSstc = get("enableSstc", d.enableSstc),
+        enableInterrupts = get("enableInterrupts", d.enableInterrupts),
+        enableUserMode = get("enableUserMode", d.enableUserMode),
+        enableSupervisorMode = get("enableSupervisorMode", d.enableSupervisorMode),
+        enableHypervisorMode = get("enableHypervisorMode", d.enableHypervisorMode),
+        enableSvinval = get("enableSvinval", d.enableSvinval),
+        enableSvpbmt = get("enableSvpbmt", d.enableSvpbmt),
+        enableSvnapot = get("enableSvnapot", d.enableSvnapot),
+        enableSsnpm = get("enableSsnpm", d.enableSsnpm),
+        enableBurstRefill = get("enableBurstRefill", d.enableBurstRefill),
+        enableBranchPrediction = get("enableBranchPrediction", d.enableBranchPrediction),
+        branchPredictorEntries = get("branchPredictorEntries", d.branchPredictorEntries),
+        enableTrace = get("enableTrace", d.enableTrace),
+        enableFormalLayers = get("enableFormalLayers", d.enableFormalLayers),
+        enableJtag = get("enableJtag", d.enableJtag),
+        triggerCount = get("triggerCount", d.triggerCount),
+        enableDebugSba = get("enableDebugSba", d.enableDebugSba),
+        enableHwTrace = get("enableHwTrace", d.enableHwTrace),
+        jtagIdcode = o.get("jtagIdcode").map(readOpt[Long]).getOrElse(d.jtagIdcode),
+        debugBase = o.get("debugBase").map(readOptBigInt).getOrElse(d.debugBase),
+        localInterruptBase = o.get("localInterruptBase").map(readOptBigInt).getOrElse(d.localInterruptBase),
+        enableSupervisorExternalInterrupt = get("enableSupervisorExternalInterrupt", d.enableSupervisorExternalInterrupt),
+        enableAclintSswi = get("enableAclintSswi", d.enableAclintSswi),
+        asyncTimeTick = get("asyncTimeTick", d.asyncTimeTick),
+        enableExternalResetVector = get("enableExternalResetVector", d.enableExternalResetVector),
+        enableHartStatusPins = get("enableHartStatusPins", d.enableHartStatusPins),
+        enableSmrnmi = get("enableSmrnmi", d.enableSmrnmi),
+        rnmiVector = o.get("rnmiVector").map(readBigInt).getOrElse(d.rnmiVector),
+        enableCacheEcc = get("enableCacheEcc", d.enableCacheEcc),
+        reriRecords = get("reriRecords", d.reriRecords),
+        enablePowerControl = get("enablePowerControl", d.enablePowerControl),
+        enablePerHartReset = get("enablePerHartReset", d.enablePerHartReset),
+        enableDft = get("enableDft", d.enableDft),
+        plicSources = get("plicSources", d.plicSources),
+        plicPriorityBits = get("plicPriorityBits", d.plicPriorityBits),
+        memoryRegions = get("memoryRegions", d.memoryRegions)
+      )
+  )
 
 object DitDahA1Parameter:
   def uncached: DitDahA1Parameter = DitDahA1Parameter(

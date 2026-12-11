@@ -33,6 +33,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     }
     io.hwTrace.foreach(_ :<>= backend.io.hwTrace.get)
     if parameter.enableInterrupts then backend.io.interrupts.get :<= io.interrupts.get
+    if parameter.enableSmrnmi then backend.io.rnmi.get :<= io.rnmi.get
     backend.io.supervisorExternal.foreach(_ := io.supervisorExternal.get)
     backend.io.setSupervisorSoftware.foreach(_ := io.setSupervisorSoftware.get)
     frontend.io.resetVector.foreach(_ := io.resetVector.get)

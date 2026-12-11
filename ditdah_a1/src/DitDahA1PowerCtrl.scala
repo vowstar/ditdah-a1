@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+package com.vowstar.ditdah.a1
+
+import java.lang.foreign.Arena
+import me.jiuyang.zaozi.*
+import me.jiuyang.zaozi.default.{*, given}
+import me.jiuyang.zaozi.reftpe.*
+import me.jiuyang.zaozi.valuetpe.*
+import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
+
+class DitDahA1PowerCtrlIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val clock = Flipped(Clock())
+  val reset = Flipped(Reset())
+  val qchannel = Aligned(new QChannelPort)
+  val allHartsSleep = Flipped(Bool())
+  val fabricIdle = Flipped(Bool())
+  val wakePending = Flipped(Bool())
+  val needL2Flush = Flipped(Bool())
+  val dftClockBypass = Flipped(Bool())
+
+/** Four-phase low-power Q-Channel controller with quiesce, L2 flush, deny, and accept states.
+  *
+  * State encoding:
+  * - 0: Q_STOPPED (qacceptn=0, qdeny=0, clockGateEn=!dftClockBypass)
+  * - 1: Q_RUN     (qacceptn=1, qdeny=0)
+  * - 2: Q_REQUEST (qacceptn=1, qdeny=0, quiesceReq=1)
+  * - 3: Q_FLUSH   (qacceptn=1, qdeny=0, quiesceReq=1, l2FlushReq=1)
+  * - 4: Q_DENIED  (qacceptn=1, qdeny=1)
+  */
+@generator
+object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1PowerCtrlIO, DitDahA1UnitProbe]:
+  override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1PowerCtrl"
+
+  val QStopped = 0
+  val QRun = 1
+  val QRequest = 2
+  val QFlush = 3
+  val QDenied = 4
+
+  /** Track outstanding AXI4 read and write transactions to report exact bus idleness. */
+  def axiIdle(axi: Referable[AxiBundle])(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[Bool] =
+    val rdOut = RegInit(0.U(5))
+    val wrOut = RegInit(0.U(5))
+    val arFire = axi.ar.valid & axi.ar.ready
+    val rDone = axi.r.valid & axi.r.ready & axi.r.bits.last
+    val awFire = axi.aw.valid & axi.aw.ready
+    val bDone = axi.b.valid & axi.b.ready
+    when(arFire & !rDone & (rdOut =/= 31.U(5))) { rdOut := (rdOut + 1.U(5)).asBits.bits(4, 0).asUInt }
+    when(!arFire & rDone & (rdOut =/= 0.U(5))) { rdOut := (rdOut - 1.U(5)).asBits.bits(4, 0).asUInt }
+    when(awFire & !bDone & (wrOut =/= 31.U(5))) { wrOut := (wrOut + 1.U(5)).asBits.bits(4, 0).asUInt }
+    when(!awFire & bDone & (wrOut =/= 0.U(5))) { wrOut := (wrOut - 1.U(5)).asBits.bits(4, 0).asUInt }
+    (rdOut === 0.U(5)) & (wrOut === 0.U(5)) & !axi.ar.valid & !axi.aw.valid & !axi.w.valid & !axi.r.valid & !axi.b.valid
+
+  def architecture(parameter: DitDahA1Parameter) =
+    val io = summon[Interface[DitDahA1PowerCtrlIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val state = RegInit(QRun.U(3))
+    val canStop = io.allHartsSleep & io.fabricIdle & !io.wakePending
+    val qreqn = io.qchannel.qreqn
+
+    when(state === QRun.U(3)) {
+      when(!qreqn) { state := QRequest.U(3) }
+    }
+    when(state === QRequest.U(3)) {
+      when(qreqn) {
+        state := QRun.U(3)
+      }.otherwise {
+        when(canStop) {
+          state := io.needL2Flush.?(QFlush.U(3), QStopped.U(3))
+        }.otherwise {
+          state := QDenied.U(3)
+        }
+      }
+    }
+    when(state === QFlush.U(3)) {
+      when(qreqn) {
+        state := QRun.U(3)
+      }.otherwise {
+        when(!canStop) {
+          state := QDenied.U(3)
+        }.otherwise {
+          when(io.qchannel.l2FlushDone) { state := QStopped.U(3) }
+        }
+      }
+    }
+    when(state === QStopped.U(3)) {
+      when(qreqn) { state := QRun.U(3) }
+    }
+    when(state === QDenied.U(3)) {
+      when(qreqn) { state := QRun.U(3) }
+    }
+
+    val isStopped = state === QStopped.U(3)
+    val isRequest = state === QRequest.U(3)
+    val isFlush = state === QFlush.U(3)
+    val isDenied = state === QDenied.U(3)
+
+    io.qchannel.qacceptn := !isStopped
+    io.qchannel.qdeny := isDenied
+    io.qchannel.qactive := !canStop | isFlush
+    io.qchannel.l2FlushReq := isFlush
+    io.qchannel.quiesceReq := isRequest | isFlush | isStopped
+    io.qchannel.clockGateEn := isStopped & !io.dftClockBypass
+
+    DitDahA1RasFormal.powerCtrl(parameter, io, state, canStop)
+
+class DitDahA1HartResetFenceIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val clock = Flipped(Clock())
+  val reset = Flipped(Reset())
+  val hartResetReq = Flipped(Bool())
+  val coreResetOut = Aligned(Bool())
+  val upInst = Flipped(new MemoryPort(parameter))
+  val downInst = Aligned(new MemoryPort(parameter))
+  val upData = Flipped(new MemoryPort(parameter))
+  val downData = Aligned(new MemoryPort(parameter))
+  val upWide = Option.when(parameter.hasNativeVectorMemory)(Flipped(new VectorWideMemPort(parameter)))
+  val downWide = Option.when(parameter.hasNativeVectorMemory)(Aligned(new VectorWideMemPort(parameter)))
+
+/** Per-hart reset drain/fence shim preserving Decoupled request stability and sinking
+  * all pre-reset downstream responses before releasing the hart from synchronous reset.
+  *
+  * FSM states:
+  * - 0: RUN        - normal pass-through
+  * - 1: WAIT_STALL - hartReset requested while >=1 downstream request is stalled (valid && !ready);
+  *                   keep stalled port(s) stable until handshake, block non-stalled ports
+  * - 2: DRAIN      - assert coreResetOut, block all downstream requests, force down.response.ready=1
+  *                   to sink pre-reset responses until !hartResetReq and all inflight counts == 0
+  */
+@generator
+object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1HartResetFenceIO, DitDahA1UnitProbe]:
+  override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1HartResetFence"
+
+  val FRun = 0
+  val FWaitStall = 1
+  val FDrain = 2
+
+  def architecture(parameter: DitDahA1Parameter) =
+    val io = summon[Interface[DitDahA1HartResetFenceIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val state = RegInit(FRun.U(2))
+    val instInflight = RegInit(0.U(4))
+    val dataInflight = RegInit(0.U(4))
+    val wideInflight = Option.when(parameter.hasNativeVectorMemory)(RegInit(0.U(4)))
+    val instStalled = RegInit(false.B)
+    val dataStalled = RegInit(false.B)
+    val wideStalled = Option.when(parameter.hasNativeVectorMemory)(RegInit(false.B))
+    val wideBeatStalled = io.downWide.flatMap(_.writeBeat).map(_ => RegInit(false.B))
+
+    val anyStalled = instStalled | dataStalled | wideStalled.getOrElse(false.B) | wideBeatStalled.getOrElse(false.B)
+    val inRun = state === FRun.U(2)
+    val inWaitStall = state === FWaitStall.U(2)
+    val inDrain = state === FDrain.U(2)
+
+    // Enter drain immediately when hartResetReq asserts with no stalled downstream request
+    // (including boot-time hartResetReq=1 right after global reset deasserts).
+    val enterDrainNow = inRun & io.hartResetReq & !anyStalled
+    val coreInReset = inDrain | enterDrainNow
+    val wantFence = !inRun | io.hartResetReq
+
+    def wireMemPort(
+      up: Referable[MemoryPort],
+      down: Referable[MemoryPort],
+      inflight: Reg[UInt],
+      stalled: Reg[Bool]
+    ): (Referable[Bool], Referable[Bool], Referable[Bool]) =
+      val allowReq = inRun & !io.hartResetReq | (wantFence & !coreInReset & stalled)
+      down.request.valid := allowReq & up.request.valid
+      down.request.bits :<= up.request.bits
+      up.request.ready := allowReq & down.request.ready
+
+      up.response.valid := !coreInReset & down.response.valid
+      up.response.bits :<= down.response.bits
+      down.response.ready := coreInReset | up.response.ready
+
+      val reqFire = down.request.valid & down.request.ready
+      val respDone = down.response.valid & down.response.ready & down.response.bits.last
+      stalled := down.request.valid & !down.request.ready
+      when(reqFire & !respDone & (inflight =/= 15.U(4))) { inflight := (inflight + 1.U(4)).asBits.bits(3, 0).asUInt }
+      when(!reqFire & respDone & (inflight =/= 0.U(4))) { inflight := (inflight - 1.U(4)).asBits.bits(3, 0).asUInt }
+      val nextZero = (inflight === 0.U(4)) & !reqFire | ((inflight === 1.U(4)) & respDone & !reqFire)
+      (reqFire, respDone, nextZero)
+
+    val (_, _, instNextZero) = wireMemPort(io.upInst, io.downInst, instInflight, instStalled)
+    val (_, _, dataNextZero) = wireMemPort(io.upData, io.downData, dataInflight, dataStalled)
+
+    val wideNextZero: Referable[Bool] = if parameter.hasNativeVectorMemory then
+      val up = io.upWide.get
+      val down = io.downWide.get
+      val inf = wideInflight.get
+      val st = wideStalled.get
+      val allowReq = inRun & !io.hartResetReq | (wantFence & !coreInReset & st)
+      down.request.valid := allowReq & up.request.valid
+      down.request.bits :<= up.request.bits
+      up.request.ready := allowReq & down.request.ready
+      down.writeBeat.foreach { db =>
+        val ub = up.writeBeat.get
+        val bst = wideBeatStalled.get
+        val allowBeat = inRun & !io.hartResetReq | (wantFence & !coreInReset & bst)
+        db.valid := allowBeat & ub.valid
+        db.bits := ub.bits
+        ub.ready := allowBeat & db.ready
+        bst := db.valid & !db.ready
+      }
+      up.response.valid := !coreInReset & down.response.valid
+      up.response.bits :<= down.response.bits
+      down.response.ready := coreInReset | up.response.ready
+      val reqFire = down.request.valid & down.request.ready
+      val respDone = down.response.valid & down.response.ready & down.response.bits.last.getOrElse(true.B)
+      st := down.request.valid & !down.request.ready
+      when(reqFire & !respDone & (inf =/= 15.U(4))) { inf := (inf + 1.U(4)).asBits.bits(3, 0).asUInt }
+      when(!reqFire & respDone & (inf =/= 0.U(4))) { inf := (inf - 1.U(4)).asBits.bits(3, 0).asUInt }
+      (inf === 0.U(4)) & !reqFire | ((inf === 1.U(4)) & respDone & !reqFire)
+    else true.B
+
+    val nextInstStalled = io.downInst.request.valid & !io.downInst.request.ready
+    val nextDataStalled = io.downData.request.valid & !io.downData.request.ready
+    val nextWideStalled = io.downWide.map(w => w.request.valid & !w.request.ready).getOrElse(false.B)
+    val nextWideBeatStalled = io.downWide.flatMap(_.writeBeat).map(b => b.valid & !b.ready).getOrElse(false.B)
+    val nextAnyStalled = nextInstStalled | nextDataStalled | nextWideStalled | nextWideBeatStalled
+    val allDrained = (instInflight === 0.U(4)) & (dataInflight === 0.U(4)) & wideInflight.map(_ === 0.U(4)).getOrElse(true.B)
+
+    when(inRun) {
+      when(io.hartResetReq) {
+        state := nextAnyStalled.?(FWaitStall.U(2), FDrain.U(2))
+      }
+    }
+    when(inWaitStall) {
+      when(!nextAnyStalled) {
+        state := FDrain.U(2)
+      }
+    }
+    when(inDrain) {
+      when(!io.hartResetReq & allDrained) {
+        state := FRun.U(2)
+      }
+    }
+
+    io.coreResetOut := coreInReset
+
+    DitDahA1RasFormal.hartResetFence(
+      parameter, io, state, instInflight, dataInflight, instStalled, dataStalled
+    )

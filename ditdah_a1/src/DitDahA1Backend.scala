@@ -574,6 +574,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.hartId := io.hartId
     csr.io.timeValue.foreach(_ := io.timeValue.get)
     if parameter.enableInterrupts then csr.io.interrupts.get :<= io.interrupts.get
+    if parameter.enableSmrnmi then csr.io.rnmi.get :<= io.rnmi.get
     csr.io.supervisorExternal.foreach(_ := io.supervisorExternal.get)
     csr.io.setSupervisorSoftware.foreach(_ := io.setSupervisorSoftware.get)
     lsu.io.clock := io.clock
@@ -702,6 +703,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val debugBreak = parameter.enableJtag.B & breakpoint & !triggerFireCommit & !debugging & csr.io.debug.map(_.ebreak).getOrElse(false.B)
     val debugReturn = parameter.enableJtag.B & retired & retire.bits.mret & !retire.bits.instruction.fault &
       (retire.bits.instruction.instruction === 0x7b200073L.U(32))
+    val nmiReturn = parameter.enableSmrnmi.B & retired & retire.bits.mret & !retire.bits.instruction.fault &
+      (retire.bits.instruction.instruction === 0x70200073L.U(32))
+    csr.io.mnret.foreach(_ := nmiReturn)
     csr.io.debug.foreach { debug =>
       debug.enter := enterDebug
       debug.pc := resumePc.get
@@ -726,7 +730,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         Seq(decodedPacket0.rs1, decodedPacket0.rs2, decodedPacket0.instruction.instruction.asBits.bits(31, 27).asUInt),
         Seq((write, retire.bits.rd, retire.bits.value)))
     }
-    (retire, retired, retireCount, retirement, breakpoint, triggerFireCommit, debugTriggerBreak, debugBreak, debugReturn, floatingOperands)
+    (retire, retired, retireCount, retirement, breakpoint, triggerFireCommit, debugTriggerBreak, debugBreak, debugReturn, nmiReturn, floatingOperands)
   private def connectDecodeAndFetchQueues(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       decodes: Seq[Instance[DitDahA1DecodeIO, DitDahA1UnitProbe]],
       instructionCount: Reg[UInt], instructionPackets: Reg[Vec[FetchPacket]],
@@ -790,8 +794,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       vector: Option[Instance[DitDahA1VectorTopIO, DitDahA1UnitProbe]],
       retire: Referable[Decoupled[ResultPacket]], retired: Referable[Bool], retireCount: Referable[UInt],
       retirement: Referable[Vec[ResultPacket]], debugging: Referable[Bool], debugBreak: Referable[Bool],
-      debugTriggerBreak: Referable[Bool], debugReturn: Referable[Bool], enterWfi: Referable[Bool], enterDebug: Referable[Bool],
-      takeInterrupt: Referable[Bool], interruptCause: Referable[UInt], issued: Referable[Bool],
+      debugTriggerBreak: Referable[Bool], debugReturn: Referable[Bool], nmiReturn: Referable[Bool], enterWfi: Referable[Bool], enterDebug: Referable[Bool],
+      takeInterrupt: Referable[Bool], takeRnmi: Referable[Bool], interruptCause: Referable[UInt], issued: Referable[Bool],
       stepping: Referable[Bool], sleeping: Referable[Bool],
       resumePc: Option[Reg[UInt]], stepIssued: Option[Reg[Bool]], sleep: Option[Reg[Bool]])
       (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
@@ -814,16 +818,17 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.trapGuestValue.foreach(_ := retire.bits.instruction.guestValue.get)
     csr.io.trapImplicitRead.foreach(_ := retire.bits.instruction.implicitRead.get)
     csr.io.trapGva.foreach(_ := retire.bits.instruction.gva.get)
-    csr.io.mret := retired & retire.bits.mret & !debugReturn
+    csr.io.mret := retired & retire.bits.mret & !debugReturn & !nmiReturn
     csr.io.sret := retired & retire.bits.sret
-    if parameter.enableInterrupts || parameter.enableJtag then
+    csr.io.rnmiTrap.foreach(_ := false.B)
+    if parameter.enableInterrupts || parameter.enableJtag || parameter.enableSmrnmi then
       for lane <- 0 until parameter.issueWidth do
         when(retired & !debugging & (retireCount === (lane + 1).U)) { resumePc.get := (debugBreak | debugTriggerBreak).?(retire.bits.instruction.pc, retirement(lane).nextPc) }
       when(debugReturn) { resumePc.get := retire.bits.nextPc }
     if parameter.enableJtag then
-      when((issued | takeInterrupt) & stepping) { stepIssued.get := true.B }
+      when((issued | takeInterrupt | takeRnmi) & stepping) { stepIssued.get := true.B }
     if parameter.enableInterrupts then
-      sleep.get := (sleep.get | enterWfi) & !csr.io.wakeup.get & !csr.io.trap
+      sleep.get := (sleep.get | enterWfi) & !csr.io.wakeup.get & !csr.io.rnmiWakeup.getOrElse(false.B) & !csr.io.trap & !takeRnmi
       when(enterDebug) { sleep.get := false.B }
       when(takeInterrupt) {
         resumePc.get := csr.io.trapVector
@@ -836,7 +841,15 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         csr.io.trapImplicitRead.foreach(_ := false.B)
         csr.io.trapGva.foreach(_ := false.B)
       }
-    io.status.trap := csr.io.trap
+    if parameter.enableSmrnmi then
+      when(takeRnmi) {
+        resumePc.get := csr.io.rnmiVector.get
+        io.redirectPc := csr.io.rnmiVector.get
+        csr.io.rnmiTrap.get := true.B
+        csr.io.trap := false.B
+        csr.io.trapPc := resumePc.get
+      }
+    io.status.trap := csr.io.trap | csr.io.rnmiTrap.getOrElse(false.B)
     io.status.busy := true.B
     io.status.sleep := sleeping
     vector.foreach { v =>
@@ -1262,7 +1275,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val issEarlyValid = Option.when(parameter.enableEarlyLoad)(RegInit(false.B))
     val issEarlyLane = Option.when(parameter.enableEarlyLoad)(Reg(UInt(2)))
     val issEarlyAddr = Option.when(parameter.enableEarlyLoad)(Reg(UInt(16)))
-    val resumePc = Option.when(parameter.enableInterrupts || parameter.enableJtag)(RegInit(parameter.resetVector.U(64)))
+    val resumePc = Option.when(parameter.enableInterrupts || parameter.enableJtag || parameter.enableSmrnmi)(RegInit(parameter.resetVector.U(64)))
     val bootLatched = Option.when(parameter.enableExternalResetVector)(RegInit(false.B))
     val bootedOk = bootLatched.getOrElse(true.B)
     bootLatched.foreach { b =>
@@ -1321,9 +1334,13 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       DitDahA1BackendDebug.connectTriggers(parameter, io, csr, triggers, debugging, resultValid, resultPacket,
         trigChecked, trigFireReg)
     // Completed data operations keep ownership until their architectural event.
-    val interruptEligible = if parameter.enableInterrupts then
+    val regularInterruptEligible = if parameter.enableInterrupts then
       csr.io.interruptPending.get & !debugging & (!stepping | stepAllowIrq) & !stopDispatch
     else false.B
+    val rnmiEligible = if parameter.enableSmrnmi then
+      csr.io.rnmiPending.get & !debugging & !stopDispatch
+    else false.B
+    val interruptEligible = regularInterruptEligible | rnmiEligible
     val resultLane1Mem = if width >= 2 then (resultCount > 1.U) & !resultPacket.instruction.fault & (resultPackets(1).load | resultPackets(1).store) & !resultPackets(1).instruction.fault else false.B
     val resultLane2Mem = if width >= 3 then (resultCount > 2.U) & !resultPacket.instruction.fault & !resultPackets(1).instruction.fault & (resultPackets(2).load | resultPackets(2).store) & !resultPackets(2).instruction.fault else false.B
     val memoryLane1Mem = if width >= 2 then (memoryCount > 1.U) & (memoryPackets(1).load | memoryPackets(1).store) else false.B
@@ -1339,30 +1356,34 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         (if concurrent then extraValid & extraPackets.get(0).vector.get else false.B) |
         (commitValid & commitPacket.vector.get)
     else false.B
-    val takeInterrupt = interruptEligible & !traceStall & !memoryPending & vectorIdle & !vecInPipe & sbEmpty &
+    val takeAnyInterrupt = interruptEligible & !traceStall & !memoryPending & vectorIdle & !vecInPipe & sbEmpty &
       (if concurrent then !extraValid & !(memoryValid & (memoryPacket.load | memoryPacket.store | memoryLane1Mem | memoryLane2Mem))
        else !memorySplitFault.getOrElse(false.B)) &
       !(commitValid & (commitPacket.load | commitPacket.store | commitLane1Mem | commitLane2Mem | commitPacket.instruction.fault))
+    val takeRnmi = parameter.enableSmrnmi.B & rnmiEligible & takeAnyInterrupt
+    val takeInterrupt = regularInterruptEligible & !rnmiEligible & takeAnyInterrupt
+    val rnmiCause64 = if parameter.enableSmrnmi then (1.B(1) ## io.rnmi.get.cause.asBits).asUInt else 0.U(64)
     val interruptCause = if parameter.enableInterrupts then csr.io.interruptCause.get else 0.U(64)
-    val (retire, retired, retireCount, retirement, breakpoint, triggerFireCommit, debugTriggerBreak, debugBreak, debugReturn, floatingOperands) =
+    val effectiveIrqCause = takeRnmi.?(rnmiCause64, interruptCause)
+    val (retire, retired, retireCount, retirement, breakpoint, triggerFireCommit, debugTriggerBreak, debugBreak, debugReturn, nmiReturn, floatingOperands) =
       connectCommitStage(parameter, commit, csr, lsu, commitCount, commitValid, commitPackets, commitCsr,
-        decodedPackets(0), takeInterrupt, debugging, stepping, stopDispatch, enterDebug, haltReq,
+        decodedPackets(0), takeAnyInterrupt, debugging, stepping, stopDispatch, enterDebug, haltReq,
         traceStall, postTriggerDebug, resumePc, debugBreakPending, debugTriggerPending, stepIssued)
     triggers.foreach { t =>
-      val finalTrap = takeInterrupt | (retired & retire.bits.instruction.fault & !debugging & !debugBreak & !debugTriggerBreak)
-      val finalTrapCause = takeInterrupt.?(interruptCause, retire.bits.instruction.cause)
+      val finalTrap = takeAnyInterrupt | (retired & retire.bits.instruction.fault & !debugging & !debugBreak & !debugTriggerBreak)
+      val finalTrapCause = takeAnyInterrupt.?(effectiveIrqCause, retire.bits.instruction.cause)
       t.io.commitTriggerFire := triggerFireCommit
       t.io.commitTriggerMask := retire.bits.triggerMask.get
-      t.io.commitRetire := retired & !debugging & !retire.bits.instruction.fault & !takeInterrupt
+      t.io.commitRetire := retired & !debugging & !retire.bits.instruction.fault & !takeAnyInterrupt
       t.io.commitTrap := finalTrap
       t.io.commitTrapCause := finalTrapCause
     }
     val enterWfi = retired & retire.bits.wfi & !retire.bits.instruction.fault & !debugging & !stepping
     val retryStore = if parameter.enableVector && parameter.enableMisaligned then
-      retrySplitStore(csr, retire.bits, retired, issuedPacket, takeInterrupt, enterDebug)
+      retrySplitStore(csr, retire.bits, retired, issuedPacket, takeAnyInterrupt, enterDebug)
     else false.B
     val (pmpUpdate, translationUpdate) = connectTranslationMaintenance(parameter, io, retire, retired)
-    val redirect = takeInterrupt | (retired & (retire.bits.instruction.fault | retire.bits.mret | retire.bits.sret |
+    val redirect = takeAnyInterrupt | (retired & (retire.bits.instruction.fault | retire.bits.mret | retire.bits.sret |
       pmpUpdate | translationUpdate | retire.bits.fenceI)) | enterWfi | enterDebug | icountFlush |
       (parameter.enableJtag.B & postTriggerDebug)
     if parameter.iCacheBytes != 0 || parameter.wideUncachedFetch then io.invalidate.get := retired & (retire.bits.fenceI | pmpUpdate | translationUpdate)
@@ -1608,7 +1629,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       when((debugging | stopDispatch) & !memoryPending & !extraPending.getOrElse(false.B) & !redirect) { lsu.io.output.ready := true.B }
     lsu.io.cancel.foreach(_ := memoryFaultReg | redirect)
     connectRetireAndCsr(parameter, io, gpr, csr, lsu, vector, retire, retired, retireCount, retirement,
-      debugging, debugBreak, debugTriggerBreak, debugReturn, enterWfi, enterDebug, takeInterrupt, interruptCause,
+      debugging, debugBreak, debugTriggerBreak, debugReturn, nmiReturn, enterWfi, enterDebug, takeInterrupt, takeRnmi, interruptCause,
       issued, stepping, sleeping, resumePc, stepIssued, sleep)
     val appendToExtra = append & (!memoryAdvance | laneMemFault)
     val execAppendToExtra = execAppend & (!memoryAdvance | laneMemFault)
@@ -1646,11 +1667,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       }
       when(executed & !robScalarEnqueue & execDirectCommit) { vp.commitIsVecDisp.get := false.B }
       when(redirect) { vp.commitIsVecDisp.get := false.B; vp.memoryIsVecDisp.get := false.B }
-    DitDahA1BackendHelpers.connectDvProbe(parameter, io, probe, csr, vector, vp.commitIsVecDisp, debugging, debugBreak, debugTriggerBreak, takeInterrupt, retired, redirect, retireCount, issueCount,
+    DitDahA1BackendHelpers.connectDvProbe(parameter, io, probe, csr, vector, vp.commitIsVecDisp, debugging, debugBreak, debugTriggerBreak, takeAnyInterrupt, retired, redirect, retireCount, issueCount,
       Seq(instructionCount, decodedCount, issuedCount, resultCount, memoryCount, commitCount) ++ extraCount.toSeq,
-      decodedValid, stalled, retirement, resumePc, interruptCause)
+      decodedValid, stalled, retirement, resumePc, effectiveIrqCause)
     DitDahA1BackendDebug.connectHwTrace(parameter, io, csr, retire, retired, retireCount, retirement,
-      debugging, debugBreak, debugTriggerBreak, triggerFireCommit, postTriggerDebug, takeInterrupt, resumePc, interruptCause)
+      debugging, debugBreak, debugTriggerBreak, triggerFireCommit, postTriggerDebug, takeAnyInterrupt, resumePc, effectiveIrqCause)
     DitDahA1CoreFormal.backend(
       parameter, memoryValid, memoryCount, memoryPackets, memoryPending, memoryClear,
       memoryActiveMem, memoryFaultReg, completion, laneMemFault,
