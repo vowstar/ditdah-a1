@@ -321,7 +321,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     axi.b.bits.resp := curFault.?(2.U(2), 0.U(2))
     when((state === 8.U(4)) & axi.b.ready) { state := 0.U(4) }
 
-    DitDahA1InterconnectFormal.dmaBridge(parameter, io, state, curLineAddr)
+    DitDahA1InterconnectFormal.dmaBridge(parameter, io, state, curLineAddr, curId)
 
 class DitDahA1SingleClusterDmaCoordIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   private val lp = parameter.coherentLinkParameter
@@ -394,6 +394,8 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
     val snpWasDirty = RegInit(false.B)
     val fault = RegInit(false.B)
     val wbThenSendDat = RegInit(false.B)
+    val waitStaleWb = RegInit(false.B)
+    val sawStaleWb = RegInit(false.B)
 
     def portOfAddr(addr: Referable[UInt])(using Block): Referable[UInt] =
       if nPorts == 1 then 0.U(1)
@@ -433,6 +435,8 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
       snpWasDirty := false.B
       fault := false.B
       wbThenSendDat := false.B
+      waitStaleWb := false.B
+      sawStaleWb := false.B
       state := isWr.?(1.U(4), 2.U(4))
     }
 
@@ -446,6 +450,7 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
       when(d.last) { state := 2.U(4) }
     }
 
+    val setWaitStaleWbPorts = Seq.fill(nPorts)(Wire(Bool()))
     // Per-port wiring between clusterLinks(p), memLinks(p), and the DMA coordinator
     for p <- 0 until nPorts do
       val cl = io.clusterLinks(p)
@@ -453,9 +458,12 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
       val isTarget = if nPorts == 1 then true.B else dmaPort === p.U(portBits)
       val inflightZero = portClInflight(p) === 0.U(5)
       val clIsWb = cl.req.valid & (cl.req.bits.opcode === CoherentReqOp.WriteBackFull.U(4))
+      val reqLock = portReqLock(p)
+      val reqLockDma = portReqLockDma(p)
+      val clReqLocked = reqLock & !reqLockDma
 
-      // 1. Snoop channel -> clusterLinks(p).snp (wait until in-flight CPU reads/WBs drain; stall-locked once asserted!)
-      val snpDrive = (state === 2.U(4)) & isTarget & (snpLock | inflightZero)
+      // 1. Snoop channel -> clusterLinks(p).snp (wait until in-flight CPU reads/WBs & locked cl.req drain; stall-locked once asserted!)
+      val snpDrive = (state === 2.U(4)) & isTarget & (snpLock | (inflightZero & !clReqLocked))
       cl.snp.valid := snpDrive
       cl.snp.bits.opcode := dmaIsWr.?(CoherentSnpOp.SnpCleanInvalid.U(3), CoherentSnpOp.SnpShared.U(3))
       cl.snp.bits.addr := (dmaReq.addr.asBits.bits(63, 6) ## 0.B(6)).asUInt
@@ -480,21 +488,28 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
         }
       }
 
-      // 3. REQ channel -> memLinks(p).req (stall-locked 2-to-1 mux; WB has priority over DMA WB, same-line blocked on active/accepting DMA)
+      // 3. REQ channel -> memLinks(p).req (stall-locked 2-to-1 mux; block non-WB in states 2/4/6 for bounded drain,
+      //    and unblock cl.req while waitStaleWb drains an uncancelled in-flight WriteBackFull ahead of DMA DRAM access)
       val blockAddr = dmaActive.?(dmaReq.addr, io.dmaLink.req.bits.addr)
       val blockPortHit = dmaActive.?(isTarget, portOfAddr(io.dmaLink.req.bits.addr) === p.U(portBits))
-      val reqLock = portReqLock(p)
-      val reqLockDma = portReqLockDma(p)
-      val snpActiveHere = (state === 2.U(4)) & isTarget & inflightZero
-      val clLineBlocked = ((dmaActive | dmaAcceptNow) & blockPortHit & sameLine(cl.req.bits.addr, blockAddr) &
-        (cl.req.bits.opcode =/= CoherentReqOp.WriteBackFull.U(4)) & !(reqLock & !reqLockDma)) |
-        (snpActiveHere & !(reqLock & !reqLockDma))
-      val dmaWbReady = inflightZero & !clIsWb
-      val dmaMemReqV = isTarget & ((state === 4.U(4)) | ((state === 6.U(4)) & ((reqLock & reqLockDma) | dmaWbReady)))
+      val drainBlock = ((state === 2.U(4)) | (state === 4.U(4)) | (state === 6.U(4))) & !waitStaleWb & isTarget & !clIsWb
+      val sameLineBlock = (dmaActive | dmaAcceptNow) & !waitStaleWb & blockPortHit & sameLine(cl.req.bits.addr, blockAddr) & !clIsWb
+      val clLineBlocked = !clReqLocked & (sameLineBlock | drainBlock | snpDrive)
+      val dmaMemReady = !waitStaleWb & inflightZero & !clIsWb
+      val dmaMemReqV = isTarget & ((state === 4.U(4)) | (state === 6.U(4))) & ((reqLock & reqLockDma) | dmaMemReady)
       val clReqV = cl.req.valid & !clLineBlocked
-      val preferClWb = clIsWb & !reqLock & !snpActiveHere
+      val preferClWb = clIsWb & !reqLock & !snpDrive
       val useDmaReq = reqLock.?(reqLockDma & dmaMemReqV, dmaMemReqV & !preferClWb)
       val useClReq = reqLock.?(!reqLockDma & cl.req.valid, (!dmaMemReqV | preferClWb) & clReqV)
+      val staleWbFireNow = dmaActive & isTarget & useClReq & mm.req.ready & clIsWb & sameLine(cl.req.bits.addr, dmaReq.addr)
+      when(staleWbFireNow) {
+        sawStaleWb := true.B
+        waitStaleWb := false.B
+      }
+      val setWaitStaleWb = cl.rspOut.valid & isTarget & ((state === 2.U(4)) | (state === 3.U(4))) &
+        (cl.rspOut.bits.txnId === dmaSnpTxn) & cl.rspOut.bits.exclusiveOk & !sawStaleWb & !staleWbFireNow
+      setWaitStaleWbPorts(p) := setWaitStaleWb
+      when(setWaitStaleWb) { waitStaleWb := true.B }
 
       mm.req.valid := useDmaReq | useClReq
       mm.req.bits :<= cl.req.bits
@@ -638,8 +653,9 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
         state := wbThenSendDat.?(9.U(4), 10.U(4))
       }
 
-    // Complete WAIT_SNP (state 3): wait until SnpResp (and any dirty SnpRespData) arrived
-    val snpDataDone = gotSnpRsp & (!expectSnpDat | gotSnpDat)
+    // Complete WAIT_SNP (state 3): wait until SnpResp (and any dirty SnpRespData) arrived and any stale WB drained
+    val setWaitStaleWbNow = setWaitStaleWbPorts.foldLeft[Referable[Bool]](false.B)(_ | _)
+    val snpDataDone = gotSnpRsp & (!expectSnpDat | gotSnpDat) & !waitStaleWb & !setWaitStaleWbNow
     when((state === 3.U(4)) & snpDataDone) {
       beat := 0.U(beatBits)
       when(dmaIsWr) {
@@ -690,6 +706,8 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
     when((state === 9.U(4)) & io.dmaLink.datIn.ready) {
       when(beat === (lineBeats - 1).U(beatBits)) {
         beat := 0.U(beatBits)
+        waitStaleWb := false.B
+        sawStaleWb := false.B
         state := 0.U(4)
       }.otherwise {
         beat := (beat + 1.U(beatBits)).asBits.bits(beatBits - 1, 0).asUInt
@@ -704,6 +722,6 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
     io.dmaLink.rspIn.bits.fault := fault
     io.dmaLink.rspIn.bits.exclusiveOk := false.B
     io.dmaLink.rspIn.bits.dirty := false.B
-    when((state === 10.U(4)) & io.dmaLink.rspIn.ready) { state := 0.U(4) }
+    when((state === 10.U(4)) & io.dmaLink.rspIn.ready) { waitStaleWb := false.B; sawStaleWb := false.B; state := 0.U(4) }
 
-    DitDahA1InterconnectFormal.singleClusterDmaCoord(parameter, io, state, dmaReq, dmaPort, portReqLock, portReqLockDma)
+    DitDahA1InterconnectFormal.singleClusterDmaCoord(parameter, io, state, dmaReq, dmaPort, portReqLock, portReqLockDma, snpLock, waitStaleWb)

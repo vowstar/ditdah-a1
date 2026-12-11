@@ -121,6 +121,9 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       val isDbg = DitDahA1Memory.debugWindow(parameter, mr.address, 0.U(3))
       val isLoc = DitDahA1Memory.localInterruptWindow(parameter, mr.address)
       val isCacheRam = DitDahA1Memory.dataCacheable(parameter, mr.address, 1)
+      val isExecFetch = mr.fetch & !mr.write & !mr.atomic & (mr.cacheOperation === 0.U(2)) &
+        DitDahA1Memory.executable(parameter, mr.address, 1)
+      val isCacheableRegion = isCacheRam | isExecFetch
       val addrLow = mr.address.asBits.bits(5, 0)
       val fastAligned = (mr.size === 0.U(3)) |
         ((mr.size === 1.U(3)) & !addrLow.bit(0)) |
@@ -131,7 +134,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       val fastPerm = (mr.cacheOperation =/= 0.U(2)) | fastAligned
       val pmaOk = (mr.cacheOperation === 2.U(2)) | DitDahA1Memory.permitted(parameter, mr)
       val isCmoRam = (mr.cacheOperation === 3.U(2)) & isCacheRam & !isDbg & !isLoc & pmaOk
-      coreIsCacheable(h) := (isCacheRam & (pbmt === 0.U(2)) & !isDev & !isDbg & !isLoc & fastPerm & pmaOk) | isCmoRam
+      coreIsCacheable(h) := (isCacheableRegion & (pbmt === 0.U(2)) & !isDev & !isDbg & !isLoc & fastPerm & pmaOk) | isCmoRam
       coreBankSel(h) := mr.address.asBits.bits(7, 6).asUInt
 
     // -----------------------------------------------------------------------

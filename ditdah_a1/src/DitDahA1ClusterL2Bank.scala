@@ -189,6 +189,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val mWaitWbRsp = Seq.fill(mshrCount)(RegInit(false.B))
     val mNeedCompAck = Seq.fill(mshrCount)(RegInit(false.B))
     val mSendCompAck = Seq.fill(mshrCount)(RegInit(false.B))
+    val mReleaseOwnsL1 = Seq.fill(mshrCount)(RegInit(false.B))
+    val mSnpInv = Seq.fill(mshrCount)(RegInit(false.B))
 
     // Dedicated Snoop FSM (Priority 1 - never blocked by REQ or WaitDown MSHRs!)
     // States: 0=Idle, 1=TagCheck, 2=DataRead, 3=ProbeL1, 4=SendDat, 5=SendRsp, 6=WbL2
@@ -197,6 +199,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val snpWay = RegInit(0.U(2))
     val snpHit = RegInit(false.B)
     val snpWasDirty = RegInit(false.B)
+    val snpUncancelledWb = RegInit(false.B)
     val snpNeedL2Write = RegInit(false.B)
     val snpProbeNeed = RegInit(0.B(localHarts))
     val snpProbeSent = RegInit(0.B(localHarts))
@@ -518,6 +521,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       val victimPa = (0.B(64 - parameter.physicalAddressBits) ## lkVictimTag.asBits ## lkSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
       val scLocalOk = lkIsSc & lkReq.mem.scEligible &
         (0 until localHarts).map(h => (lkReq.hartId === h.U(2)) & resValid(h) & (resAddr(h) === lkReq.mem.address.asBits.bits(63, 3).asUInt)).reduce(_ | _)
+      val releaseOwnsL1 = lkHitAny & lkL1Dirty & (lkL1Owner === lkReq.hartId)
 
       when(!lkHitAny) { victimPtr := (victimPtr + 1.U(2)).asBits.bits(1, 0).asUInt }
       // Immediately clear evicted victim or CMO line validBit (and any LR/SC reservation on evicted victim!)
@@ -538,7 +542,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         when(m === idx.U(2)) {
           mReq(idx) :<= lkReq
           mWay(idx) := lkUseWay
-          mOwnsWay(idx) := !(lkIsSc & !scLocalOk) & (lkHitAny | (!lkIsCmo & !lkIsRelease))
+          mOwnsWay(idx) := !(lkIsSc & !scLocalOk) & lkIsRelease.?(releaseOwnsL1, lkHitAny | !lkIsCmo)
+          mReleaseOwnsL1(idx) := lkIsRelease & releaseOwnsL1
           mHit(idx) := lkHitAny
           mVictimDirty(idx) := victimNeedsWb
           mVictimAddr(idx) := victimPa
@@ -555,6 +560,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           mWaitWbRsp(idx) := false.B
           mNeedCompAck(idx) := false.B
           mSendCompAck(idx) := false.B
+          mSnpInv(idx) := false.B
           for w <- 0 until wordsPerBeat do
             mLine(idx)(w) := lkData0.asBits.bits(w * 64 + 63, w * 64).asUInt
           when(lkIsSc & !scLocalOk) {
@@ -562,15 +568,19 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             mState(idx) := 4.U(3)
           }.otherwise {
             when(lkIsRelease) {
-              mProbeNeed(idx) := selfBit
-              mProbeSent(idx) := 0.B(localHarts)
-              mProbeDone(idx) := 0.B(localHarts)
-              mProbeInv(idx) := true.B
-              mProbeAddr(idx) := lineBase(lkReq.mem.address)
-              mVictimAddr(idx) := lineBase(lkReq.mem.address)
-              mAfterWb(idx) := 4.U(3)
-              mBeat(idx) := (if lineBeats > 1 then 1.U(3) else 0.U(3))
-              mState(idx) := (if lineBeats > 1 then lkHitAny.?(5.U(3), 1.U(3)) else 1.U(3))
+              when(releaseOwnsL1) {
+                mProbeNeed(idx) := selfBit
+                mProbeSent(idx) := 0.B(localHarts)
+                mProbeDone(idx) := 0.B(localHarts)
+                mProbeInv(idx) := true.B
+                mProbeAddr(idx) := lineBase(lkReq.mem.address)
+                mVictimAddr(idx) := lineBase(lkReq.mem.address)
+                mAfterWb(idx) := 4.U(3)
+                mBeat(idx) := (if lineBeats > 1 then 1.U(3) else 0.U(3))
+                mState(idx) := (if lineBeats > 1 then 5.U(3) else 1.U(3))
+              }.otherwise {
+                mState(idx) := 4.U(3)
+              }
             }.otherwise {
               when(lkHitAny) {
                 mProbeNeed(idx) := needProbe.?(probeMask, 0.B(localHarts))
@@ -1010,12 +1020,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       snpReg.srcId,
       (0.B(link.nodeIdBits - 3) ## 1.B(1) ## ackHnId).asUInt)
     io.link.rspOut.bits.fault := false.B
-    io.link.rspOut.bits.exclusiveOk := sendSnpRsp & snpHit & snpReg.retToSrc
+    io.link.rspOut.bits.exclusiveOk := sendSnpRsp & snpHit &
+      (snpReg.retToSrc | (if parameter.clusterCount == 1 && parameter.enableCoherentDmaPort then snpUncancelledWb else false.B))
     io.link.rspOut.bits.dirty := sendSnpRsp & snpWasDirty
     when(rspOutValid) {
       when(io.link.rspOut.ready) {
         rspOutLock := false.B
-        when(sendSnpRsp) { snpState := 0.U(3) }
+        when(sendSnpRsp) { snpState := 0.U(3); snpUncancelledWb := false.B }
           .otherwise {
             for m <- 0 until mshrCount do
               when(ackMshrIdx === m.U(2)) { mSendCompAck(m) := false.B }
@@ -1044,7 +1055,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             }
           mFault(m) := mFault(m) | io.link.datIn.bits.fault
           when(io.link.datIn.bits.last) {
-            mBeat(m) := 0.U(3); mDirty(m) := io.link.datIn.bits.dirty; mExclusive(m) := io.link.datIn.bits.exclusiveOk; mNeedCompAck(m) := true.B; mState(m) := 4.U(3)
+            mBeat(m) := 0.U(3); mDirty(m) := io.link.datIn.bits.dirty; mExclusive(m) := io.link.datIn.bits.exclusiveOk; mNeedCompAck(m) := true.B; mSnpInv(m) := false.B; mState(m) := 4.U(3)
           }
         }
     }
@@ -1058,10 +1069,18 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             mWaitWbRsp(m) := false.B
             mState(m) := mAfterWb(m)
           }.otherwise {
-            mFault(m) := mFault(m) | io.link.rspIn.bits.fault
-            mExclusive(m) := io.link.rspIn.bits.exclusiveOk
-            when(mReq(m).mem.cacheOperation =/= 3.U(2)) { mNeedCompAck(m) := true.B }
-            mState(m) := 4.U(3)
+            when(mHit(m) & mSnpInv(m) & !io.link.rspIn.bits.fault & (mReq(m).mem.cacheOperation =/= 3.U(2))) {
+              // CleanUnique raced with SnpCleanInvalid -> cached mLine is stale; re-issue ReadUnique for fresh data!
+              mHit(m) := false.B
+              mSnpInv(m) := false.B
+              mState(m) := 2.U(3)
+            }.otherwise {
+              mFault(m) := mFault(m) | io.link.rspIn.bits.fault
+              mExclusive(m) := io.link.rspIn.bits.exclusiveOk
+              when(mReq(m).mem.cacheOperation =/= 3.U(2)) { mNeedCompAck(m) := true.B }
+              mSnpInv(m) := false.B
+              mState(m) := 4.U(3)
+            }
           }
         }
     }
@@ -1078,6 +1097,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val cFault = Wire(Bool()); cFault := mFault(0)
     val cScOk = Wire(Bool()); cScOk := mScSuccess(0)
     val cBeat = Wire(UInt(3)); cBeat := mBeat(0)
+    val cReleaseOwnsL1 = Wire(Bool()); cReleaseOwnsL1 := mReleaseOwnsL1(0)
     val cLine = Seq.tabulate(8) { slot =>
       val w = Wire(UInt(64)); w := mLine(0)(slot)
       for m <- 1 until mshrCount do when(commitWrIdx === m.U(2)) { w := mLine(m)(slot) }
@@ -1087,6 +1107,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       when(commitWrIdx === m.U(2)) {
         cReq :<= mReq(m); cWay := mWay(m); cHit := mHit(m); cDirty := mDirty(m); cExclusive := mExclusive(m)
         cSharers := mSharers(m); cFault := mFault(m); cScOk := mScSuccess(m); cBeat := mBeat(m)
+        cReleaseOwnsL1 := mReleaseOwnsL1(m)
       }
 
     val cmr = cReq.mem
@@ -1134,7 +1155,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       val doScalarModify = !cFault & ((cIsWrite & !cIsWide) | (cIsSc & cScOk) | cIsAmo)
       val doWideModify = !cFault & cIsWide & cmr.write
       val cBeatIdx = cBeat.asBits.bits(beatBits - 1, 0).asUInt
-      val doInstall = !cFault & !cIsCmo & !(cIsRelease & !cHit)
+      val doInstall = !cFault & !cIsCmo & !(cIsRelease & !cReleaseOwnsL1)
 
       when(cBeat === 0.U(3)) {
         for m <- 0 until mshrCount do
@@ -1348,6 +1369,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         for m <- 0 until mshrCount do
           when((mState(m) =/= 0.U(3)) & (mState(m) =/= 4.U(3)) & lineMatches(mReq(m).mem.address, snpReg.addr)) {
             when((mState(m) === 2.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))) { mHit(m) := false.B }
+              .otherwise {
+                when(((mState(m) === 2.U(3)) | (mState(m) === 3.U(3))) & mHit(m)) { mSnpInv(m) := true.B }
+              }
             mExclusive(m) := false.B
             mScSuccess(m) := false.B
           }
@@ -1373,7 +1397,12 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           for w <- 0 until ways do
             when(sWay === w.U(2)) { vbSnpClr(w) := (1.U(sets) << sSet).asBits.bits(sets - 1, 0) }
         }
-        // Cancel pending state-6 WriteBackFull if REQ is not currently presenting this MSHR (else HN drops stale WB!)
+        // Cancel pending state-6 WriteBackFull if REQ is not currently presenting this MSHR;
+        // otherwise signal snpUncancelledWb via SnpResp.exclusiveOk so single-cluster DMA drains it cleanly!
+        val wbCancelled = (0 until mshrCount).map(m =>
+          (wbHitIdx === m.U(2)) & (mState(m) === 6.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))
+        ).reduce(_ | _)
+        snpUncancelledWb := !wbCancelled
         for m <- 0 until mshrCount do
           when((wbHitIdx === m.U(2)) & (mState(m) === 6.U(3)) &
             !(anyReqMshr & (reqMshrIdx === m.U(2)))) {
@@ -1387,6 +1416,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         snpHit := sHit
         snpWay := sWay
         snpWasDirty := sHit & (sDirty | sL1Dirty)
+        snpUncancelledWb := false.B
         snpNeedL2Write := sHit & !snpReg.invalidate & sL1Dirty
         snpProbeNeed := sHit.?(pMask, 0.B(localHarts))
         snpProbeSent := 0.B(localHarts)
@@ -1463,6 +1493,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       parameter, io, setBits,
       tagRdEn, tagWrEn, metaWrEn, dataRdEn, dataRdAllWays, dataRdWay, dataWrEn, dataWrWay,
       lkValid, lkNeedMshr, lkHitAny, lkVictimWay, lkUseWay, lkReq,
-      mState, mReq, mWay, mOwnsWay, mWaitWbRsp, mFault,
+      mState, mReq, mWay, mOwnsWay, mWaitWbRsp, mFault, mReleaseOwnsL1, mHit, mSnpInv, mVictimAddr,
+      doCommit, cIsRelease, cReleaseOwnsL1, cHit, snpUncancelledWb,
       snpState, snpHit, snpWay, snpReg, snpProbeNeed, rspOutLock, rspOutLockSnp
     )

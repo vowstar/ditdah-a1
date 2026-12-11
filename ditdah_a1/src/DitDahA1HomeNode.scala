@@ -668,11 +668,12 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         }.otherwise {
           when(((mState(m) === 2.U(4)) | (mState(m) === 3.U(4))) & (mSnpTxnId(m) === r.txnId) & ((mSnpNeed(m) & srcBit) =/= 0.B(4))) {
             mSnpDone(m) := mSnpDone(m) | srcBit
-            when(r.exclusiveOk) {
+            val fwdAck = r.exclusiveOk & mSnpFwd(m)
+            when(fwdAck) {
               mFwdDone(m) := true.B
               mFwdWasDirty(m) := r.dirty
             }
-            when(r.dirty & !r.exclusiveOk) {
+            when(r.dirty & !fwdAck) {
               mExpectSnpData(m) := true.B
             }
           }
@@ -1308,4 +1309,4 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         mState(m) := 0.U(4)
       }
 
-    DitDahA1InterconnectFormal.homeNode(parameter, io, mState, mReq, mUncached, mHasOwner, mOwner)
+    DitDahA1InterconnectFormal.homeNode(parameter, io, mState, mReq, mUncached, mHasOwner, mOwner, mEvictActive, mEvictAddr)
