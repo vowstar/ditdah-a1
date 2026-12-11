@@ -144,6 +144,16 @@ def run_slang_sby_task(
         else:
             staged_formal.append(src)
 
+    # Avoid compiling a submodule layer header as a separate unit when a parent
+    # layer file already `include`s it (otherwise slang elaborates duplicate bind).
+    included_layers: set[str] = set()
+    for src in staged_formal:
+        if src.name.startswith("layers-"):
+            for m in re.finditer(r'`include\s+"([^"]+)"', src.read_text()):
+                included_layers.add(m.group(1))
+    top_formal = [src for src in staged_formal if src.name not in included_layers]
+    extra_layer_headers = [src for src in staged_formal if src.name in included_layers]
+
     reset_sv = task_root / "ditdah_formal_sync_reset.sv"
     reset_bind = (
         SYNC_RESET_SV
@@ -152,13 +162,13 @@ def run_slang_sby_task(
     )
     reset_sv.write_text(reset_bind)
 
-    all_inputs: list[Path] = [*staged_rtl, *staged_formal, reset_sv]
+    all_inputs: list[Path] = [*staged_rtl, *top_formal, reset_sv]
     if extra_sv_files:
         all_inputs.extend(extra_sv_files)
 
     # Also copy parent Formal include headers (layers-*-Formal.sv) into SBY src dir.
     header_files = sorted(formal_dir.glob("layers-*-Formal.sv")) if formal_dir.is_dir() else []
-    sby_files = list(dict.fromkeys([*all_inputs, *header_files]))
+    sby_files = list(dict.fromkeys([*all_inputs, *extra_layer_headers, *header_files]))
 
     slang_flags = [
         "--top", top,

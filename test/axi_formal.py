@@ -57,6 +57,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("result/axi-formal"))
     parser.add_argument("--jobs", type=int, default=formal_jobs(4))
+    parser.add_argument("--exclude", action="append", default=[], help="Skip task tags matching exact name")
     args = parser.parse_args()
     out_root = args.output.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -218,6 +219,9 @@ def main() -> int:
              tag="xbar_neg_bootrom_bypass", mode="bmc", depth=6, mutated_files={"DitDahA1ClusterCrossbar.sv": xbar_mut_bootrom}, expect_pass=False),
     ]
 
+    if args.exclude:
+        excluded = set(args.exclude)
+        tasks = [t for t in tasks if t["tag"] not in excluded]
     results = run_slang_sby_parallel(tasks, max_workers=args.jobs)
     report = {
         "totalSeconds": round(monotonic() - t_total, 3),

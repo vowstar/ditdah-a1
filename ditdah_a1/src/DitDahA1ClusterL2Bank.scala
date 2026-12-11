@@ -516,14 +516,14 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           needPeerInv.?(peerSharers,
             needDirtyC2c.?(ownerBit, 0.B(localHarts)))))
       val needProbe = probeMask =/= 0.B(localHarts)
-      val victimNeedsWb = !lkHitAny & !lkIsRelease & !lkIsCmo & lkVictimValid & (lkDirty | lkL1Dirty)
-      val victimHasSharers = !lkHitAny & !lkIsRelease & !lkIsCmo & lkVictimValid & (allSharers =/= 0.B(localHarts))
-      val victimPa = (0.B(64 - parameter.physicalAddressBits) ## lkVictimTag.asBits ## lkSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
       val scLocalOk = lkIsSc & lkReq.mem.scEligible &
         (0 until localHarts).map(h => (lkReq.hartId === h.U(2)) & resValid(h) & (resAddr(h) === lkReq.mem.address.asBits.bits(63, 3).asUInt)).reduce(_ | _)
+      val victimNeedsWb = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid & (lkDirty | lkL1Dirty)
+      val victimHasSharers = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid & (allSharers =/= 0.B(localHarts))
+      val victimPa = (0.B(64 - parameter.physicalAddressBits) ## lkVictimTag.asBits ## lkSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
       val releaseOwnsL1 = lkHitAny & lkL1Dirty & (lkL1Owner === lkReq.hartId)
 
-      when(!lkHitAny) { victimPtr := (victimPtr + 1.U(2)).asBits.bits(1, 0).asUInt }
+      when(!lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk)) { victimPtr := (victimPtr + 1.U(2)).asBits.bits(1, 0).asUInt }
       // Immediately clear evicted victim or CMO line validBit (and any LR/SC reservation on evicted victim!)
       val evictingVictim = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid
       when(evictingVictim) {

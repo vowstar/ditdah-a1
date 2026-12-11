@@ -200,7 +200,9 @@ object DitDahA1VectorFormal:
     wStreamLastFire: Referable[Bool],
     reqIsStore: Referable[Bool],
     respSetVsDirty: Referable[Bool],
-    groupReadActive: Referable[Bool]
+    groupReadActive: Referable[Bool],
+    anyFastTlbValid: Referable[Bool],
+    splitDraining: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -233,6 +235,12 @@ object DitDahA1VectorFormal:
       DitDahA1Formal.assertActive(
         !(inGatherIdxRd & groupReadActive),
         "vlsu_no_stale_group_read_in_gather"
+      )
+      val prevFlush = RegInit(false.B)
+      prevFlush := io.flush
+      DitDahA1Formal.assertActive(
+        !prevFlush | (!anyFastTlbValid & !splitDraining),
+        "vlsu_flush_clears_fast_tlb_and_split"
       )
 
     DitDahA1Formal.cover(parameter):

@@ -229,7 +229,7 @@ def main() -> int:
             top="DitDahA1VectorLsu",
             tag="vlsu_cover",
             mode="cover",
-            depth=12,
+            depth=18,
             include_safety=False,
             include_cover=True,
             expect_pass=True,

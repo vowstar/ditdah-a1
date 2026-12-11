@@ -259,6 +259,9 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
             mMemWbDoneNext(idx) := 0.U(4)
             mWaitMemWbRsp(idx) := false.B
             mNeedDirCommit(idx) := false.B
+            mSnpNeed(idx) := 0.B(4)
+            mSnpInv(idx) := false.B
+            mSnpFwd(idx) := false.B
             mIsDma.foreach(_(idx) := false.B)
             mState(idx) := (inReq.opcode === CoherentReqOp.WriteNoSnp.U(4)).?(1.U(4), 4.U(4))
           }

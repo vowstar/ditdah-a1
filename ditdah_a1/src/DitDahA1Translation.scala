@@ -391,7 +391,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           DitDahA1Memory.executable(parameter, leafPageBase, 1 << 12))))
     // Fetch checks each demand when a leaf is larger than the PMP/PMA page-size interface.
     val leafExecAllowed = if sv48 then (level =/= 3.U(2)) & protectedRead & leafMemExec else protectedRead & leafMemExec
-    val allowed = ordinary & protectedRead &
+    val allowed = ordinary & protectedRead & (pageTablePbmt.getOrElse(0.U(2)) =/= 2.U(2)) &
       (address <= ((BigInt(1) << parameter.physicalAddressBits) - 8).U(64))
     val read = io.memory.request
     val response = io.memory.response
@@ -549,4 +549,4 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         refillAllowed.get := false.B
       }
     }
-    DitDahA1CoreFormal.translation(parameter, response, cancelled, walkPhase, guestMxr, fault, pageFault, guestFault)
+    DitDahA1CoreFormal.translation(parameter, read, response, cancelled, walkPhase, guestMxr, fault, pageFault, guestFault)

@@ -676,8 +676,8 @@ class Model:
                             total = csrs[address] + delta
                             csrs[address] = total & MASK
                             if total > MASK:
-                                request |= not (event >> 63)
                                 if 0x320 + index not in written:
+                                    request |= not (event >> 63)
                                     csrs[0x320 + index] |= 1 << 63
                 written.clear()
             if self.counter_request:
@@ -1053,8 +1053,14 @@ class Model:
         if address in (0x205, 0x241):
             self.csrs[address] = value & ~(1 if address == 0x241 and self.config.get('enableC') else 3)
             return
-        if address in (0x240, 0x242, 0x243, 0x643):
+        if address in (0x240, 0x242, 0x243):
             self.csrs[address] = value
+            return
+        if address in (0x34b, 0x643):
+            self.csrs[address] = value & ((1 << 62) - 1)
+            return
+        if address in (0x34a, 0x64a):
+            self.csrs[address] = 0x3000 if value == 0x3000 else 0
             return
         if self.config.get('enableCounters'):
             if address == 0x605:
@@ -1303,7 +1309,7 @@ class Model:
                     raise Fault(2, insn)
             elif insn in (0x18000073, 0x18100073) and self.config.get('enableSvinval'):
                 if self.privilege == 0:
-                    raise Fault(2, insn)
+                    raise Fault(22 if self.virtual_mode else 2, insn)
             elif insn in (0x00d00073, 0x01d00073) and self.config.get('enableZawrs'):
                 if (insn == 0x00d00073 and self.local_reservation and self.privilege < 3
                         and not self.csrs[0x304] & self.read_csr(0x344)):
