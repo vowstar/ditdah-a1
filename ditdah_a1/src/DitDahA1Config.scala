@@ -42,7 +42,8 @@ object DitDahA1Config:
           "Svnapot" -> parameter.enableSvnapot, "Ssnpm" -> parameter.enableSsnpm,
           "Supm" -> parameter.enableSsnpm,
           "V" -> parameter.enableVector, "Zvkt" -> parameter.enableVector,
-          "Zvfhmin" -> parameter.enableZvfhmin, "Zvbb" -> parameter.enableZvbb).collect { case (name, true) => name }),
+          "Zvfhmin" -> parameter.enableZvfhmin, "Zvbb" -> parameter.enableZvbb,
+          "Sdtrig" -> (parameter.triggerCount > 0)).collect { case (name, true) => name }),
         "instructions" -> ujson.Arr.from(DitDahA1Isa.instructions(parameter) ++ (if parameter.enableSupervisorMode then DitDahA1Isa.supervisorInstructions else Seq.empty) ++ (if parameter.enableTranslation || parameter.enableSvinval then Seq("sfence.vma") else Seq.empty) ++ (if parameter.enableSvinval then Seq("sinval.vma", "sfence.w.inval", "sfence.inval.ir") else Seq.empty) ++ (if parameter.enableJtag then DitDahA1Isa.debugInstructions else Seq.empty)),
         "privilege" -> (if parameter.enableSupervisorMode then "MSU" else if parameter.enableUserMode then "MU" else "M"), "issueWidth" -> parameter.issueWidth, "maxInflight" -> parameter.maxInflight,
         "pipelineStages" -> parameter.pipelineStages, "backendCapacity" -> parameter.backendCapacity, "frontendCapacity" -> parameter.frontendCapacity,
@@ -75,6 +76,9 @@ object DitDahA1Config:
         "enableAxiWriteCombine" -> parameter.enableAxiWriteCombine,
         "axiMemPorts" -> parameter.axiMemPorts,
         "enableCoherentDmaPort" -> parameter.enableCoherentDmaPort,
+        "triggerCount" -> parameter.triggerCount,
+        "enableDebugSba" -> parameter.enableDebugSba,
+        "enableHwTrace" -> parameter.enableHwTrace,
         "isaComplete" -> false
       ),
       "target" -> ujson.Obj(

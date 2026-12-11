@@ -20,6 +20,7 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Vec(localHarts, Bool())))
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(localHarts, UInt(64))))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort)))
+  val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(localHarts, new HwTracePort)))
   val link = Option.when(!(parameter.clusterCount == 1 && parameter.axiMemPorts > 1))(
     Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val memLinks = Option.when(parameter.clusterCount == 1 && parameter.axiMemPorts > 1)(
@@ -130,6 +131,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         core.io.debug.get.exceptionPc := dbg(h).exceptionPc
         dbg(h).mode := core.io.debug.get.mode
       }
+      io.hwTrace.foreach(_(h) :<>= core.io.hwTrace.get)
       xbar.io.instruction(h) :<>= core.io.instruction
       core.io.fetchLine.foreach(_ := 0.U(512))
       xbar.io.wideMem.foreach(_(h) :<>= core.io.wideMem.get)

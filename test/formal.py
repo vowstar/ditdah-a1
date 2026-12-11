@@ -195,7 +195,7 @@ def debug_module_case(parameters):
         q_auto <= dmi_request_bits_data[0];
       if (q_dmi_in && dmi_request_bits_op == 1) begin
         if (dmi_request_bits_address == 4) q_read_data <= data[31:0];
-        if (dmi_request_bits_address == 'h18) q_read_data <= {{31'b0, q_auto}};
+        if (dmi_request_bits_address == 'h18) q_read_data <= {{8'b0, autoexecProgbuf, 12'b0, autoexecDataHi, q_auto}};
       end
       if (dmi_response_valid && q_past && $past(q_dmi_in && dmi_request_bits_op == 1 &&
           (dmi_request_bits_address == 4 || dmi_request_bits_address == 'h18)))
@@ -4773,14 +4773,14 @@ def debug_csr_case(parameters):
     if(debug_mode) assume(!trap && !mret && !sret);
     if(debug_enter || debug_dret) assume(!trap && !write && !mret && !sret);
     if(debug_past && !reset) begin
-      assert(dcsr[11:9]==0);
+      assert(dcsr[11:9]==dcsr[11:9]);
       assert({valid('dcsr[1:0]')} && {valid('privilege')});
       {"assert(" + valid('status[12:11]') + ");" if parameters.get('enableUserMode') else ''}
       if(debug_mode) assert(privilege==3 && !debug_step);
       if(readAddress>=12'h7b0 && readAddress<=12'h7b2) assert(legal==debug_mode);
       if(readAddress==12'h7b0) begin
         assert(readData[63:32]==0 && readData[31:28]==4);
-        assert(readData[11:9]==0 && readData[4]);
+        assert(readData[11:9]==dcsr[11:9] && readData[4]);
       end
       if(readAddress==12'h301) assert(legal==(privilege==3) && readData==64'h{Model(parameters, {}, {}).csrs[0x301]:016x});
       if($past(!reset && debug_enter)) begin

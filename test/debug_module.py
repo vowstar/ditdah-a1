@@ -49,7 +49,7 @@ def commands(loop):
     write_gpr(10, 'h600); write_gpr(11, 64'hdeadc0de12345678);
     put('h20, 32'h{sd(11, 10):08x}); put('h21, 32'h{ld(12, 10):08x}); put('h22, 'h00100073); execute();
     read_gpr(12, value64); check(value64 == 64'hdeadc0de12345678, "Program Buffer uses the real LSU and ordinary memory");
-    put('h17, 'h3207b0); complete_command(2); put('h16, 'h700);
+    put('h17, 'h32ffff); complete_command(2); put('h16, 'h700);
     @(negedge clock); memory_stall = 1;
     put('h17, 'h321008); get('h16, value); check(value[12], "Command remains active under memory backpressure");
     select_hart(HARTS == 1 ? 0 : 1); get('h10, value); check(value[25:16] == 0, "Busy command keeps its selected hart");

@@ -20,6 +20,7 @@ class DitDahA1ClusterRingIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Vec(parameter.hartCount, Bool())))
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(parameter.hartCount, UInt(64))))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort)))
+  val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(parameter.hartCount, new HwTracePort)))
   val mem = Option.when(parameter.axiMemPorts == 1)(Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val memPorts = Option.when(parameter.axiMemPorts > 1)(Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
   val dmaLink = Option.when(parameter.enableCoherentDmaPort)(Flipped(new CoherentLinkPort(parameter.coherentLinkParameter)))
@@ -178,6 +179,9 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
           cl.io.debug.get(h).entryPc := dbg(c * 4 + h).entryPc
           cl.io.debug.get(h).exceptionPc := dbg(c * 4 + h).exceptionPc
           dbg(c * 4 + h).mode := cl.io.debug.get(h).mode
+      }
+      io.hwTrace.foreach { tr =>
+        for h <- 0 until localHarts do tr(c * 4 + h) :<>= cl.io.hwTrace.get(h)
       }
       val clLink = cl.io.link.get
       if c == 0 && parameter.enableCoherentDmaPort then

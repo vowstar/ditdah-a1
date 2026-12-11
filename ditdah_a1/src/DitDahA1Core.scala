@@ -30,6 +30,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       debug.exceptionPc := io.debug.get.exceptionPc
       io.debug.get.mode := debug.mode
     }
+    io.hwTrace.foreach(_ :<>= backend.io.hwTrace.get)
     if parameter.enableInterrupts then backend.io.interrupts.get :<= io.interrupts.get
     backend.io.supervisorExternal.foreach(_ := io.supervisorExternal.get)
     backend.io.setSupervisorSoftware.foreach(_ := io.setSupervisorSoftware.get)

@@ -74,6 +74,9 @@ case class DitDahA1Parameter(
   enableTrace: Boolean = false,
   enableFormalLayers: Boolean = false,
   enableJtag: Boolean = false,
+  triggerCount: Int = 0,
+  enableDebugSba: Boolean = false,
+  enableHwTrace: Boolean = false,
   jtagIdcode: Option[Long] = None,
   debugBase: Option[BigInt] = None,
   localInterruptBase: Option[BigInt] = None,
@@ -89,6 +92,8 @@ case class DitDahA1Parameter(
   private def powerOfTwo(value: Int): Boolean = value > 0 && (value & (value - 1)) == 0
 
   require(hartCount >= 1 && hartCount <= 16, "hartCount must be between 1 and 16")
+  require(Set(0, 2, 4, 8).contains(triggerCount), "triggerCount must be 0, 2, 4, or 8")
+  require(!enableDebugSba || enableJtag, "Debug SBA requires enableJtag")
   require(jtagIdcode.forall(id => id > 0 && id <= 0xffffffffL && (id & 1) == 1), "JTAG IDCODE must be an odd unsigned 32-bit value")
   debugBase.foreach { base =>
     require(base >= 0 && (base & 4095) == 0 && base + 4096 <= (BigInt(1) << physicalAddressBits), "Debug window must be a physical aligned page")
