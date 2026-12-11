@@ -136,8 +136,8 @@ def main() -> int:
     dma_sv = dma_rtl / "DitDahA1DmaCoherenceBridge.sv"
     dma_mut = _mutate_first(
         dma_sv,
-        r"wire \[63:0\]\s+link_req_bits_addr_0 = curLineAddr;",
-        "wire [63:0] link_req_bits_addr_0 = {curLineAddr[63:1], 1'b1};",
+        r"wire \[63:0\]\s+inTail = curLineAddr;",
+        "wire [63:0] inTail = {curLineAddr[63:1], 1'b1};",
     )
     scdma_sv = scdma_rtl / "DitDahA1SingleClusterDmaCoord.sv"
     scdma_mut_snplock = _mutate_first(

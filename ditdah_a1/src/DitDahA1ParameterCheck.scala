@@ -494,6 +494,24 @@ object DitDahA1ParameterCheck:
       clusterInterconnect = true, axiDataBits = 512, axiMemPorts = 2,
       enableSplitMmioAxi = true, enableCoherentDmaPort = true).validateRtl()
     rtl.copy(enableSplitMmioAxi = true, enableAxiWriteCombine = true, axiDataBits = 256).validateRtl()
+    // Multi-outstanding DMA, multi-slot AXI write, and L2 prefetcher contracts
+    assert(baseline.axiWriteSlots == 1 && baseline.dmaMaxOutstanding == 1 && !baseline.enableL2Prefetch)
+    rejects { rtl.copy(axiWriteSlots = 0); () }
+    rejects { rtl.copy(axiWriteSlots = 3); () }
+    rejects { rtl.copy(dmaMaxOutstanding = 0); () }
+    rejects { rtl.copy(dmaMaxOutstanding = 3); () }
+    rejects { rtl.copy(axiWriteSlots = 2).validateRtl() }
+    rejects { rtl.copy(dmaMaxOutstanding = 2).validateRtl() }
+    rejects { rtl.copy(enableL2Prefetch = true).validateRtl() }
+    rejects { rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, dmaMaxOutstanding = 2).validateRtl() }
+    for ws <- Seq(1, 2, 4); dmo <- Seq(1, 2, 4); pf <- Seq(false, true) do
+      val cfg = rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+        clusterInterconnect = true, axiDataBits = 256, axiWriteSlots = ws,
+        enableCoherentDmaPort = true, dmaMaxOutstanding = dmo, enableL2Prefetch = pf)
+      cfg.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(cfg)) == cfg)
+      assert(cfg.axiIdBits >= (if math.max(ws, dmo) <= 2 then 1 else 2))
     rejects { rtl.copy(enableSupervisorExternalInterrupt = true) }
     rejects { rtl.copy(enableAclintSswi = true) }
     rejects { rtl.copy(asyncTimeTick = true) }

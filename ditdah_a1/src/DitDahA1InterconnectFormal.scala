@@ -74,9 +74,20 @@ object DitDahA1InterconnectFormal:
     io: Interface[DitDahA1CoherentLinkAxiBridgeIO],
     rdState: Seq[Referable[UInt]],
     rdReq: Seq[Referable[CoherentReq]],
-    wrState: Referable[UInt],
-    wrReq: Referable[CoherentReq],
-    wrIsClint: Referable[Bool],
+    wrState: Seq[Referable[UInt]],
+    wrReq: Seq[Referable[CoherentReq]],
+    wrAwDone: Seq[Referable[Bool]],
+    wrWDone: Seq[Referable[Bool]],
+    wrFault: Seq[Referable[Bool]],
+    awLock: Referable[Bool],
+    awLockSlot: Referable[UInt],
+    axiWCnt: Referable[UInt],
+    axiWFifo: Seq[Referable[UInt]],
+    axiWHead: Referable[UInt],
+    axiWTail: Referable[UInt],
+    locState: Referable[UInt],
+    locReq: Referable[CoherentReq],
+    locIsClint: Referable[Bool],
     mmioState: Option[Referable[UInt]],
     mmioReq: Option[Referable[CoherentReq]]
   )(using
@@ -86,14 +97,17 @@ object DitDahA1InterconnectFormal:
     val link = parameter.coherentLinkParameter
     val idBits = parameter.axiIdBits
     val addrBits = parameter.physicalAddressBits
+    val paHi = addrBits - 1
     val axiBits = parameter.axiDataBits
     val axiBytes = axiBits / 8
+    val writeSlots = wrState.size
+    val wrSlotBits = math.max(1, Integer.numberOfTrailingZeros(writeSlots))
 
     if parameter.enableSplitMmioAxi then
       DitDahA1Formal.assume(parameter):
         val r = io.link.req.bits
         val pad = 64 - addrBits
-        val rPhys = if pad > 0 then (0.B(pad) ## r.addr.asBits.bits(addrBits - 1, 0)).asUInt else r.addr
+        val rPhys = if pad > 0 then (0.B(pad) ## r.addr.asBits.bits(paHi, 0)).asUInt else r.addr
         val rLine = (rPhys.asBits.bits(63, 6) ## 0.B(6)).asUInt
         val isLineOp = (r.opcode === CoherentReqOp.ReadShared.U(4)) |
           (r.opcode === CoherentReqOp.ReadUnique.U(4)) |
@@ -107,6 +121,7 @@ object DitDahA1InterconnectFormal:
       DitDahA1Formal.assertActive(io.link.datOut.ready, "bridge_dat_out_always_ready")
       DitDahA1Formal.assertActive(io.link.rspOut.ready, "bridge_rsp_out_always_ready")
       DitDahA1Formal.assertActive(io.axi.r.ready, "bridge_axi_r_always_ready")
+      DitDahA1Formal.assertActive(io.axi.b.ready, "bridge_axi_b_always_ready")
 
       val arBits = io.axi.ar.bits.id.asBits ## io.axi.ar.bits.addr.asBits ##
         io.axi.ar.bits.len.asBits ## io.axi.ar.bits.size.asBits ##
@@ -137,9 +152,82 @@ object DitDahA1InterconnectFormal:
         io.link.datIn.valid, io.link.datIn.ready, datInBits, datInW, "bridge_dat_in_stable"
       )
 
+      // Multi-write-slot invariants: state range, same-line serialization, AW/B ID matching
+      for w <- 0 until writeSlots do
+        DitDahA1Formal.assertActive(wrState(w) <= 4.U(3), s"bridge_wr${w}_state_range")
+        DitDahA1Formal.assertActive(
+          !((wrState(w) === 1.U(3)) & (wrAwDone(w) | wrWDone(w))),
+          s"bridge_wr${w}_state1_not_done"
+        )
+        DitDahA1Formal.assertActive(
+          !((wrState(w) === 2.U(3)) & wrAwDone(w) & wrWDone(w)),
+          s"bridge_wr${w}_state2_not_both_done"
+        )
+      for i <- 0 until writeSlots; j <- (i + 1) until writeSlots do
+        val bothWr = (wrState(i) =/= 0.U(3)) & (wrState(j) =/= 0.U(3))
+        val diffLine = wrReq(i).addr.asBits.bits(paHi, 6) =/= wrReq(j).addr.asBits.bits(paHi, 6)
+        DitDahA1Formal.assertActive(!bothWr | diffLine, s"bridge_wr_${i}_${j}_diff_line")
+      for s <- rdState.indices; w <- 0 until writeSlots do
+        val bothRw = (rdState(s) =/= 0.U(2)) & (wrState(w) =/= 0.U(3))
+        val diffLine = rdReq(s).addr.asBits.bits(paHi, 6) =/= wrReq(w).addr.asBits.bits(paHi, 6)
+        DitDahA1Formal.assertActive(!bothRw | diffLine, s"bridge_rd${s}_wr${w}_diff_line")
+
+      DitDahA1Formal.assertActive(
+        !io.axi.aw.valid | (io.axi.aw.bits.id <= (writeSlots - 1).U(idBits)),
+        "bridge_aw_id_in_range"
+      )
+      for w <- 0 until writeSlots do
+        DitDahA1Formal.assertActive(
+          !(io.axi.aw.valid & (io.axi.aw.bits.id === w.U(idBits))) | ((wrState(w) === 2.U(3)) & !wrAwDone(w)),
+          s"bridge_aw_id_matches_slot_$w"
+        )
+      if writeSlots > 1 then
+        val axiWExpectedCnt = (0 until writeSlots).map(w =>
+          ((wrState(w) === 2.U(3)) & wrAwDone(w) & !wrWDone(w)).?(1.U(wrSlotBits + 1), 0.U(wrSlotBits + 1))
+        ).reduce((a, b) => (a + b).asBits.bits(wrSlotBits, 0).asUInt)
+        DitDahA1Formal.assertActive(axiWCnt === axiWExpectedCnt, "bridge_wfifo_cnt_exact")
+        DitDahA1Formal.assertActive(axiWCnt <= writeSlots.U(wrSlotBits + 1), "bridge_wfifo_cnt_bound")
+        val lockValid = (0 until writeSlots).map(w => (awLockSlot === w.U(wrSlotBits)) & (wrState(w) === 2.U(3)) & !wrAwDone(w)).reduce(_ | _)
+        DitDahA1Formal.assertActive(!awLock | lockValid, "bridge_aw_lock_implies_valid")
+        val expTail = ((0.B(1) ## axiWHead.asBits).asUInt + axiWCnt).asBits.bits(wrSlotBits - 1, 0).asUInt
+        DitDahA1Formal.assertActive(axiWTail === expTail, "bridge_wfifo_tail_exact")
+        val fifoSlots = (0 until writeSlots).map { off =>
+          val ptr = (axiWHead + off.U(wrSlotBits)).asBits.bits(wrSlotBits - 1, 0).asUInt
+          val sl = Wire(UInt(wrSlotBits)); sl := axiWFifo(0)
+          for i <- 1 until writeSlots do when(ptr === i.U(wrSlotBits)) { sl := axiWFifo(i) }
+          sl
+        }
+        for off <- 0 until writeSlots do
+          val inFifo = off.U(wrSlotBits + 1) < axiWCnt
+          val slotValid = (0 until writeSlots).map(w =>
+            (fifoSlots(off) === w.U(wrSlotBits)) & (wrState(w) === 2.U(3)) & wrAwDone(w) & !wrWDone(w)).reduce(_ | _)
+          DitDahA1Formal.assertActive(!inFifo | slotValid, s"bridge_wfifo_entry_${off}_valid")
+        for a <- 0 until writeSlots; b <- (a + 1) until writeSlots do
+          val bothIn = b.U(wrSlotBits + 1) < axiWCnt
+          DitDahA1Formal.assertActive(!bothIn | (fifoSlots(a) =/= fifoSlots(b)), s"bridge_wfifo_distinct_${a}_${b}")
+
+      // B-channel BID exact slot matching (verified 1 cycle after B handshake!)
+      val pastActive = RegInit(false.B)
+      val prevBFired = RegInit(false.B)
+      val prevBId = RegInit(0.U(idBits))
+      val prevBResp = RegInit(0.U(2))
+      val prevWrStates = Seq.fill(writeSlots)(RegInit(0.U(3)))
+      pastActive := true.B
+      prevBFired := io.axi.b.valid & io.axi.b.ready
+      prevBId := io.axi.b.bits.id
+      prevBResp := io.axi.b.bits.resp
+      for w <- 0 until writeSlots do
+        prevWrStates(w) := wrState(w)
+        val enteredSendRsp = pastActive & (prevWrStates(w) === 3.U(3)) & (wrState(w) === 4.U(3))
+        val bidHit = prevBFired & (prevBId === w.U(idBits))
+        DitDahA1Formal.assertActive(!enteredSendRsp | bidHit, s"bridge_b_id_matches_slot_$w")
+        DitDahA1Formal.assertActive(
+          !(pastActive & (prevWrStates(w) === 3.U(3)) & bidHit) |
+            ((wrState(w) === 4.U(3)) & (wrFault(w) === (prevBResp =/= 0.U(2)))),
+          s"bridge_b_resp_applied_slot_$w"
+        )
+
       io.mmioAxi.foreach { mm =>
-        val axiLineBeats = 64 / axiBytes
-        val axiSizeLog = Integer.numberOfTrailingZeros(axiBytes)
         val mmArBits = mm.ar.bits.id.asBits ## mm.ar.bits.addr.asBits ##
           mm.ar.bits.len.asBits ## mm.ar.bits.size.asBits ##
           mm.ar.bits.burst.asBits ## mm.ar.bits.cache.asBits ## mm.ar.bits.prot.asBits
@@ -182,29 +270,24 @@ object DitDahA1InterconnectFormal:
         )
         // Inductive invariants for active mem/mmio slots
         for s <- rdState.indices do
-          val rdAddr = addr64(rdReq(s).addr.asBits.bits(addrBits - 1, 0).asUInt)
+          val rdAddr = addr64(rdReq(s).addr.asBits.bits(paHi, 0).asUInt)
           val rdLine = (rdAddr.asBits.bits(63, 6) ## 0.B(6)).asUInt
           val rdIsLine = rdReq(s).opcode =/= CoherentReqOp.ReadNoSnp.U(4)
           DitDahA1Formal.assertActive(
             !(rdState(s) === 1.U(2)) | !DitDahA1Memory.physicalDevice(parameter, rdIsLine.?(rdLine, rdAddr)),
             s"bridge_split_rd${s}_non_device"
           )
-        val wrAddr = addr64(wrReq.addr.asBits.bits(addrBits - 1, 0).asUInt)
-        val wrLine = (wrAddr.asBits.bits(63, 6) ## 0.B(6)).asUInt
-        val wrIsLine = wrReq.opcode === CoherentReqOp.WriteBackFull.U(4)
-        DitDahA1Formal.assertActive(
-          !(wrState === 1.U(3)) |
-            wrIsClint |
-            DitDahA1Memory.debugWindow(parameter, wrAddr, 0.U(3)) |
-            !DitDahA1Memory.physicalDevice(parameter, wrIsLine.?(wrLine, wrAddr)),
-          "bridge_split_wr1_non_device"
-        )
-        DitDahA1Formal.assertActive(
-          !(wrState === 2.U(3)) | !DitDahA1Memory.physicalDevice(parameter, wrIsLine.?(wrLine, wrAddr)),
-          "bridge_split_wr2_non_device"
-        )
+        for w <- 0 until writeSlots do
+          val wrAddr = addr64(wrReq(w).addr.asBits.bits(paHi, 0).asUInt)
+          val wrLine = (wrAddr.asBits.bits(63, 6) ## 0.B(6)).asUInt
+          val wrIsLine = wrReq(w).opcode === CoherentReqOp.WriteBackFull.U(4)
+          DitDahA1Formal.assertActive(
+            !((wrState(w) === 1.U(3)) | (wrState(w) === 2.U(3))) |
+              !DitDahA1Memory.physicalDevice(parameter, wrIsLine.?(wrLine, wrAddr)),
+            s"bridge_split_wr${w}_non_device"
+          )
         mmioState.foreach { ms =>
-          val mAddr = addr64(mmioReq.get.addr.asBits.bits(addrBits - 1, 0).asUInt)
+          val mAddr = addr64(mmioReq.get.addr.asBits.bits(paHi, 0).asUInt)
           DitDahA1Formal.assertActive(
             !((ms === 1.U(3)) | (ms === 2.U(3)) | (ms === 4.U(3))) |
               DitDahA1Memory.physicalDevice(parameter, mAddr),
@@ -224,6 +307,9 @@ object DitDahA1InterconnectFormal:
         io.axi.ar.valid & io.axi.aw.valid,
         "bridge_cover_concurrent_ar_aw"
       )
+      if writeSlots > 1 then
+        val waitBCount = wrState.map(s => (s === 3.U(3)).?(1.U(3), 0.U(3))).reduce((a, b) => (a + b).asBits.bits(2, 0).asUInt)
+        DitDahA1Formal.coverActive(waitBCount >= 2.U(3), "bridge_cover_multi_wr_waitb")
       io.mmioAxi.foreach { mm =>
         DitDahA1Formal.coverActive(
           mm.ar.valid & !mm.ar.ready & io.axi.ar.valid & io.axi.ar.ready,
@@ -571,12 +657,18 @@ object DitDahA1InterconnectFormal:
     lkVictimWay: Referable[UInt],
     lkUseWay: Referable[UInt],
     lkReq: Referable[ClusterBankReq],
+    lkIsPfVal: Referable[Bool],
+    lkVictimValid: Referable[Bool],
+    lkDirty: Referable[Bool],
+    lkL1Dirty: Referable[Bool],
+    lkSharers: Referable[Bits],
     mState: Seq[Referable[UInt]],
     mReq: Seq[Referable[ClusterBankReq]],
     mWay: Seq[Referable[UInt]],
     mOwnsWay: Seq[Referable[Bool]],
     mWaitWbRsp: Seq[Referable[Bool]],
     mFault: Seq[Referable[Bool]],
+    mDirty: Seq[Referable[Bool]],
     mReleaseOwnsL1: Seq[Referable[Bool]],
     mHit: Seq[Referable[Bool]],
     mSnpInv: Seq[Referable[Bool]],
@@ -593,7 +685,19 @@ object DitDahA1InterconnectFormal:
     snpReg: Referable[CoherentSnp],
     snpProbeNeed: Referable[Bits],
     rspOutLock: Referable[Bool],
-    rspOutLockSnp: Referable[Bool]
+    rspOutLockSnp: Referable[Bool],
+    pfPushValid: Referable[Bool],
+    pfPushAddr: Referable[UInt],
+    pfPushSrcPage: Referable[UInt],
+    acceptPf: Referable[Bool],
+    pfIssueAddr: Referable[UInt],
+    pfIssueSrcPage: Referable[UInt],
+    selReqIsPf: Referable[Bool],
+    selReqPfSrcPage: Referable[UInt],
+    mIsPf: Option[Seq[Referable[Bool]]],
+    mRespDone: Seq[Referable[Bool]],
+    useMshrResp: Referable[Bool],
+    respMshrIdx: Referable[UInt]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -612,6 +716,30 @@ object DitDahA1InterconnectFormal:
         !io.link.snp.valid | (io.link.snp.bits.addr.asBits.bits(7, 6).asUInt === io.bankId),
         "l2_assume_snp_bank_match"
       )
+      // Protocol invariants: faulted CompData never transfers MOESI dirty ownership,
+      // and ReadShared prefetch MSHRs complete via datIn (never receiving rspIn).
+      val datInPrevFault = Seq.fill(4)(RegInit(false.B))
+      val datInIdx = io.link.datIn.bits.txnId.asBits.bits(1, 0).asUInt
+      val rspInIdx = io.link.rspIn.bits.txnId.asBits.bits(1, 0).asUInt
+      val selPrevFault = (0 until 4).map(m => (datInIdx === m.U(2)) & datInPrevFault(m)).reduce(_ | _)
+      DitDahA1Formal.assumeActive(
+        !io.link.datIn.valid | !io.link.datIn.bits.dirty | (!io.link.datIn.bits.fault & !selPrevFault),
+        "l2_assume_dat_in_dirty_not_fault"
+      )
+      DitDahA1Formal.assumeActive(
+        !(io.link.datIn.valid & io.link.rspIn.valid & (datInIdx === rspInIdx)),
+        "l2_assume_no_simultaneous_dat_rsp"
+      )
+      mIsPf.foreach { pfFlags =>
+        val rspHitsPf = (0 until 4).map(m => (rspInIdx === m.U(2)) & (mState(m) === 3.U(3)) & pfFlags(m)).reduce(_ | _)
+        DitDahA1Formal.assumeActive(!io.link.rspIn.valid | !rspHitsPf, "l2_assume_no_rsp_in_for_pf_read")
+      }
+      when(io.link.datIn.valid) {
+        for m <- 0 until 4 do
+          when(datInIdx === m.U(2)) {
+            datInPrevFault(m) := io.link.datIn.bits.last.?(false.B, datInPrevFault(m) | io.link.datIn.bits.fault)
+          }
+      }
 
     DitDahA1Formal.safety(parameter):
       DitDahA1Formal.assertActive(io.link.datIn.ready, "l2_dat_in_always_ready")
@@ -693,11 +821,75 @@ object DitDahA1InterconnectFormal:
           "l2_mc_excl_requires_ret_to_src"
         )
 
+      if parameter.enableL2Prefetch then
+        DitDahA1Formal.assertActive(
+          !pfPushValid | (pfPushAddr.asBits.bits(63, 12).asUInt === pfPushSrcPage),
+          "l2_pf_push_never_crosses_4k_page"
+        )
+        DitDahA1Formal.assertActive(
+          !pfPushValid | (DitDahA1Memory.dataCacheable(parameter, pfPushAddr, 64) &
+            !DitDahA1Memory.physicalDevice(parameter, pfPushAddr)),
+          "l2_pf_push_only_data_cacheable_pma"
+        )
+        DitDahA1Formal.assertActive(
+          !acceptPf | (pfIssueAddr.asBits.bits(63, 12).asUInt === pfIssueSrcPage),
+          "l2_pf_issue_never_crosses_4k_page"
+        )
+        DitDahA1Formal.assertActive(
+          !acceptPf | (DitDahA1Memory.dataCacheable(parameter, pfIssueAddr, 64) &
+            !DitDahA1Memory.physicalDevice(parameter, pfIssueAddr)),
+          "l2_pf_issue_only_data_cacheable_pma"
+        )
+        DitDahA1Formal.assertActive(
+          !acceptPf | ((pfIssueAddr.asBits.bits(7, 6).asUInt === io.bankId) & (pfIssueAddr.asBits.bits(5, 0) === 0.B(6))),
+          "l2_pf_issue_bank_aligned"
+        )
+        DitDahA1Formal.assertActive(
+          !acceptPf | (!io.upReq.valid & (snpState === 0.U(3)) & !io.link.snp.valid & (io.activeMshrs < 2.U(3))),
+          "l2_pf_idle_gated"
+        )
+        DitDahA1Formal.assertActive(
+          !(io.link.req.valid & selReqIsPf) | (io.link.req.bits.addr.asBits.bits(63, 12).asUInt === selReqPfSrcPage),
+          "l2_pf_req_never_crosses_4k_page"
+        )
+        DitDahA1Formal.assertActive(
+          !(io.link.req.valid & selReqIsPf) | (DitDahA1Memory.dataCacheable(parameter, io.link.req.bits.addr, 64) &
+            !DitDahA1Memory.physicalDevice(parameter, io.link.req.bits.addr)),
+          "l2_pf_req_only_data_cacheable_pma"
+        )
+        mIsPf.foreach { pfFlags =>
+          val respIsPf = (0 until 4).map(m => (respMshrIdx === m.U(2)) & pfFlags(m)).reduce(_ | _)
+          DitDahA1Formal.assertActive(!(useMshrResp & respIsPf), "l2_pf_never_emits_up_resp")
+          DitDahA1Formal.assertActive(
+            !(lkNeedMshr & lkIsPfVal & lkVictimValid) |
+              (!lkDirty & !lkL1Dirty & (lkSharers.bits(localHarts - 1, 0) === 0.B(localHarts))),
+            "l2_pf_never_evicts_dirty_or_shared"
+          )
+          for m <- 0 until 4 do
+            DitDahA1Formal.assertActive(
+              !((mState(m) =/= 0.U(3)) & pfFlags(m)) | mRespDone(m),
+              s"l2_pf_mshr_resp_done_$m"
+            )
+            // MOESI dirty-ownership preservation: returning CompDataFwd(dirty=1) on a prefetch must never be dropped
+            DitDahA1Formal.assertActive(
+              !((mState(m) === 4.U(3)) & pfFlags(m) & mDirty(m)) | !mFault(m),
+              s"l2_pf_dirty_never_fault_dropped_$m"
+            )
+        }
+
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(io.activeMshrs === 4.U(3), "l2_cover_mlp4")
       DitDahA1Formal.coverActive((snpState === 5.U(3)) & !snpHit & io.link.rspOut.valid, "l2_cover_snp_miss_fast_reply")
       DitDahA1Formal.coverActive(dataRdEn & !dataRdAllWays, "l2_cover_single_way_read")
       DitDahA1Formal.coverActive(doCommit & cIsRelease & !cReleaseOwnsL1 & cHit, "l2_cover_stale_release_hit")
+      if parameter.enableL2Prefetch then
+        DitDahA1Formal.coverActive(pfPushValid, "l2_cover_pf_push")
+        DitDahA1Formal.coverActive(acceptPf, "l2_cover_pf_issue")
+        DitDahA1Formal.coverActive(io.link.req.valid & selReqIsPf, "l2_cover_pf_down_req")
+        mIsPf.foreach { pfFlags =>
+          val anyPfDirty = (0 until 4).map(m => (mState(m) === 4.U(3)) & pfFlags(m) & mDirty(m) & !mFault(m)).reduce(_ | _)
+          DitDahA1Formal.coverActive(anyPfDirty, "l2_cover_pf_dirty_install")
+        }
 
     DitDahA1Formal.liveness(parameter):
       DitDahA1Formal.assertEventually(snpState === 1.U(3), snpState === 5.U(3), "l2_live_snoop_reaches_reply")
@@ -984,13 +1176,36 @@ object DitDahA1InterconnectFormal:
   def dmaBridge(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1DmaCoherenceBridgeIO],
-    state: Referable[UInt],
-    curAddr: Referable[UInt],
-    curLineAddr: Referable[UInt],
-    curId: Referable[UInt],
-    curSize: Referable[UInt],
-    curBeat: Referable[UInt],
-    curBurstOk: Referable[Bool]
+    sState: Seq[Referable[UInt]],
+    sIsWr: Seq[Referable[Bool]],
+    sWrDone: Seq[Referable[Bool]],
+    sAddr: Seq[Referable[UInt]],
+    sStartAddr: Seq[Referable[UInt]],
+    sLineAddr: Seq[Referable[UInt]],
+    sId: Seq[Referable[UInt]],
+    sLen: Seq[Referable[UInt]],
+    sSize: Seq[Referable[UInt]],
+    sBurst: Seq[Referable[UInt]],
+    sStep: Seq[Referable[UInt]],
+    sAlignMask: Seq[Referable[UInt]],
+    sWrapMask: Seq[Referable[UInt]],
+    sBeat: Seq[Referable[UInt]],
+    sBurstOk: Seq[Referable[Bool]],
+    sOlderAll: Seq[Referable[Bits]],
+    sOlderSameId: Seq[Referable[Bits]],
+    reqLock: Referable[Bool],
+    reqLockSlot: Referable[UInt],
+    datOutLock: Referable[Bool],
+    datOutLockSlot: Referable[UInt],
+    rLock: Referable[Bool],
+    rLockSlot: Referable[UInt],
+    rSlot: Referable[UInt],
+    bLock: Referable[Bool],
+    bLockSlot: Referable[UInt],
+    wCnt: Referable[UInt],
+    wFifo: Seq[Referable[UInt]],
+    wHead: Referable[UInt],
+    wTail: Referable[UInt]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -998,9 +1213,12 @@ object DitDahA1InterconnectFormal:
     val lp = parameter.coherentLinkParameter
     val idBits = parameter.axiIdBits
     val axiBits = parameter.axiDataBits
+    val axiSizeLog = Integer.numberOfTrailingZeros(axiBits / 8)
+    val maxOut = sState.size
+    val slotBits = math.max(1, Integer.numberOfTrailingZeros(maxOut))
+    val paHi = parameter.physicalAddressBits - 1
 
     DitDahA1Formal.safety(parameter):
-      DitDahA1Formal.assertActive(curLineAddr.asBits.bits(5, 0) === 0.B(6), "dma_cur_line_aligned")
       DitDahA1Formal.assertActive(io.link.datIn.ready, "dma_dat_in_always_ready")
       DitDahA1Formal.assertActive(io.link.rspIn.ready, "dma_rsp_in_always_ready")
       DitDahA1Formal.assertActive(io.link.snp.ready, "dma_snp_always_ready")
@@ -1032,33 +1250,154 @@ object DitDahA1InterconnectFormal:
             (io.link.req.bits.opcode === CoherentReqOp.WriteUnique.U(4)))),
         "dma_req_aligned_and_legal_op"
       )
-      DitDahA1Formal.assertActive(state <= 8.U(4), "dma_state_in_range")
-      // Strict AXI4 ID preservation across coherent reads/writes and PMA SLVERR paths
+      // Every CoherentLink request must satisfy exact 64B dataCacheable PMA (and writable for WriteUnique)
+      def dmaPmaWritable(addr64: Referable[UInt])(using Block): Referable[Bool] =
+        parameter.memoryRegions
+          .filter(r => !r.device && r.dataCacheable && r.readable && r.writable && r.size >= 64)
+          .foldLeft[Referable[Bool]](false.B) { (acc, r) =>
+            acc | ((addr64 >= r.base.U(64)) & (addr64 <= (r.base + r.size - 64).U(64)))
+          }
+      DitDahA1Formal.assertActive(
+        !io.link.req.valid | DitDahA1Memory.dataCacheable(parameter, io.link.req.bits.addr, 64),
+        "dma_req_pma_data_cacheable"
+      )
+      DitDahA1Formal.assertActive(
+        !(io.link.req.valid & (io.link.req.bits.opcode === CoherentReqOp.WriteUnique.U(4))) |
+          dmaPmaWritable(io.link.req.bits.addr),
+        "dma_req_write_pma_writable"
+      )
+
       val pastActive = RegInit(false.B)
-      val prevActive = RegInit(false.B)
-      val prevId = RegInit(0.U(idBits))
       pastActive := true.B
-      prevActive := state =/= 0.U(4)
-      prevId := curId
-      DitDahA1Formal.assertActive(
-        !io.dmaAxi.r.valid | (io.dmaAxi.r.bits.id === curId),
-        "dma_r_id_matches_cur_id"
-      )
-      DitDahA1Formal.assertActive(
-        !io.dmaAxi.b.valid | (io.dmaAxi.b.bits.id === curId),
-        "dma_b_id_matches_cur_id"
-      )
-      DitDahA1Formal.assertActive(
-        !(pastActive & prevActive & (state =/= 0.U(4))) | (curId === prevId),
-        "dma_cur_id_stable_while_active"
-      )
-      val axiSizeLog = Integer.numberOfTrailingZeros(axiBits / 8)
-      val activeMultiBeat = (state =/= 0.U(4)) & (curBeat =/= 0.U(8)) & curBurstOk
-      for s <- 1 to axiSizeLog do
+      for s <- 0 until maxOut do
+        DitDahA1Formal.assertActive(sLineAddr(s).asBits.bits(5, 0) === 0.B(6), s"dma_s${s}_line_aligned")
+        DitDahA1Formal.assertActive(sState(s) <= 8.U(4), s"dma_s${s}_state_in_range")
+        DitDahA1Formal.assertActive((sState(s) === 0.U(4)) | (sBeat(s) <= sLen(s)), s"dma_s${s}_beat_le_len")
+        DitDahA1Formal.assertActive((sState(s) =/= 5.U(4)) | dmaPmaWritable(sLineAddr(s)), s"dma_s${s}_wr_req_pma_ok")
+        if maxOut > 1 then
+          DitDahA1Formal.assertActive(
+            !(reqLock & (reqLockSlot === s.U(slotBits)) & (sState(s) === 1.U(4))) |
+              DitDahA1Memory.dataCacheable(parameter, sLineAddr(s), 64),
+            s"dma_s${s}_rd_lock_pma_ok"
+          )
+        DitDahA1Formal.assertActive(!sOlderAll(s).bit(s), s"dma_s${s}_older_all_no_self")
+        DitDahA1Formal.assertActive(!sOlderSameId(s).bit(s), s"dma_s${s}_older_id_no_self")
+
+        // Strict AXI4 ID stability across the lifetime of an active slot
+        val prevActive = RegInit(false.B)
+        val prevId = RegInit(0.U(idBits))
+        prevActive := sState(s) =/= 0.U(4)
+        prevId := sId(s)
         DitDahA1Formal.assertActive(
-          !(activeMultiBeat & (curSize === s.U(3))) | (curAddr.asBits.bits(s - 1, 0) === 0.B(s)),
-          s"dma_incr_beat_aligned_s$s"
+          !(pastActive & prevActive & (sState(s) =/= 0.U(4))) | (sId(s) === prevId),
+          s"dma_s${s}_id_stable_while_active"
         )
+
+        // Legal burst invariants (k-inductive support for WRAP/FIXED/INCR!)
+        val activeOk = (sState(s) =/= 0.U(4)) & sBurstOk(s)
+        val isFixed = sBurst(s) === 0.U(2)
+        val isIncr = sBurst(s) === 1.U(2)
+        val isWrap = sBurst(s) === 2.U(2)
+        val wrapLenOk = (sLen(s) === 1.U(8)) | (sLen(s) === 3.U(8)) | (sLen(s) === 7.U(8)) | (sLen(s) === 15.U(8))
+        DitDahA1Formal.assertActive(
+          !activeOk | ((sSize(s) <= axiSizeLog.U(3)) & (isFixed | isIncr | (isWrap & wrapLenOk))),
+          s"dma_s${s}_legal_burst_shape"
+        )
+        // WRAP boundary containment per AXI4 §A3.4.1 + registered burst mask invariants
+        val wm10 = DitDahA1DmaCoherenceBridge.wrapMask10(sSize(s), sLen(s), axiSizeLog)
+        DitDahA1Formal.assertActive(
+          !activeOk | ((sStep(s) === DitDahA1DmaCoherenceBridge.beatStep7(sSize(s), axiSizeLog)) &
+            (sAlignMask(s) === DitDahA1DmaCoherenceBridge.alignMask6(sSize(s), axiSizeLog)) &
+            (sWrapMask(s) === wm10)),
+          s"dma_s${s}_burst_masks_consistent"
+        )
+        val hiSame = sAddr(s).asBits.bits(63, 10) === sStartAddr(s).asBits.bits(63, 10)
+        val loBoundSame = (sAddr(s).asBits.bits(9, 0) & ~wm10.asBits) === (sStartAddr(s).asBits.bits(9, 0) & ~wm10.asBits)
+        DitDahA1Formal.assertActive(
+          !(activeOk & isWrap) | (hiSame & loBoundSame),
+          s"dma_s${s}_wrap_boundary_contained"
+        )
+        // FIXED burst keeps exact constant address across all beats
+        DitDahA1Formal.assertActive(
+          !(activeOk & isFixed) | (sAddr(s) === sStartAddr(s)),
+          s"dma_s${s}_fixed_addr_const"
+        )
+        // Multi-beat INCR (beat > 0) and all WRAP beats (including beat 0) are size-aligned
+        val activeAlignedBeat = activeOk & ((isIncr & (sBeat(s) =/= 0.U(8))) | isWrap)
+        for sz <- 1 to axiSizeLog do
+          DitDahA1Formal.assertActive(
+            !(activeAlignedBeat & (sSize(s) === sz.U(3))) | (sAddr(s).asBits.bits(sz - 1, 0) === 0.B(sz)),
+            s"dma_s${s}_beat_aligned_s$sz"
+          )
+
+      // Returning R / B IDs always belong to an active eligible slot with no older same-ID transaction
+      val rIdMatch = (0 until maxOut).map(s =>
+        (sState(s) === 3.U(4)) & (sOlderSameId(s) === 0.B(maxOut)) & (io.dmaAxi.r.bits.id === sId(s))).reduce(_ | _)
+      val bIdMatch = (0 until maxOut).map(s =>
+        (sState(s) === 8.U(4)) & (sOlderSameId(s) === 0.B(maxOut)) & (io.dmaAxi.b.bits.id === sId(s))).reduce(_ | _)
+      DitDahA1Formal.assertActive(!io.dmaAxi.r.valid | rIdMatch, "dma_r_id_matches_eligible_slot")
+      DitDahA1Formal.assertActive(!io.dmaAxi.b.valid | bIdMatch, "dma_b_id_matches_eligible_slot")
+      val curRBeat = Wire(UInt(8)); curRBeat := sBeat(0)
+      val curRLen = Wire(UInt(8)); curRLen := sLen(0)
+      for s <- 1 until maxOut do
+        when(rSlot === s.U(slotBits)) { curRBeat := sBeat(s); curRLen := sLen(s) }
+      DitDahA1Formal.assertActive(
+        !io.dmaAxi.r.valid | (io.dmaAxi.r.bits.last === (curRBeat === curRLen)),
+        "dma_r_last_matches_beat_eq_len"
+      )
+
+      // Multi-outstanding same-line serialization & lock invariants
+      for i <- 0 until maxOut; j <- (i + 1) until maxOut do
+        val iInFlight = (sState(i) === 2.U(4)) | (sState(i) === 6.U(4)) | (sState(i) === 7.U(4))
+        val jInFlight = (sState(j) === 2.U(4)) | (sState(j) === 6.U(4)) | (sState(j) === 7.U(4))
+        val diffLine = sLineAddr(i).asBits.bits(paHi, 6) =/= sLineAddr(j).asBits.bits(paHi, 6)
+        DitDahA1Formal.assertActive(!(iInFlight & jInFlight) | diffLine, s"dma_same_line_serialized_${i}_${j}")
+
+      if maxOut > 1 then
+        for s <- 0 until maxOut do
+          val isRdSt = (sState(s) === 1.U(4)) | (sState(s) === 2.U(4)) | (sState(s) === 3.U(4))
+          val isWrSt = (sState(s) >= 4.U(4)) & (sState(s) <= 8.U(4))
+          DitDahA1Formal.assertActive(!isRdSt | !sIsWr(s), s"dma_s${s}_rd_state_not_wr")
+          DitDahA1Formal.assertActive(!isWrSt | sIsWr(s), s"dma_s${s}_wr_state_is_wr")
+          DitDahA1Formal.assertActive((sState(s) =/= 4.U(4)) | !sWrDone(s), s"dma_s${s}_collect_not_done")
+          DitDahA1Formal.assertActive((sState(s) =/= 8.U(4)) | sWrDone(s), s"dma_s${s}_sendb_is_done")
+        val wFifoExp = (0 until maxOut).map(s =>
+          ((sState(s) =/= 0.U(4)) & sIsWr(s) & !sWrDone(s)).?(1.U(slotBits + 1), 0.U(slotBits + 1))
+        ).reduce((a, b) => (a + b).asBits.bits(slotBits, 0).asUInt)
+        DitDahA1Formal.assertActive(wCnt === wFifoExp, "dma_wfifo_cnt_exact")
+        DitDahA1Formal.assertActive(wCnt <= maxOut.U(slotBits + 1), "dma_wfifo_cnt_bound")
+        val expWTail = ((0.B(1) ## wHead.asBits).asUInt + wCnt).asBits.bits(slotBits - 1, 0).asUInt
+        DitDahA1Formal.assertActive(wTail === expWTail, "dma_wfifo_tail_exact")
+        val wFifoSlots = (0 until maxOut).map { off =>
+          val ptr = (wHead + off.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt
+          val sl = Wire(UInt(slotBits)); sl := wFifo(0)
+          for i <- 1 until maxOut do when(ptr === i.U(slotBits)) { sl := wFifo(i) }
+          sl
+        }
+        for off <- 0 until maxOut do
+          val inFifo = off.U(slotBits + 1) < wCnt
+          val entryValid = (0 until maxOut).map(s =>
+            (wFifoSlots(off) === s.U(slotBits)) & (sState(s) =/= 0.U(4)) & sIsWr(s) & !sWrDone(s)).reduce(_ | _)
+          DitDahA1Formal.assertActive(!inFifo | entryValid, s"dma_wfifo_entry_${off}_valid")
+        for a <- 0 until maxOut; b <- (a + 1) until maxOut do
+          val bothIn = b.U(slotBits + 1) < wCnt
+          DitDahA1Formal.assertActive(!bothIn | (wFifoSlots(a) =/= wFifoSlots(b)), s"dma_wfifo_distinct_${a}_${b}")
+        val reqLockOk = (0 until maxOut).map(s => (reqLockSlot === s.U(slotBits)) & ((sState(s) === 1.U(4)) | (sState(s) === 5.U(4)))).reduce(_ | _)
+        val datLockOk = (0 until maxOut).map(s => (datOutLockSlot === s.U(slotBits)) & (sState(s) === 6.U(4))).reduce(_ | _)
+        val rLockOk = (0 until maxOut).map(s => (rLockSlot === s.U(slotBits)) & (sState(s) === 3.U(4)) & (sOlderSameId(s) === 0.B(maxOut))).reduce(_ | _)
+        val bLockOk = (0 until maxOut).map(s => (bLockSlot === s.U(slotBits)) & (sState(s) === 8.U(4)) & (sOlderSameId(s) === 0.B(maxOut))).reduce(_ | _)
+        DitDahA1Formal.assertActive(!reqLock | reqLockOk, "dma_req_lock_valid")
+        DitDahA1Formal.assertActive(!datOutLock | datLockOk, "dma_dat_lock_valid")
+        DitDahA1Formal.assertActive(!rLock | rLockOk, "dma_r_lock_valid")
+        DitDahA1Formal.assertActive(!bLock | bLockOk, "dma_b_lock_valid")
+        // Locked REQ slot never conflicts with an already in-flight slot on the same 64B line
+        for s <- 0 until maxOut; k <- 0 until maxOut if k != s do
+          val kInFlight = (sState(k) === 2.U(4)) | (sState(k) === 6.U(4)) | (sState(k) === 7.U(4))
+          val diffLine = sLineAddr(s).asBits.bits(paHi, 6) =/= sLineAddr(k).asBits.bits(paHi, 6)
+          DitDahA1Formal.assertActive(
+            !(reqLock & (reqLockSlot === s.U(slotBits)) & kInFlight) | diffLine,
+            s"dma_req_lock_no_line_conflict_${s}_${k}"
+          )
 
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(
@@ -1073,11 +1412,18 @@ object DitDahA1InterconnectFormal:
         io.dmaAxi.b.valid & (io.dmaAxi.b.bits.resp === 2.U(2)),
         "dma_cover_pma_slverr"
       )
+      val anyWrap = (0 until maxOut).map(s => (sState(s) =/= 0.U(4)) & sBurstOk(s) & (sBurst(s) === 2.U(2)) & (sBeat(s) =/= 0.U(8))).reduce(_ | _)
+      val anyFixed = (0 until maxOut).map(s => (sState(s) =/= 0.U(4)) & sBurstOk(s) & (sBurst(s) === 0.U(2)) & (sBeat(s) =/= 0.U(8))).reduce(_ | _)
+      DitDahA1Formal.coverActive(anyWrap, "dma_cover_wrap_burst")
+      DitDahA1Formal.coverActive(anyFixed, "dma_cover_fixed_burst")
+      if maxOut > 1 then
+        val activeCnt = sState.map(s => (s =/= 0.U(4)).?(1.U(3), 0.U(3))).reduce((a, b) => (a + b).asBits.bits(2, 0).asUInt)
+        DitDahA1Formal.coverActive(activeCnt >= 2.U(3), "dma_cover_multi_outstanding")
 
     DitDahA1Formal.liveness(parameter):
       DitDahA1Formal.assertEventually(
-        state =/= 0.U(4),
-        state === 0.U(4),
+        sState.head =/= 0.U(4),
+        sState.head === 0.U(4),
         "dma_live_returns_idle"
       )
 

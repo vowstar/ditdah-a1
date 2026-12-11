@@ -46,15 +46,49 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val n = math.min(4, parameter.hartCount)
     if n == 4 then "DitDahA1ClusterL2Bank" else s"DitDahA1ClusterL2Bank_${n}h"
 
+  private def addFast64(a: Referable[UInt], b: Referable[UInt])
+    (using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val slices = (0 until 8).map { i =>
+      val sa = a.asBits.bits(i * 8 + 7, i * 8)
+      val sb = b.asBits.bits(i * 8 + 7, i * 8)
+      val s0 = ((0.B(1) ## sa).asUInt + (0.B(1) ## sb).asUInt).asBits.bits(8, 0)
+      val s1 = ((0.B(1) ## sa).asUInt + (0.B(1) ## sb).asUInt + 1.U(9)).asBits.bits(8, 0)
+      (s0.bits(7, 0), s1.bits(7, 0), s0.bit(8), s1.bit(8))
+    }
+    val g0 = slices.map(_._3)
+    val p0 = slices.map(_._4)
+    val g1 = (0 until 8).map(i => if i == 0 then g0(0) else g0(i) | (p0(i) & g0(i - 1)))
+    val p1 = (0 until 8).map(i => if i == 0 then p0(0) else p0(i) & p0(i - 1))
+    val g2 = (0 until 8).map(i => if i < 2 then g1(i) else g1(i) | (p1(i) & g1(i - 2)))
+    val p2 = (0 until 8).map(i => if i < 2 then p1(i) else p1(i) & p1(i - 2))
+    val g3 = (0 until 8).map(i => if i < 4 then g2(i) else g2(i) | (p2(i) & g2(i - 4)))
+    (0 until 8).reverse.map { i =>
+      val cin = if i == 0 then false.B else g3(i - 1)
+      cin.?(slices(i)._2, slices(i)._1)
+    }.reduce(_ ## _).asUInt
+
+  private def ltFast64(a: Referable[UInt], b: Referable[UInt], unsigned: Referable[Bool])
+    (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val flip = !unsigned
+    val ua = ((a.asBits.bit(63) ^ flip).asBits ## a.asBits.bits(62, 0)).asUInt
+    val ub = ((b.asBits.bit(63) ^ flip).asBits ## b.asBits.bits(62, 0)).asUInt
+    val lt0 = (0 until 8).map(i => ua.asBits.bits(i * 8 + 7, i * 8).asUInt < ub.asBits.bits(i * 8 + 7, i * 8).asUInt)
+    val eq0 = (0 until 8).map(i => ua.asBits.bits(i * 8 + 7, i * 8) === ub.asBits.bits(i * 8 + 7, i * 8))
+    val lt1 = (0 until 4).map(k => lt0(2 * k + 1) | (eq0(2 * k + 1) & lt0(2 * k)))
+    val eq1 = (0 until 4).map(k => eq0(2 * k + 1) & eq0(2 * k))
+    val lt2 = (0 until 2).map(k => lt1(2 * k + 1) | (eq1(2 * k + 1) & lt1(2 * k)))
+    val eq2 = (0 until 2).map(k => eq1(2 * k + 1) & eq1(2 * k))
+    lt2(1) | (eq2(1) & lt2(0))
+
   private def computeAmo(op: Referable[UInt], size: Referable[UInt], oldVal: Referable[UInt], srcVal: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[UInt] =
     def sext(v: Referable[UInt]): Referable[UInt] =
       (size === 2.U(3)).?((v.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## v.asBits.bits(31, 0)).asUInt, v)
     val left = sext(oldVal)
     val right = sext(srcVal)
-    val less = op.asBits.bit(3).?(left < right, left.asBits.asSInt < right.asBits.asSInt)
+    val less = ltFast64(left, right, op.asBits.bit(3))
     val res = Wire(UInt(64))
-    res := (left + right).asBits.bits(63, 0).asUInt
+    res := addFast64(left, right)
     when(op === 1.U(5)) { res := right }
     when(op === 4.U(5)) { res := (left.asBits ^ right.asBits).asUInt }
     when(op === 8.U(5)) { res := (left.asBits | right.asBits).asUInt }
@@ -69,6 +103,294 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       val oByte = oldWord.asBits.bits(b * 8 + 7, b * 8)
       mask.asBits.bit(b).?(nByte, oByte)
     }.reduce(_ ## _).asUInt
+
+  private def clearMatchingRes(
+    localHarts: Int,
+    paHi: Int,
+    resValid: Seq[Reg[Bool]],
+    resAddr: Seq[Referable[UInt]],
+    resInvPulse: Seq[Wire[Bool]],
+    targetAddr: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    for h <- 0 until localHarts do
+      when(resAddr(h).asBits.bits(paHi - 3, 3) === targetAddr.asBits.bits(paHi, 6)) {
+        when(resValid(h)) { resInvPulse(h) := true.B }
+        resValid(h) := false.B
+      }
+
+  private def buildSnoopDataStages(
+    localHarts: Int,
+    ways: Int,
+    lineBeats: Int,
+    beatBits: Int,
+    wordsPerBeat: Int,
+    dataBits: Int,
+    setBits: Int,
+    snpRdIssue: Referable[Bool],
+    snpState: Reg[UInt],
+    snpBeat: Reg[UInt],
+    snpWay: Referable[UInt],
+    snpProbeNeed: Referable[Bits],
+    snpProbeDone: Referable[Bits],
+    snpWasDirty: Referable[Bool],
+    snpNeedL2Write: Reg[Bool],
+    snpReg: Referable[CoherentSnp],
+    snpLine: Seq[Reg[UInt]],
+    dataReads: Seq[Referable[UInt]],
+    dataWrEn: Wire[Bool],
+    dataWrAddr: Wire[UInt],
+    dataWrWay: Wire[UInt],
+    dataWrData: Wire[UInt]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val snpCapValid = RegInit(false.B)
+    val snpCapBeat = RegInit(0.U(beatBits))
+    snpCapValid := snpRdIssue
+    snpCapBeat := snpBeat.asBits.bits(beatBits - 1, 0).asUInt
+    when(snpRdIssue) {
+      snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt
+    }
+    when((snpState === 2.U(3)) & (snpBeat === lineBeats.U(3))) {
+      snpBeat := 0.U(3)
+      snpState := (snpProbeNeed =/= 0.B(localHarts)).?(3.U(3), (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3)))
+    }
+    when(snpCapValid) {
+      val sData = Wire(UInt(dataBits)); sData := dataReads(0)
+      for w <- 1 until ways do when(snpWay === w.U(2)) { sData := dataReads(w) }
+      for b <- 1 until lineBeats do
+        when(snpCapBeat === b.U(beatBits)) {
+          for w <- 0 until wordsPerBeat do
+            snpLine(b * wordsPerBeat + w) := sData.asBits.bits(w * 64 + 63, w * 64).asUInt
+        }
+    }
+    when((snpState === 3.U(3)) & (snpProbeDone === snpProbeNeed)) {
+      snpBeat := 0.U(3)
+      snpState := snpNeedL2Write.?(6.U(3), (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3)))
+    }
+    when(snpState === 6.U(3)) {
+      val snpBeatIdx = snpBeat.asBits.bits(beatBits - 1, 0).asUInt
+      val snpWrWords = Seq.tabulate(wordsPerBeat) { w =>
+        val sw = Wire(UInt(64)); sw := snpLine(w)
+        for b <- 1 until lineBeats do when(snpBeatIdx === b.U(beatBits)) { sw := snpLine(b * wordsPerBeat + w) }
+        sw
+      }
+      dataWrEn := true.B
+      dataWrAddr := (snpReg.addr.asBits.bits(setBits + 7, 8) ## snpBeatIdx.asBits).asUInt
+      dataWrWay := snpWay
+      dataWrData := snpWrWords.reverse.map(_.asBits).reduce(_ ## _).asUInt
+      when(snpBeatIdx === (lineBeats - 1).U(beatBits)) {
+        snpBeat := 0.U(3)
+        snpNeedL2Write := false.B
+        snpState := (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3))
+      }.otherwise {
+        snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt
+      }
+    }
+
+  private case class PrefetchOutputs(
+    pushValid: Referable[Bool],
+    pushAddr: Referable[UInt],
+    pushSrcPage: Referable[UInt],
+    acceptPf: Referable[Bool],
+    issueAddr: Referable[UInt],
+    issueSrcPage: Referable[UInt]
+  )
+
+  private def buildPrefetcher(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1ClusterL2BankIO],
+    setBits: Int,
+    acceptUp: Referable[Bool],
+    lkValid: Referable[Bool],
+    lkReq: Referable[ClusterBankReq],
+    lkFastStreaming: Referable[Bool],
+    sramRdBusy: Referable[Bool],
+    activeCount: Referable[UInt],
+    pfDownBusy: Referable[Bool],
+    mState: Seq[Referable[UInt]],
+    mReq: Seq[Referable[ClusterBankReq]],
+    mWay: Seq[Referable[UInt]],
+    mOwnsWay: Seq[Referable[Bool]],
+    mVictimDirty: Seq[Referable[Bool]],
+    mWaitWbRsp: Seq[Referable[Bool]],
+    mVictimAddr: Seq[Referable[UInt]],
+    mProbeAddr: Seq[Referable[UInt]],
+    snpState: Referable[UInt],
+    snpHit: Referable[Bool],
+    snpWay: Referable[UInt],
+    snpReg: Referable[CoherentSnp]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): PrefetchOutputs =
+    val ways = 4
+    val mshrCount = 4
+    val pfEntries = 8
+    val pfQEntries = 4
+    val paHi = parameter.physicalAddressBits - 1
+
+    def lineSet(addr: Referable[UInt])(using Block): Referable[UInt] = addr.asBits.bits(setBits + 7, 8).asUInt
+    def lineBase(addr: Referable[UInt])(using Block): Referable[UInt] = (addr.asBits.bits(63, 6) ## 0.B(6)).asUInt
+    def lineMatches(a: Referable[UInt], b: Referable[UInt])(using Block): Referable[Bool] =
+      a.asBits.bits(paHi, 6) === b.asBits.bits(paHi, 6)
+
+    val pfValid = Seq.fill(pfEntries)(RegInit(false.B))
+    val pfPage = Seq.fill(pfEntries)(RegInit(0.U(52)))
+    val pfLastIdx = Seq.fill(pfEntries)(RegInit(0.U(4)))
+    val pfStride = Seq.fill(pfEntries)(RegInit(0.U(5)))
+    val pfConf = Seq.fill(pfEntries)(RegInit(0.U(2)))
+    val pfReplPtr = RegInit(0.U(3))
+
+    val pfQValid = Seq.fill(pfQEntries)(RegInit(false.B))
+    val pfQAddr = Seq.fill(pfQEntries)(RegInit(0.U(64)))
+    val pfQSrcPage = Seq.fill(pfQEntries)(RegInit(0.U(52)))
+
+    val pfTrainValid = RegInit(false.B)
+    val pfTrainAddr = RegInit(0.U(64))
+    val pfPend2Valid = RegInit(false.B)
+    val pfPend2Addr = RegInit(0.U(64))
+    val pfPend2SrcPage = RegInit(0.U(52))
+
+    val upTrainCand = acceptUp & (io.upReq.bits.mem.cacheOperation === 0.U(2)) &
+      !io.upReq.bits.mem.write & !io.upReq.bits.mem.atomic
+    pfTrainValid := upTrainCand
+    when(upTrainCand) { pfTrainAddr := lineBase(io.upReq.bits.mem.address) }
+
+    def addrInFlightMshr(addr: Referable[UInt])(using Block): Referable[Bool] =
+      (0 until mshrCount).map(m =>
+        (mState(m) =/= 0.U(3)) & (lineMatches(mReq(m).mem.address, addr) |
+          ((mVictimDirty(m) | mWaitWbRsp(m)) & lineMatches(mVictimAddr(m), addr)) |
+          ((mState(m) === 1.U(3)) & lineMatches(mProbeAddr(m), addr)))
+      ).reduce(_ | _)
+
+    def addrInFlight(addr: Referable[UInt])(using Block): Referable[Bool] =
+      addrInFlightMshr(addr) | (lkValid & lineMatches(lkReq.mem.address, addr)) |
+        ((snpState =/= 0.U(3)) & lineMatches(snpReg.addr, addr)) |
+        (io.link.snp.valid & lineMatches(io.link.snp.bits.addr, addr)) |
+        (acceptUp & lineMatches(io.upReq.bits.mem.address, addr))
+
+    val pfQInFlightMshr = (0 until pfQEntries).map(q => addrInFlightMshr(pfQAddr(q)))
+    val pfQConflict = (0 until pfQEntries).map { q =>
+      pfQInFlightMshr(q) |
+        (lkValid & lineMatches(lkReq.mem.address, pfQAddr(q))) |
+        ((snpState =/= 0.U(3)) & lineMatches(snpReg.addr, pfQAddr(q))) |
+        (io.link.snp.valid & lineMatches(io.link.snp.bits.addr, pfQAddr(q))) |
+        (acceptUp & lineMatches(io.upReq.bits.mem.address, pfQAddr(q))) |
+        !DitDahA1Memory.dataCacheable(parameter, pfQAddr(q), 64)
+    }
+    for q <- 0 until pfQEntries do
+      when(pfQValid(q) & pfQConflict(q)) { pfQValid(q) := false.B }
+
+    // Selection depends solely on registered MSHR/pfQ state; idle gate ensures !upReq, !snp, !lkValid
+    val pfQReadyVec = (0 until pfQEntries).map(q => pfQValid(q) & !pfQInFlightMshr(q))
+    val pfQAnyReady = pfQReadyVec.reduce(_ | _)
+    val pfQSelIdx = pfQReadyVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
+      case (p, (v, i)) => v.?(i.U(2), p)
+    }
+    val pfSelAddr = Wire(UInt(64)); pfSelAddr := pfQAddr(0)
+    val pfSelSrcPage = Wire(UInt(52)); pfSelSrcPage := pfQSrcPage(0)
+    for q <- 1 until pfQEntries do
+      when(pfQSelIdx === q.U(2)) { pfSelAddr := pfQAddr(q); pfSelSrcPage := pfQSrcPage(q) }
+
+    // activeCount < 2 & snpState == 0 guarantees <= 1 of 4 ways claimed (zero way-exhaustion possible)
+    val canAcceptPf = !io.upReq.valid & !lkValid & !lkFastStreaming & !sramRdBusy &
+      (snpState === 0.U(3)) & !io.link.snp.valid & (activeCount < 2.U(3)) & !pfDownBusy &
+      DitDahA1Memory.dataCacheable(parameter, pfSelAddr, 64)
+    val acceptPf = pfQAnyReady & canAcceptPf
+
+    when(acceptPf) {
+      for q <- 0 until pfQEntries do
+        when(pfQSelIdx === q.U(2)) { pfQValid(q) := false.B }
+    }
+
+    val trainPmaOk = pfTrainValid & DitDahA1Memory.dataCacheable(parameter, pfTrainAddr, 64)
+    val trainPage = pfTrainAddr.asBits.bits(63, 12).asUInt
+    val trainIdx = pfTrainAddr.asBits.bits(11, 8).asUInt
+    val tblHits = (0 until pfEntries).map(e => pfValid(e) & (pfPage(e) === trainPage))
+    val tblHitAny = tblHits.reduce(_ | _)
+    val tblHitIdx = tblHits.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(3)) {
+      case (p, (v, i)) => v.?(i.U(3), p)
+    }
+    val hitLastIdx = Wire(UInt(4)); hitLastIdx := pfLastIdx(0)
+    val hitStride = Wire(UInt(5)); hitStride := pfStride(0)
+    val hitConf = Wire(UInt(2)); hitConf := pfConf(0)
+    for e <- 1 until pfEntries do
+      when(tblHitIdx === e.U(3)) {
+        hitLastIdx := pfLastIdx(e); hitStride := pfStride(e); hitConf := pfConf(e)
+      }
+
+    val delta5 = ((0.B(1) ## trainIdx.asBits).asUInt - (0.B(1) ## hitLastIdx.asBits).asUInt).asBits.bits(4, 0).asUInt
+    val nonZeroDelta = (delta5 =/= 0.U(5)) & (delta5 =/= 16.U(5))
+    val sameStride = (hitConf =/= 0.U(2)) & (delta5 === hitStride)
+    val useStride = sameStride.?(hitStride, delta5)
+    val emitPf = trainPmaOk & tblHitAny & nonZeroDelta & ((hitConf === 0.U(2)) | sameStride | (hitConf === 1.U(2)))
+
+    val step1 = ((0.B(1) ## trainIdx.asBits).asUInt + useStride).asBits.bits(4, 0).asUInt
+    val inPage1 = !step1.asBits.bit(4)
+    val cand1Addr = (trainPage.asBits ## step1.asBits.bits(3, 0) ## io.bankId.asBits ## 0.B(6)).asUInt
+    val cand1Ok = emitPf & inPage1 & DitDahA1Memory.dataCacheable(parameter, cand1Addr, 64)
+
+    val step2 = ((0.B(1) ## step1.asBits.bits(3, 0)).asUInt + useStride).asBits.bits(4, 0).asUInt
+    val inPage2 = inPage1 & !step2.asBits.bit(4)
+    val cand2Addr = (trainPage.asBits ## step2.asBits.bits(3, 0) ## io.bankId.asBits ## 0.B(6)).asUInt
+    val cand2Ok = emitPf & inPage2 & DitDahA1Memory.dataCacheable(parameter, cand2Addr, 64)
+
+    when(trainPmaOk) {
+      when(tblHitAny) {
+        when(nonZeroDelta) {
+          for e <- 0 until pfEntries do
+            when(tblHitIdx === e.U(3)) {
+              pfLastIdx(e) := trainIdx
+              when(sameStride) {
+                when(pfConf(e) < 3.U(2)) { pfConf(e) := (pfConf(e) + 1.U(2)).asBits.bits(1, 0).asUInt }
+              }.otherwise {
+                when(pfConf(e) <= 1.U(2)) {
+                  pfStride(e) := delta5
+                  pfConf(e) := 1.U(2)
+                }.otherwise {
+                  pfConf(e) := (pfConf(e) - 1.U(2)).asBits.bits(1, 0).asUInt
+                }
+              }
+            }
+        }
+      }.otherwise {
+        for e <- 0 until pfEntries do
+          when(pfReplPtr === e.U(3)) {
+            pfValid(e) := true.B
+            pfPage(e) := trainPage
+            pfLastIdx(e) := trainIdx
+            pfStride(e) := 0.U(5)
+            pfConf(e) := 0.U(2)
+          }
+        pfReplPtr := (pfReplPtr + 1.U(3)).asBits.bits(2, 0).asUInt
+      }
+    }
+
+    val usePend2 = !cand1Ok & pfPend2Valid
+    val rawPushV = cand1Ok | usePend2
+    val rawPushAddr = cand1Ok.?(cand1Addr, pfPend2Addr)
+    val rawPushPage = cand1Ok.?(trainPage, pfPend2SrcPage)
+    val pushDupQ = (0 until pfQEntries).map(q => pfQValid(q) & lineMatches(pfQAddr(q), rawPushAddr)).reduce(_ | _)
+    val pushFreeVec = (0 until pfQEntries).map(q => !pfQValid(q))
+    val pushAnyFree = pushFreeVec.reduce(_ | _)
+    val pushSlot = pushFreeVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
+      case (p, (f, i)) => f.?(i.U(2), p)
+    }
+    val pushPmaOk = DitDahA1Memory.dataCacheable(parameter, rawPushAddr, 64)
+    val doPush = rawPushV & pushPmaOk & pushAnyFree & !pushDupQ & !addrInFlight(rawPushAddr)
+
+    when(doPush) {
+      for q <- 0 until pfQEntries do
+        when(pushSlot === q.U(2)) {
+          pfQValid(q) := true.B
+          pfQAddr(q) := rawPushAddr
+          pfQSrcPage(q) := rawPushPage
+        }
+    }
+    when(cand1Ok) {
+      pfPend2Valid := cand2Ok
+      pfPend2Addr := cand2Addr
+      pfPend2SrcPage := trainPage
+    }.otherwise {
+      when(pfPend2Valid) { pfPend2Valid := false.B }
+    }
+    PrefetchOutputs(doPush, rawPushAddr, rawPushPage, acceptPf, pfSelAddr, pfSelSrcPage)
 
   def architecture(parameter: DitDahA1Parameter) =
     require(parameter.clusterInterconnect, "DitDahA1ClusterL2Bank requires clusterInterconnect")
@@ -191,6 +513,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val mSendCompAck = Seq.fill(mshrCount)(RegInit(false.B))
     val mReleaseOwnsL1 = Seq.fill(mshrCount)(RegInit(false.B))
     val mSnpInv = Seq.fill(mshrCount)(RegInit(false.B))
+    val hasPf = parameter.enableL2Prefetch
+    val mIsPf = Option.when(hasPf)(Seq.fill(mshrCount)(RegInit(false.B)))
+    val mPfSrcPage = Option.when(hasPf)(Seq.fill(mshrCount)(RegInit(0.U(52))))
 
     // Dedicated Snoop FSM (Priority 1 - never blocked by REQ or WaitDown MSHRs!)
     // States: 0=Idle, 1=TagCheck, 2=DataRead, 3=ProbeL1, 4=SendDat, 5=SendRsp, 6=WbL2
@@ -209,6 +534,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
 
     // 1-stage Lookup pipeline register
     val lkValid = RegInit(false.B)
+    val lkIsPf = Option.when(hasPf)(RegInit(false.B))
+    val lkPfSrcPage = Option.when(hasPf)(RegInit(0.U(52)))
     val lkReq = Reg(new ClusterBankReq(parameter))
     val lkHitBeat = RegInit(0.U(3))
     val lkFastStreaming = RegInit(false.B)
@@ -273,18 +600,36 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       (0 until mshrCount).map(m => (mState(m) =/= 0.U(3)) & mOwnsWay(m) & (lineSet(mReq(m).mem.address) === upSet) & (mWay(m) === w.U(2))).reduce(_ | _) |
         (upSnpClaim & (snpWay === w.U(2))))
     val upAllWaysClaimed = upWayClaimed.reduce(_ & _)
-    val sramRdBusy = acceptSnp | (snpState === 2.U(3)) | (snpState === 6.U(3)) | anyVictimRd | lkFastBeatLoad | anyCommitWr | (snpState === 1.U(3))
+    val sramRdBusyNoSnp = (snpState === 2.U(3)) | (snpState === 6.U(3)) | anyVictimRd | lkFastBeatLoad | anyCommitWr | (snpState === 1.U(3))
+    val sramRdBusy = acceptSnp | sramRdBusyNoSnp
     val canAcceptUp = !lkValid & !lkFastStreaming & !sramRdBusy & anyMshrFree & !reqLineHazard & !upAllWaysClaimed
     io.upReq.ready := canAcceptUp
     val acceptUp = io.upReq.valid & canAcceptUp
+
+    // Optional 8-entry Hardware Stride/Stream Prefetcher (idle-gated, 4 KiB page-bounded, PMA-checked)
+    val pfDownBusy = Wire(Bool()); pfDownBusy := false.B
+    val pfOut = if hasPf then
+      buildPrefetcher(
+        parameter, io, setBits, acceptUp, lkValid, lkReq, lkFastStreaming, sramRdBusyNoSnp, activeCount, pfDownBusy,
+        mState, mReq, mWay, mOwnsWay, mVictimDirty, mWaitWbRsp, mVictimAddr, mProbeAddr,
+        snpState, snpHit, snpWay, snpReg
+      )
+    else
+      PrefetchOutputs(false.B, 0.U(64), 0.U(52), false.B, 0.U(64), 0.U(52))
+    val pfPushValid = pfOut.pushValid
+    val pfPushAddr = pfOut.pushAddr
+    val pfPushSrcPage = pfOut.pushSrcPage
+    val acceptPf = pfOut.acceptPf
+    val pfIssueAddr = pfOut.issueAddr
+    val pfIssueSrcPage = pfOut.issueSrcPage
 
     val snpRdIssue = (snpState === 2.U(3)) & (snpBeat < lineBeats.U(3))
     val victimRdGrant = anyVictimRd & !acceptSnp & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3)) & !anyCommitWr
     val lkFastRdGrant = lkFastBeatLoad & !acceptSnp & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3)) & !anyVictimRd & !anyCommitWr
 
     // Default SRAM controls
-    tagRdAddr := upSet
-    tagRdEn := acceptUp
+    tagRdAddr := acceptPf.?(lineSet(pfIssueAddr), upSet)
+    tagRdEn := acceptUp | acceptPf
     dataRdAddr := (upSet.asBits ## 0.B(beatBits)).asUInt
     dataRdEn := acceptUp
     dataRdAllWays := acceptUp
@@ -376,7 +721,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val lkWordIdx = lkReq.mem.address.asBits.bits(5, 3).asUInt
     val lkBeat0HasWord = lkWordIdx < wordsPerBeat.U(3)
 
-    val lkCleanHit = lkValid & lkHitAny & !lkL1Dirty & lkIsRead & !lkReq.mem.wide.getOrElse(false.B)
+    val lkIsPfVal = lkIsPf.getOrElse(false.B)
+    val lkHitL1Dirty = (0 until ways).map(w => lkMatches(w) & metaReads(w).asBits.bit(7)).reduce(_ | _)
+    val lkCleanHit = lkValid & !lkIsPfVal & lkHitAny & !lkHitL1Dirty & lkIsRead & !lkReq.mem.wide.getOrElse(false.B)
     val lkFastWordHit = lkCleanHit & !lkIsLineRead & lkBeat0HasWord & !upRespLock
 
     io.upResp.valid := false.B
@@ -391,8 +738,35 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
 
     when(acceptUp) {
       lkValid := true.B
+      lkIsPf.foreach(_ := false.B)
       lkReq :<= io.upReq.bits
     }
+    if hasPf then
+      when(acceptPf) {
+        lkValid := true.B
+        lkIsPf.get := true.B
+        lkPfSrcPage.get := pfIssueSrcPage
+        lkReq.hartId := 0.U(2)
+        lkReq.clientKind := 0.U(2)
+        lkReq.mem.cacheOperation := 0.U(2)
+        lkReq.mem.address := pfIssueAddr
+        lkReq.mem.data := 0.U(64)
+        lkReq.mem.size := 6.U(3)
+        lkReq.mem.mask := 255.U(8)
+        lkReq.mem.tag := 0.U(8)
+        lkReq.mem.write := false.B
+        lkReq.mem.fetch := false.B
+        lkReq.mem.privileged := true.B
+        lkReq.mem.atomic := false.B
+        lkReq.mem.atomicOperation := 0.U(5)
+        lkReq.mem.scEligible := false.B
+        lkReq.mem.refillSize := 6.U(3)
+        lkReq.mem.pbmt.foreach(_ := 0.U(2))
+        lkReq.mem.debug.foreach(_ := false.B)
+        lkReq.mem.wide.foreach(_ := false.B)
+        lkReq.wideData.foreach(_ := 0.U(parameter.vectorMemBits))
+        lkReq.wideMask.foreach(_ := 0.U(parameter.vectorMemBytes))
+      }
 
     val fastWordVal = Wire(UInt(64))
     fastWordVal := lkData0.asBits.bits(63, 0).asUInt
@@ -499,14 +873,28 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       }
     }
 
-    // MSHR allocation
-    val lkNeedMshr = lkValid & !lkCleanHit
+    // MSHR allocation (prefetches hitting L2, conflicting with snoop, or displacing dirty/L1-shared victims drop cleanly!)
+    val lkOwnerBit = (1.U(4) << lkL1Owner).asBits.bits(localHarts - 1, 0)
+    val lkAllSharers = lkSharers.bits(localHarts - 1, 0) | lkL1Dirty.?(lkOwnerBit, 0.B(localHarts))
+    val lkVictimBusy = lkDirty | lkL1Dirty | (lkSharers.bits(localHarts - 1, 0) =/= 0.B(localHarts))
+    val lkPfDrop = lkValid & lkIsPfVal & (lkHitAny | (snpState =/= 0.U(3)) | io.link.snp.valid | (lkVictimValid & lkVictimBusy))
+    when(lkPfDrop) {
+      lkValid := false.B
+      lkIsPf.foreach(_ := false.B)
+    }
+    val lkVictimPa = (0.B(64 - parameter.physicalAddressBits) ## lkVictimTag.asBits ## lkSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
+    val lkEvictingAny = lkValid & !lkCleanHit & !lkPfDrop & !lkHitAny & !lkIsRelease & !lkIsCmo & lkVictimValid
+    when(lkEvictingAny) {
+      clearMatchingRes(localHarts, parameter.physicalAddressBits - 1, resValid, resAddr, resInvPulse, lkVictimPa)
+    }
+    val lkNeedMshr = lkValid & !lkCleanHit & !lkPfDrop
     when(lkNeedMshr) {
       lkValid := false.B
+      lkIsPf.foreach(_ := false.B)
       val m = freeMshrIdx
       val selfBit = (1.U(4) << lkReq.hartId).asBits.bits(localHarts - 1, 0)
-      val ownerBit = (1.U(4) << lkL1Owner).asBits.bits(localHarts - 1, 0)
-      val allSharers = lkSharers.bits(localHarts - 1, 0) | lkL1Dirty.?(ownerBit, 0.B(localHarts))
+      val ownerBit = lkOwnerBit
+      val allSharers = lkAllSharers
       val peerSharers = allSharers & ~selfBit
       val needDirtyC2c = lkHitAny & lkL1Dirty & !(lkIsAcquire & (lkL1Owner === lkReq.hartId))
       val needPeerInv = lkHitAny & lkNeedsUnique & (peerSharers =/= 0.B(localHarts))
@@ -516,23 +904,19 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           needPeerInv.?(peerSharers,
             needDirtyC2c.?(ownerBit, 0.B(localHarts)))))
       val needProbe = probeMask =/= 0.B(localHarts)
-      val scLocalOk = lkIsSc & lkReq.mem.scEligible &
-        (0 until localHarts).map(h => (lkReq.hartId === h.U(2)) & resValid(h) & (resAddr(h) === lkReq.mem.address.asBits.bits(63, 3).asUInt)).reduce(_ | _)
+      val selResV = Wire(Bool()); selResV := resValid(0)
+      val selResA = Wire(UInt(61)); selResA := resAddr(0)
+      for h <- 1 until localHarts do
+        when(lkReq.hartId === h.U(2)) { selResV := resValid(h); selResA := resAddr(h) }
+      val scLocalOk = lkIsSc & lkReq.mem.scEligible & selResV & (selResA === lkReq.mem.address.asBits.bits(63, 3).asUInt)
       val victimNeedsWb = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid & (lkDirty | lkL1Dirty)
       val victimHasSharers = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid & (allSharers =/= 0.B(localHarts))
-      val victimPa = (0.B(64 - parameter.physicalAddressBits) ## lkVictimTag.asBits ## lkSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
+      val victimPa = lkVictimPa
       val releaseOwnsL1 = lkHitAny & lkL1Dirty & (lkL1Owner === lkReq.hartId)
 
       when(!lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk)) { victimPtr := (victimPtr + 1.U(2)).asBits.bits(1, 0).asUInt }
-      // Immediately clear evicted victim or CMO line validBit (and any LR/SC reservation on evicted victim!)
+      // Immediately clear evicted victim or CMO line validBit
       val evictingVictim = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid
-      when(evictingVictim) {
-        for h <- 0 until localHarts do
-          when(lineMatches((resAddr(h).asBits ## 0.B(3)).asUInt, victimPa)) {
-            when(resValid(h)) { resInvPulse(h) := true.B }
-            resValid(h) := false.B
-          }
-      }
       when(evictingVictim | (lkHitAny & lkIsCmo)) {
         for w <- 0 until ways do
           when(lkUseWay === w.U(2)) { vbEvictClr(w) := (1.U(sets) << lkSet).asBits.bits(sets - 1, 0) }
@@ -555,7 +939,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           mBeat(idx) := 0.U(3)
           mFault(idx) := false.B
           mWriteDone(idx) := false.B
-          mRespDone(idx) := false.B
+          mRespDone(idx) := lkIsPfVal
+          mIsPf.foreach(_(idx) := lkIsPfVal)
+          mPfSrcPage.foreach(_(idx) := lkPfSrcPage.get)
           mScSuccess(idx) := scLocalOk
           mWaitWbRsp(idx) := false.B
           mNeedCompAck(idx) := false.B
@@ -851,6 +1237,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val anyReqMshr = reqOutLock.?(
       (0 until mshrCount).map(m => (reqOutLockIdx === m.U(2)) & reqMshrs(m)).reduce(_ | _),
       reqMshrs.reduce(_ | _))
+    pfDownBusy := anyReqMshr
     val reqMshrIdx = reqOutLock.?(reqOutLockIdx, reqMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
       case (p, (v, i)) => v.?(i.U(2), p)
     })
@@ -859,9 +1246,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val selReqHit = Wire(Bool()); selReqHit := mHit(0)
     val selReqWb = Wire(Bool()); selReqWb := mState(0) === 6.U(3)
     val selReqVict = Wire(UInt(64)); selReqVict := mVictimAddr(0)
+    val selReqIsPf = Wire(Bool()); selReqIsPf := mIsPf.map(_(0)).getOrElse(false.B)
+    val selReqPfSrcPage = Wire(UInt(52)); selReqPfSrcPage := mPfSrcPage.map(_(0)).getOrElse(0.U(52))
     for m <- 1 until mshrCount do
       when(reqMshrIdx === m.U(2)) {
         selReqMem :<= mReq(m).mem; selReqHit := mHit(m); selReqWb := mState(m) === 6.U(3); selReqVict := mVictimAddr(m)
+        selReqIsPf := mIsPf.map(_(m)).getOrElse(false.B)
+        selReqPfSrcPage := mPfSrcPage.map(_(m)).getOrElse(0.U(52))
       }
     val selReqUnique = selReqMem.write | (selReqMem.cacheOperation === 1.U(2)) |
       (selReqMem.atomic & (selReqMem.atomicOperation =/= 2.U(5)))
@@ -1129,11 +1520,14 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
 
     val cCurWord = Wire(UInt(64)); cCurWord := cLine(0)
     for slot <- 1 until 8 do when(cWordIdx === slot.U(3)) { cCurWord := cLine(slot) }
-    val cRMask = Wire(UInt(64)); cRMask := ((BigInt(1) << 64) - 1).U(64)
-    for sz <- 0 to 2 do when(cmr.size === sz.U(3)) { cRMask := ((BigInt(1) << (8 << sz)) - 1).U(64) }
-    val cOldExtract = ((cCurWord >> cShift).asBits & cRMask.asBits).asUInt
+    // RV64A AMOs are strictly 32-bit (addr[2]=0/1) or 64-bit -> 2:1 half-word select replaces two 64-bit barrel shifters
+    val cAmoHiWord = (cmr.size === 2.U(3)) & cmr.address.asBits.bit(2)
+    val cOldExtract = (cmr.size === 2.U(3)).?(
+      (0.B(32) ## cAmoHiWord.?(cCurWord.asBits.bits(63, 32), cCurWord.asBits.bits(31, 0))).asUInt,
+      cCurWord
+    )
     val cAmoVal = computeAmo(cmr.atomicOperation, cmr.size, cOldExtract, cmr.data)
-    val cAmoShifted = (cAmoVal << cShift).asBits.bits(63, 0).asUInt
+    val cAmoShifted = cAmoHiWord.?((cAmoVal.asBits.bits(31, 0) ## 0.B(32)).asUInt, cAmoVal)
     val cScalarWrVal = cIsAmo.?(cAmoShifted, cShiftedData)
     val cScalarMerged = mergeBytes(cCurWord, cScalarWrVal, cShiftedMask)
 
@@ -1151,7 +1545,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       }
     }
 
-    val doCommit = anyCommitWr & !lkFastWordHit & !(lkCleanHit & !lkFastWordHit) & (snpState =/= 1.U(3)) & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3))
+    val doCommit = anyCommitWr & !lkCleanHit & (snpState =/= 1.U(3)) & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3))
     when(doCommit) {
       val doScalarModify = !cFault & ((cIsWrite & !cIsWide) | (cIsSc & cScOk) | cIsAmo)
       val doWideModify = !cFault & cIsWide & cmr.write
@@ -1181,11 +1575,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
               when(cReq.hartId === h.U(2)) { resValid(h) := true.B; resAddr(h) := cmr.address.asBits.bits(63, 3).asUInt }
           }
           when(cIsWrite | cIsAcquire | cIsAmo | (cIsSc & cScOk) | cIsCmo) {
-            for h <- 0 until localHarts do
-              when(lineMatches((resAddr(h).asBits ## 0.B(3)).asUInt, cmr.address)) {
-                when(resValid(h)) { resInvPulse(h) := true.B }
-                resValid(h) := false.B
-              }
+            clearMatchingRes(localHarts, parameter.physicalAddressBits - 1, resValid, resAddr, resInvPulse, cmr.address)
           }
           when(cIsSc) {
             for h <- 0 until localHarts do
@@ -1369,10 +1759,19 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           }
         for m <- 0 until mshrCount do
           when((mState(m) =/= 0.U(3)) & (mState(m) =/= 4.U(3)) & lineMatches(mReq(m).mem.address, snpReg.addr)) {
-            when((mState(m) === 2.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))) { mHit(m) := false.B }
-              .otherwise {
-                when(((mState(m) === 2.U(3)) | (mState(m) === 3.U(3))) & mHit(m)) { mSnpInv(m) := true.B }
+            val isPfM = mIsPf.map(_(m)).getOrElse(false.B)
+            when(isPfM) {
+              // Cancel only unsent prefetch; already-sent ReadShared is ordered after this snoop at HomeNode
+              // and may return CompDataFwd(dirty=1) carrying dirty ownership that must install normally.
+              when((mState(m) === 2.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))) {
+                mState(m) := 0.U(3)
               }
+            }.otherwise {
+              when((mState(m) === 2.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))) { mHit(m) := false.B }
+                .otherwise {
+                  when(((mState(m) === 2.U(3)) | (mState(m) === 3.U(3))) & mHit(m)) { mSnpInv(m) := true.B }
+                }
+            }
             mExclusive(m) := false.B
             mScSuccess(m) := false.B
           }
@@ -1442,49 +1841,11 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         }
       }
     }
-    val snpCapValid = RegInit(false.B)
-    val snpCapBeat = RegInit(0.U(beatBits))
-    snpCapValid := snpRdIssue
-    snpCapBeat := snpBeat.asBits.bits(beatBits - 1, 0).asUInt
-    when(snpRdIssue) {
-      snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt
-    }
-    when((snpState === 2.U(3)) & (snpBeat === lineBeats.U(3))) {
-      snpBeat := 0.U(3)
-      snpState := (snpProbeNeed =/= 0.B(localHarts)).?(3.U(3), (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3)))
-    }
-    when(snpCapValid) {
-      val sData = Wire(UInt(dataBits)); sData := dataReads(0)
-      for w <- 1 until ways do when(snpWay === w.U(2)) { sData := dataReads(w) }
-      for b <- 1 until lineBeats do
-        when(snpCapBeat === b.U(beatBits)) {
-          for w <- 0 until wordsPerBeat do
-            snpLine(b * wordsPerBeat + w) := sData.asBits.bits(w * 64 + 63, w * 64).asUInt
-        }
-    }
-    when((snpState === 3.U(3)) & (snpProbeDone === snpProbeNeed)) {
-      snpBeat := 0.U(3)
-      snpState := snpNeedL2Write.?(6.U(3), (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3)))
-    }
-    when(snpState === 6.U(3)) {
-      val snpBeatIdx = snpBeat.asBits.bits(beatBits - 1, 0).asUInt
-      val snpWrWords = Seq.tabulate(wordsPerBeat) { w =>
-        val sw = Wire(UInt(64)); sw := snpLine(w)
-        for b <- 1 until lineBeats do when(snpBeatIdx === b.U(beatBits)) { sw := snpLine(b * wordsPerBeat + w) }
-        sw
-      }
-      dataWrEn := true.B
-      dataWrAddr := (lineSet(snpReg.addr).asBits ## snpBeatIdx.asBits).asUInt
-      dataWrWay := snpWay
-      dataWrData := snpWrWords.reverse.map(_.asBits).reduce(_ ## _).asUInt
-      when(snpBeatIdx === (lineBeats - 1).U(beatBits)) {
-        snpBeat := 0.U(3)
-        snpNeedL2Write := false.B
-        snpState := (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3))
-      }.otherwise {
-        snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt
-      }
-    }
+    buildSnoopDataStages(
+      localHarts, ways, lineBeats, beatBits, wordsPerBeat, dataBits, setBits,
+      snpRdIssue, snpState, snpBeat, snpWay, snpProbeNeed, snpProbeDone, snpWasDirty,
+      snpNeedL2Write, snpReg, snpLine, dataReads, dataWrEn, dataWrAddr, dataWrWay, dataWrData
+    )
 
     // Atomic single-point validBits update (eliminates multi-writer clobber between evict, commit, and snoop)
     for w <- 0 until ways do
@@ -1494,7 +1855,10 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       parameter, io, setBits,
       tagRdEn, tagWrEn, metaWrEn, dataRdEn, dataRdAllWays, dataRdWay, dataWrEn, dataWrWay,
       lkValid, lkNeedMshr, lkHitAny, lkVictimWay, lkUseWay, lkReq,
-      mState, mReq, mWay, mOwnsWay, mWaitWbRsp, mFault, mReleaseOwnsL1, mHit, mSnpInv, mSendCompAck, mVictimAddr,
+      lkIsPfVal, lkVictimValid, lkDirty, lkL1Dirty, lkSharers,
+      mState, mReq, mWay, mOwnsWay, mWaitWbRsp, mFault, mDirty, mReleaseOwnsL1, mHit, mSnpInv, mSendCompAck, mVictimAddr,
       doCommit, cIsRelease, cReleaseOwnsL1, cHit, snpUncancelledWb,
-      snpState, snpHit, snpWay, snpReg, snpProbeNeed, rspOutLock, rspOutLockSnp
+      snpState, snpHit, snpWay, snpReg, snpProbeNeed, rspOutLock, rspOutLockSnp,
+      pfPushValid, pfPushAddr, pfPushSrcPage, acceptPf, pfIssueAddr, pfIssueSrcPage,
+      selReqIsPf, selReqPfSrcPage, mIsPf, mRespDone, useMshrResp, respMshrIdx
     )
