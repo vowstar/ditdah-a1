@@ -458,6 +458,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
             cache.io.upstream :<>= core.io.data
             cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
         cache.io.idle.foreach(legacyCacheIdles += _)
+        core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
         core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
         fabric.io.data(hart) :<>= cache.io.downstream
         if parameter.dCacheWriteback && parameter.hartCount > 1 then

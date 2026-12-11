@@ -40,6 +40,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     fetch.io.request.bits.tag := tag
     if parameter.iCacheBytes != 0 || parameter.wideUncachedFetch then fetch.io.invalidate.get := io.invalidate.get
     io.memory :<>= fetch.io.memory
+    io.iCacheMiss.foreach(_ := fetch.io.iCacheMiss.get)
     fetch.io.fetchLine.foreach(_ := io.fetchLine.get)
     val width = parameter.issueWidth
     val words = parameter.frontendMaxPackets

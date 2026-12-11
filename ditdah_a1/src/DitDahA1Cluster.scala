@@ -177,6 +177,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           xbar.io.wideMem.foreach(_(h) :<>= core.io.wideMem.get)
           cache.io.upstream :<>= core.io.data
           cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
+      core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
       core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
       xbar.io.data(h) :<>= cache.io.downstream
       cache.io.probe :<>= xbar.io.probe(h)

@@ -442,6 +442,95 @@ object DitDahA1CoreFormal:
           prevSswi := sswi
           DitDahA1Formal.assertActive(!prevSswi | mipPending.bit(1), "csr_sswi_sets_ssip")
         }
+    io.pmp.foreach { pmp =>
+      if parameter.pmpEntries >= 32 then
+        val wb = parameter.physicalAddressBits - 2
+        DitDahA1Formal.safety(parameter):
+          val prevCfg = RegInit(0.U(parameter.pmpEntries * 8))
+          val prevAddr = RegInit(0.U(parameter.pmpEntries * wb))
+          val seen = RegInit(false.B)
+          seen := true.B
+          prevCfg := pmp.config
+          prevAddr := pmp.address
+          for i <- 0 until parameter.pmpEntries do
+            val cfg = pmp.config.asBits.bits(i * 8 + 7, i * 8)
+            val pCfg = prevCfg.asBits.bits(i * 8 + 7, i * 8)
+            val addr = pmp.address.asBits.bits((i + 1) * wb - 1, i * wb)
+            val pAddr = prevAddr.asBits.bits((i + 1) * wb - 1, i * wb)
+            DitDahA1Formal.assertActive(
+              (cfg.bits(6, 5) === 0.B(2)) & (cfg.bits(1, 0) =/= 2.B(2)),
+              s"csr_pmp_warl_$i"
+            )
+            DitDahA1Formal.assertActive(
+              !(seen & pCfg.bit(7)) | ((cfg === pCfg) & (addr === pAddr)),
+              s"csr_pmp_lock_sticky_$i"
+            )
+            if i + 1 < parameter.pmpEntries then
+              val nextPCfg = prevCfg.asBits.bits((i + 1) * 8 + 7, (i + 1) * 8)
+              val predLocked = nextPCfg.bit(7) & (nextPCfg.bits(4, 3) === 1.B(2))
+              DitDahA1Formal.assertActive(
+                !(seen & predLocked) | (addr === pAddr),
+                s"csr_pmp_tor_pred_lock_$i"
+              )
+        DitDahA1Formal.cover(parameter):
+          val lastIdx = parameter.pmpEntries - 1
+          val lastCfg = pmp.config.asBits.bits(lastIdx * 8 + 7, lastIdx * 8)
+          DitDahA1Formal.coverActive(lastCfg.bit(7), "csr_cover_pmp_upper_lock")
+          DitDahA1Formal.coverActive(
+            lastCfg.bit(7) & (lastCfg.bits(4, 3) === 1.B(2)) & io.write & (io.writeAddress === (0x3b0 + lastIdx - 1).U(12)),
+            "csr_cover_pmp_upper_tor_pred_lock"
+          )
+    }
+
+  def lsuPmp(
+    parameter: DitDahA1Parameter,
+    pmpState: Referable[PmpState],
+    checkedAddress: Referable[UInt],
+    checkedSize: Referable[UInt],
+    checkedPrivilege: Referable[UInt],
+    pmpAllowed: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    if parameter.pmpEntries >= 32 then
+      val wb = parameter.physicalAddressBits - 2
+      val allOnesWord = ((BigInt(1) << wb) - 1).B(wb)
+      val cfg0 = pmpState.config.asBits.bits(7, 0)
+      val addr0 = pmpState.address.asBits.bits(wb - 1, 0)
+      val last = parameter.pmpEntries - 1
+      val cfgLast = pmpState.config.asBits.bits(last * 8 + 7, last * 8)
+      val addrLast = pmpState.address.asBits.bits((last + 1) * wb - 1, last * wb)
+      val lowerOff = (0 until last).map(i => pmpState.config.asBits.bits(i * 8 + 4, i * 8 + 3) === 0.B(2)).reduce(_ & _)
+      val fits = (checkedSize <= 3.U(3)) & (checkedAddress < ((BigInt(1) << parameter.physicalAddressBits) - 8).U(64))
+      val e0NapotAll = (cfg0.bits(4, 3) === 3.B(2)) & (addr0 === allOnesWord)
+      val eLastNapotAll = (cfgLast.bits(4, 3) === 3.B(2)) & (addrLast === allOnesWord)
+      DitDahA1Formal.safety(parameter):
+        DitDahA1Formal.assertActive(
+          !(e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 7.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & fits) | pmpAllowed,
+          "pmp32_entry0_beats_entry31_allow"
+        )
+        DitDahA1Formal.assertActive(
+          !(e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 0.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 7.B(3))) | !pmpAllowed,
+          "pmp32_entry0_beats_entry31_deny"
+        )
+        DitDahA1Formal.assertActive(
+          !(lowerOff & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3))) | !pmpAllowed,
+          "pmp32_entry31_enforces_locked_deny"
+        )
+        DitDahA1Formal.assertActive(
+          !(lowerOff & (cfgLast.bits(4, 3) === 0.B(2)) & (checkedPrivilege =/= 3.U(2))) | !pmpAllowed,
+          "pmp32_default_deny_non_machine"
+        )
+      DitDahA1Formal.cover(parameter):
+        DitDahA1Formal.coverActive(
+          e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 7.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & fits & pmpAllowed,
+          "pmp32_cover_entry0_beats_entry31"
+        )
+        DitDahA1Formal.coverActive(
+          lowerOff & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & !pmpAllowed,
+          "pmp32_cover_entry31_locked_deny"
+        )
 
   def readQueue(
     parameter: DitDahA1Parameter,
@@ -482,7 +571,14 @@ object DitDahA1CoreFormal:
     guestMxr: Option[Referable[Bool]],
     fault: Referable[Bool],
     pageFault: Referable[Bool],
-    guestFault: Option[Referable[Bool]]
+    guestFault: Option[Referable[Bool]],
+    state: Referable[UInt],
+    maintaining: Referable[Bool],
+    invalidate: Option[Referable[Bool]],
+    maintenance: Option[Referable[TranslationMaintenance]],
+    refillAllowed: Option[Referable[Bool]],
+    stlbValid: Option[Referable[Bits]],
+    stlbEntries: Option[Referable[Vec[TranslationEntry]]]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -507,6 +603,70 @@ object DitDahA1CoreFormal:
           val pte = response.bits.data.asBits
           val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
           DitDahA1Formal.coverActive(active, "translation_cover_implicit_guest_exec_only_with_mxr")
+    stlbValid.foreach { sValid =>
+      val n = parameter.l2TlbEntries
+      val entries = stlbEntries.get
+      DitDahA1Formal.safety(parameter):
+        val prevInv = RegInit(false.B)
+        val prevMaint = RegInit(false.B)
+        val prevSfenceAll = RegInit(false.B)
+        val prevSfenceAsid = RegInit(false.B)
+        val prevSatpSwitch = RegInit(false.B)
+        val prevSt5Maint = RegInit(false.B)
+        val prevSt6Maint = RegInit(false.B)
+        val prevValid = RegInit(0.B(n))
+        val prevAsidMatchNonGlobal = RegInit(0.B(n))
+        val prevGlobal = RegInit(0.B(n))
+        val invNow = invalidate.getOrElse(false.B)
+        val mValid = maintenance.map(_.valid).getOrElse(false.B)
+        val mFence = maintenance.map(_.fence).getOrElse(false.B)
+        val mAddrV = maintenance.map(_.addressValid).getOrElse(false.B)
+        val mAsidV = maintenance.map(_.asidValid).getOrElse(false.B)
+        val mAsid = maintenance.map(_.asid).getOrElse(0.U(1))
+        prevInv := invNow
+        prevMaint := maintaining
+        prevSfenceAll := mValid & mFence & !mAddrV & !mAsidV
+        prevSfenceAsid := mValid & mFence & !mAddrV & mAsidV & !invNow
+        prevSatpSwitch := mValid & !mFence & !invNow
+        prevSt5Maint := (state === 5.U(3)) & maintaining & !cancelled
+        prevSt6Maint := (state === 6.U(3)) & maintaining & !cancelled
+        prevValid := sValid
+        prevAsidMatchNonGlobal := (0 until n).reverse.map { i =>
+          val matchAsid = entries(i).asid.map(_ === mAsid).getOrElse(true.B)
+          (sValid.bit(i) & !entries(i).pte.asBits.bit(5) & matchAsid).asBits
+        }.reduce(_ ## _)
+        prevGlobal := (0 until n).reverse.map { i =>
+          (sValid.bit(i) & entries(i).pte.asBits.bit(5)).asBits
+        }.reduce(_ ## _)
+        DitDahA1Formal.assertActive(!prevInv | (sValid === 0.B(n)), "translation_stlb_invalidate_clears_all")
+        DitDahA1Formal.assertActive(!prevSfenceAll | (sValid === 0.B(n)), "translation_stlb_sfence_all_clears_all")
+        DitDahA1Formal.assertActive(
+          !prevSfenceAsid | ((sValid & prevAsidMatchNonGlobal) === 0.B(n)),
+          "translation_stlb_sfence_asid_clears_non_global"
+        )
+        DitDahA1Formal.assertActive(
+          !prevSfenceAsid | ((sValid & prevGlobal) === prevGlobal),
+          "translation_stlb_sfence_asid_preserves_global"
+        )
+        DitDahA1Formal.assertActive(
+          !prevSatpSwitch | ((sValid & prevValid) === prevValid),
+          "translation_stlb_satp_switch_retains_valid"
+        )
+        DitDahA1Formal.assertActive(!prevSt5Maint | (state =/= 6.U(3)), "translation_stlb_no_hit_on_maint_s5")
+        DitDahA1Formal.assertActive(!prevSt6Maint | (state =/= 4.U(3)), "translation_stlb_no_resp_on_maint_s6")
+        refillAllowed.foreach { ra =>
+          DitDahA1Formal.assertActive(!prevMaint | !ra, "translation_stlb_maint_clears_refill")
+        }
+      DitDahA1Formal.cover(parameter):
+        val mValid = maintenance.map(_.valid).getOrElse(false.B)
+        val mFence = maintenance.map(_.fence).getOrElse(false.B)
+        val mAddrV = maintenance.map(_.addressValid).getOrElse(false.B)
+        val mAsidV = maintenance.map(_.asidValid).getOrElse(false.B)
+        DitDahA1Formal.coverActive((state === 6.U(3)) & !maintaining & !cancelled & refillAllowed.getOrElse(false.B), "translation_cover_stlb_hit")
+        DitDahA1Formal.coverActive(mValid & mFence & !mAddrV & mAsidV & (sValid =/= 0.B(n)), "translation_cover_stlb_sfence_asid")
+        DitDahA1Formal.coverActive(mValid & !mFence & !invalidate.getOrElse(false.B) & (sValid =/= 0.B(n)), "translation_cover_stlb_satp_retain")
+    }
+
   def lsu(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1LsuIO],

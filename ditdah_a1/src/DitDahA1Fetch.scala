@@ -31,6 +31,7 @@ class DitDahA1FetchIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val translationLocalReady = Option.when(parameter.enableTranslation && parameter.fastFetchLocal)(Flipped(Bool()))
   val translationLocalResponseValid = Option.when(parameter.enableTranslation && parameter.fastFetchLocal)(Flipped(Bool()))
   val memory = Aligned(new MemoryPort(parameter))
+  val iCacheMiss = Option.when(parameter.enableCounters && parameter.hpmCounters > 0 && parameter.iCacheBytes != 0)(Aligned(Bool()))
   val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
 
 private class FetchOwner(parameter: DitDahA1Parameter) extends Bundle:
@@ -142,6 +143,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       val narrow = if parameter.enableC then (c.io.checkSize === 1.U(3)).?(DitDahA1Memory.executable(parameter, c.io.checkAddress, 2), ordinary) else ordinary
       val permitted = (pmpPermitted & narrow) | (refillDebug & DitDahA1Memory.debugWindow(parameter, c.io.checkAddress, c.io.checkSize))
       c.io.allowed := (if wide then refillCheck & permitted else permitted)
+      io.iCacheMiss.foreach(_ := c.io.miss.get)
       io.memory :<>= c.io.downstream
     }
     val ordinaryDemand = if wide then narrowDemand.?(
@@ -186,10 +188,15 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           fw(i) := selectLineWord(data, (wordIdx + (i + 1).U(4)).asBits.bits(3, 0).asUInt)
       }
     val lineBaseAddr = (demandAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt
+    def balOr(xs: Seq[Referable[Bool]])(using Block): Referable[Bool] =
+      var cur = xs
+      while cur.size > 1 do
+        cur = cur.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq
+      cur.head
     val pmpSplitsLine = if wideUncached then io.pmp.map { cfg =>
       val wb = parameter.physicalAddressBits - 2
-      (0 until parameter.pmpEntries).map(i => cfg.address.asBits.bits((i + 1) * wb - 1, i * wb + 4) ===
-        demandAddress.asBits.bits(parameter.physicalAddressBits - 1, 6)).reduce(_ | _)
+      balOr((0 until parameter.pmpEntries).map(i => cfg.address.asBits.bits((i + 1) * wb - 1, i * wb + 4) ===
+        demandAddress.asBits.bits(parameter.physicalAddressBits - 1, 6)))
     }.getOrElse(false.B) else false.B
     val lineOk = if wideUncached then
       DitDahA1Memory.executable(parameter, lineBaseAddr, 64) & (demandPbmt === 0.U(2)) & !debugging & !pmpSplitsLine
@@ -208,7 +215,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       else false.B
     val fastPageOk = Option.when(fastC)(RegInit(false.B))
     val pmpAnyLocked = if parameter.pmpEntries == 0 then false.B else
-      (0 until parameter.pmpEntries).map(i => io.pmp.get.config.asBits.bit(i * 8 + 7)).reduce(_ | _)
+      balOr((0 until parameter.pmpEntries).map(i => io.pmp.get.config.asBits.bit(i * 8 + 7)))
     val curPhys = physicalAddress.getOrElse(packet.pc)
     val fastLen = (response.bits.data.asBits.bits(1, 0) === 3.B(2)).?(4.U(12), 2.U(12))
     val samePageOff = (packet.pc.asBits.bits(11, 0).asUInt + fastLen).asBits.bits(11, 0)

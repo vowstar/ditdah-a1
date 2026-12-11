@@ -25,6 +25,7 @@ class DitDahA1InstructionCacheIO(parameter: DitDahA1Parameter) extends HWBundle(
   val checkValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val localCheckValid = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val allowed = Flipped(Bool())
+  val miss = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Aligned(Bool()))
 
 @generator
 object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1InstructionCacheIO, DitDahA1UnitProbe]:
@@ -188,6 +189,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       (banks.U(parameter.fetchCountBits) - address.asBits.bits(bankBits + 1, 2).asUInt).asBits.bits(parameter.fetchCountBits - 1, 0).asUInt,
       1.U(parameter.fetchCountBits))
     val lookupHit = lookup & hit & !abort
+    io.miss.foreach(_ := lookup & !abort & !hit & !bypass)
     localLookupHit := lookup & hit & !killed
     up.response.valid := lookupHit | (state === 5.U(3))
     io.localResponseValid.foreach(_ := localLookupHit | (state === 5.U(3)))

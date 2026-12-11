@@ -310,7 +310,15 @@ object DitDahA1VectorFormal:
     respSetVsDirty: Referable[Bool],
     groupReadActive: Referable[Bool],
     anyFastTlbValid: Referable[Bool],
-    splitDraining: Referable[Bool]
+    splitDraining: Referable[Bool],
+    vtlbFlush: Referable[Bool],
+    anyVtlbValid: Referable[Bool],
+    vtlbPageHit: Referable[Bool],
+    vtlbRoStoreHit: Referable[Bool],
+    vtlbCrossPrivHit: Referable[Bool],
+    vtlbRefillOk: Referable[Bool],
+    fastLaunchGo: Referable[Bool],
+    anyFastSplitValid: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -350,6 +358,19 @@ object DitDahA1VectorFormal:
         !prevFlush | (!anyFastTlbValid & !splitDraining),
         "vlsu_flush_clears_fast_tlb_and_split"
       )
+      if parameter.enableTranslation then
+        val prevVtlbFlush = RegInit(false.B)
+        prevVtlbFlush := vtlbFlush
+        DitDahA1Formal.assertActive(
+          !prevVtlbFlush | (!anyVtlbValid & !anyFastTlbValid & !vtlbRefillOk & !anyFastSplitValid),
+          "vlsu_vtlb_flush_clears_all"
+        )
+        DitDahA1Formal.assertActive(
+          !(vtlbFlush & fastLaunchGo),
+          "vlsu_vtlb_flush_suppresses_fast_launch"
+        )
+        DitDahA1Formal.assertActive(!vtlbRoStoreHit, "vlsu_vtlb_no_ro_store_hit")
+        DitDahA1Formal.assertActive(!vtlbCrossPrivHit, "vlsu_vtlb_no_cross_priv_hit")
 
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(fastRespBypass, "vlsu_cover_fast_resp_bypass")
@@ -359,6 +380,11 @@ object DitDahA1VectorFormal:
         prevWideVrfWrCov & !reqIsStore & inResp & respSetVsDirty,
         "vec_cover_wide_wr_to_resp_dirty"
       )
+      if parameter.enableTranslation then
+        val prevVtlbFlushCov = RegInit(false.B)
+        prevVtlbFlushCov := vtlbFlush
+        DitDahA1Formal.coverActive(vtlbPageHit, "vlsu_cover_vtlb_hit")
+        DitDahA1Formal.coverActive(prevVtlbFlushCov & !anyVtlbValid, "vlsu_cover_vtlb_flush_clear")
 
     DitDahA1Formal.liveness(parameter):
       DitDahA1Formal.assertEventually(!io.req.ready, io.req.ready, "vlsu_live_returns_idle")

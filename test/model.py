@@ -1080,7 +1080,8 @@ class Model:
                     modes = (1 << 62) | (int(self.config.get('enableSupervisorMode', False)) << 61) | (int(self.config.get('enableUserMode', False)) << 60)
                     if self.config.get('enableHypervisorMode'):
                         modes |= 3 << 58
-                    self.csrs[address] = (value & ((1 << 63) | modes)) | (value & 3 if value & 3 != 3 else 0)
+                    sel = value & 0x1f if ((value >> 5) & ((1 << 53) - 1)) == 0 and (value & 0x1f) <= 17 else 0
+                    self.csrs[address] = (value & ((1 << 63) | modes)) | sel
                 return
         if address in (0x14d, 0x24d):
             self.csrs[address] = value & MASK

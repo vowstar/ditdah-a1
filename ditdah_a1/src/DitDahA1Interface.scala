@@ -135,6 +135,28 @@ class PmpState(parameter: DitDahA1Parameter) extends Bundle:
   val config = Aligned(UInt(parameter.pmpEntries * 8))
   val address = Aligned(UInt(parameter.pmpEntries * (parameter.physicalAddressBits - 2)))
 
+class HpmExternalEvents extends Bundle:
+  val iCacheMiss = Aligned(Bool())
+  val dCacheMiss = Aligned(Bool())
+  val iTlbMiss = Aligned(Bool())
+  val dTlbMiss = Aligned(Bool())
+  val sTlbMiss = Aligned(Bool())
+
+class HpmEvents(parameter: DitDahA1Parameter) extends Bundle:
+  val branches = Aligned(UInt(parameter.issueCountBits))
+  val branchMispredicts = Aligned(Bool())
+  val jumps = Aligned(UInt(parameter.issueCountBits))
+  val loads = Aligned(UInt(parameter.issueCountBits))
+  val stores = Aligned(UInt(parameter.issueCountBits))
+  val atomics = Aligned(Bool())
+  val vectorOps = Aligned(Bool())
+  val iCacheMiss = Aligned(Bool())
+  val dCacheMiss = Aligned(Bool())
+  val iTlbMiss = Aligned(Bool())
+  val dTlbMiss = Aligned(Bool())
+  val sTlbMiss = Aligned(Bool())
+  val pipelineStall = Aligned(Bool())
+
 class FetchRequest extends Bundle:
   val pc = Aligned(UInt(64))
   val tag = Aligned(UInt(8))
@@ -381,6 +403,7 @@ class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val instruction = Aligned(new MemoryPort(parameter))
   val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
   val data = Aligned(new MemoryPort(parameter))
+  val dCacheMiss = Option.when(parameter.enableCounters && parameter.hpmCounters > 0 && parameter.dCacheBytes != 0)(Flipped(Bool()))
   val wideMem = Option.when(parameter.hasNativeVectorMemory)(Aligned(new VectorWideMemPort(parameter)))
   val status = Aligned(new StatusBundle)
 
@@ -403,6 +426,7 @@ class DitDahA1FrontendIO(parameter: DitDahA1Parameter) extends HWBundle(paramete
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(UInt(64)))
   val output = Aligned(new Decoupled(new InstructionGroup(parameter.issueWidth, parameter.enableHypervisorMode)))
   val memory = Aligned(new MemoryPort(parameter))
+  val iCacheMiss = Option.when(parameter.enableCounters && parameter.hpmCounters > 0 && parameter.iCacheBytes != 0)(Aligned(Bool()))
   val fetchLine = Option.when(parameter.wideUncachedFetch)(Flipped(UInt(512)))
 
 class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
@@ -456,5 +480,6 @@ class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val redirect = Aligned(Bool())
   val redirectPc = Aligned(UInt(64))
   val data = Aligned(new MemoryPort(parameter))
+  val hpmExternal = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Flipped(new HpmExternalEvents))
   val wideMem = Option.when(parameter.hasNativeVectorMemory)(Aligned(new VectorWideMemPort(parameter)))
   val status = Aligned(new StatusBundle)

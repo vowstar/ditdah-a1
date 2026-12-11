@@ -13,6 +13,7 @@ case class DitDahA1Parameter(
   tlbEntries: Int = 0,
   iTlbEntries: Int = 0,
   dTlbEntries: Int = 0,
+  l2TlbEntries: Int = 0,
   asidBits: Int = 0,
   iCacheBytes: Int = 32768,
   iCacheWays: Int = 1,
@@ -119,9 +120,10 @@ case class DitDahA1Parameter(
   require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
   require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must select Bare, Sv39 or Sv48")
   require(Set(0, 2, 4).contains(tlbEntries), "tlbEntries must be zero, two or four")
-  require(Set(0, 2, 4).contains(iTlbEntries), "iTlbEntries must be zero, two or four")
-  require(Set(0, 2, 4).contains(dTlbEntries), "dTlbEntries must be zero, two or four")
-  require(Set(0, 4).contains(asidBits), "asidBits must be zero or four")
+  require(Set(0, 2, 4, 8).contains(iTlbEntries), "iTlbEntries must be zero, two, four or eight")
+  require(Set(0, 2, 4, 8).contains(dTlbEntries), "dTlbEntries must be zero, two, four or eight")
+  require(Set(0, 16, 32).contains(l2TlbEntries), "l2TlbEntries must be zero, sixteen or thirty-two")
+  require(Set(0, 4, 9).contains(asidBits), "asidBits must be zero, four or nine")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits), "resetVector must fit the physical address space")
   require((resetVector & 1) == 0, "resetVector must be halfword aligned")
   require(iCacheBytes == 0 || (powerOfTwo(iCacheBytes) && iCacheBytes >= 8192 && iCacheBytes <= 65536), "iCacheBytes must be a power of two between 8192 and 65536")
@@ -136,7 +138,7 @@ case class DitDahA1Parameter(
   require(Set(128, 256).contains(coherentDataBits), "coherentDataBits must be 128 or 256")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
   require(Set(1, 2, 4).contains(axiMemPorts), "axiMemPorts must be 1, 2, or 4")
-  require(Set(0, 16, 64).contains(pmpEntries), "pmpEntries must be 0, 16 or 64")
+  require(Set(0, 16, 32, 64).contains(pmpEntries), "pmpEntries must be 0, 16, 32 or 64")
 
   require(Set(1, 2).contains(loadQueueEntries), "loadQueueEntries must be one or two")
   require(hpmCounters >= 0 && hpmCounters <= 29, "hpmCounters must be between zero and 29")
@@ -215,7 +217,7 @@ case class DitDahA1Parameter(
     require(!enableSvnapot || enableTranslation, "Svnapot requires paged translation")
     require(!enableSsnpm || enableSupervisorMode, "Ssnpm requires supervisor mode")
     require(virtualAddressBits == 0 || enableSupervisorMode, "Paged translation requires supervisor mode")
-    require(pmpEntries == 0 || pmpEntries == 16, "RTL supports zero or sixteen PMP entries")
+    require(Set(0, 16, 32).contains(pmpEntries), "RTL supports zero, sixteen or thirty-two PMP entries")
     require(!enableSupervisorMode || (enableUserMode && enableInterrupts), "Supervisor mode requires user mode and interrupts")
 
   def validateRtl(): Unit =
@@ -281,8 +283,8 @@ case class DitDahA1Parameter(
     }
   def enableDebugMemory: Boolean = enableJtag && debugBase.nonEmpty
   def atomicTranslationEntries: Int = if enableTranslation && enableA && dTlbEntries == 0 then 1 else 0
-  def preciseTranslationMaintenance: Boolean = hasTranslationCache && (asidBits != 0 || iTlbEntries != 0 || dTlbEntries != 0 || atomicTranslationEntries != 0)
-  def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || atomicTranslationEntries != 0
+  def preciseTranslationMaintenance: Boolean = hasTranslationCache && (asidBits != 0 || iTlbEntries != 0 || dTlbEntries != 0 || l2TlbEntries != 0 || atomicTranslationEntries != 0)
+  def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || l2TlbEntries != 0 || atomicTranslationEntries != 0
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
   def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && storeBufferEntries == 0 && dCacheMshrs == 1 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
@@ -359,6 +361,7 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "tlbEntries" -> writeJs(p.tlbEntries),
       "iTlbEntries" -> writeJs(p.iTlbEntries),
       "dTlbEntries" -> writeJs(p.dTlbEntries),
+      "l2TlbEntries" -> writeJs(p.l2TlbEntries),
       "asidBits" -> writeJs(p.asidBits),
       "iCacheBytes" -> writeJs(p.iCacheBytes),
       "iCacheWays" -> writeJs(p.iCacheWays),
@@ -464,6 +467,7 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         tlbEntries = get("tlbEntries", d.tlbEntries),
         iTlbEntries = get("iTlbEntries", d.iTlbEntries),
         dTlbEntries = get("dTlbEntries", d.dTlbEntries),
+        l2TlbEntries = get("l2TlbEntries", d.l2TlbEntries),
         asidBits = get("asidBits", d.asidBits),
         iCacheBytes = get("iCacheBytes", d.iCacheBytes),
         iCacheWays = get("iCacheWays", d.iCacheWays),

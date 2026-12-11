@@ -24,6 +24,88 @@ class VecRobEntry extends Bundle:
   val vsetVill = Aligned(Bool())
   val vsetVtypeLo = Aligned(UInt(8))
 
+private object DitDahA1BackendHpm:
+  def connect(
+      parameter: DitDahA1Parameter,
+      io: Interface[DitDahA1BackendIO],
+      csr: Instance[DitDahA1CsrIO, DitDahA1UnitProbe],
+      retired: Referable[Bool],
+      retireFault: Referable[Bool],
+      commitCount: Referable[UInt],
+      retirement: Referable[Vec[ResultPacket]],
+      issuedOp0: Referable[UInt],
+      lane0Mispred: Referable[Bool],
+      conditional: Referable[Bool],
+      lane1Mispred: Referable[Bool],
+      conditional1: Referable[Bool],
+      lane2Mispred: Referable[Bool],
+      conditional2: Referable[Bool],
+      lateRedirect: Referable[Bool],
+      decodedValid: Referable[Bool],
+      issued: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val width = parameter.issueWidth
+    val countBits = parameter.issueCountBits
+    csr.io.hpmEvents.foreach { ev =>
+      val cleanRetire = retired & !retireFault
+      def countLanes(pred: Referable[ResultPacket] => Referable[Bool]): Referable[UInt] =
+        (0 until width).map { lane =>
+          val active = cleanRetire & (lane.U < commitCount) & pred(retirement(lane))
+          if countBits == 1 then active.asBits.asUInt else (0.B(countBits - 1) ## active.asBits).asUInt
+        }.reduce((a, b) => (a + b).asBits.bits(countBits - 1, 0).asUInt)
+      def isCompressed(p: Referable[ResultPacket]): Referable[Bool] =
+        parameter.enableC.B & (p.instruction.length === 2.U(3))
+      ev.branches := countLanes { p =>
+        val insn = p.instruction.instruction.asBits
+        val isC = isCompressed(p)
+        (!isC & (insn.bits(6, 0) === 0x63.B(7))) |
+          (isC & (insn.bits(1, 0) === 1.B(2)) & (insn.bits(15, 14) === 3.B(2)))
+      }
+      ev.jumps := countLanes { p =>
+        val insn = p.instruction.instruction.asBits
+        val isC = isCompressed(p)
+        (!isC & ((insn.bits(6, 0) === 0x6f.B(7)) | (insn.bits(6, 0) === 0x67.B(7)))) |
+          (isC & (((insn.bits(1, 0) === 1.B(2)) & (insn.bits(15, 13) === 5.B(3))) |
+            ((insn.bits(1, 0) === 2.B(2)) & (insn.bits(15, 13) === 4.B(3)) &
+              (insn.bits(6, 2) === 0.B(5)) & (insn.bits(11, 7) =/= 0.B(5)))))
+      }
+      ev.loads := countLanes { p =>
+        val insn = p.instruction.instruction.asBits
+        val isC = isCompressed(p)
+        val cLoad = isC & ((((insn.bits(1, 0) === 0.B(2)) | (insn.bits(1, 0) === 2.B(2))) &
+          ((insn.bits(15, 13) === 1.B(3)) | (insn.bits(15, 13) === 2.B(3)) | (insn.bits(15, 13) === 3.B(3)))) |
+          (parameter.enableZcb.B & (insn.bits(1, 0) === 0.B(2)) & (insn.bits(15, 11) === 0x10.B(5))))
+        val wLoad = !isC & !p.vector.getOrElse(false.B) & ((insn.bits(6, 0) === 0x03.B(7)) |
+          (insn.bits(6, 0) === 0x07.B(7)) | (p.load & !p.atomic & (insn.bits(6, 0) =/= 0x0f.B(7))))
+        cLoad | wLoad
+      }
+      ev.stores := countLanes { p =>
+        val insn = p.instruction.instruction.asBits
+        val isC = isCompressed(p)
+        val cStore = isC & ((((insn.bits(1, 0) === 0.B(2)) | (insn.bits(1, 0) === 2.B(2))) &
+          ((insn.bits(15, 13) === 5.B(3)) | (insn.bits(15, 13) === 6.B(3)) | (insn.bits(15, 13) === 7.B(3)))) |
+          (parameter.enableZcb.B & (insn.bits(1, 0) === 0.B(2)) & (insn.bits(15, 11) === 0x11.B(5))))
+        val wStore = !isC & !p.vector.getOrElse(false.B) & ((insn.bits(6, 0) === 0x23.B(7)) |
+          (insn.bits(6, 0) === 0x27.B(7)) | (p.store & !p.atomic & (insn.bits(6, 0) =/= 0x0f.B(7))))
+        cStore | wStore
+      }
+      ev.atomics := cleanRetire & retirement(0).atomic
+      ev.vectorOps := cleanRetire & retirement(0).vector.getOrElse(false.B)
+      val isJalr0 = issuedOp0 === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)
+      val rawBrMispred = (lane0Mispred & (conditional | isJalr0)) |
+        (lane1Mispred & conditional1) | (lane2Mispred & conditional2) | lateRedirect
+      val brMispredReg = RegInit(false.B); brMispredReg := rawBrMispred
+      val stallReg = RegInit(false.B); stallReg := decodedValid & !issued
+      ev.branchMispredicts := brMispredReg
+      ev.pipelineStall := stallReg
+      val ext = io.hpmExternal.get
+      ev.iCacheMiss := ext.iCacheMiss
+      ev.dCacheMiss := ext.dCacheMiss
+      ev.iTlbMiss := ext.iTlbMiss
+      ev.dTlbMiss := ext.dTlbMiss
+      ev.sTlbMiss := ext.sTlbMiss
+    }
+
 @generator
 object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA1BackendIO, DitDahA1Probe]:
   override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1Backend"
@@ -453,7 +535,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val firedLane = Wire(UInt(2)); firedLane := 0.U(2)
     io.earlyLoad.foreach { e =>
       val pmpAnyLocked: Referable[Bool] = if parameter.pmpEntries == 0 then false.B else
-        (0 until parameter.pmpEntries).map(i => csr.io.pmp.get.config.asBits.bit(i * 8 + 7) | (csr.io.pmp.get.config.asBits.bits(i * 8 + 4, i * 8 + 3) =/= 0.B(2))).reduce(_ | _)
+        var cur: Seq[Referable[Bool]] = (0 until parameter.pmpEntries).map(i =>
+          csr.io.pmp.get.config.asBits.bit(i * 8 + 7) | (csr.io.pmp.get.config.asBits.bits(i * 8 + 4, i * 8 + 3) =/= 0.B(2)))
+        while cur.size > 1 do
+          cur = cur.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq
+        cur.head
       val bareMMode = (csr.io.dataPrivilege === 3.U(2)) & !pmpAnyLocked & !debugging & !stepping & !triggersActive & noOlderStore & !sleeping
       val isStoreOp = (0 until width).map { l =>
         val p = decodedPackets(l)
@@ -1383,6 +1469,15 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       retrySplitStore(csr, retire.bits, retired, issuedPacket, takeAnyInterrupt, enterDebug)
     else false.B
     val (pmpUpdate, translationUpdate) = connectTranslationMaintenance(parameter, io, retire, retired)
+    vector.foreach { v =>
+      v.io.tlbInvalidate.foreach { inv =>
+        inv := (retired & (translationUpdate | pmpUpdate | retire.bits.csrWrite |
+          retire.bits.mret | retire.bits.sret | retire.bits.instruction.fault)) |
+          takeAnyInterrupt | enterDebug |
+          io.invalidateTranslation.getOrElse(false.B) |
+          io.translationMaintenance.map(_.valid).getOrElse(false.B)
+      }
+    }
     val redirect = takeAnyInterrupt | (retired & (retire.bits.instruction.fault | retire.bits.mret | retire.bits.sret |
       pmpUpdate | translationUpdate | retire.bits.fenceI)) | enterWfi | enterDebug | icountFlush |
       (parameter.enableJtag.B & postTriggerDebug)
@@ -1631,6 +1726,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     connectRetireAndCsr(parameter, io, gpr, csr, lsu, vector, retire, retired, retireCount, retirement,
       debugging, debugBreak, debugTriggerBreak, debugReturn, nmiReturn, enterWfi, enterDebug, takeInterrupt, takeRnmi, interruptCause,
       issued, stepping, sleeping, resumePc, stepIssued, sleep)
+    DitDahA1BackendHpm.connect(
+      parameter, io, csr, retired, retire.bits.instruction.fault, commitCount, retirement,
+      issuedPacket.decoded.operation, lane0Mispred, conditional, lane1Mispred, conditional1,
+      lane2Mispred, conditional2, lateRedirect, decodedValid, issued
+    )
     val appendToExtra = append & (!memoryAdvance | laneMemFault)
     val execAppendToExtra = execAppend & (!memoryAdvance | laneMemFault)
     val executedCount = lane0Mispred.?(1.U(countBits), if width >= 2 then lane1Mispred.?(2.U(countBits), issuedCount) else issuedCount)

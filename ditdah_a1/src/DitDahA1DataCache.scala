@@ -20,6 +20,7 @@ class DitDahA1DataCacheIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val downstream = Aligned(new MemoryPort(parameter))
   val probe = Flipped(new CacheProbePort(parameter))
   val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
+  val miss = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Aligned(Bool()))
 
 class DataCacheContext(parameter: DitDahA1Parameter) extends Bundle:
   private val wayBits = if parameter.dCacheWays <= 1 then 1 else Integer.numberOfTrailingZeros(parameter.dCacheWays)
@@ -422,6 +423,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val hitData = (hitRaw.asBits & readMask.asBits).asUInt
     val refillData = ((down.response.bits.data >> shift).asBits & readMask.asBits).asUInt
     val hitResponse = (state === 1.U(3)) & ((eligible & hit) | localStoreHit)
+    io.miss.foreach(_ := (state === 1.U(3)) & cacheable & !hit)
     if ways == 2 then
       val bit = (1.U(sets) << index).asBits.bits(sets - 1, 0)
       when(hitResponse | wordFilling | publish | storeUpdating) {
