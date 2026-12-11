@@ -22,6 +22,7 @@ class DebugCsrPort extends Bundle:
 class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
   val retiredCount = Option.when(parameter.enableCounters)(Flipped(UInt(parameter.issueCountBits)))
+  val hpmEvents = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Flipped(new HpmEvents(parameter)))
   val debug = Option.when(parameter.enableJtag)(Aligned(new DebugCsrPort))
   val triggerCsr = Option.when(parameter.triggerCount > 0)(Aligned(new TriggerCsrPort))
   val fpEnabled = Option.when(parameter.floatingPointBits != 0)(Aligned(Bool()))
@@ -356,44 +357,104 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val cycle = RegInit(0.U(64))
       val instret = RegInit(0.U(64))
       val hpm = Seq.fill(parameter.hpmCounters)(RegInit(0.U(64)))
-      val selectors = Seq.fill(parameter.hpmCounters)(RegInit(0.U(2)))
+      val selectors = Seq.fill(parameter.hpmCounters)(RegInit(0.U(5)))
       val filterBits = if parameter.enableHypervisorMode then 5 else 3
       val filters = Seq.fill(parameter.hpmCounters)(RegInit(0.U(filterBits)))
       val flags = Seq.fill(parameter.hpmCounters)(RegInit(false.B))
+      val cb = parameter.issueCountBits
+      def flagDelta(b: Referable[Bool]): Referable[UInt] =
+        if cb == 1 then b.asBits.asUInt else (0.B(cb - 1) ## b.asBits).asUInt
+      val hpmEventTable: Seq[Referable[UInt]] = if parameter.hpmCounters > 0 then
+        val ev = io.hpmEvents.get
+        val isExc = io.trap & !io.trapCause.asBits.bit(63)
+        val isIrq = io.trap & io.trapCause.asBits.bit(63)
+        Seq(
+          0.U(cb),
+          1.U(cb),
+          io.retiredCount.get,
+          ev.branches,
+          flagDelta(ev.branchMispredicts),
+          ev.jumps,
+          ev.loads,
+          ev.stores,
+          flagDelta(ev.atomics),
+          flagDelta(ev.vectorOps),
+          flagDelta(ev.iCacheMiss),
+          flagDelta(ev.dCacheMiss),
+          flagDelta(ev.iTlbMiss),
+          flagDelta(ev.dTlbMiss),
+          flagDelta(ev.sTlbMiss),
+          flagDelta(ev.pipelineStall),
+          flagDelta(isExc),
+          flagDelta(isIrq)
+        )
+      else Seq.empty
+      def selectHpmDelta(sel: Referable[UInt]): Referable[UInt] =
+        var cur = hpmEventTable.padTo(32, 0.U(cb))
+        var bit = 0
+        while cur.size > 1 do
+          val s = sel.asBits.bit(bit)
+          cur = cur.grouped(2).map(g => s.?(g(1), g(0))).toSeq
+          bit += 1
+        cur.head
+      def balOr(xs: Seq[Referable[Bool]]): Referable[Bool] =
+        if xs.isEmpty then false.B
+        else
+          var cur = xs
+          while cur.size > 1 do
+            cur = cur.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq
+          cur.head
+      def addSmallPrefix(counter: Referable[UInt], delta: Referable[UInt], deltaBits: Int): (Referable[UInt], Referable[Bool]) =
+        val cBits = counter.asBits
+        val lowSum = (0.U(deltaBits + 1) + cBits.bits(deltaBits - 1, 0).asUInt + delta).asBits
+        val lowOut = lowSum.bits(deltaBits - 1, 0)
+        val carryIn = lowSum.bit(deltaBits)
+        val hiWidth = 64 - deltaBits
+        var ones = (0 until hiWidth).map(k => cBits.bit(deltaBits + k))
+        var step = 1
+        while step < hiWidth do
+          val prev = ones
+          ones = (0 until hiWidth).map(k => if k >= step then prev(k) & prev(k - step) else prev(k))
+          step <<= 1
+        val hiOut = (0 until hiWidth).reverse.map { k =>
+          (cBits.bit(deltaBits + k) ^ (if k == 0 then carryIn else carryIn & ones(k - 1))).asBits
+        }.reduce(_ ## _)
+        ((hiOut ## lowOut).asUInt, carryIn & ones(hiWidth - 1))
       for (address, register, mask) <- Seq((0x320, inhibit, inhibitMask)) ++
           mcounteren.map((0x306, _, countMask)) ++ scounteren.map((0x106, _, countMask)) ++ hcounteren.map((0x606, _, countMask)) do
         when(readAddress === address.U(12)) { io.readData := register; implementedLegal := true.B }
         when(io.write & (writeAddress === address.U(12))) { register := (io.writeData.asBits.bits(31, 0) & mask.B(32)).asUInt }
       for (index, register, delta) <- Seq((0, cycle, 1.U(parameter.issueCountBits)), (2, instret, io.retiredCount.get)) do
-        when(!inhibit.asBits.bit(index) & !debugStopCount) { register := (register + delta).asBits.bits(63, 0).asUInt }
+        val (nextVal, _) = addSmallPrefix(register, delta, cb)
+        when(!inhibit.asBits.bit(index) & !debugStopCount) { register := nextVal }
         when(io.write & (writeAddress === (0xb00 + index).U(12))) { register := io.writeData }
       val requests = (0 until parameter.hpmCounters).map { index =>
         val filtering = filters(index).asBits
         val hostBlocked = (privilege === 3.U(2)).?(filtering.bit(filterBits - 1),
           (privilege === 1.U(2)).?(filtering.bit(filterBits - 2), filtering.bit(filterBits - 3)))
         val blocked = if parameter.enableHypervisorMode then virtualMode.?((privilege === 1.U(2)).?(filtering.bit(1), filtering.bit(0)), hostBlocked) else hostBlocked
-        val delta = (selectors(index) === 1.U(2)).?(1.U(parameter.issueCountBits),
-          (selectors(index) === 2.U(2)).?(io.retiredCount.get, 0.U(parameter.issueCountBits)))
-        val total = (0.U(65) + hpm(index) + delta).asBits
+        val delta = selectHpmDelta(selectors(index))
+        val (nextVal, overflowed) = addSmallPrefix(hpm(index), delta, cb)
         val writing = io.write & (writeAddress === (0xb03 + index).U(12))
         val writingEvent = io.write & (writeAddress === (0x323 + index).U(12))
         val request = Wire(Bool())
         request := false.B
         when(!inhibit.asBits.bit(index + 3) & !debugStopCount & !blocked & !writing) {
-          hpm(index) := total.bits(63, 0).asUInt
-          when(total.bit(64)) { flags(index) := true.B; request := !flags(index) & !writingEvent }
+          hpm(index) := nextVal
+          when(overflowed) { flags(index) := true.B; request := !flags(index) & !writingEvent }
         }
         when(writing) { hpm(index) := io.writeData }
         when(io.write & (writeAddress === (0x323 + index).U(12))) {
-          val selection = io.writeData.asBits.bits(1, 0).asUInt
-          selectors(index) := (selection === 3.U(2)).?(0.U(2), selection)
+          val selection = io.writeData.asBits.bits(4, 0).asUInt
+          val upperZero = io.writeData.asBits.bits(57, 5) === 0.B(53)
+          selectors(index) := (upperZero & (selection <= 17.U(5))).?(selection, 0.U(5))
           val mask = if parameter.enableHypervisorMode then 31 else 4 | (if parameter.enableSupervisorMode then 2 else 0) | (if parameter.enableUserMode then 1 else 0)
           filters(index) := (io.writeData.asBits.bits(62, 63 - filterBits) & mask.B(filterBits)).asUInt
           flags(index) := io.writeData.asBits.bit(63)
         }
         request
       }
-      overflowRequest.foreach(_ := requests.foldLeft[Referable[Bool]](false.B)(_ | _))
+      overflowRequest.foreach(_ := balOr(requests))
       val values: Seq[Referable[UInt]] = Seq(cycle, virtualMode.?(guestTime, effectiveTime), instret) ++ hpm ++ Seq.fill(29 - parameter.hpmCounters)(0.U(64))
       for index <- 0 until 32 do
         val machineAllowed = mcounteren.map(_.asBits.bit(index)).getOrElse(false.B)
@@ -408,7 +469,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           when(readAddress === (0xb00 + index).U(12)) { io.readData := values(index); implementedLegal := true.B }
         if index >= 3 then
           val event = if index < parameter.hpmCounters + 3 then
-            flags(index - 3).asBits ## filters(index - 3).asBits ## 0.B(61 - filterBits) ## selectors(index - 3).asBits else 0.B(64)
+            flags(index - 3).asBits ## filters(index - 3).asBits ## 0.B(58 - filterBits) ## selectors(index - 3).asBits else 0.B(64)
           when(readAddress === (0x320 + index).U(12)) { io.readData := event.asUInt; implementedLegal := true.B }
       if parameter.enableSupervisorMode && parameter.hpmCounters > 0 then
         val bits = flags.zipWithIndex.foldLeft[Referable[Bits]](0.B(32)) { case (value, (flag, index)) =>
@@ -785,14 +846,28 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val hwSeip = io.supervisorExternal.getOrElse(false.B)
       val sswiPulse = io.setSupervisorSoftware.getOrElse(false.B)
       val machineLevels = 0.B(2) ## inputs.external.asBits ## 0.B(3) ## inputs.timer.asBits ## 0.B(3) ## inputs.software.asBits ## 0.B(3)
+      def ge64Prefix(a: Referable[UInt], b: Referable[UInt]): Referable[Bool] =
+        val ab = a.asBits
+        val bb = b.asBits
+        var cur = (0 until 64 by 2).map { lo =>
+          val aC = ab.bits(lo + 1, lo)
+          val bC = bb.bits(lo + 1, lo)
+          (aC.asUInt < bC.asUInt, aC === bC)
+        }
+        while cur.size > 1 do
+          cur = cur.grouped(2).map { g =>
+            val ((loLt, loEq), (hiLt, hiEq)) = (g(0), g(1))
+            (hiLt | (hiEq & loLt), hiEq & loEq)
+          }.toIndexedSeq
+        !cur.head._1
       val supervisorLevels = if parameter.enableSupervisorMode then
         val software = softwarePending.get.asBits
-        val timer = if parameter.enableSstc then stce.get.?((effectiveTime >= stimecmp.get), software.bit(1)) else software.bit(1)
+        val timer = if parameter.enableSstc then stce.get.?(ge64Prefix(effectiveTime, stimecmp.get), software.bit(1)) else software.bit(1)
         val supExt = software.bit(2) | hwSeip
         mipSwSeipWire := software.bit(2)
         0.B(4) ## supExt.asBits ## 0.B(3) ## timer.asBits ## 0.B(3) ## software.bits(0, 0) ## 0.B(1)
       else 0.B(14)
-      val virtualTimer = guestTimerEnabled & (guestTime >= vstimecmp.getOrElse(0.U(64)))
+      val virtualTimer = guestTimerEnabled & ge64Prefix(guestTime, vstimecmp.getOrElse(0.U(64)))
       val pending = machineLevels | supervisorLevels | hvip.getOrElse(0.U(14)).asBits |
         virtualTimer.?(64.B(14), 0.B(14)) | (overflowPending.getOrElse(false.B).asBits ## 0.B(13))
       mipPendingWire := pending

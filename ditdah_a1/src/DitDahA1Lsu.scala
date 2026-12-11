@@ -206,7 +206,11 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val bareCheck = barePending.map(_ & (state === 1.U(stateBits))).getOrElse(false.B)
     val bareFastIssue = Wire(Bool()); bareFastIssue := false.B
     val pmpAnyLocked: Referable[Bool] = if parameter.pmpEntries == 0 then false.B else
-      (0 until parameter.pmpEntries).map(i => io.pmp.get.config.asBits.bit(i * 8 + 7) | (io.pmp.get.config.asBits.bits(i * 8 + 4, i * 8 + 3) =/= 0.B(2))).reduce(_ | _)
+      var cur: Seq[Referable[Bool]] = (0 until parameter.pmpEntries).map(i =>
+        io.pmp.get.config.asBits.bit(i * 8 + 7) | (io.pmp.get.config.asBits.bits(i * 8 + 4, i * 8 + 3) =/= 0.B(2)))
+      while cur.size > 1 do
+        cur = cur.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq
+      cur.head
     val fastCacheable64 = DitDahA1Memory.dataCacheable(parameter, (inputAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
     val fastCacheable8 = DitDahA1Memory.dataCacheable(parameter, (inputAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
     val heldAddress = physicalAddress.map(a => if cacheBlocks then
@@ -255,6 +259,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       pmp.io.privilege := (if parameter.enableTranslation then privilege.get
         else if checkRefill || fragments then (refilling | exact | preparing).?(privilege.get, io.privilege) else io.privilege)
       pmp.io.permissions.foreach(pmpPermissions := _)
+      DitDahA1CoreFormal.lsuPmp(parameter, io.pmp.get, checkedAddress, checkedSize, pmp.io.privilege, pmp.io.allowed)
       pmp.io.allowed
     val debugging = if parameter.enableTranslation then debugOrigin.getOrElse(false.B)
       else if checkRefill || fragments then (refilling | exact | preparing).?(debugOrigin.getOrElse(false.B), io.debugMode.getOrElse(false.B))

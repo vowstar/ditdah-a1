@@ -61,6 +61,12 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     io.wideMem.foreach(_ :<>= backend.io.wideMem.get)
     io.instruction :<>= frontend.io.memory
     frontend.io.fetchLine.foreach(_ := io.fetchLine.get)
+    val iTlbMissWire = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Wire(Bool()))
+    val dTlbMissWire = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Wire(Bool()))
+    val sTlbMissWire = Option.when(parameter.enableCounters && parameter.hpmCounters > 0)(Wire(Bool()))
+    iTlbMissWire.foreach(_ := false.B)
+    dTlbMissWire.foreach(_ := false.B)
+    sTlbMissWire.foreach(_ := false.B)
     if !parameter.enableTranslation then io.data :<>= backend.io.data
     else
       given ClockScope = ClockScope.posedge(io.clock)
@@ -81,9 +87,26 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       translation.io.ports(1).response.ready := dataTranslation.response.ready
       dataTranslation.response.valid := translation.io.registeredDataValid
       dataTranslation.response.bits :<= translation.io.registeredDataResponse
+      iTlbMissWire.foreach(_ := translation.io.iTlbMiss.get)
+      dTlbMissWire.foreach(_ := translation.io.dTlbMiss.get)
+      sTlbMissWire.foreach(_ := translation.io.sTlbMiss.get)
       if parameter.loadQueueEntries == 1 then
         DitDahA1MemoryArbiter.arbitrate(parameter, Seq(backend.io.data, translation.io.memory), io.data)
       else DitDahA1MemoryArbiter.dataTranslation(backend.io.data, translation.io.memory, io.data)
+    backend.io.hpmExternal.foreach { hpmExt =>
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      val icReg = RegInit(false.B); icReg := frontend.io.iCacheMiss.getOrElse(false.B)
+      val dcReg = RegInit(false.B); dcReg := io.dCacheMiss.getOrElse(false.B)
+      val itReg = RegInit(false.B); itReg := iTlbMissWire.get
+      val dtReg = RegInit(false.B); dtReg := dTlbMissWire.get
+      val stReg = RegInit(false.B); stReg := sTlbMissWire.get
+      hpmExt.iCacheMiss := icReg
+      hpmExt.dCacheMiss := dcReg
+      hpmExt.iTlbMiss := itReg
+      hpmExt.dTlbMiss := dtReg
+      hpmExt.sTlbMiss := stReg
+    }
     io.status :<= backend.io.status
     layer("DV"):
       probe.valid <== backend.probe.valid

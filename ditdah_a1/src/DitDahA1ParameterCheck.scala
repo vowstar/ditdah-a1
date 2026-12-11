@@ -232,15 +232,20 @@ object DitDahA1ParameterCheck:
       cached.validateCore()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
       assert(DitDahA1Config.document(cached)("implementation")("tlbEntries").num == entries)
-    for instruction <- Seq(0, 2, 4); data <- Seq(0, 2, 4); shared <- Seq(0, 2, 4); asid <- Seq(0, 4) do
-      val cached = paged.copy(iTlbEntries = instruction, dTlbEntries = data, tlbEntries = shared, asidBits = asid)
+    for instruction <- Seq(0, 2, 4, 8); data <- Seq(0, 2, 4, 8); shared <- Seq(0, 2, 4); l2 <- Seq(0, 16, 32); asid <- Seq(0, 4, 9) do
+      val cached = paged.copy(iTlbEntries = instruction, dTlbEntries = data, tlbEntries = shared, l2TlbEntries = l2, asidBits = asid)
       cached.validateCore()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
+      assert(DitDahA1Config.document(cached)("implementation")("l2TlbEntries").num == l2)
     rejects { paged.copy(iTlbEntries = 1); () }
-    rejects { paged.copy(dTlbEntries = 8); () }
+    rejects { paged.copy(dTlbEntries = 16); () }
+    rejects { paged.copy(l2TlbEntries = 8); () }
+    rejects { paged.copy(l2TlbEntries = 64); () }
     rejects { supervisor.copy(iTlbEntries = 2).validateCore() }
     rejects { supervisor.copy(dTlbEntries = 2).validateCore() }
+    rejects { supervisor.copy(l2TlbEntries = 16).validateCore() }
     rejects { paged.copy(asidBits = 2); () }
+    rejects { paged.copy(asidBits = 16); () }
     rejects { supervisor.copy(asidBits = 4).validateCore() }
     rejects { supervisor.copy(asidBits = 4).validateBackend() }
     supervisor.copy(asidBits = 4).validateFrontend()
@@ -275,7 +280,7 @@ object DitDahA1ParameterCheck:
     rejects { platform.copy(memoryRegions = rtl.memoryRegions :+ device.copy(writable = false)).validateFabric() }
     rejects { platform.copy(memoryRegions = rtl.memoryRegions :+ device.copy(size = 32768)).validateFabric() }
     platform.copy(localInterruptBase = Some(-1)).validateCore()
-    for entries <- Seq(0, 16) do
+    for entries <- Seq(0, 16, 32) do
       val enabled = rtl.copy(enableInterrupts = true, pmpEntries = entries)
       enabled.validateRtl()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(enabled)) == enabled)
@@ -330,6 +335,7 @@ object DitDahA1ParameterCheck:
     rejects { DitDahA1Config.parameter(ujson.Obj("memoryRegions" -> ujson.Arr(ujson.Obj("execute" -> false)))); () }
     rejects { rtl.copy(virtualAddressBits = 39).validateRtl() }
     rtl.copy(pmpEntries = 16).validateRtl()
+    rtl.copy(pmpEntries = 32).validateRtl()
     rejects { rtl.copy(pmpEntries = 1); () }
     rejects { rtl.copy(pmpEntries = 64).validateRtl() }
     rejects { rtl.copy(pmpEntries = 64).validateFrontend() }

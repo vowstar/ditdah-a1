@@ -3179,6 +3179,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     lsu.io.storeAllowed := io.storeAllowed
     lsu.io.pmp.foreach(_ :<= io.pmp.get)
     io.translation.foreach(_ :<>= lsu.io.translation.get)
+    lsu.io.tlbInvalidate.foreach(_ := io.tlbInvalidate.get)
     io.wideMem :<>= lsu.io.wideMem
     io.slowMem :<>= lsu.io.slowMem
     lsu.io.req.valid := false.B

@@ -5461,7 +5461,25 @@ def counter_csr_case(parameters, source):
         filtering_value = f'privilege==3 ? {filtering}[2] : privilege==1 ? {filtering}[1] : {filtering}[0]'
         if hypervisor:
             filtering_value = f'virtualMode ? (privilege==1 ? {filtering}[1] : {filtering}[0]) : privilege==3 ? {filtering}[4] : privilege==1 ? {filtering}[3] : {filtering}[2]'
-        body += f'''  wire [64:0] cc_sum_{index}={{1'b0,{counter}}}+({selector}==1 ? 65'd1 : {selector}==2 ? retiredCount : 65'd0);
+        body += f'''  wire [64:0] cc_delta_{index} =
+    {selector}==5'd1 ? 65'd1 :
+    {selector}==5'd2 ? retiredCount :
+    {selector}==5'd3 ? hpmEvents_branches :
+    {selector}==5'd4 ? hpmEvents_branchMispredicts :
+    {selector}==5'd5 ? hpmEvents_jumps :
+    {selector}==5'd6 ? hpmEvents_loads :
+    {selector}==5'd7 ? hpmEvents_stores :
+    {selector}==5'd8 ? hpmEvents_atomics :
+    {selector}==5'd9 ? hpmEvents_vectorOps :
+    {selector}==5'd10 ? hpmEvents_iCacheMiss :
+    {selector}==5'd11 ? hpmEvents_dCacheMiss :
+    {selector}==5'd12 ? hpmEvents_iTlbMiss :
+    {selector}==5'd13 ? hpmEvents_dTlbMiss :
+    {selector}==5'd14 ? hpmEvents_sTlbMiss :
+    {selector}==5'd15 ? hpmEvents_pipelineStall :
+    {selector}==5'd16 ? (trap && !trapCause[63]) :
+    {selector}==5'd17 ? (trap && trapCause[63]) : 65'd0;
+  wire [64:0] cc_sum_{index}={{1'b0,{counter}}}+cc_delta_{index};
   wire cc_filter_{index}={filtering_value};
   wire cc_write_{index}=write && writeAddress==12'h{0xb00+number:x};
   wire cc_event_{index}=write && writeAddress==12'h{0x320+number:x};
@@ -5471,7 +5489,7 @@ def counter_csr_case(parameters, source):
     assert({counter}==($past(reset) ? 64'd0 : $past(cc_write_{index}) ? $past(writeData) : $past(cc_run_{index}) ? $past(cc_sum_{index}[63:0]) : $past({counter})));
     assert({flag}==(!$past(reset) && ($past(cc_event_{index}) ? $past(writeData[63]) : $past({flag}) || $past(cc_wrap_{index}))));
     if(!$past(reset)) begin
-      assert({selector}==($past(cc_event_{index}) ? ($past(writeData[1:0])==3 ? 2'd0 : $past(writeData[1:0])) : $past({selector})));
+      assert({selector}==($past(cc_event_{index}) ? (($past(writeData[57:5])==53'd0 && $past(writeData[4:0])<=5'd17) ? $past(writeData[4:0]) : 5'd0) : $past({selector})));
       assert({filtering}==($past(cc_event_{index}) ? $past(writeData[62:{63-filter_bits}]) & {filter_bits}'d{31 if hypervisor else 4 | (2 if parameters.get('enableSupervisorMode') else 0) | int(parameters.get('enableUserMode', False))} : $past({filtering})));
     end
     cover(!reset && cc_wrap_{index} && !{flag});

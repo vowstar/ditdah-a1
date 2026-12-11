@@ -39,13 +39,19 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val pageSizes = io.pageSize.toSeq.flatMap { ps =>
       Seq(12, 16, 21, 30).zipWithIndex.map { (shift, index) => (shift, ps === (index + 1).U(3)) }
     }
-    val scalarSize = !pageSizes.map(_._2).reduceOption(_ | _).getOrElse(false.B)
+    def balReduce[T](xs: Seq[T])(op: (T, T) => T): T =
+      var cur = xs
+      while cur.size > 1 do
+        cur = cur.grouped(2).map(g => if g.size == 2 then op(g(0), g(1)) else g(0)).toSeq
+      cur.head
+
+    val scalarSize = if pageSizes.isEmpty then true.B else !balReduce(pageSizes.map(_._2))(_ | _)
     val checkEmpty = io.pageSize.nonEmpty || io.permissions.nonEmpty
     val sizeCode = if checkEmpty || extraSizes.nonEmpty then io.size else io.size.asBits.bits(1, 0).asUInt
     val sizes = ((0 to 3) ++ extraSizes).map { shift =>
       (shift, scalarSize & (sizeCode === shift.U(if checkEmpty || extraSizes.nonEmpty then 3 else 2)))
     } ++ pageSizes
-    val empty = if checkEmpty then !sizes.map(_._2).reduce(_ | _) else false.B
+    val empty = if checkEmpty then !balReduce(sizes.map(_._2))(_ | _) else false.B
     val nonzeroSizes = sizes.filter(_._1 > 0).map { (shift, selected) =>
       (shift, selected, address.bits(shift - 1, 0) =/= 0.B(shift))
     }
@@ -54,11 +60,12 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     // a carry requires nonzero low size bits and ones between size and k.
     def addressCarry(bit: Int): Referable[Bool] =
       val lowNonzero = address.bits(bit - 1, 0) =/= 0.B(bit)
-      val carry = nonzeroSizes.map { (shift, selected, lowNonzeroAtSize) =>
+      val terms = (empty & lowNonzero) +: nonzeroSizes.map { (shift, selected, lowNonzeroAtSize) =>
         if shift >= bit then selected & lowNonzero
         else selected & lowNonzeroAtSize &
           (address.bits(bit - 1, shift) === ((BigInt(1) << (bit - shift)) - 1).B(bit - shift))
-      }.foldLeft(empty & lowNonzero)(_ | _)
+      }
+      val carry = balReduce(terms)(_ | _)
       carry & !io.alignedAccess.getOrElse(false.B)
 
     // A short access carries into the upper word at most once. Compare its
@@ -66,7 +73,7 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val lowWidth = if checkEmpty then wordBits + 1 else math.max(2, sizes.map(_._1).max - 2)
     val startLow = address.bits(lowWidth + 1, 2)
     val lastLow = (2 until lowWidth + 2).reverse.map { bit =>
-      val span = sizes.filter(_._1 > bit).map(_._2).foldLeft(empty)(_ | _)
+      val span = balReduce(empty +: sizes.filter(_._1 > bit).map(_._2))(_ | _)
       (address.bit(bit) ^ span ^ addressCarry(bit)).asBits
     }.reduce(_ ## _)
     val highAddress = address.bits(63, physicalBits + 1)
@@ -81,7 +88,7 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     // On a NAPOT match, differences in the word are permitted through the
     // first zero of the point, inclusive, and nowhere above that zero.
     def maskedEqual(a: Referable[Bits], point: Referable[Bits], low: Int, high: Int, napot: Referable[Bool]): Referable[Bool] =
-      (low to high by 3).map { lo =>
+      balReduce((low to high by 3).map { lo =>
         val hi = math.min(lo + 2, high)
         val x = a.bits(hi - low, lo - low)
         val p = point.bits(hi, lo)
@@ -92,21 +99,26 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         }.map[Referable[Bits]](_.asBits).reduce(_ ## _)
         val prefix = if lo == 0 then napot else napot & (point.bits(lo - 1, 0) === ((BigInt(1) << lo) - 1).B(lo))
         (x === p) | (prefix & (((x ^ p) & ~mask) === 0.B(width)))
-      }.reduce(_ & _)
+      })(_ & _)
 
     def less(a: Referable[Bits], b: Referable[Bits]): Referable[Bool] =
-      (0 until wordBits by 3).map { low =>
+      balReduce((0 until wordBits by 3).map { low =>
         val high = math.min(low + 2, wordBits - 1)
         val lower = a.bits(high, low).asUInt < b.bits(high, low).asUInt
         if high == wordBits - 1 then lower
         else lower & (a.bits(wordBits - 1, high + 1) === b.bits(wordBits - 1, high + 1))
-      }.reduce(_ | _)
+      })(_ | _)
 
     val machine = if parameter.enableUserMode then io.privilege === 3.U(2) else true.B
     val points = (0 until parameter.pmpEntries).map { index =>
       io.state.address.asBits.bits((index + 1) * wordBits - 1, index * wordBits)
     }
     val modes = points.indices.map(index => io.state.config.asBits.bits(index * 8 + 7, index * 8))
+    val upperWidth = wordBits - lowWidth
+    val startUpperShared = if !checkEmpty then address.bits(physicalBits - 1, lowWidth + 2) else 0.B(1)
+    val nextUpperShared = if !checkEmpty then
+      (startUpperShared.asUInt + 1.U(upperWidth)).asBits.bits(upperWidth - 1, 0)
+    else 0.B(1)
     val comparisons = points.zip(modes).map { (point, config) =>
       val napot = config.bit(3)
       if checkEmpty then
@@ -119,8 +131,8 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       else
         val pointLow = point.bits(lowWidth - 1, 0)
         val pointHigh = point.bits(wordBits - 1, lowWidth)
-        val startUpper = address.bits(physicalBits - 1, lowWidth + 2)
-        val nextUpper = (startUpper.asUInt + 1.U(wordBits - lowWidth)).asBits.bits(wordBits - lowWidth - 1, 0)
+        val startUpper = startUpperShared
+        val nextUpper = nextUpperShared
         val startUpperBelow = startUpper.asUInt < pointHigh.asUInt
         val startUpperEqual = startUpper === pointHigh
         val nextUpperEqual = nextUpper === pointHigh
