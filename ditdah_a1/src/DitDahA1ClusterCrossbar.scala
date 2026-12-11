@@ -24,6 +24,7 @@ class DitDahA1ClusterCrossbarIO(parameter: DitDahA1Parameter) extends HWBundle(p
   val link = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
   val memLinks = Option.when(parameter.clusterCount == 1 && parameter.axiMemPorts > 1)(
     Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 /** 4-core x 4-bank non-blocking cluster crossbar with per-core probe arbitration,
   * uncached/MMIO bypass lane, and 4-bank CoherentLink mux/demux.
@@ -690,5 +691,17 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         bypFault := io.link.datIn.bits.fault
         bypState := 4.U(3)
       }
+
+    io.idle.foreach { xbarIdle =>
+      val noCoreReq = !coreReqValid.map[Referable[Bool]](identity).reduce(_ | _)
+      val noBankIo = !(0 until 4).map[Referable[Bool]](b => io.bankReq(b).valid | io.bankResp(b).valid).reduce(_ | _)
+      val noProbe = !(0 until localHarts).map[Referable[Bool]](h => io.probe(h).request.valid | io.probe(h).response.valid).reduce(_ | _)
+      def linkQuiet(lp: Referable[CoherentLinkPort]): Referable[Bool] =
+        !lp.req.valid & !lp.snp.valid & !lp.rspOut.valid & !lp.rspIn.valid & !lp.datOut.valid & !lp.datIn.valid
+      val noLinks = if parameter.clusterCount == 1 && parameter.axiMemPorts > 1 then
+        (0 until parameter.axiMemPorts).map[Referable[Bool]](p => linkQuiet(io.memLinks.get(p))).reduce(_ & _)
+      else linkQuiet(io.link)
+      xbarIdle := (bypState === 0.U(3)) & noCoreReq & noBankIo & noProbe & noLinks
+    }
 
     DitDahA1InterconnectFormal.clusterCrossbar(parameter, io, bypAccept, bypState, bypReq, bypFault)

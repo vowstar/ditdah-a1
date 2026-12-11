@@ -357,3 +357,29 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       axi.io.axi.r.valid := io.axi.r.valid & exclusive
       io.axi.r.ready := exclusive.?(axi.io.axi.r.ready, queue.io.r.ready)
     }
+    io.idle.foreach { fabricIdleOut =>
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      def portIdle(port: Referable[MemoryPort]): Referable[Bool] =
+        val inf = RegInit(0.U(4))
+        val reqFire = port.request.valid & port.request.ready
+        val respDone = port.response.valid & port.response.ready & port.response.bits.last
+        when(reqFire & !respDone & (inf =/= 15.U(4))) { inf := (inf + 1.U(4)).asBits.bits(3, 0).asUInt }
+        when(!reqFire & respDone & (inf =/= 0.U(4))) { inf := (inf - 1.U(4)).asBits.bits(3, 0).asUInt }
+        (inf === 0.U(4)) & !port.request.valid & !port.response.valid
+      val instIdle = (0 until parameter.hartCount).map[Referable[Bool]](h => portIdle(io.instruction(h))).reduce(_ & _)
+      val dataIdle = (0 until parameter.hartCount).map[Referable[Bool]](h => portIdle(io.data(h))).reduce(_ & _)
+      val wideIdle = io.wideMem.map { wp =>
+        (0 until parameter.hartCount).map[Referable[Bool]] { h =>
+          val inf = RegInit(0.U(4))
+          val reqFire = wp(h).request.valid & wp(h).request.ready
+          val respDone = wp(h).response.valid & wp(h).response.ready & wp(h).response.bits.last.getOrElse(true.B)
+          when(reqFire & !respDone & (inf =/= 15.U(4))) { inf := (inf + 1.U(4)).asBits.bits(3, 0).asUInt }
+          when(!reqFire & respDone & (inf =/= 0.U(4))) { inf := (inf - 1.U(4)).asBits.bits(3, 0).asUInt }
+          (inf === 0.U(4)) & !wp(h).request.valid & !wp(h).response.valid
+        }.reduce(_ & _)
+      }.getOrElse(true.B)
+      val mainAxiIdle = DitDahA1PowerCtrl.axiIdle(io.axi)
+      val mmioAxiIdle = io.mmioAxi.map(DitDahA1PowerCtrl.axiIdle).getOrElse(true.B)
+      fabricIdleOut := instIdle & dataIdle & wideIdle & mainAxiIdle & mmioAxiIdle
+    }

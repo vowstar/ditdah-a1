@@ -13,6 +13,7 @@ class DitDahA1SharedCacheIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val reset = Flipped(Reset())
   val upstream = Flipped(new AxiBundle(parameter.axiParameter))
   val downstream = Aligned(new AxiBundle(parameter.axiParameter))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 @generator
 object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1SharedCacheIO, DitDahA1UnitProbe]:
@@ -168,5 +169,9 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       val shift = if beatBits == 6 then set else (set.asBits ## 0.B(6 - beatBits)).asUInt
       val mask = (((1 << sectors) - 1).U(rows) << shift).asBits.bits(rows - 1, 0)
       when(port.valid & port.ready) { valid := valid & ~mask }
+    }
+    io.idle.foreach { l2Idle =>
+      l2Idle := idle & !writing & !fastArLock & !awLock & !wLock & !maintaining &
+        !up.ar.valid & !up.aw.valid & !up.w.valid
     }
     DitDahA1InterconnectFormal.sharedCache(parameter, io, valid)

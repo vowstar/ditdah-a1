@@ -82,6 +82,8 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     when(insn === 0x30200073L.B(32)) { out.operation := Mret.U(operationBits) }
     if parameter.enableJtag then
       when(insn === 0x7b200073L.B(32)) { out.operation := Mret.U(operationBits) }
+    if parameter.enableSmrnmi then
+      when(insn === 0x70200073L.B(32)) { out.operation := Mret.U(operationBits) }
     if parameter.enableSupervisorMode then
       when(insn === 0x10200073L.B(32)) { out.operation := Sret.U(operationBits) }
     when(insn === 0x10500073L.B(32)) { out.operation := Wfi.U(operationBits) }

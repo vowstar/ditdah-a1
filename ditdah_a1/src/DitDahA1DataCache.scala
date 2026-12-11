@@ -19,6 +19,7 @@ class DitDahA1DataCacheIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val upstream = Flipped(new MemoryPort(parameter))
   val downstream = Aligned(new MemoryPort(parameter))
   val probe = Flipped(new CacheProbePort(parameter))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 class DataCacheContext(parameter: DitDahA1Parameter) extends Bundle:
   private val wayBits = if parameter.dCacheWays <= 1 then 1 else Integer.numberOfTrailingZeros(parameter.dCacheWays)
@@ -134,6 +135,11 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     }
     io.probe.clean.foreach { clean =>
       clean := (dirtyLines.get === 0.B(words / 8)) & (state === 0.U(3)) & !probeActive &
+        !up.request.valid & !anyParkedValid & !replayValid.getOrElse(false.B) &
+        !earlyPending.getOrElse(false.B)
+    }
+    io.idle.foreach { cacheIdle =>
+      cacheIdle := (state === 0.U(3)) & !probeActive & !io.probe.request.valid &
         !up.request.valid & !anyParkedValid & !replayValid.getOrElse(false.B) &
         !earlyPending.getOrElse(false.B)
     }
