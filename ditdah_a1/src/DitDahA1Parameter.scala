@@ -32,7 +32,10 @@ case class DitDahA1Parameter(
   enableSplitMmioAxi: Boolean = false,
   enableAxiWriteCombine: Boolean = false,
   axiMemPorts: Int = 1,
+  axiWriteSlots: Int = 1,
   enableCoherentDmaPort: Boolean = false,
+  dmaMaxOutstanding: Int = 1,
+  enableL2Prefetch: Boolean = false,
   pmpEntries: Int = 16,
   issueWidth: Int = 1,
   loadQueueEntries: Int = 1,
@@ -138,6 +141,8 @@ case class DitDahA1Parameter(
   require(Set(128, 256).contains(coherentDataBits), "coherentDataBits must be 128 or 256")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
   require(Set(1, 2, 4).contains(axiMemPorts), "axiMemPorts must be 1, 2, or 4")
+  require(Set(1, 2, 4).contains(axiWriteSlots), "axiWriteSlots must be 1, 2, or 4")
+  require(Set(1, 2, 4).contains(dmaMaxOutstanding), "dmaMaxOutstanding must be 1, 2, or 4")
   require(Set(0, 16, 32, 64).contains(pmpEntries), "pmpEntries must be 0, 16, 32 or 64")
 
   require(Set(1, 2).contains(loadQueueEntries), "loadQueueEntries must be one or two")
@@ -251,11 +256,16 @@ case class DitDahA1Parameter(
         "axiMemPorts must divide the cluster bank or home-node count")
       require(clusterCount == 1 || (!enableSmrnmi && !enablePerHartReset && !enableDft),
         "Per-hart RNMI, per-hart reset, and cluster DFT require single-cluster or legacy topology")
+      require(dmaMaxOutstanding == 1 || enableCoherentDmaPort,
+        "Multi-outstanding DMA requires enableCoherentDmaPort")
     else
       require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
       require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
       require(axiMemPorts == 1, "Multiple AXI memory ports require clusterInterconnect")
+      require(axiWriteSlots == 1, "Multiple AXI write slots require clusterInterconnect")
       require(!enableCoherentDmaPort, "Coherent DMA port requires clusterInterconnect")
+      require(dmaMaxOutstanding == 1, "Multi-outstanding DMA requires clusterInterconnect")
+      require(!enableL2Prefetch, "L2 prefetch requires clusterInterconnect")
 
   def validateReadSlots(): Unit =
     require(resolvedFabricReadSlots >= (if hartCount == 1 then 0 else 1) &&
@@ -312,7 +322,8 @@ case class DitDahA1Parameter(
   def vectorMemBytes: Int = if enableVector then vectorMemBits / 8 else 0
   def vectorVrfBytesPerHart: Int = if enableVector then 32 * vectorVlenBytes else 0
   def vectorVrfBanksPerLane: Int = if enableVector then 4 else 0
-  val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(hartCount, resolvedFabricReadSlots) - 1))
+  val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(
+    math.max(math.max(hartCount, resolvedFabricReadSlots), math.max(axiWriteSlots, dmaMaxOutstanding)) - 1))
   def axiParameter: AxiParameter = AxiParameter(physicalAddressBits, axiDataBits, axiIdBits)
   def clusterCount: Int = if !clusterInterconnect then 0 else (hartCount + 3) / 4
   def coherentLinkParameter: CoherentLinkParameter = CoherentLinkParameter(physicalAddressBits, coherentDataBits)
@@ -380,7 +391,10 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "enableSplitMmioAxi" -> writeJs(p.enableSplitMmioAxi),
       "enableAxiWriteCombine" -> writeJs(p.enableAxiWriteCombine),
       "axiMemPorts" -> writeJs(p.axiMemPorts),
+      "axiWriteSlots" -> writeJs(p.axiWriteSlots),
       "enableCoherentDmaPort" -> writeJs(p.enableCoherentDmaPort),
+      "dmaMaxOutstanding" -> writeJs(p.dmaMaxOutstanding),
+      "enableL2Prefetch" -> writeJs(p.enableL2Prefetch),
       "pmpEntries" -> writeJs(p.pmpEntries),
       "issueWidth" -> writeJs(p.issueWidth),
       "loadQueueEntries" -> writeJs(p.loadQueueEntries),
@@ -486,7 +500,10 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         enableSplitMmioAxi = get("enableSplitMmioAxi", d.enableSplitMmioAxi),
         enableAxiWriteCombine = get("enableAxiWriteCombine", d.enableAxiWriteCombine),
         axiMemPorts = get("axiMemPorts", d.axiMemPorts),
+        axiWriteSlots = get("axiWriteSlots", d.axiWriteSlots),
         enableCoherentDmaPort = get("enableCoherentDmaPort", d.enableCoherentDmaPort),
+        dmaMaxOutstanding = get("dmaMaxOutstanding", d.dmaMaxOutstanding),
+        enableL2Prefetch = get("enableL2Prefetch", d.enableL2Prefetch),
         pmpEntries = get("pmpEntries", d.pmpEntries),
         issueWidth = get("issueWidth", d.issueWidth),
         loadQueueEntries = get("loadQueueEntries", d.loadQueueEntries),
