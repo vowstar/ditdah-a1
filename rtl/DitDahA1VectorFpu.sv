@@ -297,7 +297,12 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   wire [W-1:0] magnitude;
   for (genvar lo = 0; lo < W; lo = lo+6) begin : absoluteDigit
     localparam NB = W-lo < 6 ? W-lo : 6;
-    wire complement = (lo == 0) ? 1'b0 : (combined[W-1] && (|combined[lo-1:0]));
+    wire complement;
+    if (lo == 0) begin : gen_lo0
+      assign complement = 1'b0;
+    end else begin : gen_lo_nz
+      assign complement = combined[W-1] && (|combined[lo-1:0]);
+    end
     wire [NB-1:0] digit = combined[lo +: NB];
     wire [NB-1:0] localAbs = combined[W-1] ? -digit : digit;
     assign magnitude[lo +: NB] = complement ? ~digit : localAbs;
@@ -1136,8 +1141,14 @@ module DitDahA1FpDivSqrt #(parameter E = 11, parameter S = 53)(
   reg [2:0] finMode;
 
   wire lastIter = (cycleCnt == {{(CW-1){1'b0}}, 1'b1});
-  wire [S+1:0] finSig = (P == S) ? {quotQ[P:0], |remQ}
-                                 : {quotQ[P:1], quotQ[0] | (|remQ)};
+  wire [S+1:0] finSig;
+  generate
+    if (P == S) begin : gen_fin_eq
+      assign finSig = {quotQ[P:0], |remQ};
+    end else begin : gen_fin_gt
+      assign finSig = {quotQ[P:1], quotQ[0] | (|remQ)};
+    end
+  endgenerate
 
   always @(posedge clock) begin
     if (reset || flush) begin
@@ -1617,7 +1628,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1)(
                      div32Ready0 && div32Ready1 && div64Ready;
   wire [4:0] streamFlags = (streamActive[0] ? (streamDouble ? fma64OutFl : fma32OutFl[0]) : 5'b0) |
                            (streamActive[1] && !streamDouble ? fma32OutFl[1] : 5'b0);
-  assign resp_valid           = streamOut || respValidReg;
+  assign resp_valid           = (streamOut || respValidReg) && !flush;
   assign resp_bits_tag        = streamOut ? streamTag : curTag;
   assign resp_bits_result     = streamOut ? (streamDouble ? fma64OutFn : {fma32OutFn[1], fma32OutFn[0]}) : outResLo;
   assign resp_bits_resultHi   = streamOut ? 64'b0 : outResHi;
@@ -1955,7 +1966,7 @@ module DitDahA1VectorFmaOnly #(
 
   wire [4:0] streamFlags = (streamActive[0] ? (streamDouble ? fma64OutFl : fma32OutFl[0]) : 5'b0) |
                            (streamActive[1] && !streamDouble ? fma32OutFl[1] : 5'b0);
-  assign resp_valid           = streamOut;
+  assign resp_valid           = streamOut && !flush;
   assign resp_bits_tag        = streamTag;
   assign resp_bits_result     = streamDouble ? fma64OutFn : {fma32OutFn[1], fma32OutFn[0]};
   assign resp_bits_resultHi   = 64'b0;

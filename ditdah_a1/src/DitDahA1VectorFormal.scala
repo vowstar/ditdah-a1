@@ -86,11 +86,119 @@ object DitDahA1VectorFormal:
         "vtop_pre_lsu_busy_subset"
       )
 
+  def vectorTopAuxArb(
+    parameter: DitDahA1Parameter,
+    permDirectFire: Referable[Bool],
+    auxReqReady: Referable[Bool],
+    sbAuxReqValid: Referable[Bool],
+    pPop: Option[Referable[Bool]],
+    pEffBusy: Option[Referable[Bool]]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(
+        !permDirectFire | (auxReqReady & !sbAuxReqValid),
+        "vec_perm_direct_ready_respects_vrf_grant"
+      )
+      pPop.foreach { pop =>
+        DitDahA1Formal.assertActive(
+          !pop | (auxReqReady & !sbAuxReqValid),
+          "vec_perm_red_pop_respects_vrf_grant"
+        )
+        pEffBusy.foreach { busy =>
+          DitDahA1Formal.assertActive(
+            !pop | !busy,
+            "vec_perm_red_pop_no_eff_busy"
+          )
+        }
+      }
+
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(permDirectFire, "vec_cover_perm_direct_fire")
+      pPop.foreach(pop => DitDahA1Formal.coverActive(pop, "vec_cover_perm_red_pop"))
+
+  def vectorTopStoreSnoop(
+    parameter: DitDahA1Parameter,
+    sbSnoopHitReqPri: Referable[Bool],
+    sbReqInRem: Referable[Bool],
+    sbSnoopHitRetryPri: Referable[Bool],
+    specRetryInRem: Referable[Bool],
+    sbSnoopHitSpec1Pri: Referable[Bool],
+    spec1InRem: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(
+        !(sbSnoopHitReqPri & sbReqInRem) &
+          !(sbSnoopHitRetryPri & specRetryInRem) &
+          !(sbSnoopHitSpec1Pri & spec1InRem),
+        "vec_store_snoop_no_stream_rem"
+      )
+
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(
+        sbSnoopHitReqPri | sbSnoopHitRetryPri | sbSnoopHitSpec1Pri,
+        "vec_cover_store_snoop_pri"
+      )
+
+  def vectorTopDecodeLegality(
+    parameter: DitDahA1Parameter,
+    d1Valid: Referable[Bool],
+    idxEmulLt1Ov: Referable[Bool],
+    lsuIndexedLegal: Referable[Bool],
+    lsuLegal: Referable[Bool],
+    vlrOnVill: Referable[Bool],
+    vmv1rOnVill: Referable[Bool],
+    permLegal: Referable[Bool],
+    fpOnReservedFrm: Referable[Bool],
+    fpLegal: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(
+        !idxEmulLt1Ov | !lsuIndexedLegal,
+        "vec_idx_overlap_requires_emul_ge1"
+      )
+      DitDahA1Formal.assertActive(
+        !(d1Valid & idxEmulLt1Ov) | !lsuLegal,
+        "vec_idx_overlap_lsu_illegal"
+      )
+      DitDahA1Formal.assertActive(
+        !(d1Valid & vlrOnVill) | lsuLegal,
+        "vec_vlr_legal_on_vill"
+      )
+      DitDahA1Formal.assertActive(
+        !(d1Valid & vmv1rOnVill) | !permLegal,
+        "vec_vmvr_traps_on_vill"
+      )
+      DitDahA1Formal.assertActive(
+        !(d1Valid & fpOnReservedFrm) | !fpLegal,
+        "vec_fp_traps_on_reserved_frm"
+      )
+
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(d1Valid & idxEmulLt1Ov & !lsuLegal, "vec_cover_idx_overlap_rejected")
+      DitDahA1Formal.coverActive(d1Valid & vlrOnVill & lsuLegal, "vec_cover_vlr_on_vill")
+      DitDahA1Formal.coverActive(d1Valid & vmv1rOnVill & !permLegal, "vec_cover_vmvr_traps_on_vill")
+      DitDahA1Formal.coverActive(d1Valid & fpOnReservedFrm & !fpLegal, "vec_cover_fp_traps_on_reserved_frm")
+
   def vectorLsu(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1VectorLsuIO],
     fastRespBypass: Referable[Bool],
-    vrfDrainCnt: Referable[UInt]
+    vrfDrainCnt: Referable[UInt],
+    inWideVrfWr: Referable[Bool],
+    inResp: Referable[Bool],
+    inWideMemResp: Referable[Bool],
+    wStreamLastFire: Referable[Bool],
+    reqIsStore: Referable[Bool],
+    respSetVsDirty: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -108,9 +216,27 @@ object DitDahA1VectorFormal:
         !(io.slowMem.request.valid & io.req.ready),
         "vlsu_no_slow_mem_while_idle_ready"
       )
+      val prevWideVrfWr = RegInit(false.B)
+      prevWideVrfWr := inWideVrfWr & !io.flush
+      DitDahA1Formal.assertActive(
+        !(prevWideVrfWr & !reqIsStore & inResp) | respSetVsDirty,
+        "vec_gather_last_beat_sets_vs_dirty"
+      )
+      val prevFlushWStreamLast = RegInit(false.B)
+      prevFlushWStreamLast := io.flush & wStreamLastFire
+      DitDahA1Formal.assertActive(
+        !prevFlushWStreamLast | inWideMemResp,
+        "vlsu_flush_wstream_last_advances_resp"
+      )
 
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(fastRespBypass, "vlsu_cover_fast_resp_bypass")
+      val prevWideVrfWrCov = RegInit(false.B)
+      prevWideVrfWrCov := inWideVrfWr & !io.flush
+      DitDahA1Formal.coverActive(
+        prevWideVrfWrCov & !reqIsStore & inResp & respSetVsDirty,
+        "vec_cover_wide_wr_to_resp_dirty"
+      )
 
     DitDahA1Formal.liveness(parameter):
       DitDahA1Formal.assertEventually(!io.req.ready, io.req.ready, "vlsu_live_returns_idle")

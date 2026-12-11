@@ -86,6 +86,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val sVsew = (0.B(3) ## vsew.asBits).asSInt
     val sEmulEnc = ((sLmul + sEncEew) - sVsew).asBits.bits(4, 0).asSInt
     val emulEncLegal = (sEmulEnc >= (-3).S(5)) & (sEmulEnc <= 3.S(5))
+    val emulEncGe1 = sEmulEnc >= 0.S(5)
 
     val emulEncLog2 = (sEmulEnc <= 0.S(5)).?(0.U(2), sEmulEnc.asBits.bits(1, 0).asUInt)
     val emulLmulLog2 = (sLmul <= 0.S(5)).?(0.U(2), sLmul.asBits.bits(1, 0).asUInt)
@@ -109,7 +110,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (nf === 0.U(3)) & (
         (vsew === encEew) |
         ((vsew < encEew) & (vd === vs2)) |
-        ((vsew > encEew) & (dataEmulRegs > idxEmulRegs) & (vs2End === vdEnd))
+        ((vsew > encEew) & emulEncGe1 & (dataEmulRegs > idxEmulRegs) & (vs2End === vdEnd))
       )
     )
 
@@ -1708,7 +1709,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
               wideRdGot(l) := true.B
               wideBuf(l) := port.resp.bits.data
             }
-            wideRdGot(l) | (cancel & !wideRdSent(l))
+            wideRdGot(l) | cancel
           }
           storeRowReady := ready.reduce(_ & _)
           io.wideMem.response.ready := storeRowReady
@@ -2005,7 +2006,10 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                 wideRdGot.foreach(_ := false.B)
                 go(sGatherIdxRd)
               }
-              when(remElems === elemsPerWide) { go(sResp) }
+              when(remElems === elemsPerWide) {
+                respBuf.setVsDirty := true.B
+                go(sResp)
+              }
             }
           }
         }
@@ -2779,7 +2783,55 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val resetFragCheck = treeOr(transitions.map(_._3).toSeq)(_ | _)
     fragChecking := setFragCheck | (fragChecking & !resetFragCheck)
 
-    // Flush: cancel unissued work, safely drain any accepted translation/bus/VRF read responses.
+    wireFlushAndFormal(
+      parameter, io, fast512Burst, gatherLines,
+      state, sIdle, sWideWriteStream, sGatherResponse, sSlowXlatResp, sWideXlatResp,
+      sSlowMemResp, sWideMemResp, sWideVrfWr, sResp,
+      firstSent, secondSent, wideBeatFault, wideBeatFaultCaptured, wideBeatFaultLineValid,
+      wideBeatFaultDone, vrfDrainCnt, wStreamCur, wStreamLast, blockPending, readBurst,
+      flushed, fragChecking, laActive, fastRespBypass, reqBuf, respBuf
+    )
+
+  private def wireFlushAndFormal(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1VectorLsuIO],
+    fast512Burst: Boolean,
+    gatherLines: Boolean,
+    state: Reg[UInt],
+    sIdle: Referable[UInt],
+    sWideWriteStream: Referable[UInt],
+    sGatherResponse: Referable[UInt],
+    sSlowXlatResp: Referable[UInt],
+    sWideXlatResp: Referable[UInt],
+    sSlowMemResp: Referable[UInt],
+    sWideMemResp: Referable[UInt],
+    sWideVrfWr: Referable[UInt],
+    sResp: Referable[UInt],
+    firstSent: Option[Reg[Bool]],
+    secondSent: Option[Reg[Bool]],
+    wideBeatFault: Option[Reg[Bool]],
+    wideBeatFaultCaptured: Option[Reg[Bool]],
+    wideBeatFaultLineValid: Option[Reg[Bool]],
+    wideBeatFaultDone: Reg[Bool],
+    vrfDrainCnt: Reg[UInt],
+    wStreamCur: Option[Reg[UInt]],
+    wStreamLast: Option[Reg[UInt]],
+    blockPending: Option[Reg[Bool]],
+    readBurst: Option[Reg[Bool]],
+    flushed: Reg[Bool],
+    fragChecking: Reg[Bool],
+    laActive: Option[Reg[Bool]],
+    fastRespBypass: Referable[Bool],
+    reqBuf: Reg[VectorLsuReq],
+    respBuf: Reg[VectorLsuResp]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    val wStreamLastFire = if fast512Burst then
+      (state === sWideWriteStream) & io.wideMem.writeBeat.get.valid & io.wideMem.writeBeat.get.ready &
+        (wStreamCur.get === wStreamLast.get)
+    else false.B
     when(io.flush) {
       firstSent.foreach(_ := false.B)
       secondSent.foreach(_ := false.B)
@@ -2789,27 +2841,18 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       wideBeatFaultDone := false.B
       vrfDrainCnt := 2.U(2)
       val xlatRespValid = io.translation.map(_.response.valid).getOrElse(false.B)
-      val wideRespArrived = (0 until wideWords).map { w =>
-        val laneResp = (0 until lanes).filter(_ % wideWords == w)
-          .map(l => wideLaneSel(l) & io.vrfRead(l).resp.valid).reduce(_ | _)
-        wideRdGot(w) | laneResp
-      }.reduce(_ & _)
       val gatherDrains = if gatherLines then
-        ((state === sGatherResponse) & (!io.wideMem.response.valid | !io.wideMem.response.bits.last.get)) |
-          ((state === sGatherIdxRd) & (gatherRecvIdx.get =/= gatherRdIdx.get))
+        (state === sGatherResponse) & (!io.wideMem.response.valid | !io.wideMem.response.bits.last.get)
       else false.B
       val mustDrain = gatherDrains |
         (if fast512Burst then (state === sWideWriteStream) else false.B) |
         (((state === sSlowXlatResp) | (state === sWideXlatResp)) & !xlatRespValid) |
         ((state === sSlowMemResp) & !blockPending.getOrElse(false.B).?(io.wideMem.response.valid, io.slowMem.response.valid)) |
         ((state === sWideMemResp) & (!io.wideMem.response.valid | !io.wideMem.response.ready |
-          (readBurst.getOrElse(false.B) & !io.wideMem.response.bits.last.getOrElse(true.B)))) |
-        ((state === sIdxRdWait) & !indexOperandsReady) |
-        ((state === sSlowVrfRdWait) & !readVrfValid) |
-        ((state === sWideVrfRdWait) & !wideRespArrived)
+          (readBurst.getOrElse(false.B) & !io.wideMem.response.bits.last.getOrElse(true.B))))
       when(mustDrain) {
         flushed := true.B
-        state := state
+        state := wStreamLastFire.?(sWideMemResp, state)
       }.otherwise {
         flushed := false.B
         fragChecking := false.B
@@ -2818,4 +2861,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       }
     }
 
-    DitDahA1VectorFormal.vectorLsu(parameter, io, fastRespBypass, vrfDrainCnt)
+    DitDahA1VectorFormal.vectorLsu(
+      parameter, io, fastRespBypass, vrfDrainCnt,
+      state === sWideVrfWr, state === sResp, state === sWideMemResp, wStreamLastFire,
+      reqBuf.isStore, respBuf.setVsDirty
+    )
