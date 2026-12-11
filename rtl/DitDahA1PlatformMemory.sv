@@ -97,7 +97,9 @@ module DitDahA1PlatformMemory #(
           address[axi_ar_bits_id] <= axi_ar_bits_addr;
           size[axi_ar_bits_id] <= axi_ar_bits_size;
         end
-        if (write_fire && write_exclusive) valid[write_id] <= 0;
+        if (write_fire && write_exclusive &&
+            !(axi_ar_valid && axi_ar_ready && axi_ar_bits_lock &&
+              axi_ar_bits_id == write_id)) valid[write_id] <= 0;
         for (integer id = 0; id < (1<<ID_BITS); id++) begin
           if (write_effect && write_ram &&
               !(axi_ar_valid && axi_ar_ready && axi_ar_bits_lock &&
@@ -137,10 +139,10 @@ module DitDahA1PlatformMemory #(
       end
       if (reading && !axi_r_valid) begin
         axi_r_valid <= 1; axi_r_bits_id <= read_id; axi_r_bits_last <= read_left == 0;
-        axi_r_bits_resp <= read_error || (!read_ram && !read_rom) || (read_exclusive && !read_ram) ? 2'b11 : {1'b0,read_exclusive};
+        axi_r_bits_resp <= read_error || (!read_ram && !read_rom) ? 2'b11 : {1'b0, read_exclusive && read_ram};
         axi_r_bits_data <= 0;
         if (!read_error && read_ram) axi_r_bits_data <= ram[(read_address-RAM_BASE)>>3];
-        if (!read_error && read_rom && !read_exclusive) axi_r_bits_data <= 64'h0000006f0000006f;
+        if (!read_error && read_rom) axi_r_bits_data <= 64'h0000006f0000006f;
         if (read_left == 0) reading <= 0;
         else begin read_left <= read_left-1'b1; read_address <= read_address + (32'd1 << read_size); end
       end

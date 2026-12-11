@@ -325,7 +325,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         val fastAlias = (0 until 2).map(n => pending.get(n) & (tail.get =/= n.U(1)) &
           (address.map(_(n)).getOrElse(packets(n).address.asBits.bits(63, 3).asUInt) === inputAddress.asBits.bits(63, 3).asUInt)).reduce(_ | _)
         val fastDevice = DitDahA1Memory.device(parameter, inputAddress, 0.U(2))
-        bareFastIssue := bareAdmitHere & (io.privilege === 3.U(2)) & !pmpAnyLocked & !fastAlias &
+        bareFastIssue := bareAdmitHere & !io.input.bits.atomic & (io.privilege === 3.U(2)) & !pmpAnyLocked & !fastAlias &
           (!(fastDevice | io.input.bits.store) | ((!busy | (headRespBypass & io.output.ready)) & io.storeAllowed))
         request.valid := normalReqValid | bareFastIssue
       else
@@ -384,7 +384,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     request.bits.atomic := (if fastBareMode then bareFastIssue.?(io.input.bits.atomic, currentAtomic) else currentAtomic)
     request.bits.atomicOperation := (if fastBareMode then bareFastIssue.?(io.input.bits.atomic.?(inputOperation, 0.U(5)), currentAtomic.?(operation, 0.U(5))) else currentAtomic.?(operation, 0.U(5)))
     request.bits.cacheOperation := (if fastBareMode then bareFastIssue.?(inputManagement.?(3.U(2), 0.U(2)), management.?(3.U(2), 0.U(2))) else management.?(3.U(2), 0.U(2)))
-    request.bits.scEligible := (if fastBareMode then bareFastIssue.?(inputScElig, scEligible.getOrElse(false.B)) else scEligible.getOrElse(false.B))
+    val normalScElig = scEligible.map(_ & !io.reservation.get.invalidate).getOrElse(false.B)
+    request.bits.scEligible := (if fastBareMode then bareFastIssue.?(inputScElig, normalScElig) else normalScElig)
     request.bits.wide.foreach(_ := false.B)
     request.bits.refillSize := (if fastBareMode then bareFastIssue.?(fastGrant, bareCheck.?(initialGrant, refillSize.getOrElse(0.U(3)))) else refillSize.getOrElse(0.U(3)))
     request.bits.pbmt.foreach(_ := (if fastBareMode then bareFastIssue.?(0.U(2), pbmt.get) else pbmt.get))

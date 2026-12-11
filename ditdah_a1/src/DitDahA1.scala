@@ -317,20 +317,24 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       io.axi.get :<>= sharedCache.io.downstream
     writes.foreach { events =>
       events.head :<= fabric.io.writeEvent.get
-      // For hartCount > 1, arbiter/coherence serializes all write completions so events are mutually exclusive;
-      // reduce to one bus once at the root instead of fanning out 17 buses to 16 cores (272 -> 16 comparators).
-      val activeEvents: Seq[Referable[MemoryWriteEvent]] =
+      // Reduce multi-hart write events to one comparator per core; conservatively invalidate if >=2 fire simultaneously.
+      val (activeEvents, multiValid): (Seq[Referable[MemoryWriteEvent]], Referable[Bool]) =
         if parameter.hartCount > 1 && events.size > 1 then
           val merged = Wire(new MemoryWriteEvent(parameter))
-          merged.valid := events.map[Referable[Bool]](_.valid).reduce(_ | _)
+          var anyPrev: Referable[Bool] = false.B
+          var multi: Referable[Bool] = false.B
+          for e <- events do
+            multi = multi | (anyPrev & e.valid)
+            anyPrev = anyPrev | e.valid
+          merged.valid := anyPrev
           merged.address := events.map[Referable[Bits]](e => e.valid.?(e.address.asBits, 0.B(64))).reduce(_ | _).asUInt
           merged.mask := events.map[Referable[Bits]](e => e.valid.?(e.mask.asBits, 0.B(parameter.memoryPortBits / 8))).reduce(_ | _).asUInt
-          Seq(merged)
-        else events
+          (Seq(merged), multi)
+        else (events, false.B)
       for (core, hart) <- cores.zipWithIndex do
         val reservation = core.io.reservation.get
         reservation.begin := io.axi.get.ar.valid & io.axi.get.ar.ready & io.axi.get.ar.bits.lock & (io.axi.get.ar.bits.id === hart.U(parameter.axiIdBits))
-        val rawInvalidate = activeEvents.map { event =>
+        val rawInvalidate = multiValid | activeEvents.map { event =>
           val overlap = (0 until parameter.memoryPortBits / 64).map { word =>
             val address = if word == 0 then event.address else (event.address + (word * 8).U(64)).asBits.bits(63, 0).asUInt
             (address === reservation.address) &

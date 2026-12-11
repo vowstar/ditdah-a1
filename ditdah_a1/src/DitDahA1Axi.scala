@@ -47,10 +47,13 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         for region <- parameter.memoryRegions.filter(r => !r.device && r.size >= bytes) do
           when(selected & (request.address >= region.base.U(64)) &
             (request.address <= (region.base + region.size - bytes).U(64))) {
-            channel.cache := cacheable.?(request.write.?(6.U(4), 14.U(4)), 2.U(4))
+            val wrCache = if parameter.enableAxiWriteCombine then 7.U(4) else 6.U(4)
+            val ncCache = if parameter.enableAxiWriteCombine then (request.write & !request.atomic).?(3.U(4), 2.U(4)) else 2.U(4)
+            channel.cache := cacheable.?(request.write.?(wrCache, 14.U(4)), ncCache)
           }
     request.pbmt.foreach { value =>
-      when(value =/= 0.U(2)) { channel.cache := (value === 1.U(2)).?(2.U(4), 0.U(4)) }
+      val ncCache = if parameter.enableAxiWriteCombine then (request.write & !request.atomic).?(3.U(4), 2.U(4)) else 2.U(4)
+      when(value =/= 0.U(2)) { channel.cache := (value === 1.U(2)).?(ncCache, 0.U(4)) }
     }
     val privileged = if parameter.enableUserMode then request.privileged else true.B
     channel.prot := (request.fetch.asBits ## 0.B(1) ## privileged.asBits).asUInt
@@ -312,6 +315,13 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         w.bits.strb := ((BigInt(1) << (parameter.axiDataBits / 8)) - 1).U(parameter.axiDataBits / 8)
         w.bits.last := wBeat === latchedWriteLen
         wBeatPort.ready := w.ready
+        io.writeEvent.foreach { event =>
+          val axiSizeLog = Integer.numberOfTrailingZeros(parameter.axiDataBits / 8)
+          val beatOffset = (0.B(61 - axiSizeLog) ## wBeat.asBits ## 0.B(axiSizeLog)).asUInt
+          event.valid := w.valid & w.ready
+          event.address := ((request.address.asBits.bits(63, 3) ## 0.B(3)).asUInt + beatOffset).asBits.bits(63, 0).asUInt
+          event.mask := ((BigInt(1) << (parameter.memoryPortBits / 8)) - 1).U(parameter.memoryPortBits / 8)
+        }
         when(w.valid & w.ready) {
           when(wBeat === latchedWriteLen) { state := 3.U(3) }
             .otherwise { wBeat := (wBeat + 1.U(3)).asBits.bits(2, 0).asUInt }

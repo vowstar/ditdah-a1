@@ -285,15 +285,19 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       else if fastC then ((idle & io.localRequestValid.get & localRequestReady & aligned) | (if parameter.enableTranslation then translating & !killed else false.B))
       else direct
     val prepared = state === 1.U(stateBits)
+    val reqOffered = RegInit(false.B)
     val newDemand = if fastDirect then direct & !flush & demandPermitted & translated & allowDemand
       else if wideUncached then direct & !flush & demandPermitted & translated & allowDemand & !lineHit
       else false.B
     val localNewDemand = if (wide && pipelined) || fastC then localDirect & demandPermitted & localTranslated & allowDemand else newDemand
     val retry = if wide then rechecking & demandPermitted else false.B
+    val preparedDemand = prepared & (reqOffered | (allowDemand & !killed & !flush))
     val localRequestValidToCache = if wide then (prepared | retry | localNewDemand) & localRoom & !draining.get & allowDemand
-      else if fastC then (prepared & allowDemand) | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
-      else (prepared & allowDemand) | newDemand
+      else if fastC then preparedDemand | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
+      else preparedDemand | newDemand
     request.valid := (if wide then localRequestValidToCache & !flush else localRequestValidToCache)
+    when(request.valid & !request.ready) { reqOffered := true.B }
+    when((request.valid & request.ready) | (state === 0.U(stateBits))) { reqOffered := false.B }
     val directOrWide = fastDirect || wideUncached
     request.bits.address := (if wide && pipelined then idleData.?(io.translation.map(_.response.bits.address).getOrElse(io.request.bits.pc), physicalAddress.getOrElse(parcelAddress))
       else if wideUncached then (newDemand.?(lineOk, lineFetch.get)).?(lineBaseAddr, demandAddress)
@@ -428,6 +432,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     if wideUncached then when(io.invalidate.get) { lineValid.get := false.B }
     when(flush & (state =/= 0.U(stateBits))) { killed := true.B }
     when(flush) { fastPageOk.foreach(_ := false.B) }
+    if !wide then when(prepared & !reqOffered & (killed | flush)) { state := 0.U(stateBits) }
     when(faultResponse & (discard | io.output.ready)) { state := 0.U(stateBits) }
     when(accepted) {
       privilege.foreach(_ := io.privilege)
@@ -448,12 +453,14 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       wholeBlock.foreach(_ := true.B)
       lineFetch.foreach(_ := false.B)
       wideCount.foreach(_ := 1.U(parameter.frontendFetchCountBits))
-      state := (if parameter.enableTranslation then 5 else if fastDirect && !wide then 2 else 1).U(stateBits)
+      state := (if parameter.enableTranslation then 5.U(stateBits)
+        else if fastDirect && !wide then enqueued.?(2.U(stateBits), 1.U(stateBits))
+        else 1.U(stateBits))
       if fastC then
         when(fastSamePageFire) {
           packet.pc := samePagePc
           physicalAddress.foreach(_ := samePagePhys)
-          state := 2.U(stateBits)
+          state := enqueued.?(2.U(stateBits), 1.U(stateBits))
         }.otherwise {
           fastPageOk.foreach(_ := false.B)
           if !parameter.enableTranslation then
@@ -555,4 +562,4 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       }
     }
 
-    DitDahA1CoreFormal.fetch(parameter, io, allowDemand, demandPbmt, cacheEmpty)
+    DitDahA1CoreFormal.fetch(parameter, io, allowDemand, demandPbmt, cacheEmpty, stateBits, state, enqueued, popped)

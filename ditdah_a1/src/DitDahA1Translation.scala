@@ -454,7 +454,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
               access.management.foreach(_ := false.B)
             }
           }
-          val leafFault = leafDenied(pte, access, sum, translatingGuest.?(guestMxr.getOrElse(false.B), mxr)) | !aligned
+          val leafFault = leafDenied(pte, access, sum, translatingGuest.?(!implicitGuest & guestMxr.getOrElse(false.B), mxr)) | !aligned
           val pointerFault = (level === 0.U(2)) | pte.bit(4) | pte.bit(6) | pte.bit(7)
           when(invalid | leaf.?(leafFault, pointerFault)) {
             fault := true.B
@@ -549,3 +549,4 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         refillAllowed.get := false.B
       }
     }
+    DitDahA1CoreFormal.translation(parameter, response, cancelled, walkPhase, guestMxr, fault, pageFault, guestFault)

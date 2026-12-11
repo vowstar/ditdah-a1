@@ -315,8 +315,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         when(io.write & (writeAddress === 0x60a.U(12))) { value := io.writeData.asBits.bits(33, 32) === 2.B(2) }
       }
       when(readAddress === 0x606.U(12)) { io.readData := hcounteren.getOrElse(0.U(32)); implementedLegal := true.B }
+      when(readAddress === 0x605.U(12)) { io.readData := htimedelta.getOrElse(0.U(64)); implementedLegal := true.B }
       htimedelta.foreach { value =>
-        when(readAddress === 0x605.U(12)) { io.readData := value; implementedLegal := true.B }
         when(io.write & (writeAddress === 0x605.U(12))) { value := io.writeData }
       }
       hstce.foreach { value =>

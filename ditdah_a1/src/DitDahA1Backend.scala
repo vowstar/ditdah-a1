@@ -705,7 +705,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       commitCount: Referable[UInt], commitPackets: Referable[Vec[ResultPacket]],
       issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
       execLane1Late: Referable[Bool], execLane2Late: Referable[Bool],
-      sleeping: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool])
+      available: Referable[Bool], sleeping: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt], Referable[UInt]) =
     val width = parameter.issueWidth
     val noOlderStoreDff = !(issuedValid & (0 until width).map { l =>
@@ -773,7 +773,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       ((l.U < extraCount.get) & extraPackets.get(l).rdWrite & isExtL & extraPending.get, extraPackets.get(l).rd)
     })
     driveEarlyLoadIssue(parameter, io, csr, gpr, decodedCount, decodedPackets,
-      earlyDffDests, earlyLiveDests, sleeping, debugging, stepping, noOlderStoreDff)
+      earlyDffDests, earlyLiveDests, available, sleeping, debugging, stepping, noOlderStoreDff)
   private def applyEarlyLoadEx(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
       execution: Referable[Vec[ResultPacket]], lane0Mispred: Referable[Bool], lane1Mispred: Referable[Bool])
@@ -819,7 +819,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       decodedCount: Referable[UInt], decodedPackets: Referable[Vec[DecodedPacket]],
       dffDests: Seq[(Referable[Bool], Referable[UInt], Referable[UInt])],
       liveDests: Seq[(Referable[Bool], Referable[UInt])],
-      sleeping: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool],
+      available: Referable[Bool], sleeping: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool],
       noOlderStore: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt], Referable[UInt]) =
     val width = parameter.issueWidth
@@ -857,9 +857,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           candLane := lane.U(2)
           candAddr := (base16 + p.immediate.asBits.bits(15, 0).asUInt).asBits.bits(15, 0).asUInt
         }
-      e.reqValid := candValid
+      e.reqValid := candValid & available
       e.reqAddr := candAddr
-      fired := candValid & e.reqReady
+      fired := candValid & available & e.reqReady
       firedLane := candLane
     }
     (fired, firedLane, io.earlyLoad.map(_.reqAddr).getOrElse(0.U(16)))
@@ -1069,7 +1069,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.debug.foreach { debug =>
       debug.enter := enterDebug
       debug.pc := resumePc.get
-      debug.cause := haltReq.?(3.U(3), debugBreakPending.get.?(1.U(3), 4.U(3)))
+      debug.cause := debugBreakPending.get.?(1.U(3), haltReq.?(3.U(3), 4.U(3)))
       debug.dret := debugReturn
       when(debugBreak) { debugBreakPending.get := true.B }
       when(enterDebug) { debugBreakPending.get := false.B }
@@ -1622,6 +1622,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       issLateValid.foreach(_ := false.B)
       issEarlyValid.foreach(_ := false.B)
     }
+    when((issuedCount =/= 0.U) & !executed) { issEarlyValid.foreach(_ := false.B) }
     if parameter.enableVector then
       when(vecEnqueue | robScalarEnqueue) {
         issuedCount := 0.U
@@ -1950,7 +1951,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get & vectorIdle else false.B
     io.idle.foreach(_ := (instructionCount === 0.U) & !decodedValid & !issuedValid & !resultValid &
       !memoryValid & !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
-      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle)
+      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle & !sleeping & !stopDispatch)
     io.debug.foreach(_.mode := debugging)
     execute.io.debugMode.foreach(_ := debugging)
     lsu.io.debugMode.foreach(_ := debugging)
@@ -1961,10 +1962,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     else false.B
     val resultLane1Mem = if width >= 2 then (resultCount > 1.U) & !resultPacket.instruction.fault & (resultPackets(1).load | resultPackets(1).store) & !resultPackets(1).instruction.fault else false.B
     val resultLane2Mem = if width >= 3 then (resultCount > 2.U) & !resultPacket.instruction.fault & !resultPackets(1).instruction.fault & (resultPackets(2).load | resultPackets(2).store) & !resultPackets(2).instruction.fault else false.B
-    val memoryLane1Mem = if width >= 2 then (memoryCount > 1.U) & (memoryPackets(1).load | memoryPackets(1).store) & !memoryPackets(1).instruction.fault else false.B
-    val memoryLane2Mem = if width >= 3 then (memoryCount > 2.U) & (memoryPackets(2).load | memoryPackets(2).store) & !memoryPackets(2).instruction.fault else false.B
-    val extraLane1Mem = if concurrent && width >= 2 then (extraCount.get > 1.U) & (extraPackets.get(1).load | extraPackets.get(1).store) & !extraPackets.get(1).instruction.fault else false.B
-    val extraLane2Mem = if concurrent && width >= 3 then (extraCount.get > 2.U) & (extraPackets.get(2).load | extraPackets.get(2).store) & !extraPackets.get(2).instruction.fault else false.B
+    val memoryLane1Mem = if width >= 2 then (memoryCount > 1.U) & (memoryPackets(1).load | memoryPackets(1).store) else false.B
+    val memoryLane2Mem = if width >= 3 then (memoryCount > 2.U) & (memoryPackets(2).load | memoryPackets(2).store) else false.B
+    val extraLane1Mem = if concurrent && width >= 2 then (extraCount.get > 1.U) & (extraPackets.get(1).load | extraPackets.get(1).store) else false.B
+    val extraLane2Mem = if concurrent && width >= 3 then (extraCount.get > 2.U) & (extraPackets.get(2).load | extraPackets.get(2).store) else false.B
     val commitLane1Mem = if width >= 2 then (commitCount > 1.U) & (commitPackets(1).load | commitPackets(1).store) & !commitPackets(1).instruction.fault else false.B
     val commitLane2Mem = if width >= 3 then (commitCount > 2.U) & (commitPackets(2).load | commitPackets(2).store) & !commitPackets(2).instruction.fault else false.B
     val memorySplitFault = Option.when(!concurrent && width >= 2)(RegInit(false.B))
@@ -2202,7 +2203,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       memoryValid, memoryCount, memoryPackets, memoryPacket, memoryActiveMem, memoryPending,
       memoryLane1Mem, memoryLane2Mem, extraValid, extraCount, extraPackets, extraPending,
       extraLane1Mem, extraLane2Mem, commitCount, commitPackets, issEarlyValid, issEarlyLane, issEarlyAddr,
-      execLane1Late, execLane2Late, sleeping, debugging, stepping)
+      execLane1Late, execLane2Late, available, sleeping, debugging, stepping)
     connectDecodeAndFetchQueues(parameter, io, decodes, instructionCount, instructionPackets,
       decodedCount, decodedPackets, issueCount, redirect, flushYounger, sleeping, stopDispatch)
     io.redirect := flushYounger
@@ -2266,4 +2267,9 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     connectDvProbe(parameter, io, probe, csr, vector, vp.commitIsVecDisp, debugging, debugBreak, takeInterrupt, retired, redirect, retireCount, issueCount,
       Seq(instructionCount, decodedCount, issuedCount, resultCount, memoryCount, commitCount) ++ extraCount.toSeq,
       decodedValid, stalled, retirement, resumePc, interruptCause)
+    DitDahA1CoreFormal.backend(
+      parameter, memoryValid, memoryCount, memoryPackets, memoryPending,
+      memoryActiveMem, memoryFaultReg, completion, laneMemFault,
+      enterDebug, debugBreakPending, haltReq, csr.io.debug.map(_.cause)
+    )
 

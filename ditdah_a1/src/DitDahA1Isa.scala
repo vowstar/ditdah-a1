@@ -27,7 +27,8 @@ object DitDahA1Isa:
       (if p.enableZba then Seq("c.zext.w") else Seq.empty) else Seq.empty) ++
     (if p.enableZfa then (if p.floatingPointBits == 64 then Seq("s", "d") else Seq("s")).flatMap(f =>
       Seq("fli", "fminm", "fmaxm", "fround", "froundnx", "fleq", "fltq").map(_ + "." + f)) ++
-      (if p.floatingPointBits == 64 then Seq("fcvtmod.w.d") else Seq.empty) else Seq.empty) ++
+      (if p.floatingPointBits == 64 then Seq("fcvtmod.w.d") else Seq.empty) ++
+      (if p.enableZfhmin then Seq("fli.h") else Seq.empty) else Seq.empty) ++
     (if p.enableZfhmin then Seq("flh", "fsh", "fmv.x.h", "fmv.h.x", "fcvt.s.h", "fcvt.h.s") ++
       (if p.floatingPointBits == 64 then Seq("fcvt.d.h", "fcvt.h.d") else Seq.empty) else Seq.empty)
   val atomicOperations = Seq(0, 1, 4, 8, 12, 16, 20, 24, 28)
