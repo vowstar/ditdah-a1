@@ -16,12 +16,16 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Flipped(new TimeSyncBundle))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(localHarts, new InterruptBundle)))
+  val supervisorExternal = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(Vec(localHarts, Bool())))
+  val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Vec(localHarts, Bool())))
+  val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(localHarts, UInt(64))))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort)))
   val link = Option.when(!(parameter.clusterCount == 1 && parameter.axiMemPorts > 1))(
     Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val memLinks = Option.when(parameter.clusterCount == 1 && parameter.axiMemPorts > 1)(
     Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
   val status = Aligned(new StatusBundle)
+  val hartSleep = Option.when(parameter.enableHartStatusPins)(Aligned(Vec(localHarts, Bool())))
   val activeMshrs = Aligned(UInt(5))
 
 /** Self-contained 4-core Cluster tile: up to 4 cores + private L1 D-caches +
@@ -116,6 +120,10 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       core.io.hartId := (io.clusterId.asBits ## h.U(2).asBits).asUInt
       core.io.timeValue.foreach(_ := clusterTime.getOrElse(io.timeValue.get))
       io.interrupts.foreach(ints => core.io.interrupts.get :<= ints(h))
+      io.supervisorExternal.foreach(seip => core.io.supervisorExternal.get := seip(h))
+      io.setSupervisorSoftware.foreach(sswi => core.io.setSupervisorSoftware.get := sswi(h))
+      io.resetVector.foreach(rv => core.io.resetVector.get := rv(h))
+      io.hartSleep.foreach(hs => hs(h) := core.io.status.sleep)
       io.debug.foreach { dbg =>
         core.io.debug.get.haltReq := dbg(h).haltReq
         core.io.debug.get.entryPc := dbg(h).entryPc

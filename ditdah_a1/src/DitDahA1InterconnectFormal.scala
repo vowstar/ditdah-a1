@@ -985,8 +985,12 @@ object DitDahA1InterconnectFormal:
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1DmaCoherenceBridgeIO],
     state: Referable[UInt],
+    curAddr: Referable[UInt],
     curLineAddr: Referable[UInt],
-    curId: Referable[UInt]
+    curId: Referable[UInt],
+    curSize: Referable[UInt],
+    curBeat: Referable[UInt],
+    curBurstOk: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -1048,6 +1052,13 @@ object DitDahA1InterconnectFormal:
         !(pastActive & prevActive & (state =/= 0.U(4))) | (curId === prevId),
         "dma_cur_id_stable_while_active"
       )
+      val axiSizeLog = Integer.numberOfTrailingZeros(axiBits / 8)
+      val activeMultiBeat = (state =/= 0.U(4)) & (curBeat =/= 0.U(8)) & curBurstOk
+      for s <- 1 to axiSizeLog do
+        DitDahA1Formal.assertActive(
+          !(activeMultiBeat & (curSize === s.U(3))) | (curAddr.asBits.bits(s - 1, 0) === 0.B(s)),
+          s"dma_incr_beat_aligned_s$s"
+        )
 
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(

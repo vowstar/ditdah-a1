@@ -16,6 +16,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
     val pc = RegInit(parameter.resetVector.U(64))
+    val booted = if parameter.enableExternalResetVector then RegInit(false.B) else true.B
     val requestPc = Wire(UInt(64))
     requestPc := pc
     val predictedPc = Wire(UInt(64))
@@ -32,7 +33,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       io.translation.get :<>= fetch.io.translation.get
       fetch.io.translationLocalReady.foreach(_ := io.translationLocalReady.get)
       fetch.io.translationLocalResponseValid.foreach(_ := io.translationLocalResponseValid.get)
-    fetch.io.request.valid := !io.redirect & !io.halt
+    fetch.io.request.valid := booted & !io.redirect & !io.halt
     fetch.io.request.bits.pc := requestPc
     fetch.io.idlePc.foreach(_ := pc)
     fetch.io.request.bits.tag := tag
@@ -451,7 +452,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     else !queuedFault & !(returned & fetched.fault) & !short & (owned + expected <= capacity.U)
     fetch.io.localOutputReady.foreach(_ := (if twoOwners then queueCanReceive else true.B))
     fetch.io.localRequestValid.foreach(_ := !io.halt & !faultPending & admit)
-    fetch.io.request.valid := !flush & !io.halt & !faultPending & admit
+    fetch.io.request.valid := booted & !flush & !io.halt & !faultPending & admit
     val accepted = fetch.io.request.valid & fetch.io.request.ready
     if twoOwners then {
       val count = pendingCount.get
@@ -531,3 +532,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       pending := false.B
     }
     when(io.redirect) { pc := io.redirectPc; faultPending := false.B }
+    if parameter.enableExternalResetVector then
+      val bootReg = booted.asInstanceOf[Reg[Bool]]
+      when(!bootReg) {
+        bootReg := true.B
+        when(!io.redirect) { pc := io.resetVector.get }
+      }

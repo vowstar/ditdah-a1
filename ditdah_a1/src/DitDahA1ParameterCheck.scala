@@ -451,4 +451,22 @@ object DitDahA1ParameterCheck:
       clusterInterconnect = true, axiDataBits = 512, axiMemPorts = 2,
       enableSplitMmioAxi = true, enableCoherentDmaPort = true).validateRtl()
     rtl.copy(enableSplitMmioAxi = true, enableAxiWriteCombine = true, axiDataBits = 256).validateRtl()
+    rejects { rtl.copy(enableSupervisorExternalInterrupt = true) }
+    rejects { rtl.copy(enableAclintSswi = true) }
+    rejects { rtl.copy(asyncTimeTick = true) }
+    rejects { rtl.copy(plicSources = 0) }
+    rejects { rtl.copy(plicPriorityBits = 9) }
+    val platformOpts = rtl.copy(
+      hartCount = 4, enableUserMode = true, enableSupervisorMode = true, enableInterrupts = true,
+      enableCounters = true, localInterruptBase = Some(BigInt("02000000", 16)),
+      enableSupervisorExternalInterrupt = true, enableAclintSswi = true, asyncTimeTick = true,
+      enableExternalResetVector = true, enableHartStatusPins = true, plicSources = 31, plicPriorityBits = 3,
+      dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
+      memoryRegions = rtl.memoryRegions :+ MemoryRegion(
+        base = BigInt("02000000", 16), size = BigInt("10000", 16),
+        readable = true, writable = true, executable = false, atomic = false, device = true, dataCacheable = false
+      )
+    )
+    platformOpts.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(platformOpts)) == platformOpts)
     println("Configuration contracts passed")

@@ -10,11 +10,13 @@ import me.jiuyang.zaozi.valuetpe.*
 class DitDahA1LocalInterruptsIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val timeValue = Option.when(parameter.enableCounters)(Aligned(UInt(64)))
   val timeSync = Option.when(parameter.enableCounters)(Aligned(new TimeSyncBundle))
+  val timeTickOut = Option.when(parameter.asyncTimeTick)(Aligned(Bool()))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val timeTick = Flipped(Bool())
   val memory = Flipped(new MemoryPort(parameter))
   val interrupts = Aligned(Vec(parameter.hartCount, new InterruptBundle))
+  val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Aligned(Vec(parameter.hartCount, Bool())))
 
 @generator
 object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1LocalInterruptsIO, DitDahA1UnitProbe]:
@@ -30,6 +32,17 @@ object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1Unit
     val response = Reg(new MemoryResponse)
     val time = RegInit(0.U(64))
     val timeWritePending = Option.when(parameter.enableCounters)(RegInit(false.B))
+    val tickPulse: Referable[Bool] = if parameter.asyncTimeTick then
+      val sync0 = RegInit(false.B)
+      val sync1 = RegInit(false.B)
+      val syncPrev = RegInit(false.B)
+      sync0 := io.timeTick
+      sync1 := sync0
+      syncPrev := sync1
+      val pulse = sync1 & !syncPrev
+      io.timeTickOut.get := pulse
+      pulse
+    else io.timeTick
     io.timeValue.foreach(_ := time)
     io.timeSync.foreach { sync =>
       sync.writeValid := timeWritePending.get
@@ -51,7 +64,7 @@ object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1Unit
     memory.request.ready := !pending
     memory.response.valid := pending
     memory.response.bits :<= response
-    when(io.timeTick) { time := (time + 1.U(64)).asBits.bits(63, 0).asUInt }
+    when(tickPulse) { time := (time + 1.U(64)).asBits.bits(63, 0).asUInt }
     for hart <- 0 until parameter.hartCount do
       val softwareAccess = (request.address === (base + 4 * hart).U(64)) & word
       val compareAccess = (request.address === (base + 0x4000 + 8 * hart).U(64)) & doubleword
@@ -62,6 +75,11 @@ object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1Unit
       when(compareAccess) { valid := permitted; data := compare(hart) }
       when(write & softwareAccess) { software(hart) := request.data.asBits.bit(0) }
       when(write & compareAccess) { compare(hart) := request.data }
+      io.setSupervisorSoftware.foreach { sswi =>
+        val sswiAccess = (request.address === (base + 0xc000 + 4 * hart).U(64)) & word
+        sswi(hart) := write & sswiAccess & request.data.asBits.bit(0)
+        when(sswiAccess) { valid := permitted; data := 0.U(64) }
+      }
     val timeAccess = (request.address === (base + 0xbff8).U(64)) & doubleword
     when(timeAccess) { valid := permitted; data := time }
     when(write & timeAccess) { time := request.data }
@@ -74,3 +92,4 @@ object DitDahA1LocalInterrupts extends Generator[DitDahA1Parameter, DitDahA1Unit
       response.tag := request.tag
       response.last := true.B
     }
+    DitDahA1PlatformFormal.localInterrupts(parameter, io, time, tickPulse, write & timeAccess)

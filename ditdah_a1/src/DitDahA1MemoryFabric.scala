@@ -332,6 +332,8 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       io.timeValue.foreach(_ := localInterrupts.io.timeValue.get)
       io.timeSync.foreach(_ :<= localInterrupts.io.timeSync.get)
       io.localInterrupts.get :<= localInterrupts.io.interrupts
+      io.setSupervisorSoftware.foreach(_ :<= localInterrupts.io.setSupervisorSoftware.get)
+      io.timeTickOut.foreach(_ := localInterrupts.io.timeTickOut.get)
       axi.io.memory.request.bits :<= port.request.bits
       localInterrupts.io.memory.request.bits :<= port.request.bits
       axi.io.memory.request.valid := port.request.valid & !selected

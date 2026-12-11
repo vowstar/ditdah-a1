@@ -13,7 +13,9 @@ class DitDahA1CoherentLinkAxiBridgeIO(parameter: DitDahA1Parameter) extends HWBu
   val link = Flipped(new CoherentLinkPort(parameter.coherentLinkParameter))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(new TimeSyncBundle))
+  val timeTickOut = Option.when(parameter.asyncTimeTick)(Aligned(Bool()))
   val localInterrupts = Option.when(parameter.localInterruptBase.nonEmpty)(Aligned(Vec(parameter.hartCount, new InterruptBundle)))
+  val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Aligned(Vec(parameter.hartCount, Bool())))
   val debugMemory = Option.when(parameter.enableDebugMemory)(Aligned(new MemoryPort(parameter)))
   val debugHart = Option.when(parameter.enableDebugMemory)(Aligned(UInt(4)))
   val axi = Aligned(new AxiBundle(parameter.axiParameter))
@@ -62,7 +64,9 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       li.io.reset := io.reset
       li.io.timeTick := io.timeTick.get
       io.timeSync.foreach(_ :<= li.io.timeSync.get)
+      io.timeTickOut.foreach(_ := li.io.timeTickOut.get)
       io.localInterrupts.get :<= li.io.interrupts
+      io.setSupervisorSoftware.foreach(_ :<= li.io.setSupervisorSoftware.get)
       li
     }
 
@@ -355,7 +359,9 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     io.axi.ar.bits.size := arIsLine.?(axiSizeLog.U(3), arReq.size)
     io.axi.ar.bits.burst := 1.U(2)
     io.axi.ar.bits.lock := false.B
-    io.axi.ar.bits.cache := arIsLine.?(14.U(4), 0.U(4))
+    val arPhysAddr = (0.B(64 - parameter.physicalAddressBits) ## arReq.addr.asBits.bits(parameter.physicalAddressBits - 1, 0)).asUInt
+    val arDev = DitDahA1Memory.device(parameter, arPhysAddr, arReq.pbmt)
+    io.axi.ar.bits.cache := arIsLine.?(14.U(4), arDev.?(0.U(4), 2.U(4)))
     io.axi.ar.bits.prot := (arReq.fetch.asBits ## 0.B(1) ## arReq.privileged.asBits).asUInt
     io.axi.ar.bits.qos := 0.U(4)
     when(arAny) {
@@ -411,7 +417,9 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     io.axi.aw.bits.size := wrIsLine.?(axiSizeLog.U(3), wrReq.size)
     io.axi.aw.bits.burst := 1.U(2)
     io.axi.aw.bits.lock := false.B
-    io.axi.aw.bits.cache := wrIsLine.?(6.U(4), 0.U(4))
+    val wrPhysAddr = (0.B(64 - parameter.physicalAddressBits) ## wrReq.addr.asBits.bits(parameter.physicalAddressBits - 1, 0)).asUInt
+    val wrDev = DitDahA1Memory.device(parameter, wrPhysAddr, wrReq.pbmt)
+    io.axi.aw.bits.cache := wrIsLine.?(6.U(4), wrDev.?(0.U(4), 2.U(4)))
     io.axi.aw.bits.prot := (0.B(2) ## wrReq.privileged.asBits).asUInt
     io.axi.aw.bits.qos := 0.U(4)
 
