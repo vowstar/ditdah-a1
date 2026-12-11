@@ -263,6 +263,151 @@ object DitDahA1CoreFormal:
             "fetch_no_ghost_cache_owned"
           )
 
+  def frontend(
+    parameter: DitDahA1Parameter,
+    returned: Referable[Bool],
+    flush: Referable[Bool],
+    stop: Referable[Bool],
+    fetchedPc: Referable[UInt],
+    fetchedFault: Referable[Bool],
+    fetchedTval: Referable[UInt],
+    parcelData: Referable[UInt],
+    liveCarryValid: Referable[Bool],
+    liveCarryHalf: Referable[UInt],
+    uValid: Referable[Bool],
+    carryValid: Referable[Bool],
+    carryHalf: Referable[UInt],
+    carryPc: Referable[UInt],
+    carryOut: Referable[Bool],
+    carryOutHalf: Referable[UInt],
+    carryOutPc: Referable[UInt],
+    fetchedEndPc: Referable[UInt],
+    rawUnpackedCount: Referable[UInt],
+    returnedCount: Referable[UInt],
+    predicted: Referable[Bool],
+    incoming: Referable[Vec[FetchPacket]],
+    accepted: Referable[Bool],
+    pc: Referable[UInt],
+    fbtbPredTaken: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    if parameter.enableC && parameter.fetchWords > 1 then
+      val words = parameter.frontendMaxPackets
+      DitDahA1Formal.safety(parameter):
+        val prevFlush = RegInit(false.B)
+        val prevPredStop = RegInit(false.B)
+        val prevPredMatch = RegInit(false.B)
+        val prevFaultRet = RegInit(false.B)
+        prevFlush := flush
+        prevPredStop := returned & !fetchedFault & predicted & stop
+        prevPredMatch := returned & !fetchedFault & predicted & !stop
+        prevFaultRet := returned & fetchedFault
+        DitDahA1Formal.assertActive(!liveCarryValid | (liveCarryHalf.asBits.bits(1, 0) === 3.B(2)), "frontend_rvc_carry_is_32b_low")
+        DitDahA1Formal.assertActive(!(returned & carryValid) | (carryHalf.asBits.bits(1, 0) === 3.B(2)), "frontend_rvc_snap_carry_is_32b_low")
+        DitDahA1Formal.assertActive(!prevFlush | !liveCarryValid, "frontend_rvc_flush_clears_carry")
+        DitDahA1Formal.assertActive(!prevPredStop | !liveCarryValid, "frontend_rvc_predicted_stop_clears_carry")
+        DitDahA1Formal.assertActive(!(prevPredMatch & uValid) | !carryValid, "frontend_rvc_predicted_match_clears_next_carry")
+        DitDahA1Formal.assertActive(!prevFaultRet | !liveCarryValid, "frontend_rvc_fault_clears_carry")
+
+        val retOk = returned & !fetchedFault
+        DitDahA1Formal.assertActive(!returned | (returnedCount <= rawUnpackedCount), "frontend_rvc_returned_le_unpacked")
+        DitDahA1Formal.assertActive(!returned | (rawUnpackedCount <= words.U), "frontend_rvc_unpacked_in_bounds")
+        DitDahA1Formal.assertActive(
+          !(returned & carryValid) | (fetchedPc === (carryPc + 2.U(64)).asBits.bits(63, 0).asUInt),
+          "frontend_rvc_carry_pc_contiguous"
+        )
+        DitDahA1Formal.assertActive(
+          !(retOk & carryValid) | (
+            (rawUnpackedCount >= 1.U) &
+            (incoming(0).pc === carryPc) &
+            (incoming(0).length === 4.U(3)) &
+            (incoming(0).instruction === (parcelData.asBits.bits(15, 0) ## carryHalf.asBits).asUInt)
+          ),
+          "frontend_rvc_cross_boundary_assembly"
+        )
+        DitDahA1Formal.assertActive(
+          !(retOk & !carryValid & (rawUnpackedCount >= 1.U)) | (incoming(0).pc === fetchedPc),
+          "frontend_rvc_lane0_pc_matches_fetch"
+        )
+        for i <- 0 until words do
+          val laneValid = retOk & (i.U < rawUnpackedCount)
+          val isLen2 = incoming(i).length === 2.U(3)
+          val isLen4 = incoming(i).length === 4.U(3)
+          DitDahA1Formal.assertActive(!laneValid | (isLen2 | isLen4), s"frontend_rvc_lane${i}_legal_length")
+          DitDahA1Formal.assertActive(
+            !(laneValid & isLen2) | ((incoming(i).instruction.asBits.bits(31, 16) === 0.B(16)) & (incoming(i).instruction.asBits.bits(1, 0) =/= 3.B(2))),
+            s"frontend_rvc_lane${i}_16b_encoding"
+          )
+          DitDahA1Formal.assertActive(
+            !(laneValid & isLen4) | (incoming(i).instruction.asBits.bits(1, 0) === 3.B(2)),
+            s"frontend_rvc_lane${i}_32b_encoding"
+          )
+          if i + 1 < words then
+            val pairValid = retOk & ((i + 1).U < rawUnpackedCount)
+            DitDahA1Formal.assertActive(
+              !pairValid | (incoming(i + 1).pc === (incoming(i).pc + incoming(i).length).asBits.bits(63, 0).asUInt),
+              s"frontend_rvc_lane${i}_to_${i + 1}_pc_contiguous"
+            )
+        DitDahA1Formal.assertActive(
+          !(retOk & carryOut) | (
+            (carryOutHalf.asBits.bits(1, 0) === 3.B(2)) &
+            ((carryOutPc + 2.U(64)).asBits.bits(63, 0).asUInt === fetchedEndPc)
+          ),
+          "frontend_rvc_carry_out_valid"
+        )
+        DitDahA1Formal.assertActive(
+          !(returned & fetchedFault & carryValid) | (
+            incoming(0).fault &
+            (incoming(0).pc === carryPc) &
+            (incoming(0).tval === fetchedTval) &
+            (returnedCount === 1.U)
+          ),
+          "frontend_rvc_upper_half_fault_priority"
+        )
+        if parameter.enableBranchPrediction then
+          val predRet = retOk & predicted
+          DitDahA1Formal.assertActive(!predRet | (returnedCount >= 1.U), "frontend_rvc_pred_keeps_branch")
+          for i <- 0 until words do
+            DitDahA1Formal.assertActive(
+              !(predRet & (returnedCount === (i + 1).U)) | incoming(i).predictedTaken,
+              s"frontend_rvc_pred_last_lane${i}_taken"
+            )
+            DitDahA1Formal.assertActive(
+              !(predRet & ((i + 1).U < returnedCount)) | !incoming(i).predictedTaken,
+              s"frontend_rvc_pred_earlier_lane${i}_not_taken"
+            )
+
+      DitDahA1Formal.cover(parameter):
+        val retOk = returned & !fetchedFault
+        DitDahA1Formal.coverActive(
+          retOk & (rawUnpackedCount >= 3.U) & (incoming(0).length =/= incoming(1).length),
+          "frontend_rvc_cover_unpack_3_mixed"
+        )
+        DitDahA1Formal.coverActive(
+          retOk & (rawUnpackedCount === 4.U),
+          "frontend_rvc_cover_unpack_4_rvc"
+        )
+        DitDahA1Formal.coverActive(
+          retOk & carryValid,
+          "frontend_rvc_cover_cross_boundary_assemble"
+        )
+        DitDahA1Formal.coverActive(
+          returned & fetchedFault & carryValid,
+          "frontend_rvc_cover_cross_boundary_fault"
+        )
+        if parameter.enableBranchPrediction then
+          DitDahA1Formal.coverActive(
+            retOk & predicted & (returnedCount < rawUnpackedCount),
+            "frontend_rvc_cover_btb_truncate"
+          )
+          if parameter.branchPredictorEntries >= 64 then
+            DitDahA1Formal.coverActive(
+              accepted & fbtbPredTaken & pc.asBits.bit(1),
+              "frontend_rvc_cover_fbtb_hit_plus2"
+            )
+
   def csr(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1CsrIO],
@@ -362,7 +507,6 @@ object DitDahA1CoreFormal:
           val pte = response.bits.data.asBits
           val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
           DitDahA1Formal.coverActive(active, "translation_cover_implicit_guest_exec_only_with_mxr")
-
   def lsu(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1LsuIO],
