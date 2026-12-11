@@ -144,7 +144,10 @@ object DitDahA1CoreFormal:
 
   def csr(
     parameter: DitDahA1Parameter,
-    hgatp: Option[Referable[UInt]]
+    io: Interface[DitDahA1CsrIO],
+    hgatp: Option[Referable[UInt]],
+    mipPending: Referable[Bits],
+    mipSwSeip: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -159,6 +162,20 @@ object DitDahA1CoreFormal:
         DitDahA1Formal.assertActive(h.asBits.bits(59, 44) === 0.B(16), "csr_hgatp_vmid_zero")
         DitDahA1Formal.assertActive(h.asBits.bits(1, 0) === 0.B(2), "csr_hgatp_16k_aligned")
     }
+    if parameter.enableSupervisorExternalInterrupt || parameter.enableAclintSswi then
+      DitDahA1Formal.safety(parameter):
+        io.supervisorExternal.foreach { hwSeip =>
+          DitDahA1Formal.assertActive(!hwSeip | mipPending.bit(9), "csr_seip_hw_sets_pending")
+          DitDahA1Formal.assertActive(
+            !((io.readAddress === 0x344.U(12)) & !mipSwSeip & hwSeip) | !io.rmwReadData.get.asBits.bit(9),
+            "csr_seip_rmw_hides_hw"
+          )
+        }
+        io.setSupervisorSoftware.foreach { sswi =>
+          val prevSswi = RegInit(false.B)
+          prevSswi := sswi
+          DitDahA1Formal.assertActive(!prevSswi | mipPending.bit(1), "csr_sswi_sets_ssip")
+        }
 
   def readQueue(
     parameter: DitDahA1Parameter,
@@ -192,6 +209,7 @@ object DitDahA1CoreFormal:
 
   def translation(
     parameter: DitDahA1Parameter,
+    read: Referable[Decoupled[MemoryRequest]],
     response: Referable[Decoupled[MemoryResponse]],
     cancelled: Referable[Bool],
     walkPhase: Option[Referable[UInt]],
@@ -203,19 +221,26 @@ object DitDahA1CoreFormal:
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
-    if parameter.enableHypervisorMode then
+    if parameter.enableHypervisorMode || parameter.enableSvpbmt then
       DitDahA1Formal.safety(parameter):
-        val respOk = response.valid & response.ready & !cancelled & !response.bits.fault & (response.bits.tag === 0.U(8))
-        val pte = response.bits.data.asBits
-        val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
-        val prevActive = RegInit(false.B)
-        prevActive := active
-        DitDahA1Formal.assertActive(!prevActive | (fault & pageFault & guestFault.get), "translation_implicit_guest_ignores_mxr")
-      DitDahA1Formal.cover(parameter):
-        val respOk = response.valid & response.ready & !cancelled & !response.bits.fault & (response.bits.tag === 0.U(8))
-        val pte = response.bits.data.asBits
-        val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
-        DitDahA1Formal.coverActive(active, "translation_cover_implicit_guest_exec_only_with_mxr")
+        if parameter.enableSvpbmt then
+          DitDahA1Formal.assertActive(
+            !(read.valid & (read.bits.pbmt.getOrElse(0.U(2)) === 2.U(2))),
+            "translation_ptw_rejects_pbmt_io"
+          )
+        if parameter.enableHypervisorMode then
+          val respOk = response.valid & response.ready & !cancelled & !response.bits.fault & (response.bits.tag === 0.U(8))
+          val pte = response.bits.data.asBits
+          val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
+          val prevActive = RegInit(false.B)
+          prevActive := active
+          DitDahA1Formal.assertActive(!prevActive | (fault & pageFault & guestFault.get), "translation_implicit_guest_ignores_mxr")
+      if parameter.enableHypervisorMode then
+        DitDahA1Formal.cover(parameter):
+          val respOk = response.valid & response.ready & !cancelled & !response.bits.fault & (response.bits.tag === 0.U(8))
+          val pte = response.bits.data.asBits
+          val active = respOk & (walkPhase.get === 1.U(2)) & guestMxr.get & pte.bit(0) & !pte.bit(1) & !pte.bit(2) & pte.bit(3)
+          DitDahA1Formal.coverActive(active, "translation_cover_implicit_guest_exec_only_with_mxr")
 
   def backend(
     parameter: DitDahA1Parameter,
@@ -223,6 +248,7 @@ object DitDahA1CoreFormal:
     memoryCount: Referable[UInt],
     memoryPackets: Referable[Vec[ResultPacket]],
     memoryPending: Referable[Bool],
+    memoryClear: Referable[Bool],
     memoryActiveMem: Referable[ResultPacket],
     memoryFaultReg: Referable[Bool],
     completion: Referable[ResultPacket],
@@ -248,6 +274,11 @@ object DitDahA1CoreFormal:
         val l2Fault = if width >= 3 then memoryValid & (memoryCount > 2.U) & (memoryPackets(2).load | memoryPackets(2).store) & memoryPackets(2).instruction.fault else false.B
         val anyLaneFault = l1Fault | l2Fault
         DitDahA1Formal.coverActive(anyLaneFault & !memoryPending, "backend_cover_lane12_mem_fault")
+    if parameter.enableZawrs then
+      DitDahA1Formal.safety(parameter):
+        val enc0 = memoryPackets(0).instruction.instruction
+        val isWrs = (enc0 === 0x00d00073.U(32)) | (enc0 === 0x01d00073.U(32))
+        DitDahA1Formal.assertActive(!(memoryValid & isWrs) | !memoryClear, "backend_wrs_blocks_memory_clear")
     if parameter.enableJtag then
       DitDahA1Formal.safety(parameter):
         DitDahA1Formal.assertActive(!(enterDebug & debugBreakPending.get & haltReq) | (debugCause.get === 1.U(3)), "backend_debug_ebreak_beats_haltreq")

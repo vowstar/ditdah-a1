@@ -16,11 +16,15 @@ class DitDahA1ClusterRingIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Flipped(new TimeSyncBundle))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(parameter.hartCount, new InterruptBundle)))
+  val supervisorExternal = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(Vec(parameter.hartCount, Bool())))
+  val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Vec(parameter.hartCount, Bool())))
+  val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(parameter.hartCount, UInt(64))))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort)))
   val mem = Option.when(parameter.axiMemPorts == 1)(Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val memPorts = Option.when(parameter.axiMemPorts > 1)(Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
   val dmaLink = Option.when(parameter.enableCoherentDmaPort)(Flipped(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val status = Aligned(new StatusBundle)
+  val hartSleep = Option.when(parameter.enableHartStatusPins)(Aligned(Vec(parameter.hartCount, Bool())))
   val activeMshrs = Aligned(UInt(7))
 
 /** Multi-cluster hierarchical interconnect:
@@ -155,6 +159,18 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
       cl.io.timeValue.foreach(_ := io.timeValue.get)
       io.interrupts.foreach { ints =>
         for h <- 0 until localHarts do cl.io.interrupts.get(h) :<= ints(c * 4 + h)
+      }
+      io.supervisorExternal.foreach { seip =>
+        for h <- 0 until localHarts do cl.io.supervisorExternal.get(h) := seip(c * 4 + h)
+      }
+      io.setSupervisorSoftware.foreach { sswi =>
+        for h <- 0 until localHarts do cl.io.setSupervisorSoftware.get(h) := sswi(c * 4 + h)
+      }
+      io.resetVector.foreach { rv =>
+        for h <- 0 until localHarts do cl.io.resetVector.get(h) := rv(c * 4 + h)
+      }
+      io.hartSleep.foreach { hs =>
+        for h <- 0 until localHarts do hs(c * 4 + h) := cl.io.hartSleep.get(h)
       }
       io.debug.foreach { dbg =>
         for h <- 0 until localHarts do

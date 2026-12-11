@@ -105,8 +105,8 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dmaBridge.io.dmaAxi :<>= dmaPort
       ring.io.dmaLink.get :<>= dmaBridge.io.link
     }
-    ring.io.timeTick.foreach(_ := io.timeTick.get)
     bridge.io.timeTick.foreach(_ := io.timeTick.get)
+    ring.io.timeTick.foreach(_ := bridge.io.timeTickOut.getOrElse(io.timeTick.get))
     ring.io.timeSync.foreach(_ :<= bridge.io.timeSync.get)
     ring.io.timeValue.foreach(_ := io.timeValue.get)
     if parameter.enableInterrupts then
@@ -115,6 +115,10 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         if parameter.localInterruptBase.nonEmpty then
           ring.io.interrupts.get(h).software := io.interrupts.get(h).software | bridge.io.localInterrupts.get(h).software
           ring.io.interrupts.get(h).timer := io.interrupts.get(h).timer | bridge.io.localInterrupts.get(h).timer
+    ring.io.supervisorExternal.foreach(_ :<= io.supervisorExternal.get)
+    ring.io.setSupervisorSoftware.foreach(_ :<= bridge.io.setSupervisorSoftware.get)
+    ring.io.resetVector.foreach(_ :<= io.resetVector.get)
+    io.hartSleep.foreach(_ :<= ring.io.hartSleep.get)
     io.status :<= ring.io.status
 
   private def architectureSingleCluster(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
@@ -187,8 +191,8 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     else
       for p <- 0 until parameter.axiMemPorts do io.axiMem.get(p) :<>= bridges(p).io.axi
     io.mmioAxi.foreach(_ :<>= bridge.io.mmioAxi.get)
-    cluster.io.timeTick.foreach(_ := io.timeTick.get)
     bridge.io.timeTick.foreach(_ := io.timeTick.get)
+    cluster.io.timeTick.foreach(_ := bridge.io.timeTickOut.getOrElse(io.timeTick.get))
     cluster.io.timeSync.foreach(_ :<= bridge.io.timeSync.get)
     cluster.io.timeValue.foreach(_ := io.timeValue.get)
     if parameter.enableInterrupts then
@@ -197,6 +201,10 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         if parameter.localInterruptBase.nonEmpty then
           cluster.io.interrupts.get(h).software := io.interrupts.get(h).software | bridge.io.localInterrupts.get(h).software
           cluster.io.interrupts.get(h).timer := io.interrupts.get(h).timer | bridge.io.localInterrupts.get(h).timer
+    cluster.io.supervisorExternal.foreach(_ :<= io.supervisorExternal.get)
+    cluster.io.setSupervisorSoftware.foreach(_ :<= bridge.io.setSupervisorSoftware.get)
+    cluster.io.resetVector.foreach(_ :<= io.resetVector.get)
+    io.hartSleep.foreach(_ :<= cluster.io.hartSleep.get)
     io.status :<= cluster.io.status
 
   private def architectureLegacy(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
@@ -250,7 +258,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
           given ResetScope = ResetScope.syncActiveHigh(processorReset)
           val localTime = RegInit(0.U(64))
           val sync = fabric.io.timeSync.get
-          val tick = io.timeTick.get
+          val tick = fabric.io.timeTickOut.getOrElse(io.timeTick.get)
           val baseTime = sync.writeValid.?(sync.writeData, localTime)
           when(sync.writeValid | tick) {
             localTime := (baseTime + tick.?(1.U(64), 0.U(64))).asBits.bits(63, 0).asUInt
@@ -263,6 +271,10 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         if parameter.localInterruptBase.nonEmpty then
           core.io.interrupts.get.software := io.interrupts.get(hart).software | fabric.io.localInterrupts.get(hart).software
           core.io.interrupts.get.timer := io.interrupts.get(hart).timer | fabric.io.localInterrupts.get(hart).timer
+      core.io.supervisorExternal.foreach(_ := io.supervisorExternal.get(hart))
+      core.io.setSupervisorSoftware.foreach(_ := fabric.io.setSupervisorSoftware.get(hart))
+      core.io.resetVector.foreach(_ := io.resetVector.get(hart))
+      io.hartSleep.foreach(_(hart) := core.io.status.sleep)
       fabric.io.wideMem.foreach(_(hart) :<>= core.io.wideMem.get)
       fabric.io.instruction(hart) :<>= core.io.instruction
       core.io.fetchLine.foreach(_ := fabric.io.fetchLine.get)

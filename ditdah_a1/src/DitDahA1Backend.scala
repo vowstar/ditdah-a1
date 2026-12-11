@@ -948,6 +948,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.hartId := io.hartId
     csr.io.timeValue.foreach(_ := io.timeValue.get)
     if parameter.enableInterrupts then csr.io.interrupts.get :<= io.interrupts.get
+    csr.io.supervisorExternal.foreach(_ := io.supervisorExternal.get)
+    csr.io.setSupervisorSoftware.foreach(_ := io.setSupervisorSoftware.get)
     lsu.io.clock := io.clock
     io.reservation.foreach(_ :<>= lsu.io.reservation.get)
     lsu.io.reset := io.reset
@@ -1046,9 +1048,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     }
     when(commitCsr & !commitPacket.instruction.fault) {
       commit.io.input.bits.value := csr.io.readData
+      val rmwBits = csr.io.rmwReadData.getOrElse(csr.io.readData).asBits
       val action = commitPacket.instruction.instruction.asBits.bits(13, 12)
-      when(action === 2.B(2)) { commit.io.input.bits.csrData := (csr.io.readData.asBits | commitPacket.csrData.asBits).asUInt }
-      when(action === 3.B(2)) { commit.io.input.bits.csrData := (csr.io.readData.asBits & (commitPacket.csrData.asBits ^ BigInt("ffffffffffffffff", 16).B(64))).asUInt }
+      when(action === 2.B(2)) { commit.io.input.bits.csrData := (rmwBits | commitPacket.csrData.asBits).asUInt }
+      when(action === 3.B(2)) { commit.io.input.bits.csrData := (rmwBits & (commitPacket.csrData.asBits ^ BigInt("ffffffffffffffff", 16).B(64))).asUInt }
     }
     commit.io.output.ready := true.B
     commit.io.trapVector := csr.io.trapVector
@@ -1723,8 +1726,15 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       commitValid & retired & upperSafe & !commitPacket.vector.get &
         !commitPacket.instruction.fault & !commitPacket.load & !commitPacket.store & !commitPacket.atomic &
         !commitPacket.csrWrite & csrSafe & !commitPacket.mret & !commitPacket.sret &
-        !commitPacket.wfi & !commitPacket.fenceI & !commitPacket.sfenceVma &
+        !commitPacket.wfi & !isWaitReservation(parameter, commitPacket) & !commitPacket.fenceI & !commitPacket.sfenceVma &
         !commitPacket.fpWrite.getOrElse(false.B)
+
+  private def isWaitReservation(parameter: DitDahA1Parameter, packet: Referable[ResultPacket])
+      (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    if !parameter.enableZawrs then false.B
+    else
+      val enc = packet.instruction.instruction
+      (enc === 0x00d00073.U(32)) | (enc === 0x01d00073.U(32))
 
   private def computeExecDirect(parameter: DitDahA1Parameter, concurrent: Boolean,
       issuedCount: Referable[UInt], execution: Referable[Vec[ResultPacket]],
@@ -1757,7 +1767,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
        else !memoryPending & memoryClear)
     val laneMemFault = (memoryLane1Mem | memoryLane2Mem) & completion.instruction.fault
     val execSimpleOk = !execMemOp & !isVector & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
-      !execution(0).sfenceVma & !execution(0).mret & !execution(0).sret & !execution(0).wfi
+      !execution(0).sfenceVma & !execution(0).mret & !execution(0).sret & !execution(0).wfi & !isWaitReservation(parameter, execution(0))
     val execSimpleAppend = if !concurrent then false.B else memoryValid & memoryPending & !extraValid & !memoryFault & !memoryClear & execSimpleOk
     val execDirectSimple = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & executeOutValid & execSimpleOk & !redirect & !lateRedirect &
       !interruptEligible & ((!memoryValid | (memoryAdvance & !extraValid & !laneMemFault & !memoryFault)) | execSimpleAppend)
@@ -1923,6 +1933,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val issEarlyLane = Option.when(parameter.enableEarlyLoad)(Reg(UInt(2)))
     val issEarlyAddr = Option.when(parameter.enableEarlyLoad)(Reg(UInt(16)))
     val resumePc = Option.when(parameter.enableInterrupts || parameter.enableJtag)(RegInit(parameter.resetVector.U(64)))
+    val bootLatched = Option.when(parameter.enableExternalResetVector)(RegInit(false.B))
+    val bootedOk = bootLatched.getOrElse(true.B)
+    bootLatched.foreach { b =>
+      when(!b) {
+        b := true.B
+        resumePc.foreach(_ := io.resetVector.get)
+      }
+    }
     val debugBreakPending = Option.when(parameter.enableJtag)(RegInit(false.B))
     val stepIssued = Option.when(parameter.enableJtag)(RegInit(false.B))
     val sleep = Option.when(parameter.enableInterrupts)(RegInit(false.B))
@@ -1946,7 +1964,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val stepping = csr.io.debug.map(_.step).getOrElse(false.B)
     val haltReq = io.debug.map(_.haltReq).getOrElse(false.B)
     val stopDispatch = if parameter.enableJtag then !debugging & (haltReq | debugBreakPending.get | stepIssued.get) else false.B
-    val enterDebug = if parameter.enableJtag then stopDispatch & !issuedValid & !resultValid & !memoryValid &
+    val enterDebug = if parameter.enableJtag then bootedOk & stopDispatch & !issuedValid & !resultValid & !memoryValid &
       !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
       !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get & vectorIdle else false.B
     io.idle.foreach(_ := (instructionCount === 0.U) & !decodedValid & !issuedValid & !resultValid &
@@ -2044,14 +2062,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       (if width >= 2 then memoryLane1Mem & memoryPackets(1).instruction.fault else false.B) |
       (if width >= 3 then memoryLane2Mem & memoryPackets(2).instruction.fault else false.B))
     val memoryClear = !memoryValid | (!memoryPending & commitReady & !extraValid & !memoryFaultReg &
-      !memoryPacket.csrWrite & !memoryPacket.mret & !memoryPacket.sret & !memoryPacket.wfi & !memoryPacket.fenceI & !memoryPacket.sfenceVma)
+      !memoryPacket.csrWrite & !memoryPacket.mret & !memoryPacket.sret & !memoryPacket.wfi & !isWaitReservation(parameter, memoryPacket) & !memoryPacket.fenceI & !memoryPacket.sfenceVma)
     val memorySlotReady = !memoryValid | (!memoryPending & commitReady & !extraValid & !memoryFaultReg)
     val tailReceiving = extraPending.getOrElse(false.B) & !memoryPending & lsu.io.output.valid
     val memoryReady = if concurrent then !memoryPending | lsu.io.output.valid else !memoryCompletion | (memoryPending & lsu.io.output.valid)
     val memoryAdvance = memoryValid & memoryReady & commitReady & !redirect &
       (if concurrent then !tailReceiving & (!memoryFault | !extraPending.get) else true.B)
     val nonMemoryAppend = !memoryOperation & !(resLateValid.getOrElse(false.B) & (resLateKind.getOrElse(0.U(2)) =/= 0.U(2))) & !resultPacket.csrWrite & !resultPacket.mret & !resultPacket.sret &
-      !resultPacket.fenceI & !resultPacket.sfenceVma & !resultPacket.wfi & !resultPacket.instruction.fault
+      !resultPacket.fenceI & !resultPacket.sfenceVma & !resultPacket.wfi & !isWaitReservation(parameter, resultPacket) & !resultPacket.instruction.fault
     val memAppend = (memoryActiveMem.load | memoryActiveMem.store) & !memoryActiveMem.atomic &
       (resultActiveMem.load | resultActiveMem.store) & !resultActiveMem.atomic & !resultActiveMem.instruction.fault
     val append = if !concurrent then false.B else memoryValid & !extraValid & !memoryFault & !memoryClear &
@@ -2089,7 +2107,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       }.foldLeft[Referable[Bool]](true.B)(_ & _)
       memoryValid & memoryAdvance & !memoryPending & !memoryFaultReg & upperMemSafe & !memoryPacket.vector.get &
         !memoryPacket.instruction.fault & !memoryPacket.load & !memoryPacket.store & !memoryPacket.atomic &
-        !memoryPacket.csrWrite & !memoryPacket.mret & !memoryPacket.sret & !memoryPacket.wfi &
+        !memoryPacket.csrWrite & !memoryPacket.mret & !memoryPacket.sret & !memoryPacket.wfi & !isWaitReservation(parameter, memoryPacket) &
         !memoryPacket.fenceI & !memoryPacket.sfenceVma & !memoryPacket.fpWrite.getOrElse(false.B)
     else false.B
     val lane1AddImm = Wire(UInt(64)); lane1AddImm := 0.U(64)
@@ -2268,7 +2286,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       Seq(instructionCount, decodedCount, issuedCount, resultCount, memoryCount, commitCount) ++ extraCount.toSeq,
       decodedValid, stalled, retirement, resumePc, interruptCause)
     DitDahA1CoreFormal.backend(
-      parameter, memoryValid, memoryCount, memoryPackets, memoryPending,
+      parameter, memoryValid, memoryCount, memoryPackets, memoryPending, memoryClear,
       memoryActiveMem, memoryFaultReg, completion, laneMemFault,
       enterDebug, debugBreakPending, haltReq, csr.io.debug.map(_.cause)
     )

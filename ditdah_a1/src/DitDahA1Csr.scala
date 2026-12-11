@@ -28,6 +28,8 @@ class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val fpFlags = Option.when(parameter.floatingPointBits != 0)(Flipped(UInt(5)))
   val vector = Option.when(parameter.enableVector)(Aligned(new VectorCsrPort(parameter)))
   val interrupts = Option.when(parameter.enableInterrupts)(Flipped(new InterruptBundle))
+  val supervisorExternal = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(Bool()))
+  val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Bool()))
   val interruptPending = Option.when(parameter.enableInterrupts)(Aligned(Bool()))
   val wakeup = Option.when(parameter.enableInterrupts)(Aligned(Bool()))
   val interruptCause = Option.when(parameter.enableInterrupts)(Aligned(UInt(64)))
@@ -37,6 +39,7 @@ class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val hartId = Flipped(UInt(4))
   val readAddress = Flipped(UInt(12))
   val readData = Aligned(UInt(64))
+  val rmwReadData = Option.when(parameter.enableSupervisorExternalInterrupt)(Aligned(UInt(64)))
   val legal = Aligned(Bool())
   val privilege = Aligned(UInt(2))
   val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
@@ -695,21 +698,30 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           mtinst.get := guestPageFault & io.trapImplicitRead.get
       }
     }
+    val mipPendingWire = Wire(Bits(14)); mipPendingWire := 0.B(14)
+    val mipSwSeipWire = Wire(Bool()); mipSwSeipWire := false.B
+    io.rmwReadData.foreach(_ := io.readData)
     if parameter.enableInterrupts then
       val supported = 0x888 | (if parameter.enableSupervisorMode then 0x222 else 0) |
         (if parameter.enableHypervisorMode then 0x444 else 0) | (if parameter.hpmCounters > 0 then 0x2000 else 0)
       val enables = RegInit(0.U(14))
       val softwarePending = Option.when(parameter.enableSupervisorMode)(RegInit(0.U(3)))
       val inputs = io.interrupts.get
+      val hwSeip = io.supervisorExternal.getOrElse(false.B)
+      val sswiPulse = io.setSupervisorSoftware.getOrElse(false.B)
       val machineLevels = 0.B(2) ## inputs.external.asBits ## 0.B(3) ## inputs.timer.asBits ## 0.B(3) ## inputs.software.asBits ## 0.B(3)
       val supervisorLevels = if parameter.enableSupervisorMode then
         val software = softwarePending.get.asBits
         val timer = if parameter.enableSstc then stce.get.?((io.timeValue.get >= stimecmp.get), software.bit(1)) else software.bit(1)
-        0.B(4) ## software.bits(2, 2) ## 0.B(3) ## timer.asBits ## 0.B(3) ## software.bits(0, 0) ## 0.B(1)
+        val supExt = software.bit(2) | hwSeip
+        mipSwSeipWire := software.bit(2)
+        0.B(4) ## supExt.asBits ## 0.B(3) ## timer.asBits ## 0.B(3) ## software.bits(0, 0) ## 0.B(1)
       else 0.B(14)
       val virtualTimer = guestTimerEnabled & (guestTime >= vstimecmp.getOrElse(0.U(64)))
       val pending = machineLevels | supervisorLevels | hvip.getOrElse(0.U(14)).asBits |
         virtualTimer.?(64.B(14), 0.B(14)) | (overflowPending.getOrElse(false.B).asBits ## 0.B(13))
+      mipPendingWire := pending
+      val pendingRmw = (pending.bits(13, 10) ## mipSwSeipWire.asBits ## pending.bits(8, 0)).asUInt
       val mask = if parameter.enableSupervisorMode then mideleg.get.asBits.bits(13, 0) else 0.B(14)
       val supervisorCsrMask = mask & (if parameter.enableHypervisorMode then 0x3bbb.B(14) else 0x3fff.B(14))
       val active = enables.asBits & pending
@@ -734,18 +746,24 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             (0x645, hvip.get.asBits), (0x204, (enables.asBits & guestMask) >> 1.U), (0x244, (pending & guestMask) >> 1.U),
             (0x607, 0.B(14)), (0xe12, 0.B(14))) else Seq.empty) do
         when(readAddress === address.U(12)) { io.readData := bits.asUInt; implementedLegal := true.B }
+      io.rmwReadData.foreach { rmw =>
+        when(readAddress === 0x344.U(12)) { rmw := pendingRmw }
+      }
       when(io.write & (writeAddress === 0x304.U(12))) { enables := (io.writeData.asBits.bits(13, 0) & supported.B(14)).asUInt }
       if parameter.enableSupervisorMode then
         when(io.write & (writeAddress === 0x104.U(12))) {
           enables := ((enables.asBits & (supervisorCsrMask ^ 0x3fff.B(14))) | (io.writeData.asBits.bits(13, 0) & supervisorCsrMask & supported.B(14))).asUInt
         }
+        val nextSwPending = Wire(Bits(3))
+        nextSwPending := softwarePending.get.asBits
         when(io.write & (writeAddress === 0x344.U(12))) {
           val timer = stce.getOrElse(false.B).?(softwarePending.get.asBits.bits(1, 1), io.writeData.asBits.bits(5, 5))
-          softwarePending.get := (io.writeData.asBits.bits(9, 9) ## timer ## io.writeData.asBits.bits(1, 1)).asUInt
+          nextSwPending := io.writeData.asBits.bits(9, 9) ## timer ## io.writeData.asBits.bits(1, 1)
         }
         when(io.write & (writeAddress === 0x144.U(12)) & mask.bit(1)) {
-          softwarePending.get := (softwarePending.get.asBits.bits(2, 1) ## io.writeData.asBits.bits(1, 1)).asUInt
+          nextSwPending := softwarePending.get.asBits.bits(2, 1) ## io.writeData.asBits.bits(1, 1)
         }
+        softwarePending.get := (nextSwPending.bits(2, 1) ## (nextSwPending.bit(0) | sswiPulse).asBits).asUInt
       if parameter.enableHypervisorMode then
         when(io.write & (writeAddress === 0x604.U(12))) {
           enables := ((enables.asBits & 0x3bbb.B(14)) | (io.writeData.asBits.bits(13, 0) & 0x444.B(14))).asUInt
@@ -834,4 +852,4 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.virtualInstruction.foreach(_ := virtualAccess | (virtualMode & implementedLegal & machineStateAllowed &
       (requiredPrivilege =/= 3.U(2)) & (!privilegeAllowed | guestTvm | !hypervisorStateAllowed)))
 
-    DitDahA1CoreFormal.csr(parameter, hgatp)
+    DitDahA1CoreFormal.csr(parameter, io, hgatp, mipPendingWire, mipSwSeipWire)

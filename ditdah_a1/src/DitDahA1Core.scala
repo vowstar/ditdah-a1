@@ -31,6 +31,10 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       io.debug.get.mode := debug.mode
     }
     if parameter.enableInterrupts then backend.io.interrupts.get :<= io.interrupts.get
+    backend.io.supervisorExternal.foreach(_ := io.supervisorExternal.get)
+    backend.io.setSupervisorSoftware.foreach(_ := io.setSupervisorSoftware.get)
+    frontend.io.resetVector.foreach(_ := io.resetVector.get)
+    backend.io.resetVector.foreach(_ := io.resetVector.get)
     if parameter.pmpEntries != 0 then frontend.io.pmp.get :<= backend.io.pmp.get
     backend.io.instruction :<>= frontend.io.output
     frontend.io.backendIdle.foreach(_ := backend.io.idle.get)

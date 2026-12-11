@@ -86,6 +86,13 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
         when(sz === s.U(3)) { step := (1 << s).U(64) }
       step
 
+    def alignToSize(addr: Referable[UInt], sz: Referable[UInt])(using Block): Referable[UInt] =
+      val aligned = Wire(UInt(64))
+      aligned := addr
+      for s <- 1 to axiSizeLog do
+        when(sz === s.U(3)) { aligned := (addr.asBits.bits(63, s) ## 0.B(s)).asUInt }
+      aligned
+
     // States:
     //  0 = IDLE
     //  1 = RD_SEND_REQ  (issue CoherentReqOp.ReadShared for current 64B line)
@@ -213,7 +220,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       when(curBeat === curLen) {
         state := 0.U(4)
       }.otherwise {
-        val nextAddr = (curAddr + beatStep(curSize)).asBits.bits(63, 0).asUInt
+        val nextAddr = (alignToSize(curAddr, curSize) + beatStep(curSize)).asBits.bits(63, 0).asUInt
         val nextLine = (nextAddr.asBits.bits(63, 6) ## 0.B(6)).asUInt
         val crossedLine = nextLine =/= curLineAddr
         curAddr := nextAddr
@@ -243,7 +250,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
             maskBuf(slot) := (maskBuf(slot).asBits | ws.asBits).asUInt
         }
       val isLastW = axi.w.bits.last | (curBeat === curLen)
-      val nextAddr = (curAddr + beatStep(curSize)).asBits.bits(63, 0).asUInt
+      val nextAddr = (alignToSize(curAddr, curSize) + beatStep(curSize)).asBits.bits(63, 0).asUInt
       val nextLine = (nextAddr.asBits.bits(63, 6) ## 0.B(6)).asUInt
       val crossedLine = !isLastW & (nextLine =/= curLineAddr)
       val linePmaOk = curBurstOk & pmaAllowed(curLineAddr, true)
@@ -321,7 +328,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     axi.b.bits.resp := curFault.?(2.U(2), 0.U(2))
     when((state === 8.U(4)) & axi.b.ready) { state := 0.U(4) }
 
-    DitDahA1InterconnectFormal.dmaBridge(parameter, io, state, curLineAddr, curId)
+    DitDahA1InterconnectFormal.dmaBridge(parameter, io, state, curAddr, curLineAddr, curId, curSize, curBeat, curBurstOk)
 
 class DitDahA1SingleClusterDmaCoordIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   private val lp = parameter.coherentLinkParameter

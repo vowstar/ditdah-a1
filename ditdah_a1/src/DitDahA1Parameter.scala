@@ -77,6 +77,13 @@ case class DitDahA1Parameter(
   jtagIdcode: Option[Long] = None,
   debugBase: Option[BigInt] = None,
   localInterruptBase: Option[BigInt] = None,
+  enableSupervisorExternalInterrupt: Boolean = false,
+  enableAclintSswi: Boolean = false,
+  asyncTimeTick: Boolean = false,
+  enableExternalResetVector: Boolean = false,
+  enableHartStatusPins: Boolean = false,
+  plicSources: Int = 16,
+  plicPriorityBits: Int = 3,
   memoryRegions: Seq[MemoryRegion] = Seq(MemoryRegion())
 ) extends Parameter:
   private def powerOfTwo(value: Int): Boolean = value > 0 && (value & (value - 1)) == 0
@@ -124,6 +131,11 @@ case class DitDahA1Parameter(
   require(!enableZvbb || enableVector, "Zvbb requires V")
   require(issueWidth >= 1 && issueWidth <= 3, "issueWidth must be between 1 and 3")
   require(Set(0, 8, 16, 64, 128, 256, 512).contains(branchPredictorEntries), "branchPredictorEntries must be zero, 8, 16, 64, 128, 256 or 512")
+  require(!enableSupervisorExternalInterrupt || enableSupervisorMode, "Supervisor external interrupt pin requires supervisor mode")
+  require(!enableAclintSswi || (enableSupervisorMode && localInterruptBase.nonEmpty), "ACLINT SSWI requires supervisor mode and localInterruptBase")
+  require(!asyncTimeTick || localInterruptBase.nonEmpty, "asyncTimeTick requires localInterruptBase")
+  require(plicSources >= 1 && plicSources <= 1023, "plicSources must be between 1 and 1023")
+  require(plicPriorityBits >= 1 && plicPriorityBits <= 8, "plicPriorityBits must be between 1 and 8")
   memoryRegions.foreach(r => require(r.base + r.size <= (BigInt(1) << physicalAddressBits), "Memory region exceeds physical address space"))
   memoryRegions.sortBy(_.base).sliding(2).filter(_.size == 2).foreach { pair =>
     require(pair.head.base + pair.head.size <= pair.last.base, "Memory regions must not overlap")
