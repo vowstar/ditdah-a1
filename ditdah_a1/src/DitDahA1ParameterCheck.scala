@@ -57,10 +57,13 @@ object DitDahA1ParameterCheck:
       (scalar.copy(enableZcb = true), "Zcb", "c.mul"),
       (scalar.copy(enableZcmop = true), "Zcmop", "c.mop.15"),
       (scalar.copy(enableZfa = true), "Zfa", "fcvtmod.w.d"),
-      (scalar.copy(enableZfhmin = true), "Zfhmin", "fcvt.h.d")) do
+      (scalar.copy(enableZfhmin = true), "Zfhmin", "fcvt.h.d"),
+      (scalar.copy(enableZfa = true, enableZfhmin = true), "Zfa", "fli.h")) do
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
       assert(DitDahA1Config.document(selected)("implementation")("extensions").arr.exists(_.str == name))
       assert(DitDahA1Isa.instructions(selected).contains(instruction))
+    assert(!DitDahA1Isa.instructions(scalar.copy(enableZfa = true)).contains("fli.h"))
+    assert(!DitDahA1Isa.instructions(scalar.copy(enableZfhmin = true)).contains("fli.h"))
     rejects { baseline.copy(enableZcb = true); () }
     rejects { baseline.copy(enableZcmop = true); () }
     rejects { baseline.copy(enableZfa = true); () }
@@ -423,6 +426,16 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(enableCoherentDmaPort = true).validateRtl() }
     rejects { rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
       clusterInterconnect = true, axiMemPorts = 4).validateRtl() }
+    rejects { rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, enableAxiWriteCombine = true).validateRtl() }
+    assert(rtl.copy(dCacheBytes = 8192, loadQueueEntries = 2).enableEarlyLoad)
+    assert(!rtl.copy(hartCount = 2, dCacheBytes = 8192, loadQueueEntries = 2).enableEarlyLoad)
+    assert(!rtl.copy(hartCount = 1, dCacheBytes = 8192, dCacheWriteback = true, loadQueueEntries = 2,
+      clusterInterconnect = true).enableEarlyLoad)
+    assert(!rtl.copy(hartCount = 1, dCacheBytes = 8192, dCacheWriteback = true, loadQueueEntries = 2,
+      clusterInterconnect = true, enableCoherentDmaPort = true).enableEarlyLoad)
+    rtl.copy(hartCount = 5, iCacheBytes = 8192, dCacheBytes = 8192, dCacheWriteback = true,
+      loadQueueEntries = 2, issueWidth = 2, clusterInterconnect = true).validateRtl()
     for mp <- Seq(1, 2, 4); width <- Seq(256, 512) do
       val c4 = rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
         clusterInterconnect = true, axiDataBits = width, axiMemPorts = mp,

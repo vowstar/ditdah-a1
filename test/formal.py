@@ -2777,7 +2777,7 @@ def hypervisor_translation_case(parameters):
   wire h_g_stage = walkPhase != 0, h_implicit = walkPhase == 1;
   wire h_read_x = !h_implicit && h_execute;
   wire h_fetch_pte = !h_implicit && h_fetch, h_write_pte = !h_implicit && h_write;
-  wire h_readable = h_pte[1] || (h_g_stage ? h_guest_mxr : h_mxr) && h_pte[3];
+  wire h_readable = h_pte[1] || (h_g_stage ? (!h_implicit && h_guest_mxr) : h_mxr) && h_pte[3];
   wire h_permission = h_read_x ? h_pte[3] : h_fetch_pte ? h_pte[3] : h_write_pte ? h_pte[2] : h_readable;
   wire h_user = h_g_stage || h_privilege == 0 ? h_pte[4] : !h_pte[4] || h_sum && !h_fetch_pte;
   wire h_bad_pte = h_pte[63:54] != 0 || !h_pte[0] || !h_pte[1] && h_pte[2] ||

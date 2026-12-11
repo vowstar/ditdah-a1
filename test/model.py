@@ -439,7 +439,7 @@ def two_stage_walk(address, kind, privilege, vsatp, hgatp, status, vsstatus, rea
 
     def translate_guest(gpa, access, implicit=False):
         types['g'] = 0
-        return page_walk(gpa, access, 0, hgatp, status & (1 << 19), read_guest_pte,
+        return page_walk(gpa, access, 0, hgatp, 0 if implicit else status & (1 << 19), read_guest_pte,
                          pbmte=pbmte, guest=True,
                          leaf=(lambda pte, level: leaf('implicit' if implicit else 'g', pte, level)) if leaf else None, **options)
 
@@ -566,6 +566,7 @@ class Model:
             extensions = dict(I=True, A=self._enable_a, M=self._enable_m,
                 C=self._enable_c, F=bool(self.fp_registers), D=self._fp_bits == 64,
                 H=self._enable_h, S=self._enable_s, U=self._enable_u,
+                V=bool(config.get('enableVector')),
                 B=all(config.get('enable'+name) for name in ('Zba', 'Zbb', 'Zbs')))
             self.csrs[0x301] = (2 << 62) | sum(1 << (ord(letter)-ord('A')) for letter, enabled in extensions.items() if enabled)
         if self.fp_registers:
@@ -577,7 +578,7 @@ class Model:
                 0x140, 0x141, 0x142, 0x143, 0x144, 0x180, 0x302, 0x303)})
         if self._enable_h:
             self.csrs.update({address: 0 for address in (0x200, 0x204, 0x205, 0x240, 0x241, 0x242, 0x243, 0x244,
-                0x280, 0x600, 0x602, 0x603, 0x604, 0x606, 0x607, 0x60a, 0x643, 0x644, 0x645, 0x64a, 0x680, 0xe12, 0x34a, 0x34b,
+                0x280, 0x600, 0x602, 0x603, 0x604, 0x605, 0x606, 0x607, 0x60a, 0x643, 0x644, 0x645, 0x64a, 0x680, 0xe12, 0x34a, 0x34b,
                 *range(0x10c, 0x110), *range(0x30c, 0x310), *range(0x60c, 0x610))})
             self.csrs[0x303] = 0x444
         self.csrs[0x300] = 2 << 32 if self._enable_u else 0x1800
@@ -596,8 +597,6 @@ class Model:
         if self._enable_counters:
             self.csrs.update({address: 0 for address in (0xb00, 0xb02, 0x320, *range(0xb03, 0xb20),
                                                        *range(0x323, 0x340), *range(0xc00, 0xc20))})
-            if self._enable_h:
-                self.csrs[0x605] = 0
         if self._hpm_count and self._enable_s:
             self.csrs[0xda0] = 0
         if self._enable_sstc:
@@ -677,8 +676,8 @@ class Model:
                             total = csrs[address] + delta
                             csrs[address] = total & MASK
                             if total > MASK:
-                                request |= not (event >> 63)
                                 if 0x320 + index not in written:
+                                    request |= not (event >> 63)
                                     csrs[0x320 + index] |= 1 << 63
                 written.clear()
             if self.counter_request:
@@ -1054,10 +1053,19 @@ class Model:
         if address in (0x205, 0x241):
             self.csrs[address] = value & ~(1 if address == 0x241 and self.config.get('enableC') else 3)
             return
-        if address in (0x240, 0x242, 0x243, 0x643, 0x605):
+        if address in (0x240, 0x242, 0x243):
             self.csrs[address] = value
             return
+        if address in (0x34b, 0x643):
+            self.csrs[address] = value & ((1 << 62) - 1)
+            return
+        if address in (0x34a, 0x64a):
+            self.csrs[address] = 0x3000 if value == 0x3000 else 0
+            return
         if self.config.get('enableCounters'):
+            if address == 0x605:
+                self.csrs[0x605] = value & MASK
+                return
             self.counter_written.add(address)
             hpm = ((1 << self.config.get('hpmCounters', 0)) - 1) << 3
             if address in (0x106, 0x306, 0x606, 0x320):
@@ -1206,6 +1214,8 @@ class Model:
                 value, write = integer_value(insn, a, b, self.config), True
             elif opcode in (7, 0x27, 0x43, 0x47, 0x4b, 0x4f, 0x53):
                 decoded = floating_decode(insn, self._fp_bits, self.config)
+                if decoded is None and self._fp_bits and self.config.get('enableZfa') and self.config.get('enableZfhmin') and (insn & 0xfff0707f) == 0xf4100053:
+                    decoded = (0xf4100053, 0xfff0707f, False, True, False, 32)
                 if decoded is None or not self.fp_enabled():
                     raise Fault(2, insn)
                 fp_write, integer_source = decoded[3:5]
@@ -1299,7 +1309,7 @@ class Model:
                     raise Fault(2, insn)
             elif insn in (0x18000073, 0x18100073) and self.config.get('enableSvinval'):
                 if self.privilege == 0:
-                    raise Fault(2, insn)
+                    raise Fault(22 if self.virtual_mode else 2, insn)
             elif insn in (0x00d00073, 0x01d00073) and self.config.get('enableZawrs'):
                 if (insn == 0x00d00073 and self.local_reservation and self.privilege < 3
                         and not self.csrs[0x304] & self.read_csr(0x344)):

@@ -33,6 +33,8 @@ def main():
                not r['device'] and r['readable'] and r['writable'] and r['executable'])
     console, = [r for r in config['memoryRegions'] if r['device'] and r['writable'] and not r['readable']]
     assert config['physicalAddressBits'] == 32 and config['axiDataBits'] == 64
+    assert not config.get('dCacheWriteback') and not config.get('clusterInterconnect') and not config.get('enableAxiWriteCombine')
+    assert not config.get('enableSplitMmioAxi') and int(config.get('axiMemPorts', 1)) == 1 and not config.get('enableCoherentDmaPort')
     assert config['enableInterrupts'] and config.get('localInterruptBase') is not None
     assert int(ram['base']) % 8 == 0 and int(ram['size']) % 8 == 0
     config.update(resetVector='4096', enableJtag=True, debugBase='65536',

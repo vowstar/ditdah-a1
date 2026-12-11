@@ -21,24 +21,41 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
     val (effInstruction, effData) = if !parameter.enableSplitMmioAxi then (io.instruction, io.data) else
       given ClockScope = ClockScope.posedge(io.clock)
       given ResetScope = ResetScope.syncActiveHigh(io.reset)
-      val mmioParam = parameter.copy(
-        enableVector = false,
-        enableBurstRefill = false,
-        dCacheRefillBytes = 8,
-        l2CacheBytes = 0,
-        localInterruptBase = None,
-        enableJtag = false,
-        debugBase = None,
-        enableSplitMmioAxi = false,
-        enableAxiWriteCombine = false
-      )
-      val mmioArb = DitDahA1MemoryArbiter.instantiate(mmioParam)
-      val mmioMem = DitDahA1Memory.instantiate(mmioParam)
-      val mmioAxi = DitDahA1Axi.instantiate(mmioParam)
+      val mmioArb = DitDahA1MemoryArbiter.instantiate(parameter)
+      val mmioMem = DitDahA1Memory.instantiate(parameter)
+      val mmioAxi = DitDahA1Axi.instantiate(parameter)
       mmioArb.io.clock := io.clock; mmioArb.io.reset := io.reset
       mmioMem.io.clock := io.clock; mmioMem.io.reset := io.reset
       mmioAxi.io.clock := io.clock; mmioAxi.io.reset := io.reset
       mmioAxi.io.hartId := mmioArb.io.hartId
+      mmioAxi.io.vectorWriteData.foreach(_ := 0.U(parameter.vectorMemBits))
+      mmioAxi.io.vectorWriteMask.foreach(_ := 0.U(parameter.vectorMemBytes))
+      mmioAxi.io.vectorReadLen.foreach(_ := 0.U(3))
+      mmioAxi.io.vectorWriteLen.foreach(_ := 0.U(3))
+      mmioAxi.io.vectorWriteBeat.foreach { beat =>
+        beat.valid := false.B
+        beat.bits := 0.U(parameter.vectorMemBits)
+      }
+      for idx <- 2 * parameter.hartCount until parameter.fabricRequesters do
+        val unused = mmioArb.io.ports(idx)
+        unused.request.valid := false.B
+        unused.request.bits.address := 0.U(64)
+        unused.request.bits.data := 0.U(64)
+        unused.request.bits.mask := 0.U(8)
+        unused.request.bits.size := 0.U(3)
+        unused.request.bits.tag := 0.U(8)
+        unused.request.bits.write := false.B
+        unused.request.bits.fetch := false.B
+        unused.request.bits.privileged := false.B
+        unused.request.bits.atomic := false.B
+        unused.request.bits.atomicOperation := 0.U(5)
+        unused.request.bits.scEligible := false.B
+        unused.request.bits.cacheOperation := 0.U(2)
+        unused.request.bits.refillSize := 0.U(3)
+        unused.request.bits.wide.foreach(_ := false.B)
+        unused.request.bits.pbmt.foreach(_ := 0.U(2))
+        unused.request.bits.debug.foreach(_ := false.B)
+        unused.response.ready := true.B
       mmioMem.io.upstream :<>= mmioArb.io.downstream
       mmioAxi.io.memory :<>= mmioMem.io.downstream
       io.mmioAxi.get :<>= mmioAxi.io.axi
@@ -60,20 +77,9 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
           val pbmtOk = req.pbmt.map(_ =/= 3.U(2)).getOrElse(true.B)
           val goMmio = isPhysDev & pbmtOk & !isDbg & !isLoc & (req.cacheOperation === 0.U(2))
           ramPort.request.bits :<= req
-          mmPort.request.bits.address := req.address
-          mmPort.request.bits.data := req.data
-          mmPort.request.bits.mask := req.mask
-          mmPort.request.bits.size := req.size
-          mmPort.request.bits.tag := req.tag
-          mmPort.request.bits.write := req.write
-          mmPort.request.bits.fetch := req.fetch
-          mmPort.request.bits.privileged := req.privileged
-          mmPort.request.bits.atomic := req.atomic
-          mmPort.request.bits.atomicOperation := req.atomicOperation
-          mmPort.request.bits.scEligible := req.scEligible
-          mmPort.request.bits.cacheOperation := req.cacheOperation
+          mmPort.request.bits :<= req
           mmPort.request.bits.refillSize := 0.U(3)
-          mmPort.request.bits.pbmt.foreach(_ := req.pbmt.get)
+          mmPort.request.bits.wide.foreach(_ := false.B)
           ramPort.request.valid := extPort.request.valid & !goMmio & !mmPending
           mmPort.request.valid := extPort.request.valid & goMmio & !ramPending & !mmPending
           extPort.request.ready := goMmio.?(mmPort.request.ready & !ramPending & !mmPending, ramPort.request.ready & !mmPending)

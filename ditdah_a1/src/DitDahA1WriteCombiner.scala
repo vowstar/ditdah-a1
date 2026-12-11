@@ -76,11 +76,13 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val passAwDone = RegInit(false.B)
     val passWDone = RegInit(false.B)
     val passWaitB = RegInit(false.B)
+    val pendingErr = RegInit(false.B)
+    val pendingErrResp = RegInit(0.U(2))
 
     val awIn = up.aw.bits
     val awInBase = awIn.addr.asBits.bits(parameter.physicalAddressBits - 1, 6).asUInt
     val inCombinable = (awIn.len === 0.U(8)) & (awIn.burst === 1.U(2)) & !awIn.lock &
-      awIn.cache.asBits.bit(1) & (awIn.size <= 3.U(3))
+      awIn.cache.asBits.bit(0) & awIn.cache.asBits.bit(1) & (awIn.size <= 3.U(3))
     val inSameLine = bufValid & (awInBase === bufBase) & (awIn.prot === bufProt) & (awIn.cache === bufCache)
     val canCombineIn = inCombinable & (!bufValid | inSameLine)
     val allFull = bufStrb.map(_ === 255.U(8)).reduce(_ & _)
@@ -169,7 +171,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     up.b.bits :<= down.b.bits
     when(state === 1.U(3)) {
       up.b.bits.id := curAw.id
-      up.b.bits.resp := 0.U(2)
+      up.b.bits.resp := pendingErr.?(pendingErrResp, 0.U(2))
     }
     down.b.ready := (state === 3.U(3)) | ((state === 4.U(3)) & passWaitB & up.b.ready)
 
@@ -247,6 +249,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     }
 
     when((state === 1.U(3)) & up.b.ready) {
+      pendingErr := false.B
       when(allFull) {
         flushAwDone := false.B
         flushWDone := false.B
@@ -273,6 +276,10 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     }
 
     when((state === 3.U(3)) & down.b.valid) {
+      when(down.b.bits.resp =/= 0.U(2)) {
+        pendingErr := true.B
+        pendingErrResp := down.b.bits.resp
+      }
       bufValid := false.B
       for s <- 0 until 8 do { bufData(s) := 0.U(64); bufStrb(s) := 0.U(8) }
       idleCnt := 0.U(5)
@@ -302,4 +309,4 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       }
     }
 
-    DitDahA1InterconnectFormal.writeCombiner(parameter, io, state, bufValid, flushBeat, flushAwDone, flushWDone, passAwDone, passWDone, passWaitB)
+    DitDahA1InterconnectFormal.writeCombiner(parameter, io, state, bufValid, bufCache, flushBeat, flushAwDone, flushWDone, passAwDone, passWDone, passWaitB)

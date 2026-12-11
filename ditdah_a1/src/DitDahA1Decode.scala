@@ -112,12 +112,13 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         ((format & (out.rs2 === 2.U(5))) | (halfFormat & ((out.rs2 === 0.U(5)) | ((parameter.floatingPointBits == 64).B & (out.rs2 === 1.U(5))))))
       val halfMove = parameter.enableZfhmin.B & halfFormat & unary & (funct3 === 0.B(3)) &
         ((function === 28.B(5)) | (function === 30.B(5)))
-      val additional = parameter.enableZfa.B & format & (
-        ((function === 30.B(5)) & (out.rs2 === 1.U(5)) & (funct3 === 0.B(3))) |
-        ((function === 5.B(5)) & ((funct3 === 2.B(3)) | (funct3 === 3.B(3)))) |
-        ((function === 20.B(5)) & ((funct3 === 4.B(3)) | (funct3 === 5.B(3)))) |
-        ((function === 8.B(5)) & ((out.rs2 === 4.U(5)) | (out.rs2 === 5.U(5))) & rounding) |
-        ((function === 24.B(5)) & insn.bit(25) & (out.rs2 === 8.U(5)) & (funct3 === 1.B(3))))
+      val additional = parameter.enableZfa.B & (
+        ((format | (parameter.enableZfhmin.B & halfFormat)) & (function === 30.B(5)) & (out.rs2 === 1.U(5)) & (funct3 === 0.B(3))) |
+        (format & (
+          ((function === 5.B(5)) & ((funct3 === 2.B(3)) | (funct3 === 3.B(3)))) |
+          ((function === 20.B(5)) & ((funct3 === 4.B(3)) | (funct3 === 5.B(3)))) |
+          ((function === 8.B(5)) & ((out.rs2 === 4.U(5)) | (out.rs2 === 5.U(5))) & rounding) |
+          ((function === 24.B(5)) & insn.bit(25) & (out.rs2 === 8.U(5)) & (funct3 === 1.B(3))))))
       val arithmetic = (format & (((opcode === 0x53.B(7)) & supported) | (fused & rounding))) |
         ((opcode === 0x53.B(7)) & (halfConversion | halfMove | additional))
       val memory = ((funct3 === 2.B(3)) | ((parameter.floatingPointBits == 64).B & (funct3 === 3.B(3)))) | (parameter.enableZfhmin.B & (funct3 === 1.B(3)))

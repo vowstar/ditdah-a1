@@ -315,8 +315,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         when(io.write & (writeAddress === 0x60a.U(12))) { value := io.writeData.asBits.bits(33, 32) === 2.B(2) }
       }
       when(readAddress === 0x606.U(12)) { io.readData := hcounteren.getOrElse(0.U(32)); implementedLegal := true.B }
+      when(readAddress === 0x605.U(12)) { io.readData := htimedelta.getOrElse(0.U(64)); implementedLegal := true.B }
       htimedelta.foreach { value =>
-        when(readAddress === 0x605.U(12)) { io.readData := value; implementedLegal := true.B }
         when(io.write & (writeAddress === 0x605.U(12))) { value := io.writeData }
       }
       hstce.foreach { value =>
@@ -351,11 +351,12 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           (selectors(index) === 2.U(2)).?(io.retiredCount.get, 0.U(parameter.issueCountBits)))
         val total = (0.U(65) + hpm(index) + delta).asBits
         val writing = io.write & (writeAddress === (0xb03 + index).U(12))
+        val writingEvent = io.write & (writeAddress === (0x323 + index).U(12))
         val request = Wire(Bool())
         request := false.B
         when(!inhibit.asBits.bit(index + 3) & !blocked & !writing) {
           hpm(index) := total.bits(63, 0).asUInt
-          when(total.bit(64)) { flags(index) := true.B; request := !flags(index) }
+          when(total.bit(64)) { flags(index) := true.B; request := !flags(index) & !writingEvent }
         }
         when(writing) { hpm(index) := io.writeData }
         when(io.write & (writeAddress === (0x323 + index).U(12))) {

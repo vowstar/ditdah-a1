@@ -190,6 +190,7 @@ case class DitDahA1Parameter(
   def validateSharedCache(): Unit =
     if clusterInterconnect then
       require(dCacheBytes != 0 && dCacheWriteback, "Cluster interconnect requires a writeback data cache")
+      require(!enableAxiWriteCombine, "AXI write combining is unsupported with clusterInterconnect")
       require(l2CacheBytes == 0 || Set(131072, 262144, 524288).contains(l2CacheBytes),
         "Cluster L2 supports zero, 131072, 262144, or 524288 bytes per cluster")
       require(l3CacheBytes == 0 || Set(524288, 1048576, 2097152).contains(l3CacheBytes),
@@ -235,7 +236,7 @@ case class DitDahA1Parameter(
   def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || atomicTranslationEntries != 0
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
-  def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && !enableHypervisorMode && !enableC
+  def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
 
   val xlen: Int = 64
   val vectorElen: Int = 64

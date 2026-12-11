@@ -16,7 +16,7 @@ class DitDahA1InstructionCacheIO(parameter: DitDahA1Parameter) extends HWBundle(
   val cancel = Flipped(Bool())
   val invalidate = Flipped(Bool())
   val localResponseReady = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
-  val deferRefill = Option.when(parameter.fetchWords > 1 && parameter.hartCount > 1)(Flipped(Bool()))
+  val deferRefill = Option.when(parameter.fetchWords > 1 && (parameter.hartCount > 1 || parameter.clusterInterconnect))(Flipped(Bool()))
   val localRequestReady = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val localResponseValid = Option.when(parameter.fastFetchLocal)(Aligned(Bool()))
   val discardedPending = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))

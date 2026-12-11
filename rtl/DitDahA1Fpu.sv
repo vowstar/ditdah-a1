@@ -146,6 +146,42 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
       immediateValue[S-2 -: 2]=fraction;
     end
   endfunction
+  function automatic [15:0] halfImmediateValue(input [4:0] index);
+    case(index)
+      5'd0:  halfImmediateValue = 16'hbc00;
+      5'd1:  halfImmediateValue = 16'h0400;
+      5'd2:  halfImmediateValue = 16'h0100;
+      5'd3:  halfImmediateValue = 16'h0200;
+      5'd4:  halfImmediateValue = 16'h1c00;
+      5'd5:  halfImmediateValue = 16'h2000;
+      5'd6:  halfImmediateValue = 16'h2c00;
+      5'd7:  halfImmediateValue = 16'h3000;
+      5'd8:  halfImmediateValue = 16'h3400;
+      5'd9:  halfImmediateValue = 16'h3500;
+      5'd10: halfImmediateValue = 16'h3600;
+      5'd11: halfImmediateValue = 16'h3700;
+      5'd12: halfImmediateValue = 16'h3800;
+      5'd13: halfImmediateValue = 16'h3900;
+      5'd14: halfImmediateValue = 16'h3a00;
+      5'd15: halfImmediateValue = 16'h3b00;
+      5'd16: halfImmediateValue = 16'h3c00;
+      5'd17: halfImmediateValue = 16'h3d00;
+      5'd18: halfImmediateValue = 16'h3e00;
+      5'd19: halfImmediateValue = 16'h3f00;
+      5'd20: halfImmediateValue = 16'h4000;
+      5'd21: halfImmediateValue = 16'h4100;
+      5'd22: halfImmediateValue = 16'h4200;
+      5'd23: halfImmediateValue = 16'h4400;
+      5'd24: halfImmediateValue = 16'h4800;
+      5'd25: halfImmediateValue = 16'h4c00;
+      5'd26: halfImmediateValue = 16'h5800;
+      5'd27: halfImmediateValue = 16'h5c00;
+      5'd28: halfImmediateValue = 16'h7800;
+      5'd29: halfImmediateValue = 16'h7c00;
+      5'd30: halfImmediateValue = 16'h7c00;
+      5'd31: halfImmediateValue = 16'h7e00;
+    endcase
+  endfunction
   localparam BIAS=(1<<(E-1))-1;
   wire convNanA=&convAv[W-2:S-1] && |convAv[S-2:0];
   wire convExpOnes=&convAv[W-2:S-1];
@@ -174,7 +210,7 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0)(
       5: begin floating=ZFA && instruction[13] && (nanA||nanB)?NAN:instruction[12]?maximum:minimum; exceptions=compareFlags; end
       20: begin selected=instruction[14:12]==2?equal:instruction[12]?less:less||equal; exceptions=compareFlags; end
       28: begin selected=instruction[12]?{54'b0,classification}:ZFHMIN&&instruction[26:25]==2?{{48{a[15]}},a[15:0]}:W==32?{{32{a[31]}},a[31:0]}:a; exceptions=0; end
-      30: begin floating=ZFA&&instruction[24:20]==1?immediateValue(instruction[19:15]):ZFHMIN&&instruction[26:25]==2?{{(W-16){1'b1}},a[15:0]}:a[W-1:0]; exceptions=0; end
+      30: begin floating=ZFA&&instruction[24:20]==1?(ZFHMIN&&instruction[26:25]==2?{{(W-16){1'b1}},halfImmediateValue(instruction[19:15])}:immediateValue(instruction[19:15])):ZFHMIN&&instruction[26:25]==2?{{(W-16){1'b1}},a[15:0]}:a[W-1:0]; exceptions=0; end
       default: begin end
     endcase
     if(fused || !(operation==20 || operation==28))

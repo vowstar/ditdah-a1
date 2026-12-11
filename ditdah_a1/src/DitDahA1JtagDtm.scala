@@ -95,10 +95,12 @@ object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
       responseData := 0.U(32)
       address := 0.U(7)
     }
-    val tdo = ClockScope.negedge(io.tck) {
+    val (tdo, tdoEnable) = ClockScope.negedge(io.tck) {
       val value = RegInit(false.B)
+      val enable = RegInit(false.B)
       value := (state === 11.U(4)).?(irShift.bit(0), (state === 4.U(4)) & drShift.bit(0))
-      value
+      enable := (state === 4.U(4)) | (state === 11.U(4))
+      (value, enable)
     }
     io.tdo := tdo
-    io.tdoEnable := (state === 4.U(4)) | (state === 11.U(4))
+    io.tdoEnable := tdoEnable
