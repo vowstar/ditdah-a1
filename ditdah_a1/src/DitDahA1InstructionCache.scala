@@ -58,9 +58,13 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val word = Reg(UInt(4))
     val bypass = Reg(Bool())
     val halfword = Option.when(parameter.enableC)(Reg(Bool()))
-    def parcel(value: Referable[UInt])(using Block) = if parameter.enableC then
+    def parcelWord(value: Referable[UInt])(using Block) = if parameter.enableC then
       (halfword.get & address.asBits.bit(1)).?((0.B(16) ## value.asBits.bits(31, 16)).asUInt, value)
       else value
+    def parcelBlock(value: Referable[UInt])(using Block) =
+      if !parameter.enableC then value
+      else if banks == 1 then parcelWord(value)
+      else address.asBits.bit(1).?((0.B(16) ## value.asBits.bits(32 * banks - 1, 16)).asUInt, value)
     val killed = RegInit(false.B)
     val upperWord = Option.when(parameter.enableBurstRefill)(Reg(UInt(32)))
     val terminal = Option.when(parameter.enableBurstRefill)(Reg(Bool()))
@@ -187,7 +191,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     localLookupHit := lookup & hit & !killed
     up.response.valid := lookupHit | (state === 5.U(3))
     io.localResponseValid.foreach(_ := localLookupHit | (state === 5.U(3)))
-    up.response.bits.data := localLookupHit.?(parcel(wordRead), data)
+    up.response.bits.data := localLookupHit.?(parcelBlock(wordRead), data)
     up.response.bits.fault := !localLookupHit & fault
     up.response.bits.count.foreach(_ := lookupHit.?(lookupCount, count.get))
     up.request.ready := !cancel & pendingValid.map(value => !value | pendingPromote).getOrElse(idle | (!killed & completed))
@@ -207,7 +211,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     when(lookup) {
       when(abort) { state := 5.U(3) }.otherwise {
         when(hit) {
-          data := parcel(wordRead)
+          data := parcelBlock(wordRead)
           count.foreach(_ := lookupCount)
           state := up.response.ready.?(0.U(3), 5.U(3))
         }.otherwise {
@@ -237,7 +241,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
             state := 2.U(3)
           }
         }.otherwise {
-          when(bypass | (word === demandWord)) { data := bypass.?(down.response.bits.data.asBits.bits(31, 0).asUInt, parcel(down.response.bits.data.asBits.bits(31, 0).asUInt)) }
+          when(bypass | (word === demandWord)) { data := bypass.?(down.response.bits.data.asBits.bits(31, 0).asUInt, parcelWord(down.response.bits.data.asBits.bits(31, 0).asUInt)) }
           when(bypass) { state := 5.U(3) }.otherwise {
             when(complete) { valid := valid | mask; state := 5.U(3) }.otherwise {
               word := (word + 1.U(4)).asBits.bits(3, 0).asUInt
@@ -254,13 +258,13 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
         fault := lineFault
         when(word =/= 15.U(4)) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
         when((word === demandWord) & !abort & !lineFault) {
-          val low = parcel(down.response.bits.data.asBits.bits(31, 0).asUInt)
-          data := (if banks == 2 then refillPair.?(down.response.bits.data, low) else low)
+          val low = parcelWord(down.response.bits.data.asBits.bits(31, 0).asUInt)
+          data := (if banks == 2 then refillPair.?(parcelBlock(down.response.bits.data), low) else low)
         }
         state := 6.U(3)
       }
       when(state === 6.U(3)) {
-        when((word === demandWord) & !abort & !fault) { data := parcel(upperWord.get) }
+        when((word === demandWord) & !abort & !fault) { data := parcelWord(upperWord.get) }
         state := 4.U(3)
         when(word =/= 15.U(4)) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
         when(terminal.get) {
@@ -289,7 +293,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       fault := false.B
       word := 0.U(4)
       bypass := (offered.pbmt.getOrElse(0.U(2)) =/= 0.U(2)) | DitDahA1Memory.debugWindow(parameter, offered.address, offered.size)
-      halfword.foreach(_ := offered.size === 1.U(3))
+      halfword.foreach(_ := (offered.size === 1.U(3)) | (if banks > 1 then offered.address.asBits.bit(1) else false.B))
       killed := false.B
       state := 1.U(3)
     }

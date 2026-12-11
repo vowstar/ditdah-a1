@@ -306,13 +306,15 @@ case class DitDahA1Parameter(
   val registerCount: Int = 32
   val pipelineStages: Int = 8
   val cacheLineBytes: Int = 64
-  val fetchWords: Int = if iCacheBytes == 0 || enableC then 1 else if issueWidth >= 2 then 4 else 1
+  val fetchWords: Int = if iCacheBytes == 0 then 1 else if issueWidth >= 2 then (if enableC then 2 else 4) else 1
   val fastFetchLocal: Boolean = fetchWords > 1 || (iCacheBytes != 0 && enableC)
   val fetchCountBits: Int = 32 - Integer.numberOfLeadingZeros(fetchWords)
   val wideUncachedWords: Int = if wideUncachedFetch && issueWidth >= 2 then 4 else 1
   val frontendFetchWords: Int = math.max(fetchWords, wideUncachedWords)
   val frontendFetchCountBits: Int = 32 - Integer.numberOfLeadingZeros(frontendFetchWords)
-  val frontendCapacity: Int = if (iCacheBytes != 0 && !enableC) || wideUncachedWords > 1 then 2 * math.max(1, frontendFetchWords - 1) else issueWidth
+  val frontendMaxPackets: Int = if enableC && fetchWords > 1 then 2 * fetchWords else frontendFetchWords
+  val frontendPacketCountBits: Int = 32 - Integer.numberOfLeadingZeros(frontendMaxPackets)
+  val frontendCapacity: Int = if (iCacheBytes != 0 && (!enableC || fetchWords > 1)) || wideUncachedWords > 1 then 2 * math.max(1, frontendMaxPackets - 1) else issueWidth
   val issueCountBits: Int = 32 - Integer.numberOfLeadingZeros(issueWidth)
   val backendCapacity: Int = (6 + loadQueueEntries) * issueWidth
   val pipelineOccupancyBits: Int = 32 - Integer.numberOfLeadingZeros(backendCapacity)
