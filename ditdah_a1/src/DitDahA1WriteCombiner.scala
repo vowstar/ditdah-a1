@@ -16,6 +16,7 @@ class DitDahA1WriteCombinerIO(parameter: DitDahA1Parameter) extends HWBundle(par
   val reset = Flipped(Reset())
   val upstream = Flipped(new AxiBundle(parameter.axiParameter))
   val downstream = Aligned(new AxiBundle(parameter.axiParameter))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 /** 64B cache-line AXI4 write-combining buffer.
   *
@@ -60,6 +61,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     //  6 = WAIT_COMB_W    (wait upstream W beat for combinable write)
     val state = RegInit(0.U(3))
     val bufValid = RegInit(false.B)
+    io.idle.foreach(_ := !bufValid & (state === 0.U(3)))
     val bufBase = RegInit(0.U(lineAddrBits))
     val bufId = RegInit(0.U(parameter.axiIdBits))
     val bufCache = RegInit(0.U(4))
@@ -172,6 +174,9 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     when(state === 1.U(3)) {
       up.b.bits.id := curAw.id
       up.b.bits.resp := pendingErr.?(pendingErrResp, 0.U(2))
+    }
+    when((state === 4.U(3)) & pendingErr & (down.b.bits.resp === 0.U(2))) {
+      up.b.bits.resp := pendingErrResp
     }
     down.b.ready := (state === 3.U(3)) | ((state === 4.U(3)) & passWaitB & up.b.ready)
 
@@ -304,6 +309,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         passWaitB := true.B
       }
       when(passWaitB & down.b.valid & up.b.ready) {
+        pendingErr := false.B
         passWaitB := false.B
         state := 0.U(3)
       }

@@ -87,9 +87,28 @@ object DitDahA1PlatformFormal:
       DitDahA1Formal.assertActive(!prevSrc0Rd | (io.memory.response.bits.data === 0.U(64)), "plic_src0_prio_zero")
       for ctx <- 0 until numContexts do
         val claimHit = accepted & wordAccess & !req.write & (offset === (0x200004 + 0x1000 * ctx).U(26))
+        val eligible = (0 until numSources).map(s => (pending(s) & enables(ctx)(s)).?(priorities(s), 0.U(prioBits)))
+        val highest = eligible.reduce[Referable[UInt]]((a, b) => (a > b).?(a, b))
+        val hasWinner = highest =/= 0.U(prioBits)
+        val winner = eligible.indices.reverse.foldLeft[Referable[UInt]](0.U(srcIdBits)) { (id, s) =>
+          (hasWinner & (eligible(s) === highest)).?((s + 1).U(srcIdBits), id)
+        }
         DitDahA1Formal.assertActive(
-          !(claimHit & (bestSrc(ctx) =/= 0.U(srcIdBits))) | (claimFired & (claimId === bestSrc(ctx))),
+          (bestSrc(ctx) === winner) & (bestPrio(ctx) === highest),
+          s"plic_best_pending_ctx_$ctx"
+        )
+        DitDahA1Formal.assertActive(
+          !claimHit | ((claimFired === hasWinner) & (claimId === winner) & (!hasWinner | (claimCtx === ctx.U(ctxBits)))),
           s"plic_claim_ignores_threshold_ctx_$ctx"
+        )
+        val prevClaimHit = RegInit(false.B)
+        val prevWinner = Reg(UInt(srcIdBits))
+        prevClaimHit := claimHit
+        prevWinner := winner
+        DitDahA1Formal.assertActive(
+          !prevClaimHit | (io.memory.response.valid & !io.memory.response.bits.fault &
+            (io.memory.response.bits.data === (0.B(64 - srcIdBits) ## prevWinner.asBits).asUInt)),
+          s"plic_claim_read_data_ctx_$ctx"
         )
 
     DitDahA1Formal.cover(parameter):

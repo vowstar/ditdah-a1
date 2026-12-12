@@ -1027,7 +1027,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         (predictedPc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) === activePc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits)) &
         (if parameter.enableC then !predictedPc.asBits.bit(0) else predictedPc.asBits.bits(1, 0) === 0.B(2))
       val tidx = activePc.asBits.bits(fbtbIndexBits + fbtbBlockBits - 1, fbtbBlockBits).asUInt
-      if wideC then
+      val invalidate = io.prediction.get.clear | io.invalidate.getOrElse(false.B)
+      def entryMask(idx: Referable[UInt]) = (1.U(fbtbEntries) << idx).asBits.bits(fbtbEntries - 1, 0)
+      val (clearMask, trainMask) = if wideC then
         val trainValid = RegInit(false.B)
         val trainIdx = Reg(UInt(fbtbIndexBits))
         val trainTag = Reg(UInt(fbtbTagBits))
@@ -1044,31 +1046,22 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         trainTgt := predictedPc.asBits.bits(fbtbTargetBits + fbtbAlignBits - 1, fbtbAlignBits).asUInt
         clearValid := returned & !flush & !activeFault & headPredTaken & !predicted & uCarryOut.get
         clearIdx := tidx
-        when(clearValid) {
-          fValid := fValid & ~(1.U(fbtbEntries) << clearIdx).asBits.bits(fbtbEntries - 1, 0)
-        }
         when(trainValid) {
-          fValid := fValid | (1.U(fbtbEntries) << trainIdx).asBits.bits(fbtbEntries - 1, 0)
           fTags.ref(trainIdx) := trainTag
           fOffs.ref(trainIdx) := trainOff
           fKinds.ref(trainIdx) := trainKind
           fTargets.ref(trainIdx) := trainTgt
-          fbtbCond.foreach { (fHigh, fLow) =>
-            val tMask = (1.U(fbtbEntries) << trainIdx).asBits.bits(fbtbEntries - 1, 0)
-            fHigh := fHigh | tMask
-            fLow := fLow & ~tMask
-          }
         }
-        io.prediction.foreach { u => when(u.clear) { trainValid := false.B; clearValid := false.B } }
-        io.invalidate.foreach { inv => when(inv) { trainValid := false.B; clearValid := false.B } }
+        when(invalidate) { trainValid := false.B; clearValid := false.B }
+        (clearValid.?(entryMask(clearIdx), 0.B(fbtbEntries)), trainValid.?(entryMask(trainIdx), 0.B(fbtbEntries)))
       else
         when(canTrainIf1) {
-          fValid := fValid | (1.U(fbtbEntries) << tidx).asBits.bits(fbtbEntries - 1, 0)
           fTags.ref(tidx) := activePc.asBits.bits(fbtbTagBits + fbtbIndexBits + fbtbBlockBits - 1, fbtbIndexBits + fbtbBlockBits).asUInt
           fOffs.ref(tidx) := predSlotOff
           fKinds.ref(tidx) := predKind
           fTargets.ref(tidx) := predictedPc.asBits.bits(fbtbTargetBits + fbtbAlignBits - 1, fbtbAlignBits).asUInt
         }
+        (0.B(fbtbEntries), canTrainIf1.?(entryMask(tidx), 0.B(fbtbEntries)))
       io.prediction.foreach { update =>
         val canTrainEx = update.valid & !update.clear & ((update.conditional & update.taken) | !update.conditional) &
           (update.nextPc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) === update.pc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits)) &
@@ -1079,31 +1072,28 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         val notTrailing = if wideC then eoff =/= 3.U(2) else true.B
         val keepRet = !update.conditional & (fValid.asUInt >> eidx).asBits.bit(0) &
           (fTags.ref(eidx) === etag) & (fOffs.ref(eidx) === eoff) & (fKinds.ref(eidx) === 2.U(2))
-        when(canTrainEx & notTrailing & !keepRet) {
-          fValid := fValid | (1.U(fbtbEntries) << eidx).asBits.bits(fbtbEntries - 1, 0)
+        val trainEx = canTrainEx & notTrailing & !keepRet
+        val eMask = entryMask(eidx)
+        val executeMask = trainEx.?(eMask, 0.B(fbtbEntries))
+        fValid := invalidate.?(0.B(fbtbEntries), (fValid & ~clearMask) | trainMask | executeMask)
+        when(trainEx) {
           fTags.ref(eidx) := etag
           fOffs.ref(eidx) := eoff
           fKinds.ref(eidx) := update.conditional.?(1.U(2), 0.U(2))
           fTargets.ref(eidx) := update.nextPc.asBits.bits(fbtbTargetBits + fbtbAlignBits - 1, fbtbAlignBits).asUInt
         }
         fbtbCond.foreach { (fHigh, fLow) =>
-          when(update.valid & !update.clear & update.conditional) {
-            val eMask = (1.U(fbtbEntries) << eidx).asBits.bits(fbtbEntries - 1, 0)
-            val fCur = ((fHigh.asUInt >> eidx).asBits.bit(0).asBits ## (fLow.asUInt >> eidx).asBits.bit(0).asBits).asUInt
-            val fInc = (fCur === 3.U(2)).?(fCur, (fCur + 1.U(2)).asBits.bits(1, 0).asUInt)
-            val fDec = (fCur === 0.U(2)).?(fCur, (fCur - 1.U(2)).asBits.bits(1, 0).asUInt)
-            val fNxt = update.taken.?(fInc, fDec)
-            fHigh := (fHigh & ~eMask) | fNxt.asBits.bit(1).?(eMask, 0.B(fbtbEntries))
-            fLow := (fLow & ~eMask) | fNxt.asBits.bit(0).?(eMask, 0.B(fbtbEntries))
-          }
-          when(update.clear) {
-            fHigh := ((BigInt(1) << fbtbEntries) - 1).B(fbtbEntries)
-            fLow := 0.B(fbtbEntries)
-          }
+          val counterMask = (update.valid & update.conditional).?(eMask, 0.B(fbtbEntries))
+          val fCur = ((fHigh.asUInt >> eidx).asBits.bit(0).asBits ## (fLow.asUInt >> eidx).asBits.bit(0).asBits).asUInt
+          val fInc = (fCur === 3.U(2)).?(fCur, (fCur + 1.U(2)).asBits.bits(1, 0).asUInt)
+          val fDec = (fCur === 0.U(2)).?(fCur, (fCur - 1.U(2)).asBits.bits(1, 0).asUInt)
+          val fNxt = update.taken.?(fInc, fDec)
+          fHigh := invalidate.?(((BigInt(1) << fbtbEntries) - 1).B(fbtbEntries),
+            ((fHigh | trainMask) & ~counterMask) | fNxt.asBits.bit(1).?(counterMask, 0.B(fbtbEntries)))
+          fLow := invalidate.?(0.B(fbtbEntries),
+            (fLow & ~trainMask & ~counterMask) | fNxt.asBits.bit(0).?(counterMask, 0.B(fbtbEntries)))
         }
-        when(update.clear) { fValid := 0.B(fbtbEntries) }
       }
-      io.invalidate.foreach { inv => when(inv) { fValid := 0.B(fbtbEntries) } }
     }
     when(!flush) {
       queued := remaining
@@ -1217,7 +1207,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
     if wideC then
       DitDahA1CoreFormal.frontend(
-        parameter, returned, flush, stop, activePc, activeFault, uPackets.get(0).tval, uParcelSnap.get,
+        parameter, io, returned, flush, stop, activePc, activeFault, uPackets.get(0).tval, uParcelSnap.get,
         carryValid.get, carryHalf.get, uValid.get, uCarryValidSnap.get, uCarryHalfSnap.get, uCarryPcSnap.get,
         uCarryOut.get, uCarryOutHalf.get, uCarryOutPc.get, uFetchedEndPc.get,
         rawUnpackedCount, returnedCount, predicted, incoming,

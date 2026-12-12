@@ -21,6 +21,7 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(localHarts, UInt(64))))
   val rnmi = Option.when(parameter.enableSmrnmi)(Flipped(Vec(localHarts, new RnmiPort)))
   val hartReset = Option.when(parameter.enablePerHartReset)(Flipped(Vec(localHarts, Bool())))
+  val hartResetActive = Option.when(parameter.enablePerHartReset)(Aligned(Vec(localHarts, Bool())))
   val dft = Option.when(parameter.enableDft)(Flipped(new DftPort))
   val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort)))
   val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(localHarts, new HwTracePort)))
@@ -80,7 +81,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       bank
     }
 
-    if parameter.clusterCount == 1 && parameter.axiMemPorts > 1 then
+    val slices = if parameter.clusterCount == 1 && parameter.axiMemPorts > 1 then
       val lp = parameter.coherentLinkParameter
       xbar.io.link.req.ready := false.B
       xbar.io.link.snp.valid := false.B
@@ -100,19 +101,22 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       xbar.io.link.datIn.bits.beat := 0.U(lp.beatBits); xbar.io.link.datIn.bits.last := true.B
       xbar.io.link.datIn.bits.data := 0.U(lp.dataBits); xbar.io.link.datIn.bits.mask := 0.U(lp.dataBytes)
       xbar.io.link.datIn.bits.dirty := false.B; xbar.io.link.datIn.bits.fault := false.B; xbar.io.link.datIn.bits.exclusiveOk := false.B
-      for p <- 0 until parameter.axiMemPorts do
+      Seq.tabulate(parameter.axiMemPorts) { p =>
         given sourcecode.Name.Machine = sourcecode.Name.Machine(s"link_slice_$p")
         val sl = DitDahA1CoherentLinkSlice.instantiate(parameter)
         sl.io.clock := io.clock
         sl.io.reset := io.reset
         sl.io.upstream :<>= xbar.io.memLinks.get(p)
         io.memLinks.get(p) :<>= sl.io.downstream
+        sl
+      }
     else
       val slice = DitDahA1CoherentLinkSlice.instantiate(parameter)
       slice.io.clock := io.clock
       slice.io.reset := io.reset
       slice.io.upstream :<>= xbar.io.link
       io.link.get :<>= slice.io.downstream
+      Seq(slice)
 
     val corePairs = Seq.tabulate(localHarts) { h =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"core_$h")
@@ -133,6 +137,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         val hartRst = Wire(new DebugReset.Signal)
         hartRst.value := (io.reset.asBool | fence.get.io.coreResetOut).asReset
         core.io.reset := hartRst.value
+        io.hartResetActive.foreach(_(h) := fence.get.io.coreResetOut)
       else core.io.reset := io.reset
       core.io.hartId := (io.clusterId.asBits ## h.U(2).asBits).asUInt
       core.io.timeValue.foreach(_ := clusterTime.getOrElse(io.timeValue.get))
@@ -148,6 +153,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         core.io.debug.get.entryPc := dbg(h).entryPc
         core.io.debug.get.exceptionPc := dbg(h).exceptionPc
         dbg(h).mode := core.io.debug.get.mode
+        dbg(h).haltedByReq := core.io.debug.get.haltedByReq
       }
       io.hwTrace.foreach(_(h) :<>= core.io.hwTrace.get)
       core.io.fetchLine.foreach(_ := 0.U(512))
@@ -205,5 +211,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     io.activeMshrs := totalActiveMshrs
     io.fabricIdle.foreach { fi =>
       val cachesIdle = caches.map[Referable[Bool]](_.io.idle.get).reduce(_ & _)
-      fi := xbar.io.idle.get & (totalActiveMshrs === 0.U(5)) & cachesIdle
+      val banksIdle = banks.map[Referable[Bool]](_.io.idle.get).reduce(_ & _)
+      val slicesIdle = slices.map[Referable[Bool]](_.io.idle.get).reduce(_ & _)
+      fi := xbar.io.idle.get & (totalActiveMshrs === 0.U(5)) & cachesIdle & banksIdle & slicesIdle
     }

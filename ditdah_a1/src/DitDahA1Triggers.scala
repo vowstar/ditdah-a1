@@ -18,6 +18,7 @@ class DitDahA1TriggersIO(parameter: DitDahA1Parameter) extends HWBundle(paramete
   val dataPriv = Flipped(UInt(2))
   val dataVirt = Flipped(Bool())
   val checkExecValid = Flipped(Bool())
+  val checkExecHalfword = Flipped(Bool())
   val checkMemValid = Flipped(Bool())
   val checkPc = Flipped(UInt(64))
   val checkLoad = Flipped(Bool())
@@ -61,6 +62,7 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val tAccess = Seq.fill(n)(RegInit(0.U(3)))
     val tCount = Seq.fill(n)(RegInit(0.U(14)))
     val tPending = Seq.fill(n)(RegInit(false.B))
+    val tTrapPending = Seq.fill(n)(RegInit(false.B))
     val tdata2 = Seq.fill(n)(RegInit(0.U(64)))
     val napotMask = Seq.fill(n)(RegInit(BigInt("fffffffffffffffe", 16).U(64)))
     val tMselect = Seq.fill(n)(RegInit(false.B))
@@ -193,7 +195,9 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val isChain = (0 until n).map(i => if i == n - 1 then false.B else rawChain(i) & (tDmode(i) === tDmode(i + 1)))
 
     val execHit = (0 until n).map { i =>
-      io.checkExecValid & isMc(i) & tAccess(i).asBits.bit(2) & execPrivMatch(i) & regCtxMatch(i) & compareAddr(io.checkPc, i)
+      val execSizeOk = (tSize(i) === 0.U(3)) | ((tSize(i) === 2.U(3)) & io.checkExecHalfword) |
+        ((tSize(i) === 3.U(3)) & !io.checkExecHalfword)
+      io.checkExecValid & isMc(i) & tAccess(i).asBits.bit(2) & execSizeOk & execPrivMatch(i) & regCtxMatch(i) & compareAddr(io.checkPc, i)
     }
     val memHit = (0 until n).map { i =>
       val sizeOk = (tSize(i) === 0.U(3)) | (tSize(i) === sizeCode)
@@ -221,17 +225,15 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
     val mcFires = (0 until n).map(i => rawMatch(i) & chainOk(i) & !rawChain(i) & actionAllowedNow(i))
     val pendingFires = (0 until n).map { i =>
-      val isPendType = (tType(i) === 3.U(4)) | (tType(i) === 4.U(4)) | (tType(i) === 5.U(4))
-      io.checkExecValid & isPendType & tPending(i) & execPrivMatch(i) & regCtxMatch(i) & actionAllowedNow(i)
+      val countReady = tPending(i) & execPrivMatch(i) & regCtxMatch(i)
+      io.checkExecValid & !debugMode & actionAllowedNow(i) & (countReady | tTrapPending(i))
     }
     val anyFires = (0 until n).map(i => mcFires(i) | pendingFires(i))
+    val hitBit = (0 until n).map { i =>
+      (i until n).map(j => chainSuffix(i, j) & anyFires(j)).reduce(_ | _)
+    }
     val anyDebugFire = (0 until n).map(i => anyFires(i) & tAction(i)).reduce(_ | _)
     val matchFire = anyFires.reduce(_ | _)
-
-    val selectedFire = (0 until n).map(i => anyFires(i) & (!anyDebugFire | tAction(i)))
-    val hitBit = (0 until n).map { i =>
-      (i until n).map(j => chainSuffix(i, j) & selectedFire(j)).reduce(_ | _)
-    }
 
     val anySelectedExec = (0 until n).map { i =>
       val sel = mcFires(i) & (!anyDebugFire | tAction(i))
@@ -255,7 +257,7 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val causeLow = io.commitTrapCause.asBits.bits(62, 6) === 0.B(57)
     val causeCode = io.commitTrapCause.asBits.bits(5, 0).asUInt
     val icountDec = (0 until n).map { i =>
-      (io.commitRetire | (io.commitTrap & !causeIsIrq)) & !debugMode & (tType(i) === 3.U(4)) &
+      (io.commitRetire | io.commitTrap) & !debugMode & (tType(i) === 3.U(4)) &
         execPrivMatch(i) & regCtxMatch(i) & actionAllowedNow(i) & (tCount(i) =/= 0.U(14))
     }
     val icountFireNow = (0 until n).map(i => icountDec(i) & (tCount(i) === 1.U(14)))
@@ -269,11 +271,10 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         (tType(i) === 5.U(4)) & execPrivMatch(i) & regCtxMatch(i) & bitHit
     }
     val postDebug = (0 until n).map { i =>
-      (icountFireNow(i) | itriggerFireNow(i) | etriggerFireNow(i)) & tAction(i)
+      (itriggerFireNow(i) | etriggerFireNow(i)) & tAction(i)
     }.reduce(_ | _)
-    val icountPendFlush = (0 until n).map(i => icountFireNow(i) & !tAction(i)).reduce(_ | _)
     io.postTriggerDebug := postDebug
-    io.icountFlush := icountPendFlush
+    io.icountFlush := icountFireNow.reduce(_ | _)
 
     // Kogge-Stone 6-level prefix-OR computes ~(w ^ (w + 1)) for NAPOT matching.
     def computeNapotMask(bits: Referable[Bits])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
@@ -324,15 +325,12 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val writeT1 = csrWrite & (wAddr === 0x7a1.U(12)) & canWrite & (debugMode | !wBits.bit(59))
       val writeT2 = csrWrite & (wAddr === 0x7a2.U(12)) & canWrite
       val writeT3 = csrWrite & (wAddr === 0x7a3.U(12)) & canWrite
-      // If debug claims slot i + 1 with dmode=1, clear any non-debug chain on slot i.
-      val nextClaimedDmode = if i == n - 1 then false.B else
-        csrWrite & (wAddr === 0x7a1.U(12)) & (tselect === (i + 1).U(idxBits)) & debugMode & wBits.bit(59) & !tDmode(i)
 
       val nextTy = writeT1.?(parsedType, tType(i))
       val mcAct = (wBits.bits(15, 12) === 1.B(4)) & parsedDmode & parameter.enableJtag.B
       val mcMatchRaw = wBits.bits(10, 7).asUInt
       val mcMatch = (mcMatchRaw <= 3.U(4)).?(mcMatchRaw.asBits.bits(1, 0).asUInt, 0.U(2))
-      val mcChain = if i == n - 1 then false.B else wBits.bit(11) & (parsedDmode | !tDmode(i + 1))
+      val mcChain = if i == n - 1 then false.B else wBits.bit(11) & (parsedDmode === tDmode(i + 1))
 
       val rawSz2 = (wBits.bits(22, 21) ## wBits.bits(17, 16)).asUInt
       val sz2Ok = (rawSz2 === 0.U(4)) | (rawSz2 === 1.U(4)) | (rawSz2 === 2.U(4)) | (rawSz2 === 3.U(4)) | (rawSz2 === 5.U(4))
@@ -354,14 +352,12 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val rtCnt = icountDec(i).?(decCnt, tCount(i))
       val nextCnt = writeT1.?(wrCnt, rtCnt)
 
-      val clrPend = io.commitTriggerFire & io.commitTriggerMask.asBits.bit(i) &
-        ((tType(i) === 3.U(4)) | (tType(i) === 4.U(4)) | (tType(i) === 5.U(4)))
-      val setIcPend = icountFireNow(i) & !tAction(i)
-      // Do not latch action=0 pending for itrigger/etrigger when trapping into M-mode (mte clears to 0).
+      val clrPend = io.commitTriggerFire & io.commitTriggerMask.asBits.bit(i)
+      val nextPend = writeT1.?(wrPend, (tPending(i) & !clrPend) | icountFireNow(i))
+      // Trap triggers already matched the originating context. M-mode trap entry clears mte.
       val setIePend = (itriggerFireNow(i) | etriggerFireNow(i)) & !tAction(i) & !trapDestM
-      val rtPend = (tPending(i) & !clrPend) | setIcPend | setIePend
-      val nextPend = writeT1.?(wrPend, rtPend)
-      nextSlotPending(i) = nextPend
+      val nextTrapPend = !writeT1 & ((tTrapPending(i) & !clrPend) | setIePend)
+      nextSlotPending(i) = nextPend | nextTrapPend
 
       val nextPriv = writeT1.?(wrPriv, tPriv(i))
       val nextAcc = writeT1.?(wrAcc, tAccess(i))
@@ -377,19 +373,20 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
       val armedMc = ((nextTy === 2.U(4)) | (nextTy === 6.U(4))) & (nextAcc =/= 0.U(3)) & (nextPriv =/= 0.U(5))
       val armedIc = (nextTy === 3.U(4)) & ((nextCnt =/= 0.U(14)) | nextPend) & (nextPriv =/= 0.U(5))
-      val armedIe = ((nextTy === 4.U(4)) | (nextTy === 5.U(4))) & ((nextData2 =/= 0.U(64)) | nextPend) & (nextPriv =/= 0.U(5))
+      val armedIe = ((nextTy === 4.U(4)) | (nextTy === 5.U(4))) & ((nextData2 =/= 0.U(64)) | nextTrapPend) & (nextPriv =/= 0.U(5))
       nextSlotActive(i) = armedMc | armedIc | armedIe
 
       // Runtime state updates
       when(io.commitTriggerFire & io.commitTriggerMask.asBits.bit(i)) { tHit(i) := true.B }
-      when(icountFireNow(i) & tAction(i)) { tHit(i) := true.B }
       when((itriggerFireNow(i) | etriggerFireNow(i)) & tAction(i)) { tHit(i) := true.B }
       tCount(i) := nextCnt
       tPending(i) := nextPend
-      when(nextClaimedDmode) { tChain(i) := false.B }
+      tTrapPending(i) := nextTrapPend
 
       // CSR writes
       when(writeT1) {
+        if i > 0 then
+          when(tDmode(i - 1) =/= parsedDmode) { tChain(i - 1) := false.B }
         tType(i) := parsedType
         tDmode(i) := parsedDmode
         tHit(i) := false.B
@@ -438,7 +435,7 @@ object DitDahA1Triggers extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
     DitDahA1DebugFormal.triggers(
       parameter, io, tselect, tType, tDmode, tAction, tChain, tMatch, tPriv, tAccess,
-      tPending, tdata2, tMselect, tMvalue, tSselect, tSvalue, mcontext, scontext, regCtxMatch,
+      (0 until n).map(i => tPending(i) | tTrapPending(i)), tdata2, tMselect, tMvalue, tSselect, tSvalue, mcontext, scontext, regCtxMatch,
       mte, rawChain, isChain, rawMatch, mcFires, icountFireNow, etriggerFireNow,
       trapDestM, nextSlotPending.toSeq
     )
@@ -456,6 +453,10 @@ object DitDahA1BackendDebug:
     trigChecked: Option[Reg[Bool]],
     trigFireReg: Option[Reg[Bool]]
   )(using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[Bool], Referable[Bool], Referable[Bool], Referable[Bool]) =
+    // After entry the live cause can change as the backend clears pending requests.
+    io.debug.foreach { debug =>
+      when(debugging) { debug.haltedByReq := csr.io.debug.get.haltedByReq }
+    }
     triggers.foreach { t =>
       t.io.clock := io.clock
       t.io.reset := io.reset

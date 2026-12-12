@@ -217,7 +217,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
           count.foreach(_ := lookupCount)
           state := up.response.ready.?(0.U(3), 5.U(3))
         }.otherwise {
-          valid := valid & ~mask
+          when(!bypass) { valid := valid & ~mask }
           state := 2.U(3)
         }
       }

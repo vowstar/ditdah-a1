@@ -6,6 +6,8 @@ import me.jiuyang.zaozi.*
 import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
+import java.lang.foreign.Arena
+import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DitDahA1LsuIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))
@@ -32,6 +34,10 @@ class DitDahA1LsuIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
 @generator
 object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1LsuIO, DitDahA1UnitProbe]:
   override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1Lsu"
+  def executeLoad(parameter: DitDahA1Parameter, instruction: Referable[UInt])
+      (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val encoding = instruction.asBits & BigInt("fff0707f", 16).B(32)
+    parameter.enableHypervisorMode.B & ((encoding === 0x64304073.B(32)) | (encoding === 0x68304073.B(32)))
   def architecture(parameter: DitDahA1Parameter) =
     val io = summon[Interface[DitDahA1LsuIO]]
     given ClockScope = ClockScope.posedge(io.clock)
@@ -40,10 +46,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val lineRefill = parameter.dCacheBytes != 0 && parameter.enableDataBurstRefill
     val cacheBlocks = parameter.enableZicboz || parameter.enableZicbom
     val fragments = parameter.enableMisaligned || cacheBlocks
-    def executeLoad(instruction: Referable[UInt]): Referable[Bool] =
-      val encoding = instruction.asBits & BigInt("fff0707f", 16).B(32)
-      parameter.enableHypervisorMode.B & ((encoding === 0x64304073.B(32)) | (encoding === 0x68304073.B(32)))
-    val inputExecuteRead = executeLoad(io.input.bits.instruction.instruction)
+    val inputExecuteRead = executeLoad(parameter, io.input.bits.instruction.instruction)
     val pointerMask = Option.when(parameter.enableSsnpm && fragments)(Reg(Bool()))
     val virtualPointers = Option.when(parameter.enableSsnpm && fragments && parameter.enableTranslation)(Reg(Bool()))
     val inputAddress = DitDahA1Memory.maskedAddress(parameter, io.input.bits.address,
@@ -105,7 +108,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val currentStore = activeStore.getOrElse(current.store)
     val currentLoad = activeLoad.getOrElse(current.load)
     val currentAtomic = activeAtomic.getOrElse(current.atomic)
-    val executeRead = activeExecuteRead.getOrElse(executeLoad(current.instruction.instruction))
+    val executeRead = activeExecuteRead.getOrElse(executeLoad(parameter, current.instruction.instruction))
     val faultUpdate = Option.when(concurrent)(Wire(Bool()))
     val guestUpdate = Option.when(concurrent)(Wire(Bool()))
     faultUpdate.foreach(_ := false.B)
@@ -222,6 +225,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val demandStore = if parameter.enableTranslation then currentStore else (preparing | exact).?(currentStore, io.input.bits.store)
     val demandLoad = if parameter.enableTranslation then currentLoad else preparing.?(currentLoad, io.input.bits.load)
     val demandAtomic = if parameter.enableTranslation then currentAtomic else preparing.?(currentAtomic, io.input.bits.atomic)
+    val demandManagement = if parameter.enableTranslation then management else (state === 0.U(stateBits)).?(inputManagement, management)
     val refillCandidate = if parameter.dCacheBytes != 0 then
       (demandPbmt === 0.U(2)) & !executeRead & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize < 3.U(3)) &
         DitDahA1Memory.dataCacheable(parameter, (demandAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
@@ -255,7 +259,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       pmp.io.alignedAccess.foreach(_ := false.B)
       pmp.io.executeRead.foreach(_ := executeRead)
       pmp.io.atomic := !refilling & !exact & demandLoad & demandStore
-      pmp.io.management.foreach(_ := management)
+      pmp.io.management.foreach(_ := demandManagement)
       pmp.io.privilege := (if parameter.enableTranslation then privilege.get
         else if checkRefill || fragments then (refilling | exact | preparing).?(privilege.get, io.privilege) else io.privilege)
       pmp.io.permissions.foreach(pmpPermissions := _)
@@ -443,7 +447,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     request.bits.atomic := (if fastBareMode then bareFastIssue.?(io.input.bits.atomic, currentAtomic) else currentAtomic)
     request.bits.atomicOperation := (if fastBareMode then bareFastIssue.?(io.input.bits.atomic.?(inputOperation, 0.U(5)), currentAtomic.?(operation, 0.U(5))) else currentAtomic.?(operation, 0.U(5)))
     request.bits.cacheOperation := (if fastBareMode then bareFastIssue.?(inputManagement.?(3.U(2), 0.U(2)), management.?(3.U(2), 0.U(2))) else management.?(3.U(2), 0.U(2)))
-    val normalScElig = scEligible.map(_ & !io.reservation.get.invalidate).getOrElse(false.B)
+    val normalScElig = scEligible.getOrElse(false.B)
     request.bits.scEligible := (if fastBareMode then bareFastIssue.?(inputScElig, normalScElig) else normalScElig)
     request.bits.wide.foreach(_ := false.B)
     request.bits.refillSize := (if fastBareMode then bareFastIssue.?(fastGrant, bareCheck.?(initialGrant, refillSize.getOrElse(0.U(3)))) else refillSize.getOrElse(0.U(3)))
@@ -650,7 +654,10 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(io.output.valid & io.output.ready) { state := 0.U(stateBits) }
     else
       when(io.cancel.get) { reserved.foreach(_ := false.B) }
-    io.reservation.foreach(port => when(port.invalidate) { reserved.get := false.B; scEligible.get := false.B })
+    io.reservation.foreach(port => when(port.invalidate) {
+      reserved.get := false.B
+      when(!(request.valid & !sbDrainReqValidWire)) { scEligible.get := false.B }
+    })
     if hasStoreBuffer then
       def muxTreeBool(sel: Referable[UInt], items: Seq[Referable[Bool]], bitIdx: Int): Referable[Bool] =
         if items.length == 1 then items.head

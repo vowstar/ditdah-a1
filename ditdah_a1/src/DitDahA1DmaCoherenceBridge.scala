@@ -179,7 +179,8 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       val span = Wire(UInt(14))
       span := (0.B(6) ## len.asBits).asUInt
       for s <- 1 to axiSizeLog do
-        when(sz === s.U(3)) { span := (0.B(6 - s) ## len.asBits ## 0.B(s)).asUInt }
+        val shifted = if s == 6 then (len.asBits ## 0.B(6)).asUInt else (0.B(6 - s) ## len.asBits ## 0.B(s)).asUInt
+        when(sz === s.U(3)) { span := shifted }
       val endOff = ((0.B(8) ## lo6.asBits).asUInt + span).asBits.bits(13, 0).asUInt
       val incrMulti = endOff.asBits.bits(13, 6) =/= 0.B(8)
       val wrapMulti = wm10.asBits.bits(9, 6) =/= 0.B(4)
@@ -204,6 +205,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     val sLen = Seq.fill(maxOut)(RegInit(0.U(8)))
     val sSize = Seq.fill(maxOut)(RegInit(0.U(3)))
     val sBurst = Seq.fill(maxOut)(RegInit(1.U(2)))
+    val sNonMod = Seq.fill(maxOut)(RegInit(false.B))
     val sStep = Seq.fill(maxOut)(RegInit(1.U(7)))
     val sAlignMask = Seq.fill(maxOut)(RegInit(63.U(6)))
     val sWrapMask = Seq.fill(maxOut)(RegInit(1.U(10)))
@@ -274,6 +276,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
           sLen(s) := axi.ar.bits.len
           sSize(s) := axi.ar.bits.size
           sBurst(s) := axi.ar.bits.burst
+          sNonMod(s) := !axi.ar.bits.cache.asBits.bit(1)
           sStep(s) := beatStep7(axi.ar.bits.size, axiSizeLog)
           sAlignMask(s) := alignMask6(axi.ar.bits.size, axiSizeLog)
           sWrapMask(s) := wrapMask10(axi.ar.bits.size, axi.ar.bits.len, axiSizeLog)
@@ -303,6 +306,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
           sLen(s) := axi.aw.bits.len
           sSize(s) := axi.aw.bits.size
           sBurst(s) := axi.aw.bits.burst
+          sNonMod(s) := !axi.aw.bits.cache.asBits.bit(1)
           sStep(s) := beatStep7(axi.aw.bits.size, axiSizeLog)
           sAlignMask(s) := alignMask6(axi.aw.bits.size, axiSizeLog)
           sWrapMask(s) := wrapMask10(axi.aw.bits.size, axi.aw.bits.len, axiSizeLog)
@@ -422,7 +426,11 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     }
 
     // Single shared per-slot burst advancement (reused by both RD_SEND_R and WR_COLLECT_W)
-    val slotAdv = (0 until maxOut).map(s => advanceBurst(sAddr(s), sBurst(s), sStep(s), sAlignMask(s), sWrapMask(s)))
+    val slotAdv = (0 until maxOut).map { s =>
+      val (nextAddr, nextLine, crossedLine) = advanceBurst(sAddr(s), sBurst(s), sStep(s), sAlignMask(s), sWrapMask(s))
+      val fixedNonMod = sNonMod(s) & (sBurst(s) === 0.U(2))
+      (nextAddr, nextLine, crossedLine | fixedNonMod)
+    }
 
     // -----------------------------------------------------------------------
     // RD_SEND_R (state 3): stream AXI R beats (OOO across different ARIDs,
@@ -568,11 +576,10 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     // -----------------------------------------------------------------------
     val datOutLock = RegInit(false.B)
     val datOutLockSlot = RegInit(0.U(slotBits))
+    val datOutRr = RegInit(0.U(slotBits))
     val datOutCands = (0 until maxOut).map(s => sState(s) === 6.U(4))
     val datOutSlot = if maxOut == 1 then 0.U(1) else
-      datOutLock.?(datOutLockSlot, datOutCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(slotBits)) {
-        case (p, (v, i)) => v.?(i.U(slotBits), p)
-      })
+      datOutLock.?(datOutLockSlot, DitDahA1MemoryArbiter.select(datOutCands, datOutRr))
     val datOutValid = if maxOut == 1 then datOutCands.head else
       datOutLock.?(true.B, datOutCands.reduce(_ | _))
 
@@ -621,6 +628,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       when(io.link.datOut.ready) {
         when(dCurBeat === (lineBeats - 1).U(beatBits)) {
           datOutLock := false.B
+          if maxOut > 1 then datOutRr := (datOutSlot + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt
           for s <- 0 until maxOut do
             when(datOutSlot === s.U(slotBits)) {
               sLinkBeat(s) := 0.U(beatBits)

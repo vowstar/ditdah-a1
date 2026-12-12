@@ -78,7 +78,9 @@ object DitDahA1DebugFormal:
         val prevAcc = RegInit(0.U(3))
         val prevData2 = RegInit(0.U(64))
         val prevMsel = RegInit(false.B)
+        val prevMvalue = RegInit(0.U(13))
         val prevSsel = RegInit(false.B)
+        val prevSvalue = RegInit(0.U(32))
         prevDmode := tDmode(i)
         prevType := tType(i)
         prevAct := tAction(i)
@@ -88,7 +90,9 @@ object DitDahA1DebugFormal:
         prevAcc := tAccess(i)
         prevData2 := tdata2(i)
         prevMsel := tMselect(i)
+        prevMvalue := tMvalue(i)
         prevSsel := tSselect(i)
+        prevSvalue := tSvalue(i)
 
         // Pre-registered context match equals live combinational context match on every cycle.
         val expectedCtx = (!tMselect(i) | (mcontext === tMvalue(i))) &
@@ -99,7 +103,8 @@ object DitDahA1DebugFormal:
         val nonDebugOnDmode = seen & !prevDebug & prevDmode
         val stateStable = (tDmode(i) === prevDmode) & (tType(i) === prevType) & (tAction(i) === prevAct) &
           (tChain(i) === prevCh) & (tMatch(i) === prevMt) & (tPriv(i) === prevPv) & (tAccess(i) === prevAcc) &
-          (tdata2(i) === prevData2) & (tMselect(i) === prevMsel) & (tSselect(i) === prevSsel)
+          (tdata2(i) === prevData2) & (tMselect(i) === prevMsel) & (tMvalue(i) === prevMvalue) &
+          (tSselect(i) === prevSsel) & (tSvalue(i) === prevSvalue)
         DitDahA1Formal.assertActive(!nonDebugOnDmode | stateStable, s"triggers_dmode_protects_slot_$i")
         DitDahA1Formal.assertActive(!(seen & !prevDebug & !prevDmode) | !tDmode(i), s"triggers_nondebug_cannot_set_dmode_$i")
         DitDahA1Formal.assertActive(!tAction(i) | tDmode(i), s"triggers_action1_requires_dmode_$i")
@@ -114,7 +119,7 @@ object DitDahA1DebugFormal:
         // Chain semantics: chained triggers never fire alone; non-debug never chains into a dmode=1 trigger.
         DitDahA1Formal.assertActive(!rawChain(i) | !mcFires(i), s"triggers_chain_nonterminal_no_fire_$i")
         if i > 0 then
-          DitDahA1Formal.assertActive(!(tChain(i - 1) & !tDmode(i - 1) & tDmode(i)), s"triggers_no_nondebug_chain_into_dmode_$i")
+          DitDahA1Formal.assertActive(!(tChain(i - 1) & (tDmode(i - 1) =/= tDmode(i))), s"triggers_no_nondebug_chain_into_dmode_$i")
           DitDahA1Formal.assertActive(!(tDmode(i - 1) =/= tDmode(i)) | !isChain(i - 1), s"triggers_chain_dmode_boundary_$i")
           DitDahA1Formal.assertActive(
             !(isChain(i - 1) & mcFires(i)) | (rawMatch(i - 1) & (tDmode(i - 1) === tDmode(i))),

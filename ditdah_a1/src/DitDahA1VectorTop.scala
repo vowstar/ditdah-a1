@@ -1202,7 +1202,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (((0.B(1) ## d1Disp.scalar1.asBits.bits(8, 6)).asUInt + (0.B(1) ## d1LsuLen3.asBits).asUInt) < 8.U(4))
     val fast512Burst = parameter.vectorReadBursts && parameter.vectorMemBits == 512 && parameter.vectorDlen == 512
     val d1FastUnitOk = fast512Burst.B & (nextEngine === EngLsu.U(3)) & !noBody &
-      d1LsuIsUnitNorm & !d1LsuMasked & d1VstartZero & !d1Disp.pointerMask.getOrElse(false.B) &
+      d1LsuIsUnitNorm & (d1LsuNf === 0.U(3)) & !d1LsuMasked & d1VstartZero & !d1Disp.pointerMask.getOrElse(false.B) &
       (d1Disp.scalar1.asBits.bits(5, 0) === 0.B(6)) & d1LsuBeatsOk
     val d1IsFastUnitLoad = d1FastUnitOk & !d1LsuIsStore & !d1LsuFof
     val d1IsFastUnitStore = d1FastUnitOk & d1LsuIsStore
@@ -1338,6 +1338,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     d1Entry.lsuLastBeat := d1LsuLastBeat
     d1Entry.rdMask32 := d1RdMask32
     d1Entry.wrMask32 := d1WrMask32
+    if fast512Burst then DitDahA1VectorFormal.vectorTopFastUnit(parameter, d1Valid, d1Entry)
 
     val d1VsetBypass = d1Valid & d1Disp.csr.vectorEnabled & d1IsVset
     val bypassTake = decQEmpty & d1VsetBypass & decPopIdle
@@ -1685,6 +1686,16 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     // Independent concurrent LSU and Perm execution pipe latches + safe non-speculative load-ahead buffer
     val fast512Burst = parameter.vectorReadBursts && parameter.vectorMemBits == 512 && parameter.vectorDlen == 512
     val lsuActive = RegInit(false.B)
+    // An accepted burst keeps its VRF read port and source registers through flush.
+    val storeBeatsDue = if fast512Burst then
+      val remaining = RegInit(0.U(3))
+      val req = lsu.io.wideMem.request
+      val beat = lsu.io.wideMem.writeBeat.get
+      when(req.valid & req.ready & req.bits.write) { remaining := req.bits.writeLen.get }
+      when(beat.valid & beat.ready) { remaining := (remaining - 1.U(3)).asBits.bits(2, 0).asUInt }
+      remaining =/= 0.U(3)
+    else false.B
+    val drainingStore = storeBeatsDue & !lsuActive
     val lsuDisp = Reg(new VectorDecEntry(parameter))
     val lsuWrBeatBusy = RegInit(0.B(numBusy))
     val lsuRdBeatBusy = RegInit(0.B(numBusy))
@@ -1752,7 +1763,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val permLaunchPop = Wire(Bool()); permLaunchPop := false.B
     val laConsumePop = Wire(Bool()); laConsumePop := false.B
     val (decValid, decHead, decQOnlyValid, decQOnlyHead, decQ1Valid, decQ1Head, decIdle) =
-      connectDecodePipeline(parameter, io.dispatch, io.flush, decPopIdle,
+      connectDecodePipeline(parameter, io.dispatch, io.flush | drainingStore, decPopIdle,
         decPopQ | lsuLaunchPop | permLaunchPop | vmvXsSnoopFire | vcpopSnoopFire | laConsumePop)
     val streamVs1Addr = RegInit(0.U(addrBits))
     val streamVs2Addr = RegInit(0.U(addrBits))
@@ -2119,8 +2130,8 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val lsuCanLaunch = headIsLsu & inIdleOrStream & !lsuActive & !laArmed & (!permActive | permStoreChainOk | permLoadChainOk) & !laFetching &
       !(laReady & (hDisp.tag === laTag)) & !laDrainLsuHaz & !lsuStreamHaz & !needPreWait & !blockLaunchOnFault & !io.flush
     val laCond = if useLaBuf then
-      val headStoreStalled = headIsLsu & decQOnlyHead.isFastUnitStore & decQOnlyHead.lsuFitsPg &
-        (state === SBeatStream.U(6)) & (storeBeat0Busy | !preValidForHead)
+      val headStoreStalled = headIsLsu & decQOnlyHead.isFastUnitStore & (decQOnlyHead.lsuNf === 0.U(3)) &
+        decQOnlyHead.lsuFitsPg & (state === SBeatStream.U(6)) & (storeBeat0Busy | !preValidForHead)
       val nextIsLaCand = decQ1Valid & (decQ1Head.engine === EngLsu.U(3)) & decQ1Head.isFastUnitLoad &
         decQ1Head.lsuFitsPg & (decQ1Head.lsuLastBeat <= 3.U(groupBeatBits))
       headStoreStalled & nextIsLaCand & !lsuActive & !permActive &
@@ -2488,13 +2499,13 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           isLsuAuxRd.?(lsuReadValid,
             isPermSt.?(permReadValid,
               intAuxWant | (fpAuxRdEn & fpLaneHit))))
-        val sbAddrSel = (lsuActive & lsuDisp.isFastUnitStore & lsu.io.fastWrBurst) |
+        val sbAddrSel = drainingStore | (lsuActive & lsuDisp.isFastUnitStore & lsu.io.fastWrBurst) |
           (inIdleOrStream & !lsuActive & headIsLsu & decQOnlyHead.isFastUnitStore & (!isPermSt | perm.io.readIdle))
         auxR.req.bits.addr := sbAddrSel.?(sbAuxReqAddr,
           isLsuAuxRd.?(lsuReadAddr,
             isPermSt.?(permReadAddr,
               isIntRdSt.?(intAuxHiAddr, fpAuxAddr))))
-        auxR.resp.ready := io.flush | sbAuxOwnsResp.?(sbAuxRespReady,
+        auxR.resp.ready := (io.flush & !storeBeatsDue) | sbAuxOwnsResp.?(sbAuxRespReady,
           isLsuAuxRd.?(lsu.io.vrfRead(l).resp.ready,
             isPermSt.?(perm.io.vrfRead(l).resp.ready,
               (state === SIdle.U(6)) | isIntRdSt | isIntRdWaitSt | (isFpAuxRdResp & fpLaneHit))))
@@ -2623,8 +2634,8 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         DitDahA1VectorFormal.vectorTopStoreSnoop(
           parameter, sbSnoopHitReqPri, sbReqInRem, sbSnoopHitRetryPri, specRetryInRem, sbSnoopHitSpec1Pri, spec1InRem
         )
-        val sbCanSend = lsuActive & sbReq.valid & !sbBeatBusy & r0ActiveAvail & !specBeat1Retry
-        val specBeat1RetryGo = specBeat1Retry & !specBeat1RetryBusy & r0ActiveAvail
+        val sbCanSend = (lsuActive | drainingStore) & sbReq.valid & !sbBeatBusy & r0ActiveAvail & !specBeat1Retry & !io.flush
+        val specBeat1RetryGo = specBeat1Retry & !specBeat1RetryBusy & r0ActiveAvail & !io.flush
         val specBeat1Now = headIsLsu & decQOnlyHead.isFastUnitStore & (decQOnlyHead.lsuLastBeat =/= 0.U(groupBeatBits)) &
           inIdleOrStream & !lsuActive & !laArmed & !laFetching & !laDrainLsuHaz &
           !((state === SBeatStream.U(6)) & storeBeat0Busy) & preValidForHead &
@@ -2632,9 +2643,10 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         val preNeedReq = headStoreWantPre & !prePending & !sbCanSend & !specBeat1Retry & r0IdleAvail
 
         sbAuxReqValid := specBeat1RetryGo | sbCanSend | preNeedReq | specBeat1Now
-        sbAuxReqAddr := lsuActive.?(specBeat1Retry.?(specBeat1Addr, sbReq.bits), preValidForHead.?(headTargetBeat1, headTarget))
+        sbAuxReqAddr := (lsuActive | drainingStore).?(
+          specBeat1Retry.?(specBeat1Addr, sbReq.bits), preValidForHead.?(headTargetBeat1, headTarget))
         sbAuxOwnsResp := storeBeatPend | prePending | specDrain
-        sbAuxRespReady := io.flush.?(true.B, storeBeatPend.?(sbResp.ready, true.B))
+        sbAuxRespReady := !storeBeatPend | sbResp.ready
 
         sbReq.ready := sbSnoopHitReq | (sbCanSend & auxRAllReady)
         sbResp.valid := sbSnoopValid | (storeBeatPend & auxRRespValid)
@@ -2726,10 +2738,12 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           preValid := false.B
           prePending := false.B
           prePendBad := false.B
-          storeBeatPend := false.B
-          specBeat1Retry := false.B
-          sbSnoopValid := false.B
-          specDrain := (storeBeatPend | prePending | specDrain) & !auxRRespValid
+          when(!storeBeatsDue) {
+            storeBeatPend := false.B
+            specBeat1Retry := false.B
+            sbSnoopValid := false.B
+            specDrain := (storeBeatPend | prePending | specDrain) & !auxRRespValid
+          }
         }
         preValidForHead := preValid & (preAddr === headTarget)
         lsu.io.preReadValid.get := preValidForHead

@@ -28,7 +28,7 @@ object DitDahA1Isa:
     (if p.enableZfa then (if p.floatingPointBits == 64 then Seq("s", "d") else Seq("s")).flatMap(f =>
       Seq("fli", "fminm", "fmaxm", "fround", "froundnx", "fleq", "fltq").map(_ + "." + f)) ++
       (if p.floatingPointBits == 64 then Seq("fcvtmod.w.d") else Seq.empty) ++
-      (if p.enableZfhmin || p.enableZfh then Seq("fli.h") else Seq.empty) ++
+      (if p.enableZfh || p.enableZvfh then Seq("fli.h") else Seq.empty) ++
       (if p.enableZfh then Seq("fminm.h", "fmaxm.h", "fround.h", "froundnx.h", "fleq.h", "fltq.h") else Seq.empty) else Seq.empty) ++
     (if p.enableZfhmin || p.enableZfh || p.enableZfbfmin then Seq("flh", "fsh", "fmv.x.h", "fmv.h.x") else Seq.empty) ++
     (if p.enableZfhmin || p.enableZfh then Seq("fcvt.s.h", "fcvt.h.s") ++

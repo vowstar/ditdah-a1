@@ -484,7 +484,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       earlyDffDests, earlyLiveDests, available, sleeping, debugging, stepping, noOlderStoreDff, triggersActive)
   private def applyEarlyLoadEx(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
-      execution: Referable[Vec[ResultPacket]], lane0Mispred: Referable[Bool], lane1Mispred: Referable[Bool])
+      execution: Referable[Vec[ResultPacket]], sbEmpty: Referable[Bool], lane0Mispred: Referable[Bool], lane1Mispred: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): Unit =
     io.earlyLoad.foreach { e =>
       val width = parameter.issueWidth
@@ -504,7 +504,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       val wordMatch = addr.asBits.bits(indexBits + 5, 3).asUInt === issEarlyAddr.get.asBits.bits(indexBits + 5, 3).asUInt
       val tagMatch = addr.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt === e.respTag.asBits.bits(tagBits - 1, 0).asUInt
       val killed = ((issEarlyLane.get >= 1.U(2)) & lane0Mispred) | ((issEarlyLane.get === 2.U(2)) & lane1Mispred)
-      val hit = issEarlyValid.get & e.respValid & e.respWordValid & wordMatch & tagMatch & aligned & cacheable & upperZero &
+      val hit = issEarlyValid.get & sbEmpty & e.respValid & e.respWordValid & wordMatch & tagMatch & aligned & cacheable & upperZero &
         !killed & !ep.instruction.fault & !ep.store & !ep.atomic
       val shift = (addr.asBits.bits(2, 0) ## 0.B(3)).asUInt
       val shifted = (e.respData >> shift).asBits.bits(63, 0).asUInt
@@ -744,15 +744,18 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     waitFault := false.B
     if parameter.enableZawrs then
       val elapsed = RegInit(0.U(6))
+      val timeoutPending = RegInit(false.B)
       val encoding = commitPacket.instruction.instruction
-      val waiting = commitValid & !commitPacket.instruction.fault &
-        ((encoding === 0x00d00073.U(32)) | (encoding === 0x01d00073.U(32))) &
-        lsu.io.reservationValid.get & !csr.io.wakeup.getOrElse(false.B) &
-        !debugging & !stepping & !stopDispatch & !takeInterrupt
+      val active = commitValid & !commitPacket.instruction.fault & isWaitReservation(parameter, commitPacket) & !takeInterrupt
+      val waiting = active & lsu.io.reservationValid.get & !csr.io.wakeup.getOrElse(false.B) &
+        !debugging & !stepping & !stopDispatch
       val expired = elapsed === 63.U(6)
       waitStall := waiting & !expired
-      waitFault := waiting & expired & (encoding === 0x00d00073.U(32)) & csr.io.waitTimeout.get
-      elapsed := waitStall.?((elapsed + 1.U(6)).asBits.bits(5, 0).asUInt, 0.U(6))
+      waitFault := (active & timeoutPending) | (waiting & expired & (encoding === 0x00d00073.U(32)) & csr.io.waitTimeout.get)
+      timeoutPending := traceStall & waitFault
+      when(!(active & expired & traceStall)) {
+        elapsed := waitStall.?((elapsed + 1.U(6)).asBits.bits(5, 0).asUInt, 0.U(6))
+      }
     commit.io.input.valid := commitValid & !takeInterrupt & !waitStall & !traceStall
     commit.io.input.bits :<= commitPacket
     when(waitFault) {
@@ -1410,21 +1413,35 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       !memoryValid & !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
       !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle & !sleeping & !stopDispatch &
       lsu.io.storeBufferEmpty.getOrElse(true.B))
-    io.debug.foreach(_.mode := debugging)
+    io.debug.foreach { debug =>
+      debug.mode := debugging
+      debug.haltedByReq := csr.io.debug.get.cause === 3.U(3)
+    }
     execute.io.debugMode.foreach(_ := debugging)
     lsu.io.debugMode.foreach(_ := debugging)
     lsu.io.snoopAlert.foreach(_ :<= io.snoopAlert.get)
     val sbEmpty = lsu.io.storeBufferEmpty.getOrElse(true.B)
     connectExecuteAndLsu(parameter, io, execute, csr, lsu, gpr, mulDiv, fpu, vector, issuedPacket, commitCsr, commitPacket)
+    val checkPacket = if parameter.triggerCount > 0 && parameter.enableSsnpm then
+      val packet = Wire(new ResultPacket(parameter))
+      packet :<= resultPacket
+      val executeRead = DitDahA1Lsu.executeLoad(parameter, resultPacket.instruction.instruction)
+      packet.address := DitDahA1Memory.maskedAddress(parameter, resultPacket.address,
+        lsu.io.pointerMask.get & !executeRead, lsu.io.virtualPointers.getOrElse(false.B))
+      packet
+    else resultPacket
     val (triggersActive, trigHold, resultTrigFire, postTriggerDebug, icountFlush) =
-      DitDahA1BackendDebug.connectTriggers(parameter, io, csr, triggers, debugging, resultValid, resultPacket,
+      DitDahA1BackendDebug.connectTriggers(parameter, io, csr, triggers, debugging, resultValid, checkPacket,
         trigChecked, trigFireReg)
+    triggers.foreach { trig =>
+      trig.io.checkExecHalfword := checkPacket.instruction.length === 2.U(3)
+    }
     // Completed data operations keep ownership until their architectural event.
     val regularInterruptEligible = if parameter.enableInterrupts then
       csr.io.interruptPending.get & !debugging & (!stepping | stepAllowIrq) & !stopDispatch
     else false.B
     val rnmiEligible = if parameter.enableSmrnmi then
-      csr.io.rnmiPending.get & !debugging & !stopDispatch
+      csr.io.rnmiPending.get & !debugging & (!stepping | stepAllowIrq) & !stopDispatch
     else false.B
     val interruptEligible = regularInterruptEligible | rnmiEligible
     val resultLane1Mem = if width >= 2 then (resultCount > 1.U) & !resultPacket.instruction.fault & (resultPackets(1).load | resultPackets(1).store) & !resultPackets(1).instruction.fault else false.B
@@ -1456,13 +1473,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         decodedPackets(0), takeAnyInterrupt, debugging, stepping, stopDispatch, enterDebug, haltReq,
         traceStall, postTriggerDebug, resumePc, debugBreakPending, debugTriggerPending, stepIssued)
     triggers.foreach { t =>
-      val finalTrap = takeAnyInterrupt | (retired & retire.bits.instruction.fault & !debugging & !debugBreak & !debugTriggerBreak)
-      val finalTrapCause = takeAnyInterrupt.?(effectiveIrqCause, retire.bits.instruction.cause)
+      val finalTrap = takeInterrupt | (retired & retire.bits.instruction.fault & !debugging & !debugBreak & !debugTriggerBreak)
+      val triggerIrqCause = csr.io.triggerCsr.get.trapDestVirt.?(
+        (interruptCause - 1.U(64)).asBits.bits(63, 0).asUInt, interruptCause)
       t.io.commitTriggerFire := triggerFireCommit
       t.io.commitTriggerMask := retire.bits.triggerMask.get
       t.io.commitRetire := retired & !debugging & !retire.bits.instruction.fault & !takeAnyInterrupt
       t.io.commitTrap := finalTrap
-      t.io.commitTrapCause := finalTrapCause
+      t.io.commitTrapCause := takeInterrupt.?(triggerIrqCause, retire.bits.instruction.cause)
     }
     val enterWfi = retired & retire.bits.wfi & !retire.bits.instruction.fault & !debugging & !stepping
     val retryStore = if parameter.enableVector && parameter.enableMisaligned then
@@ -1624,7 +1642,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val lane1Mispred = executed & lane1MispredRaw
     val lane2Mispred = executed & !lane0Mispred & !lane1Mispred & !execution(0).instruction.fault & resolved2 & mismatch2
     val earlyRedirect = lane0Mispred | lane1Mispred | lane2Mispred
-    applyEarlyLoadEx(parameter, io, issEarlyValid, issEarlyLane, issEarlyAddr, execution, (resolved & mismatch) | execution(0).instruction.fault, !(resolved & mismatch) & !execution(0).instruction.fault & resolved1 & mismatch1)
+    applyEarlyLoadEx(parameter, io, issEarlyValid, issEarlyLane, issEarlyAddr, execution, sbEmpty,
+      (resolved & mismatch) | execution(0).instruction.fault, !(resolved & mismatch) & !execution(0).instruction.fault & resolved1 & mismatch1)
     val execLane0Mul = isMulDecoded(issuedPacket.decoded)
     val execLane1Mul = if width >= 2 then (issuedCount > 1.U) & !(resolved & mismatch) & !execution(0).instruction.fault & isMulDecoded(issuedPackets(1).decoded) else false.B
     val execLane2Mul = if width >= 3 then (issuedCount > 2.U) & !(resolved & mismatch) & !(resolved1 & mismatch1) & !execution(0).instruction.fault & isMulDecoded(issuedPackets(2).decoded) else false.B
@@ -1701,7 +1720,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       memoryValid, memoryCount, memoryPackets, memoryPacket, memoryActiveMem, memoryPending,
       memoryLane1Mem, memoryLane2Mem, extraValid, extraCount, extraPackets, extraPending,
       extraLane1Mem, extraLane2Mem, commitCount, commitPackets, issEarlyValid, issEarlyLane, issEarlyAddr,
-      execLane1Late, execLane2Late, available, sleeping, debugging, stepping, triggersActive)
+      execLane1Late, execLane2Late, available & sbEmpty, sleeping, debugging, stepping, triggersActive)
     connectDecodeAndFetchQueues(parameter, io, decodes, instructionCount, instructionPackets,
       decodedCount, decodedPackets, issueCount, redirect, flushYounger, sleeping, stopDispatch)
     io.redirect := flushYounger

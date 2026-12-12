@@ -598,7 +598,8 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           val barePageOk = (demandPrivilege === 3.U(2)) & !pmpAnyLocked & !debugging &
             (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2)) &
             DitDahA1Memory.executable(parameter, pageBase, 4096)
-          val pagedPageOk = t.response.bits.execAllowed.get & !debugging
+          val pagedPageOk = t.response.bits.execAllowed.get & !debugging &
+            (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2))
           fastPageOk.foreach(_ := enqueued & !second.get & !t.response.bits.fault &
             t.response.bits.translated.get.?(pagedPageOk, barePageOk))
         when(t.response.bits.fault | (if wide then discard else (!accepting & killed) | flush)) { state := 3.U(stateBits) }

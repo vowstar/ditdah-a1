@@ -123,21 +123,13 @@ object DitDahA1CoreFormal:
           prevSwToActive := parkedMatchInv & sw & matchSelVec(p)
           DitDahA1Formal.assertActive(!prevSwToActive | activeInvalidated, s"dcache_probe_miss_invalidates_switched_to_active_$p")
         // Downstream request handshake stability under backpressure.
+        val (downBits, downWidth) = DitDahA1Formal.packMemoryRequest(parameter, io.downstream.request.bits)
         val prevDownStall = RegInit(false.B)
-        val prevDownAddr = Reg(UInt(64))
-        val prevDownTag = Reg(UInt(8))
-        val prevDownWr = Reg(Bool())
+        val prevDownBits = Reg(Bits(downWidth))
         prevDownStall := io.downstream.request.valid & !io.downstream.request.ready
-        prevDownAddr := io.downstream.request.bits.address
-        prevDownTag := io.downstream.request.bits.tag
-        prevDownWr := io.downstream.request.bits.write
+        prevDownBits := downBits
         DitDahA1Formal.assertActive(!prevDownStall | io.downstream.request.valid, "dcache_down_req_valid_stable")
-        DitDahA1Formal.assertActive(
-          !prevDownStall | ((io.downstream.request.bits.address === prevDownAddr) &
-            (io.downstream.request.bits.tag === prevDownTag) &
-            (io.downstream.request.bits.write === prevDownWr)),
-          "dcache_down_req_bits_stable"
-        )
+        DitDahA1Formal.assertActive(!prevDownStall | (downBits === prevDownBits), "dcache_down_req_bits_stable")
     if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate then
       DitDahA1Formal.cover(parameter):
         if parkedValidVec.nonEmpty then
@@ -265,6 +257,7 @@ object DitDahA1CoreFormal:
 
   def frontend(
     parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1FrontendIO],
     returned: Referable[Bool],
     flush: Referable[Bool],
     stop: Referable[Bool],
@@ -295,6 +288,17 @@ object DitDahA1CoreFormal:
   ): Unit =
     if parameter.enableC && parameter.fetchWords > 1 then
       val words = parameter.frontendMaxPackets
+      if parameter.enableTranslation && parameter.fastFetchLocal then
+        DitDahA1Formal.assume(parameter):
+          val t = io.translation.get
+          DitDahA1Formal.assumeActive(
+            flush | (t.request.ready === io.translationLocalReady.get),
+            "frontend_assume_trans_local_ready"
+          )
+          DitDahA1Formal.assumeActive(
+            flush | !t.request.valid | (t.response.valid === io.translationLocalResponseValid.get),
+            "frontend_assume_trans_local_resp"
+          )
       DitDahA1Formal.safety(parameter):
         val prevFlush = RegInit(false.B)
         val prevPredStop = RegInit(false.B)
@@ -731,27 +735,13 @@ object DitDahA1CoreFormal:
       )
 
       // Memory request channel handshake stability under stall.
+      val (reqBits, reqWidth) = DitDahA1Formal.packMemoryRequest(parameter, io.memory.request.bits)
       val prevStall = RegInit(false.B)
-      val prevAddr = Reg(UInt(64))
-      val prevWr = Reg(Bool())
-      val prevMask = Reg(UInt(8))
-      val prevData = Reg(UInt(64))
-      val prevTag = Reg(UInt(8))
+      val prevBits = Reg(Bits(reqWidth))
       prevStall := io.memory.request.valid & !io.memory.request.ready
-      prevAddr := io.memory.request.bits.address
-      prevWr := io.memory.request.bits.write
-      prevMask := io.memory.request.bits.mask
-      prevData := io.memory.request.bits.data
-      prevTag := io.memory.request.bits.tag
+      prevBits := reqBits
       DitDahA1Formal.assertActive(!prevStall | io.memory.request.valid, "lsu_mem_req_valid_stable")
-      DitDahA1Formal.assertActive(
-        !prevStall | ((io.memory.request.bits.address === prevAddr) &
-          (io.memory.request.bits.write === prevWr) &
-          (io.memory.request.bits.mask === prevMask) &
-          (io.memory.request.bits.data === prevData) &
-          (io.memory.request.bits.tag === prevTag)),
-        "lsu_mem_req_bits_stable"
-      )
+      DitDahA1Formal.assertActive(!prevStall | (reqBits === prevBits), "lsu_mem_req_bits_stable")
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(sbEnqFire, "lsu_cover_sb_enq")
       DitDahA1Formal.coverActive(sbCoalesceFire, "lsu_cover_sb_coalesce")

@@ -1433,14 +1433,20 @@ def exec_formal(work: Path, manifest: dict, jobs: int) -> dict:
     l2_sv = l2_rtl / "DitDahA1ClusterL2Bank.sv"
     l2_mut_page = _mutate_first(
         l2_sv,
-        r"(wire \[63:0\]\s+cand1Addr(?:_\d+)?\s*=\s*)\{([^,]+),",
+        r"(wire \[63:0\]\s+(?:cand1Addr|inTail)(?:_\d+)?\s*=\s*)\{([^,]+),",
         r"\1{(\2 + 52'h1),",
         "l2_pf_page_cross",
     )
-    # 2. L2 prefetcher PMA Device/non-dataCacheable bypass: widen prefetcher's PMA limit from 0xFC1 (4 KiB RAM)
-    #    to 0x1FC1 so Device page 0x1000..0x1FFF is accepted by prefetcher while Formal SVA still checks true PMA!
+    # 2. L2 prefetcher PMA Device/non-dataCacheable bypass: widen prefetcher's PMA check so Device
+    #    page 0x1000..0x1FFF is accepted by prefetcher while Formal SVA still checks true PMA!
     l2_txt = l2_sv.read_text()
     l2_mut_pma, n_pma = re.subn(r"< 64'hFC1\b", "< 64'h1FC1", l2_txt)
+    if n_pma < 2:
+        l2_mut_pma, n_pma = re.subn(
+            r"\(\|\((?:inPrefix_layerCapture\[51:2\]|inTail_layerCapture_0\[63:14\]|pfTrainAddr\[63:14\]|inTail_layerCapture\[63:14\])\)\)",
+            "1'h1",
+            l2_txt,
+        )
     assert n_pma >= 2, f"Failed to inject l2_pf_pma_bypass (matches={n_pma})"
     # 2b. L2 prefetcher dirty-data loss bug: invalidating snoop faults an in-flight prefetch MSHR
     l2_mut_dirty, n_dirty = re.subn(

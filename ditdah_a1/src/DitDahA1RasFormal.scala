@@ -151,8 +151,8 @@ object DitDahA1RasFormal:
     state: Referable[UInt],
     instInflight: Referable[UInt],
     dataInflight: Referable[UInt],
-    instStalled: Referable[Bool],
-    dataStalled: Referable[Bool]
+    wideInflight: Option[Referable[UInt]],
+    wideWriteBeatsLeft: Option[Referable[UInt]]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -160,6 +160,30 @@ object DitDahA1RasFormal:
     def packReq(req: Referable[MemoryRequest])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
       req.address.asBits ## req.data.asBits ## req.mask.asBits ## req.size.asBits ##
         req.tag.asBits ## req.write.asBits ## req.fetch.asBits ## req.privileged.asBits ## req.atomic.asBits
+
+    if parameter.enableFormalLayers then
+      def checkOutstanding(
+        name: String, dut: Referable[UInt], issued: Referable[Bool],
+        valid: Referable[Bool], ready: Referable[Bool], last: Referable[Bool]
+      ): Unit =
+        val count = RegInit(0.U(5))
+        val done = valid & ready & last
+        when(issued & !done) { count := (count + 1.U(5)).asBits.bits(4, 0).asUInt }
+        when(!issued & done) { count := (count - 1.U(5)).asBits.bits(4, 0).asUInt }
+        DitDahA1Formal.assume(parameter):
+          DitDahA1Formal.assumeActive(!valid | issued | (count =/= 0.U(5)), s"reset_fence_assume_no_unsolicited_${name}_resp")
+          DitDahA1Formal.assumeActive(!issued | done | (count < 15.U(5)), s"reset_fence_assume_${name}_inf_bound")
+        DitDahA1Formal.safety(parameter):
+          DitDahA1Formal.assertActive(count === (0.B(1) ## dut.asBits).asUInt, s"reset_fence_${name}_accounting")
+          DitDahA1Formal.assertActive(!issued | done | (dut =/= 15.U(4)), s"reset_fence_${name}_no_overflow")
+          DitDahA1Formal.assertActive(!done | issued | (dut =/= 0.U(4)), s"reset_fence_${name}_no_underflow")
+      for (name, port, count) <- Seq(("inst", io.downInst, instInflight), ("data", io.downData, dataInflight)) do
+        checkOutstanding(name, count, port.request.valid & port.request.ready,
+          port.response.valid, port.response.ready, port.response.bits.last)
+      io.downWide.foreach { w =>
+        checkOutstanding("wide", wideInflight.get, w.request.valid & w.request.ready,
+          w.response.valid, w.response.ready, w.response.bits.last.getOrElse(true.B))
+      }
 
     DitDahA1Formal.assume(parameter):
       val instReqBits = packReq(io.upInst.request.bits)
@@ -175,16 +199,15 @@ object DitDahA1RasFormal:
 
       DitDahA1Formal.assumeActive(!prevUpInstWait | (io.upInst.request.valid & (instReqBits === prevUpInstBits)), "reset_fence_assume_up_inst_stable")
       DitDahA1Formal.assumeActive(!prevUpDataWait | (io.upData.request.valid & (dataReqBits === prevUpDataBits)), "reset_fence_assume_up_data_stable")
-      DitDahA1Formal.assumeActive(
-        !((instInflight === 0.U(4)) & !(io.downInst.request.valid & io.downInst.request.ready)) | !io.downInst.response.valid,
-        "reset_fence_assume_no_unsolicited_inst_resp"
-      )
-      DitDahA1Formal.assumeActive(
-        !((dataInflight === 0.U(4)) & !(io.downData.request.valid & io.downData.request.ready)) | !io.downData.response.valid,
-        "reset_fence_assume_no_unsolicited_data_resp"
-      )
-      DitDahA1Formal.assumeActive(instInflight < 15.U(4), "reset_fence_assume_inst_inf_bound")
-      DitDahA1Formal.assumeActive(dataInflight < 15.U(4), "reset_fence_assume_data_inf_bound")
+      io.upWide.foreach { w =>
+        val req = w.request
+        val header = req.bits.write.asBits ## req.bits.writeLen.getOrElse(0.U(3)).asBits
+        DitDahA1Formal.assumeDecoupledStable(req.valid, req.ready | io.coreResetOut, header, 4, "reset_fence_assume_wide_header_stable")
+        w.writeBeat.foreach { beat =>
+          DitDahA1Formal.assumeDecoupledStable(beat.valid, beat.ready | io.coreResetOut,
+            beat.bits.asBits, parameter.vectorMemBits, "reset_fence_assume_wide_beat_stable")
+        }
+      }
 
     DitDahA1Formal.safety(parameter):
       val downInstReqBits = packReq(io.downInst.request.bits)
@@ -219,11 +242,45 @@ object DitDahA1RasFormal:
       prevState := state
       val resetReleased = (prevState === DitDahA1HartResetFence.FDrain.U(2)) & !io.coreResetOut
       DitDahA1Formal.assertActive(!resetReleased | (!prevReq & (prevInstInf === 0.U(4)) & (prevDataInf === 0.U(4))), "reset_fence_release_only_when_drained")
+      io.downWide.foreach { w =>
+        val up = io.upWide.get
+        val req = w.request
+        val stalled = RegInit(false.B)
+        stalled := req.valid & !req.ready
+        val fencing = io.hartResetReq | (state =/= DitDahA1HartResetFence.FRun.U(2))
+        DitDahA1Formal.assertActive(!fencing | stalled | !req.valid, "reset_fence_no_new_wide_header")
+        DitDahA1Formal.assertDecoupledStable(req.valid, req.ready,
+          req.bits.write.asBits ## req.bits.writeLen.getOrElse(0.U(3)).asBits, 4, "reset_fence_wide_header_stable")
+        DitDahA1Formal.assertActive(!io.coreResetOut | (!req.valid & !up.response.valid & w.response.ready), "reset_fence_wide_drain")
+        DitDahA1Formal.assertActive(!resetReleased | (wideInflight.get === 0.U(4)), "reset_fence_release_wide_drained")
+        w.writeBeat.foreach { beat =>
+          val src = up.writeBeat.get
+          val owed = RegInit(0.U(3))
+          val pending = owed =/= 0.U(3)
+          when(req.valid & req.ready & req.bits.write) { owed := req.bits.writeLen.get }
+          when(beat.valid & beat.ready) { owed := (owed - 1.U(3)).asBits.bits(2, 0).asUInt }
+          DitDahA1Formal.assertActive(owed === wideWriteBeatsLeft.get, "reset_fence_wide_beat_accounting")
+          DitDahA1Formal.assertActive(!pending | (!io.coreResetOut & !req.valid), "reset_fence_keep_write_producer")
+          DitDahA1Formal.assertActive(!pending | ((src.ready === beat.ready) & (src.valid === beat.valid) &
+            (!src.valid | (src.bits === beat.bits))), "reset_fence_forward_owed_beats")
+          DitDahA1Formal.assertActive(!beat.valid | pending, "reset_fence_no_extra_beats")
+          DitDahA1Formal.assertDecoupledStable(beat.valid, beat.ready, beat.bits.asBits,
+            parameter.vectorMemBits, "reset_fence_wide_beat_stable")
+        }
+      }
 
     DitDahA1Formal.cover(parameter):
       val prevState = RegInit(DitDahA1HartResetFence.FRun.U(2))
       prevState := state
       DitDahA1Formal.coverActive(state === DitDahA1HartResetFence.FWaitStall.U(2), "reset_fence_cover_wait_stall")
+      io.downWide.foreach { w =>
+        w.writeBeat.foreach { beat =>
+          val waiting = state === DitDahA1HartResetFence.FWaitStall.U(2)
+          DitDahA1Formal.coverActive(waiting & w.request.valid & w.request.ready & w.request.bits.write &
+            (w.request.bits.writeLen.get =/= 0.U(3)), "reset_fence_cover_wait_write_header")
+          DitDahA1Formal.coverActive(waiting & beat.valid & beat.ready, "reset_fence_cover_wait_write_beat")
+        }
+      }
       DitDahA1Formal.coverActive(io.coreResetOut & (dataInflight =/= 0.U(4)) & io.downData.response.valid, "reset_fence_cover_drain_inflight")
       DitDahA1Formal.coverActive((prevState === DitDahA1HartResetFence.FDrain.U(2)) & !io.coreResetOut, "reset_fence_cover_clean_release")
 
@@ -240,7 +297,11 @@ object DitDahA1RasFormal:
     stAddr: Seq[Referable[UInt]],
     ctrlCes: Seq[Referable[UInt]],
     ctrlUes: Seq[Referable[UInt]],
-    w1cV: Referable[Vec[Bool]],
+    ctrlCeCntEn: Seq[Referable[Bool]],
+    ceCount: Seq[Referable[UInt]],
+    stCeco: Seq[Referable[Bool]],
+    stRdip: Seq[Referable[Bool]],
+    invalidate: Referable[Vec[Bool]],
     hwLogged: Referable[Vec[Bool]]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
@@ -256,44 +317,64 @@ object DitDahA1RasFormal:
         io.memory.response.valid, io.memory.response.ready, respBits, 74, "reri_mem_resp_stable"
       )
 
-      val anyCeIrq = (0 until nRecords).map(i => stV(i) & ((stCe(i) & (ctrlCes(i) === 1.U(2))) | (stUe(i) & (ctrlUes(i) === 1.U(2))))).reduce(_ | _)
-      val anyUeRnmi = (0 until nRecords).map(i => stV(i) & ((stUe(i) & (ctrlUes(i) === 2.U(2))) | (stCe(i) & (ctrlCes(i) === 2.U(2))))).reduce(_ | _)
+      val ce = (0 until nRecords).map(i => (ctrlCeCntEn(i) & stCeco(i)) | (!ctrlCeCntEn(i) & stV(i) & stCe(i)))
+      val anyCeIrq = (0 until nRecords).map(i => (ce(i) & (ctrlCes(i) === 1.U(2))) | (stV(i) & stUe(i) & (ctrlUes(i) === 1.U(2)))).reduce(_ | _)
+      val anyUeRnmi = (0 until nRecords).map(i => (ce(i) & (ctrlCes(i) === 2.U(2))) | (stV(i) & stUe(i) & (ctrlUes(i) === 2.U(2)))).reduce(_ | _)
       DitDahA1Formal.assertActive(io.ceIrq === anyCeIrq, "reri_ce_irq_exact")
       DitDahA1Formal.assertActive(io.ueRnmi === anyUeRnmi, "reri_ue_rnmi_exact")
 
       for i <- 0 until nRecords do
         DitDahA1Formal.assertActive(io.validSummary.asBits.bit(i) === stV(i), s"reri_valid_summary_parity_$i")
         val prevV = RegInit(false.B)
-        val prevW1cV = RegInit(false.B)
+        val prevInvalidate = RegInit(false.B)
+        val prevUe = RegInit(false.B)
+        val prevEvUe = RegInit(false.B)
+        val prevCount = RegInit(0.U(16))
+        val prevCeco = RegInit(false.B)
+        val prevIncrement = RegInit(false.B)
         val prevHwLog = RegInit(false.B)
         val prevEvAv = RegInit(false.B)
         val prevEvSyn = RegInit(0.U(8))
         val prevEvAddr = RegInit(0.U(64))
         prevV := stV(i)
-        prevW1cV := w1cV(i)
+        prevInvalidate := invalidate(i)
+        prevUe := stUe(i)
+        prevEvUe := io.errorIn(i).uncorrected
+        prevCount := ceCount(i)
+        prevCeco := stCeco(i)
+        prevIncrement := hwLogged(i) & !io.errorIn(i).uncorrected & ctrlCeCntEn(i)
         prevHwLog := hwLogged(i)
         prevEvAv := io.errorIn(i).addrValid
         prevEvSyn := io.errorIn(i).syndrome
         prevEvAddr := io.errorIn(i).addr
-        // Sticky W1C: write-0 never clears v; write-1 without simultaneous HW error clears v and all sticky bits;
-        // simultaneous W1C v=1 + HW event captures the new payload cleanly without setting mo.
-        DitDahA1Formal.assertActive(!(prevV & !prevW1cV) | stV(i), s"reri_sticky_v_holds_without_w1c_$i")
+        val retained = prevV & !prevInvalidate
+        val capture = prevHwLog & (!retained | (prevEvUe & !prevUe))
+        DitDahA1Formal.assertActive(stV(i) === (retained | prevHwLog), s"reri_valid_transition_$i")
+        DitDahA1Formal.assertActive(!prevHwLog | (stRdip(i) === !retained), s"reri_rdip_on_log_$i")
+        DitDahA1Formal.assertActive(!(retained & prevHwLog & (prevEvUe === prevUe)) | stMo(i), s"reri_repeat_sets_mo_$i")
         DitDahA1Formal.assertActive(
-          !(prevW1cV & !prevHwLog) | (!stV(i) & !stCe(i) & !stUe(i) & !stMo(i) & !stAv(i) & !stIv(i)),
-          s"reri_w1c_v_clears_all_sticky_$i"
+          !(prevInvalidate & !prevHwLog) | (!stV(i) & !stCe(i) & !stUe(i) & !stMo(i) & !stAv(i) & !stIv(i)),
+          s"reri_invalidate_clears_record_$i"
         )
         DitDahA1Formal.assertActive(
-          !(prevW1cV & prevHwLog) | (stV(i) & !stMo(i) & stIv(i) & (stAv(i) === prevEvAv) &
+          !capture | (stV(i) & !stMo(i) & stIv(i) & (stAv(i) === prevEvAv) &
             (stSyn(i) === prevEvSyn) & (stAddr(i) === prevEvAv.?(prevEvAddr, 0.U(64)))),
-          s"reri_simultaneous_w1c_and_hw_captures_cleanly_$i"
+          s"reri_capture_payload_$i"
         )
-        DitDahA1Formal.assertActive(!(!prevV & !prevHwLog) | !stV(i), s"reri_v_never_spurious_$i")
+        DitDahA1Formal.assertActive(
+          !prevIncrement | ((ceCount(i) === (prevCount + 1.U(16)).asBits.bits(15, 0).asUInt) &
+            (stCeco(i) === (prevCeco | (prevCount === 0xffff.U(16))))), s"reri_cec_wrap_$i"
+        )
+        DitDahA1Formal.assertActive(
+          !((prevV | prevInvalidate) & !prevIncrement) | ((ceCount(i) === prevCount) & (stCeco(i) === prevCeco)),
+          s"reri_preserve_cec_$i"
+        )
 
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(io.ceIrq, "reri_cover_ce_irq")
       DitDahA1Formal.coverActive(io.ueRnmi, "reri_cover_ue_rnmi")
-      DitDahA1Formal.coverActive(w1cV(0) & stV(0), "reri_cover_w1c_clear")
-      DitDahA1Formal.coverActive(w1cV(0) & hwLogged(0), "reri_cover_simultaneous_w1c_hw")
+      DitDahA1Formal.coverActive(invalidate(0) & stV(0), "reri_cover_invalidate")
+      DitDahA1Formal.coverActive(invalidate(0) & hwLogged(0), "reri_cover_simultaneous_invalidate_hw")
 
   def smrnmiCsr(
     parameter: DitDahA1Parameter,

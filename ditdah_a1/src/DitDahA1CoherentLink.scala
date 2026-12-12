@@ -132,6 +132,7 @@ class DitDahA1CoherentLinkSliceIO(parameter: DitDahA1Parameter) extends HWBundle
   val reset = Flipped(Reset())
   val upstream = Flipped(new CoherentLinkPort(parameter.coherentLinkParameter))
   val downstream = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 @generator
 object DitDahA1CoherentLinkSlice extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1CoherentLinkSliceIO, DitDahA1UnitProbe]:
@@ -179,8 +180,12 @@ object DitDahA1CoherentLinkSlice extends Generator[DitDahA1Parameter, DitDahA1Un
     val link = parameter.coherentLinkParameter
     val reqState = skid(new CoherentReq(link), io.upstream.req, io.downstream.req)
     val snpState = skid(new CoherentSnp(link), io.downstream.snp, io.upstream.snp)
-    skid(new CoherentRsp(link), io.upstream.rspOut, io.downstream.rspOut)
-    skid(new CoherentRsp(link), io.downstream.rspIn, io.upstream.rspIn)
-    skid(new CoherentDat(link), io.upstream.datOut, io.downstream.datOut)
+    val rspOutState = skid(new CoherentRsp(link), io.upstream.rspOut, io.downstream.rspOut)
+    val rspInState = skid(new CoherentRsp(link), io.downstream.rspIn, io.upstream.rspIn)
+    val datOutState = skid(new CoherentDat(link), io.upstream.datOut, io.downstream.datOut)
     val datInState = skid(new CoherentDat(link), io.downstream.datIn, io.upstream.datIn)
+    io.idle.foreach { idle =>
+      val channels = Seq(reqState, snpState, rspOutState, rspInState, datOutState, datInState)
+      idle := channels.map(s => !s._1 & !s._2).reduce(_ & _)
+    }
     DitDahA1InterconnectFormal.coherentLinkSlice(parameter, io, reqState, snpState, datInState)

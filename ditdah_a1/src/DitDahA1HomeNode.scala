@@ -691,13 +691,12 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     // -----------------------------------------------------------------------
     val snpLock = RegInit(false.B)
     val snpLockIdx = RegInit(0.U(2))
+    val snpRr = RegInit(0.U(2))
     val snpMshrs = (0 until mshrCount).map(m => mState(m) === 2.U(4))
     val anySnpMshr = snpLock.?(
       (0 until mshrCount).map(m => (snpLockIdx === m.U(2)) & snpMshrs(m)).reduce(_ | _),
       snpMshrs.reduce(_ | _))
-    val snpMshrIdx = snpLock.?(snpLockIdx, snpMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    })
+    val snpMshrIdx = snpLock.?(snpLockIdx, DitDahA1MemoryArbiter.select(snpMshrs, snpRr))
     val curSnpRem = Wire(Bits(4)); curSnpRem := 0.B(4)
     val curSnpAddr = Wire(UInt(64)); curSnpAddr := 0.U(64)
     val curSnpTxn = Wire(UInt(lp.txnIdBits)); curSnpTxn := 0.U(lp.txnIdBits)
@@ -733,6 +732,7 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     when(snpOutValid) {
       when(io.rn.snp.ready) {
         snpLock := false.B
+        snpRr := (snpMshrIdx + 1.U(2)).asBits.bits(1, 0).asUInt
         io.snoopPulse := true.B
         for m <- 0 until mshrCount do
           when(snpMshrIdx === m.U(2)) {
@@ -887,13 +887,12 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     // -----------------------------------------------------------------------
     val memReqLock = RegInit(false.B)
     val memReqLockIdx = RegInit(0.U(2))
+    val memReqRr = RegInit(0.U(2))
     val memReqMshrs = (0 until mshrCount).map(m => (mState(m) === 4.U(4)) | (mState(m) === 7.U(4)))
     val anyMemReq = memReqLock.?(
       (0 until mshrCount).map(m => (memReqLockIdx === m.U(2)) & memReqMshrs(m)).reduce(_ | _),
       memReqMshrs.reduce(_ | _))
-    val memReqIdx = memReqLock.?(memReqLockIdx, memReqMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    })
+    val memReqIdx = memReqLock.?(memReqLockIdx, DitDahA1MemoryArbiter.select(memReqMshrs, memReqRr))
 
     val selMemReq = Wire(new CoherentReq(lp)); selMemReq :<= mReq(0)
     val selMemIsWb = Wire(Bool()); selMemIsWb := mState(0) === 7.U(4)
@@ -917,6 +916,7 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     when(anyMemReq) {
       when(io.mem.req.ready) {
         memReqLock := false.B
+        memReqRr := (memReqIdx + 1.U(2)).asBits.bits(1, 0).asUInt
         for m <- 0 until mshrCount do
           when(memReqIdx === m.U(2)) {
             mBeat(m) := 0.U(beatBits)
@@ -932,13 +932,12 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     // mem.datOut (state 8: frame-locked WriteBackFull / WriteNoSnp)
     val memDatLock = RegInit(false.B)
     val memDatLockIdx = RegInit(0.U(2))
+    val memDatRr = RegInit(0.U(2))
     val memWbDatMshrs = (0 until mshrCount).map(m => mState(m) === 8.U(4))
     val anyMemWbDat = memDatLock.?(
       (0 until mshrCount).map(m => (memDatLockIdx === m.U(2)) & memWbDatMshrs(m)).reduce(_ | _),
       memWbDatMshrs.reduce(_ | _))
-    val memWbDatIdx = memDatLock.?(memDatLockIdx, memWbDatMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    })
+    val memWbDatIdx = memDatLock.?(memDatLockIdx, DitDahA1MemoryArbiter.select(memWbDatMshrs, memDatRr))
     val memDatBeat = Wire(UInt(beatBits)); memDatBeat := mBeat(0)
     val memDatUnc = Wire(Bool()); memDatUnc := mUncached(0)
     val memDatMask = Wire(UInt(dataBytes)); memDatMask := mWrMask(0)
@@ -965,8 +964,10 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
     when(anyMemWbDat) {
       when(io.mem.datOut.ready) {
-        when(io.mem.datOut.bits.last) { memDatLock := false.B }
-          .otherwise { memDatLock := true.B; memDatLockIdx := memWbDatIdx }
+        when(io.mem.datOut.bits.last) {
+          memDatLock := false.B
+          memDatRr := (memWbDatIdx + 1.U(2)).asBits.bits(1, 0).asUInt
+        }.otherwise { memDatLock := true.B; memDatLockIdx := memWbDatIdx }
         for m <- 0 until mshrCount do
           when(memWbDatIdx === m.U(2)) {
             when(mUncached(m) | (mBeat(m) === (lineBeats - 1).U(beatBits))) {
@@ -1213,13 +1214,12 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     // -----------------------------------------------------------------------
     val rspLock = RegInit(false.B)
     val rspLockIdx = RegInit(0.U(2))
+    val rspRr = RegInit(0.U(2))
     val rspMshrs = (0 until mshrCount).map(m => (mState(m) === 6.U(4)) & !mNeedDirCommit(m))
     val anyRsp = rspLock.?(
       (0 until mshrCount).map(m => (rspLockIdx === m.U(2)) & rspMshrs(m)).reduce(_ | _),
       rspMshrs.reduce(_ | _))
-    val rspIdx = rspLock.?(rspLockIdx, rspMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    })
+    val rspIdx = rspLock.?(rspLockIdx, DitDahA1MemoryArbiter.select(rspMshrs, rspRr))
     val selRspReq = Wire(new CoherentReq(lp)); selRspReq :<= mReq(0)
     val selRspWb = Wire(Bool()); selRspWb := mIsWb(0)
     val selRspFault = Wire(Bool()); selRspFault := mFault(0)
@@ -1238,6 +1238,7 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     when(anyRsp) {
       when(io.rn.rspIn.ready) {
         rspLock := false.B
+        rspRr := (rspIdx + 1.U(2)).asBits.bits(1, 0).asUInt
         for m <- 0 until mshrCount do
           when(rspIdx === m.U(2)) {
             val isDmaM = mIsDma.map(_(m)).getOrElse(false.B)
@@ -1254,13 +1255,12 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     // rn.datIn (state 10, frame-locked multi-beat CompData)
     val datLock = RegInit(false.B)
     val datLockIdx = RegInit(0.U(2))
+    val datRr = RegInit(0.U(2))
     val datMshrs = (0 until mshrCount).map(m => (mState(m) === 10.U(4)) & !mNeedDirCommit(m))
     val anyDat = datLock.?(
       (0 until mshrCount).map(m => (datLockIdx === m.U(2)) & datMshrs(m)).reduce(_ | _),
       datMshrs.reduce(_ | _))
-    val datIdx = datLock.?(datLockIdx, datMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    })
+    val datIdx = datLock.?(datLockIdx, DitDahA1MemoryArbiter.select(datMshrs, datRr))
     val selDatReq = Wire(new CoherentReq(lp)); selDatReq :<= mReq(0)
     val selDatUnc = Wire(Bool()); selDatUnc := mUncached(0)
     val selDatBeat = Wire(UInt(beatBits)); selDatBeat := mBeat(0)
@@ -1291,6 +1291,7 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       when(io.rn.datIn.ready) {
         when(io.rn.datIn.bits.last) {
           datLock := false.B
+          datRr := (datIdx + 1.U(2)).asBits.bits(1, 0).asUInt
           for m <- 0 until mshrCount do
             when(datIdx === m.U(2)) {
               val isDmaM = mIsDma.map(_(m)).getOrElse(false.B)

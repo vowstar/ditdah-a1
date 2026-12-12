@@ -240,10 +240,11 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       for kind <- 0 until (if parameter.hasNativeVectorMemory then 3 else 2) do
         val lockValid = RegInit(false.B)
         val lockSrc = RegInit(0.U(3)) // 0..3 = bank, 4 = bypass
+        val respRr = RegInit(0.U(3))
         val cands = (0 until 4).map(b =>
           io.bankResp(b).valid & (io.bankResp(b).bits.hartId === h.U(2)) & (io.bankResp(b).bits.clientKind === kind.U(2))
         ) :+ ((bypState === 4.U(3)) & (bypReq.hartId === h.U(2)) & (bypReq.clientKind === kind.U(2)))
-        val chosen = lockValid.?(lockSrc, DitDahA1MemoryArbiter.select(cands, 0.U(3)))
+        val chosen = lockValid.?(lockSrc, DitDahA1MemoryArbiter.select(cands, respRr))
         val anyC = lockValid.?(
           (0 until 5).map(s => (lockSrc === s.U(3)) & cands(s)).reduce(_ | _),
           cands.reduce(_ | _))
@@ -297,8 +298,10 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         when(anyC & (chosen === 4.U(3)) & sinkReady) { bypRespReady := true.B }
 
         when(anyC) {
-          when(sinkReady & respLast) { lockValid := false.B }
-            .otherwise { lockValid := true.B; lockSrc := chosen }
+          when(sinkReady & respLast) {
+            lockValid := false.B
+            respRr := (chosen === 4.U(3)).?(0.U(3), (chosen + 1.U(3)).asBits.bits(2, 0).asUInt)
+          }.otherwise { lockValid := true.B; lockSrc := chosen }
         }
 
     for b <- 0 until 4 do io.bankResp(b).ready := bankRespReady(b)

@@ -59,6 +59,11 @@ def sd(rs2: int, rs1: int, imm12: int = 0) -> int:
     return ((imm >> 5) << 25) | (_u(rs2, 5) << 20) | (_u(rs1, 5) << 15) | (3 << 12) | ((imm & 0x1f) << 7) | 0x23
 
 
+def sw(rs2: int, rs1: int, imm12: int = 0) -> int:
+    imm = _u(imm12, 12)
+    return ((imm >> 5) << 25) | (_u(rs2, 5) << 20) | (_u(rs1, 5) << 15) | (2 << 12) | ((imm & 0x1f) << 7) | 0x23
+
+
 def beq(rs1: int, rs2: int, off: int) -> int:
     imm = _u(off, 13)
     return (
@@ -300,31 +305,43 @@ def build_soc_program() -> Dict[int, int]:
     h0.append(sd(1, 10, 0x20))
     h0.append(fence())
 
-    # --- Test 2: SECDED 1-bit CE -> RERI capture -> sticky W1C ---
-    # Check bank_info[31:16] == 4 and valid_summary == 0
+    # --- Test 2: SECDED 1-bit CE -> RERI 1.0 capture -> RDIP/SINV clear ---
+    # Check bank_info[63:56] == 1 (RERI 1.0), bank_info[31:16] == 4, valid_summary == 0x1 (bit 0 = supported)
     h0.append(ld(1, 11, 0x008))
+    h0.append(srli(2, 1, 56))
+    h0.append(addi(3, 0, 1))
+    emit_fail_branch_ne(h0, 2, 3, 0x02)
     h0.append(srli(1, 1, 16))
     h0.append(andi(1, 1, 0xff))
     h0.append(addi(2, 0, 4))
     emit_fail_branch_ne(h0, 1, 2, 0x02)
     h0.append(ld(1, 11, 0x010))
-    emit_fail_branch_ne(h0, 1, 0, 0x03)
+    h0.append(addi(2, 0, 1))
+    emit_fail_branch_ne(h0, 1, 2, 0x03)
 
     # Trigger 1-bit ECC injection (CMD = 3)
     h0.append(addi(1, 0, 3))
     h0.append(sd(1, 12, 0))
     h0 += [nop()] * 4
-    # Check valid_summary == 1
+    # Check valid_summary == 0x3 (bit 0 = supported, bit 1 = rec0 valid)
     h0.append(ld(1, 11, 0x010))
-    h0.append(addi(2, 0, 1))
+    h0.append(addi(2, 0, 3))
     emit_fail_branch_ne(h0, 1, 2, 0x04)
-    # Check status_0[5:0] == 0x33 (v=1, ce=1, ue=0, mo=0, av=1, iv=1)
+    # Check status_0 RERI 1.0 layout: v=0, ce=1, ue=3, mo=6, iv=11, av=12, rdip=23, cec=63:48
     h0.append(ld(1, 11, 0x048))
-    h0.append(andi(2, 1, 0x3f))
-    h0.append(addi(3, 0, 0x33))
+    h0.append(andi(2, 1, 0x4f))
+    h0.append(addi(3, 0, 0x03))  # v=1, ce=1, ue=0, mo=0
     emit_fail_branch_ne(h0, 2, 3, 0x05)
-    # Check ceCount (status_0[47:32]) == 1
-    h0.append(srli(2, 1, 32))
+    h0.append(srli(2, 1, 11))
+    h0.append(andi(2, 2, 0x3))
+    h0.append(addi(3, 0, 0x3))   # iv=1, av=1
+    emit_fail_branch_ne(h0, 2, 3, 0x05)
+    h0.append(srli(2, 1, 23))
+    h0.append(andi(2, 2, 0x1))
+    h0.append(addi(3, 0, 0x1))   # rdip=1
+    emit_fail_branch_ne(h0, 2, 3, 0x05)
+    # Check ceCount (status_0[63:48]) == 1
+    h0.append(srli(2, 1, 48))
     h0.append(andi(2, 2, 0xff))
     h0.append(addi(3, 0, 1))
     emit_fail_branch_ne(h0, 2, 3, 0x06)
@@ -338,16 +355,19 @@ def build_soc_program() -> Dict[int, int]:
     h0.append(ld(1, 11, 0x058))
     h0.append(andi(1, 1, 0xff))
     emit_fail_branch_eq(h0, 1, 0, 0x08)
-    # Sticky W1C check: writing 0 to status_0 MUST NOT clear valid_summary
+    # RERI 1.0: direct writes to status_0 while valid MUST be ignored (valid_summary stays 0x3)
     h0.append(sd(0, 11, 0x048))
-    h0.append(ld(1, 11, 0x010))
-    h0.append(addi(2, 0, 1))
-    emit_fail_branch_ne(h0, 1, 2, 0x09)
-    # W1C clear status_0 with 0x3f -> valid_summary == 0
     h0.append(addi(1, 0, 0x3f))
     h0.append(sd(1, 11, 0x048))
     h0.append(ld(1, 11, 0x010))
-    emit_fail_branch_ne(h0, 1, 0, 0x0a)
+    h0.append(addi(2, 0, 3))
+    emit_fail_branch_ne(h0, 1, 2, 0x09)
+    # RERI 1.0 RDIP/SINV invalidate via control_0 upper word (0x044, sinv = bit 16) -> valid_summary == 0x1
+    h0 += li32(1, 0x10000)
+    h0.append(sw(1, 11, 0x044))
+    h0.append(ld(1, 11, 0x010))
+    h0.append(addi(2, 0, 1))
+    emit_fail_branch_ne(h0, 1, 2, 0x0a)
 
     # --- Test 3: SECDED 2-bit UE -> RERI -> Smrnmi defer while NMIE=0 -> trap -> mnret ---
     # Save sentinel values into mepc/mcause/mscratch to prove RNMI preserves them
@@ -383,27 +403,28 @@ def build_soc_program() -> Dict[int, int]:
     h0.append(srli(3, 1, 11))
     h0.append(andi(3, 3, 3))
     emit_fail_branch_ne(h0, 3, 0, 0x13)
-    # Verify RERI W1C v=1 alone (done in RNMI handler) cleared stUe/stCe too:
-    # status_0[5:0] must be 0, and injecting a CE now must NOT trigger a spurious RNMI!
+    # Verify RERI SINV invalidate (done in RNMI handler) cleared stUe/stCe too:
+    # status_0 & 0x4f must be 0, and injecting a CE now must NOT trigger a spurious RNMI!
     h0.append(ld(1, 11, 0x048))
-    h0.append(andi(1, 1, 0x3f))
+    h0.append(andi(1, 1, 0x4f))
     emit_fail_branch_ne(h0, 1, 0, 0x14)
     h0.append(addi(1, 0, 3))
     h0.append(sd(1, 12, 0))
     h0 += [nop()] * 4
     h0.append(ld(1, 11, 0x048))
-    h0.append(andi(1, 1, 0x3f))
-    h0.append(addi(3, 0, 0x33))  # v=1, ce=1, ue=0, mo=0, av=1, iv=1
-    emit_fail_branch_ne(h0, 1, 3, 0x15)
+    h0.append(andi(2, 1, 0x4f))
+    h0.append(addi(3, 0, 0x03))  # v=1, ce=1, ue=0, mo=0
+    emit_fail_branch_ne(h0, 2, 3, 0x15)
     h0.append(ld(1, 10, 0x30))  # RERI UE RNMI count must remain 1 (no spurious UE RNMI!)
     h0.append(addi(3, 0, 1))
     emit_fail_branch_ne(h0, 1, 3, 0x16)
-    h0.append(addi(1, 0, 0x1))
-    h0.append(sd(1, 11, 0x048))
+    h0 += li32(1, 0x10000)
+    h0.append(sw(1, 11, 0x044))
     # Attempt to clear NMIE via software csrrci: MUST remain 1!
     h0.append(csrrci(0, CSR_MNSTATUS, 8))
     h0.append(csrrs(1, CSR_MNSTATUS, 0))
     h0.append(andi(1, 1, 0x8))
+    h0.append(addi(2, 0, 8))
     emit_fail_branch_ne(h0, 1, 2, 0x0f)
     # Verify mepc/mcause/mscratch were NOT clobbered by RNMI!
     h0.append(csrrs(1, CSR_MEPC, 0))
@@ -464,19 +485,19 @@ def build_soc_program() -> Dict[int, int]:
     ext_body.append(mnret())
 
     reri_body: List[int] = []
-    # RERI UE (cause == 1): verify status_0.ue (bit 2) == 1 and addr_0 == 0x90005678
+    # RERI 1.0 UE (cause == 1): verify status_0.v (bit 0) == 1, ce (bit 1) == 0, ue (bit 3) == 1 and addr_0 == 0x90005678
     reri_body.append(ld(28, 11, 0x048))
-    reri_body.append(andi(28, 28, 0x7))
-    reri_body.append(addi(30, 0, 0x5))  # v=1, ce=0, ue=1
+    reri_body.append(andi(28, 28, 0xf))
+    reri_body.append(addi(30, 0, 0x9))  # v=1, ce=0, ue=1
     emit_fail_branch_ne(reri_body, 28, 30, 0x25)
     reri_body.append(ld(28, 11, 0x050))
     reri_body += li32(30, 0x90005678)
     reri_body.append(slli(30, 30, 32))
     reri_body.append(srli(30, 30, 32))
     emit_fail_branch_ne(reri_body, 28, 30, 0x26)
-    # Clear RERI status_0 via W1C v=1 alone (0x1) -> must clear v, ce, ue, mo, av, iv and drop ueRnmi!
-    reri_body.append(addi(28, 0, 0x1))
-    reri_body.append(sd(28, 11, 0x048))
+    # Clear RERI status_0 via control_0 upper-word SINV=1 (0x044 <- 0x10000) -> clears v, ce, ue, mo, av, iv and drops ueRnmi!
+    reri_body += li32(28, 0x10000)
+    reri_body.append(sw(28, 11, 0x044))
     # Increment RERI UE RNMI counter at SHARED_BASE+0x30
     reri_body.append(ld(28, 10, 0x30))
     reri_body.append(addi(28, 28, 1))
@@ -1367,7 +1388,7 @@ def run_sby_case(
     task_root.mkdir(parents=True, exist_ok=True)
     rtl_files = [rtl_dir / name for name in _read_list(rtl_dir / "filelist.f")]
     formal_dir = rtl_dir / "formal"
-    selected: List[str] = []
+    selected: List[str] = [n for n in _read_list(formal_dir / "filelist.f") if n.endswith("_Formal.sv")]
     if mode in ("prove", "bmc"):
         selected.extend(_read_list(formal_dir / "safety.f"))
     if include_cover or mode == "cover":
@@ -1411,7 +1432,7 @@ def run_sby_case(
     if load_slang_plugin:
         script_lines.append("plugin -i slang")
     script_lines.extend([
-        f"read_slang --top {top} -I . " + " ".join(p.name for p in all_inputs),
+        f"read_slang --single-unit --top {top} -I . " + " ".join(p.name for p in all_inputs),
         f"prep -top {top}",
     ])
     if mode in ("prove", "bmc") and not include_cover:
@@ -1501,7 +1522,7 @@ def run_formal_suite(stage_dir: Path, solver: str, jobs: int) -> List[dict]:
     neg_fence_release = {
         "DitDahA1HartResetFence.sv": _mutate_first(
             fence_dir / "DitDahA1HartResetFence.sv",
-            r"if \(inDrain & ~hartResetReq & nextZero_layerCapture & nextZero_layerCapture_0\)",
+            r"if \(inDrain & ~hartResetReq & instInflight == 4'h0 & dataInflight == 4'h0\)",
             "if (inDrain & ~hartResetReq)",
         )
     }
@@ -1515,8 +1536,8 @@ def run_formal_suite(stage_dir: Path, solver: str, jobs: int) -> List[dict]:
     neg_reri_stale_ue = {
         "DitDahA1Reri.sv": _mutate_first(
             reri_dir / "DitDahA1Reri.sv",
-            r"wire\s+ueSurvive\s*=\s*stUe & ~\(wMask\[2\] \| clrV_layerCapture\);",
-            "wire ueSurvive = stUe & ~wMask[2];",
+            r"stUe <= vSurvive & stUe \| logUe;",
+            "stUe <= stUe | logUe;",
         )
     }
     neg_smrnmi_nmie = {

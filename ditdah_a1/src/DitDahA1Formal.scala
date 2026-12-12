@@ -72,6 +72,30 @@ object DitDahA1Formal:
     given ClockEvent = posedge(summon[ClockScope].clock)
     Assert((trigger.S |-> eventually(response.S)), !summon[ResetScope].reset.asBool, label)
 
+  def packMemoryRequest(parameter: DitDahA1Parameter, m: Referable[MemoryRequest])(using
+    Arena, Context, Block, InstanceContext, sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): (Referable[Bits], Int) =
+    var bits: Referable[Bits] =
+      m.cacheOperation.asBits ## m.address.asBits ## m.data.asBits ##
+        m.size.asBits ## m.mask.asBits ## m.tag.asBits ##
+        m.write.asBits ## m.fetch.asBits ## m.privileged.asBits ##
+        m.atomic.asBits ## m.atomicOperation.asBits ## m.scEligible.asBits ##
+        m.refillSize.asBits
+    var width = 162
+    m.pbmt.foreach { p =>
+      bits = p.asBits ## bits
+      width += 2
+    }
+    m.debug.foreach { d =>
+      bits = d.asBits ## bits
+      width += 1
+    }
+    m.wide.foreach { w =>
+      bits = w.asBits ## bits
+      width += 1
+    }
+    (bits, width)
+
   def assertDecoupledStable(
     valid: Referable[Bool],
     ready: Referable[Bool],

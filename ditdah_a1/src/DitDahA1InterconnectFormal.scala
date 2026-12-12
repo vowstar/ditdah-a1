@@ -11,29 +11,12 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 /** Whitebox Formal-layer properties for interconnect and coherence modules. */
 object DitDahA1InterconnectFormal:
-  private def packMemoryRequest(parameter: DitDahA1Parameter, m: Referable[MemoryRequest])(using
+  private def packAxiAddress(parameter: AxiParameter, a: Referable[AxiAddress])(using
     Arena, Context, Block, InstanceContext, sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): (Referable[Bits], Int) =
-    var bits: Referable[Bits] =
-      m.cacheOperation.asBits ## m.address.asBits ## m.data.asBits ##
-        m.size.asBits ## m.mask.asBits ## m.tag.asBits ##
-        m.write.asBits ## m.fetch.asBits ## m.privileged.asBits ##
-        m.atomic.asBits ## m.atomicOperation.asBits ## m.scEligible.asBits ##
-        m.refillSize.asBits
-    var width = 162
-    m.pbmt.foreach { p =>
-      bits = p.asBits ## bits
-      width += 2
-    }
-    m.debug.foreach { d =>
-      bits = d.asBits ## bits
-      width += 1
-    }
-    m.wide.foreach { w =>
-      bits = w.asBits ## bits
-      width += 1
-    }
-    (bits, width)
+    val bits = a.id.asBits ## a.addr.asBits ## a.len.asBits ## a.size.asBits ##
+      a.burst.asBits ## a.lock.asBits ## a.cache.asBits ## a.prot.asBits ## a.qos.asBits
+    (bits, parameter.idBits + parameter.addressBits + 25)
 
   private def packCoherentReq(link: CoherentLinkParameter, r: Referable[CoherentReq])(using
     Arena, Context, Block, InstanceContext, sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -123,18 +106,14 @@ object DitDahA1InterconnectFormal:
       DitDahA1Formal.assertActive(io.axi.r.ready, "bridge_axi_r_always_ready")
       DitDahA1Formal.assertActive(io.axi.b.ready, "bridge_axi_b_always_ready")
 
-      val arBits = io.axi.ar.bits.id.asBits ## io.axi.ar.bits.addr.asBits ##
-        io.axi.ar.bits.len.asBits ## io.axi.ar.bits.size.asBits ##
-        io.axi.ar.bits.burst.asBits ## io.axi.ar.bits.cache.asBits ## io.axi.ar.bits.prot.asBits
+      val (arBits, arWidth) = packAxiAddress(parameter.axiParameter, io.axi.ar.bits)
       DitDahA1Formal.assertDecoupledStable(
-        io.axi.ar.valid, io.axi.ar.ready, arBits, idBits + addrBits + 20, "bridge_axi_ar_stable"
+        io.axi.ar.valid, io.axi.ar.ready, arBits, arWidth, "bridge_axi_ar_stable"
       )
 
-      val awBits = io.axi.aw.bits.id.asBits ## io.axi.aw.bits.addr.asBits ##
-        io.axi.aw.bits.len.asBits ## io.axi.aw.bits.size.asBits ##
-        io.axi.aw.bits.burst.asBits ## io.axi.aw.bits.cache.asBits ## io.axi.aw.bits.prot.asBits
+      val (awBits, awWidth) = packAxiAddress(parameter.axiParameter, io.axi.aw.bits)
       DitDahA1Formal.assertDecoupledStable(
-        io.axi.aw.valid, io.axi.aw.ready, awBits, idBits + addrBits + 20, "bridge_axi_aw_stable"
+        io.axi.aw.valid, io.axi.aw.ready, awBits, awWidth, "bridge_axi_aw_stable"
       )
 
       val wBits = io.axi.w.bits.data.asBits ## io.axi.w.bits.strb.asBits ## io.axi.w.bits.last.asBits
@@ -228,17 +207,13 @@ object DitDahA1InterconnectFormal:
         )
 
       io.mmioAxi.foreach { mm =>
-        val mmArBits = mm.ar.bits.id.asBits ## mm.ar.bits.addr.asBits ##
-          mm.ar.bits.len.asBits ## mm.ar.bits.size.asBits ##
-          mm.ar.bits.burst.asBits ## mm.ar.bits.cache.asBits ## mm.ar.bits.prot.asBits
+        val (mmArBits, mmArWidth) = packAxiAddress(parameter.axiParameter, mm.ar.bits)
         DitDahA1Formal.assertDecoupledStable(
-          mm.ar.valid, mm.ar.ready, mmArBits, idBits + addrBits + 20, "bridge_mmio_ar_stable"
+          mm.ar.valid, mm.ar.ready, mmArBits, mmArWidth, "bridge_mmio_ar_stable"
         )
-        val mmAwBits = mm.aw.bits.id.asBits ## mm.aw.bits.addr.asBits ##
-          mm.aw.bits.len.asBits ## mm.aw.bits.size.asBits ##
-          mm.aw.bits.burst.asBits ## mm.aw.bits.cache.asBits ## mm.aw.bits.prot.asBits
+        val (mmAwBits, mmAwWidth) = packAxiAddress(parameter.axiParameter, mm.aw.bits)
         DitDahA1Formal.assertDecoupledStable(
-          mm.aw.valid, mm.aw.ready, mmAwBits, idBits + addrBits + 20, "bridge_mmio_aw_stable"
+          mm.aw.valid, mm.aw.ready, mmAwBits, mmAwWidth, "bridge_mmio_aw_stable"
         )
         val mmWBits = mm.w.bits.data.asBits ## mm.w.bits.strb.asBits ## mm.w.bits.last.asBits
         DitDahA1Formal.assertDecoupledStable(
@@ -341,12 +316,12 @@ object DitDahA1InterconnectFormal:
     DitDahA1Formal.assume(parameter):
       DitDahA1Formal.assumeConst(io.clusterId.asBits, 2, "xbar_assume_cluster_id_const")
       for h <- 0 until localHarts do
-        val (iBits, iW) = packMemoryRequest(parameter, io.instruction(h).request.bits)
+        val (iBits, iW) = DitDahA1Formal.packMemoryRequest(parameter, io.instruction(h).request.bits)
         DitDahA1Formal.assumeDecoupledStable(
           io.instruction(h).request.valid, io.instruction(h).request.ready, iBits, iW,
           s"xbar_assume_inst_${h}_stable"
         )
-        val (dBits, dW) = packMemoryRequest(parameter, io.data(h).request.bits)
+        val (dBits, dW) = DitDahA1Formal.packMemoryRequest(parameter, io.data(h).request.bits)
         DitDahA1Formal.assumeDecoupledStable(
           io.data(h).request.valid, io.data(h).request.ready, dBits, dW,
           s"xbar_assume_data_${h}_stable"
@@ -390,10 +365,16 @@ object DitDahA1InterconnectFormal:
     DitDahA1Formal.safety(parameter):
       for b <- 0 until 4 do
         val br = io.bankReq(b)
-        val (memBits, memW) = packMemoryRequest(parameter, br.bits.mem)
-        val payload = br.bits.hartId.asBits ## br.bits.clientKind.asBits ## memBits
+        val (memBits, memW) = DitDahA1Formal.packMemoryRequest(parameter, br.bits.mem)
+        val base = br.bits.hartId.asBits ## br.bits.clientKind.asBits ## memBits
+        val (payload, width) = if parameter.hasNativeVectorMemory then
+          val wide = br.bits.wideData.get.asBits ## br.bits.wideMask.get.asBits
+          val wideWidth = parameter.vectorMemBits + parameter.vectorMemBytes
+          val active = br.bits.clientKind === 2.U(2)
+          (base ## active.?(wide, 0.B(wideWidth)), 4 + memW + wideWidth)
+        else (base, 4 + memW)
         DitDahA1Formal.assertDecoupledStable(
-          br.valid, br.ready, payload, 4 + memW, s"xbar_bank_req_${b}_stable"
+          br.valid, br.ready, payload, width, s"xbar_bank_req_${b}_stable"
         )
 
       for h <- 0 until localHarts do
@@ -520,35 +501,24 @@ object DitDahA1InterconnectFormal:
       DitDahA1Formal.assertActive(downValid === (cnt =/= 0.U(2)), s"slice_${name}_down_valid")
       DitDahA1Formal.assertActive(upReady === (cnt < 2.U(2)), s"slice_${name}_up_ready")
 
+      val q0 = Reg(Bits(width))
+      val q1 = Reg(Bits(width))
+      DitDahA1Formal.assertActive(!downValid | (downKey === q0), s"slice_${name}_head_match")
       skidState.foreach { case (mainValid, skidValid, skidKey) =>
-        val q0 = Reg(Bits(width))
-        val q1 = Reg(Bits(width))
         DitDahA1Formal.assertActive(mainValid === (cnt =/= 0.U(2)), s"slice_${name}_main_valid")
         DitDahA1Formal.assertActive(skidValid === (cnt === 2.U(2)), s"slice_${name}_skid_valid")
-        DitDahA1Formal.assertActive(!downValid | (downKey === q0), s"slice_${name}_head_match")
         DitDahA1Formal.assertActive((cnt =/= 2.U(2)) | (skidKey === q1), s"slice_${name}_skid_match")
-        when(push & !pop) {
-          when(cnt === 0.U(2)) { q0 := upKey }.otherwise { q1 := upKey }
-        }
-        when(!push & pop) {
-          q0 := q1
-        }
-        when(push & pop) {
-          when(cnt === 1.U(2)) {
-            q0 := upKey
-          }.otherwise {
-            q0 := q1
-            q1 := upKey
-          }
-        }
       }
 
       when(push & !pop) {
+        when(cnt === 0.U(2)) { q0 := upKey }.otherwise { q1 := upKey }
         cnt := (cnt + 1.U(2)).asBits.bits(1, 0).asUInt
       }
       when(!push & pop) {
+        q0 := q1
         cnt := (cnt - 1.U(2)).asBits.bits(1, 0).asUInt
       }
+      when(push & pop) { q0 := upKey }
       cnt
 
     DitDahA1Formal.assume(parameter):
@@ -1087,7 +1057,6 @@ object DitDahA1InterconnectFormal:
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
     val idBits = parameter.axiIdBits
-    val addrBits = parameter.physicalAddressBits
     val axiBits = parameter.axiDataBits
     val axiBytes = axiBits / 8
     val axiSizeLog = Integer.numberOfTrailingZeros(axiBytes)
@@ -1096,10 +1065,9 @@ object DitDahA1InterconnectFormal:
     DitDahA1Formal.assume(parameter):
       val up = io.upstream
       val down = io.downstream
-      val upArBits = up.ar.bits.id.asBits ## up.ar.bits.addr.asBits ##
-        up.ar.bits.len.asBits ## up.ar.bits.size.asBits
+      val (upArBits, upArWidth) = packAxiAddress(parameter.axiParameter, up.ar.bits)
       DitDahA1Formal.assumeDecoupledStable(
-        up.ar.valid, up.ar.ready, upArBits, idBits + addrBits + 11, "wc_assume_up_ar_stable"
+        up.ar.valid, up.ar.ready, upArBits, upArWidth, "wc_assume_up_ar_stable"
       )
       val upWBits = up.w.bits.data.asBits ## up.w.bits.strb.asBits ## up.w.bits.last.asBits
       DitDahA1Formal.assumeDecoupledStable(
@@ -1113,20 +1081,17 @@ object DitDahA1InterconnectFormal:
     DitDahA1Formal.safety(parameter):
       val down = io.downstream
       val up = io.upstream
-      val awBits = down.aw.bits.id.asBits ## down.aw.bits.addr.asBits ##
-        down.aw.bits.len.asBits ## down.aw.bits.size.asBits ##
-        down.aw.bits.burst.asBits ## down.aw.bits.lock.asBits ## down.aw.bits.cache.asBits
+      val (awBits, awWidth) = packAxiAddress(parameter.axiParameter, down.aw.bits)
       DitDahA1Formal.assertDecoupledStable(
-        down.aw.valid, down.aw.ready, awBits, idBits + addrBits + 18, "wc_down_aw_stable"
+        down.aw.valid, down.aw.ready, awBits, awWidth, "wc_down_aw_stable"
       )
       val wBits = down.w.bits.data.asBits ## down.w.bits.strb.asBits ## down.w.bits.last.asBits
       DitDahA1Formal.assertDecoupledStable(
         down.w.valid, down.w.ready, wBits, axiBits + axiBytes + 1, "wc_down_w_stable"
       )
-      val arBits = down.ar.bits.id.asBits ## down.ar.bits.addr.asBits ##
-        down.ar.bits.len.asBits ## down.ar.bits.size.asBits
+      val (arBits, arWidth) = packAxiAddress(parameter.axiParameter, down.ar.bits)
       DitDahA1Formal.assertDecoupledStable(
-        down.ar.valid, down.ar.ready, arBits, idBits + addrBits + 11, "wc_down_ar_stable"
+        down.ar.valid, down.ar.ready, arBits, arWidth, "wc_down_ar_stable"
       )
       val bBits = up.b.bits.id.asBits ## up.b.bits.resp.asBits
       DitDahA1Formal.assertDecoupledStable(
@@ -1439,22 +1404,18 @@ object DitDahA1InterconnectFormal:
     val beatBits = Integer.numberOfTrailingZeros(parameter.axiDataBits / 8)
     val rows = parameter.l2CacheBytes / (parameter.axiDataBits / 8)
     val sectors = 64 / (parameter.axiDataBits / 8)
-    val idBits = parameter.axiIdBits
-    val addrBits = parameter.physicalAddressBits
     val axiBits = parameter.axiDataBits
     val axiBytes = axiBits / 8
 
     DitDahA1Formal.assume(parameter):
       val up = io.upstream
-      val upArBits = up.ar.bits.id.asBits ## up.ar.bits.addr.asBits ##
-        up.ar.bits.len.asBits ## up.ar.bits.size.asBits
+      val (upArBits, upArWidth) = packAxiAddress(parameter.axiParameter, up.ar.bits)
       DitDahA1Formal.assumeDecoupledStable(
-        up.ar.valid, up.ar.ready, upArBits, idBits + addrBits + 11, "sc_assume_up_ar_stable"
+        up.ar.valid, up.ar.ready, upArBits, upArWidth, "sc_assume_up_ar_stable"
       )
-      val upAwBits = up.aw.bits.id.asBits ## up.aw.bits.addr.asBits ##
-        up.aw.bits.len.asBits ## up.aw.bits.size.asBits
+      val (upAwBits, upAwWidth) = packAxiAddress(parameter.axiParameter, up.aw.bits)
       DitDahA1Formal.assumeDecoupledStable(
-        up.aw.valid, up.aw.ready, upAwBits, idBits + addrBits + 11, "sc_assume_up_aw_stable"
+        up.aw.valid, up.aw.ready, upAwBits, upAwWidth, "sc_assume_up_aw_stable"
       )
       val upWBits = up.w.bits.data.asBits ## up.w.bits.strb.asBits ## up.w.bits.last.asBits
       DitDahA1Formal.assumeDecoupledStable(
@@ -1481,15 +1442,13 @@ object DitDahA1InterconnectFormal:
         !prevBurstWr | (clearedOutside === 0.B(rows)),
         "sc_64b_burst_write_no_full_l2_flush"
       )
-      val arBits = io.downstream.ar.bits.id.asBits ## io.downstream.ar.bits.addr.asBits ##
-        io.downstream.ar.bits.len.asBits ## io.downstream.ar.bits.size.asBits
+      val (arBits, arWidth) = packAxiAddress(parameter.axiParameter, io.downstream.ar.bits)
       DitDahA1Formal.assertDecoupledStable(
-        io.downstream.ar.valid, io.downstream.ar.ready, arBits, idBits + addrBits + 11, "sc_down_ar_stable"
+        io.downstream.ar.valid, io.downstream.ar.ready, arBits, arWidth, "sc_down_ar_stable"
       )
-      val awBits = io.downstream.aw.bits.id.asBits ## io.downstream.aw.bits.addr.asBits ##
-        io.downstream.aw.bits.len.asBits ## io.downstream.aw.bits.size.asBits
+      val (awBits, awWidth) = packAxiAddress(parameter.axiParameter, io.downstream.aw.bits)
       DitDahA1Formal.assertDecoupledStable(
-        io.downstream.aw.valid, io.downstream.aw.ready, awBits, idBits + addrBits + 11, "sc_down_aw_stable"
+        io.downstream.aw.valid, io.downstream.aw.ready, awBits, awWidth, "sc_down_aw_stable"
       )
       val wBits = io.downstream.w.bits.data.asBits ## io.downstream.w.bits.strb.asBits ## io.downstream.w.bits.last.asBits
       DitDahA1Formal.assertDecoupledStable(

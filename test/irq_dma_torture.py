@@ -866,7 +866,7 @@ int main(int argc, char** argv) {{
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Frequent IRQ storm + concurrent coherent DMA + OOO AXI ID torture suite")
-    ap.add_argument("--work-dir", default="/data/tmp/ditdah-a1-irq-dma-torture")
+    ap.add_argument("--work-dir", default="result/irq-dma-torture")
     ap.add_argument("--case", choices=["all", "cluster_4h_rvv", "ring_8h_l3"], default="all")
     ap.add_argument("--stage-only", action="store_true", help="Generate RTL, firmware binary, and C++ harness without running local Verilator")
     args = ap.parse_args()

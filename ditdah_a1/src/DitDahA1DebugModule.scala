@@ -13,6 +13,7 @@ class DitDahA1DebugModuleIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val hartsReset = Flipped(Bool())
+  val hartsResetVec = Flipped(Vec(parameter.hartCount, Bool()))
   val ndmreset = Aligned(Bool())
   val harts = Flipped(Vec(parameter.hartCount, new DebugHartPort))
   val dmi = Flipped(new DmiPort)
@@ -96,32 +97,42 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val error = RegInit(0.U(3))
     // Quick Access FSM: 0=idle/normal, 1=halting, 2=executing progbuf, 3=resuming
     val quickState = RegInit(0.U(2))
+    val quickFailed = RegInit(false.B)
     val base = parameter.debugBase.get
     io.ndmreset := ndmreset
 
-    val justHalted = (0 until harts).map(n => io.harts(n).mode & !prevMode(n))
+    val hartReset = (0 until harts).map(n => io.hartsReset | io.hartsResetVec(n))
+    val justHalted = (0 until harts).map(n => !hartReset(n) & io.harts(n).mode & !prevMode(n))
     val groupTriggered = (1 to 3).map { g =>
       (0 until harts).map(n => justHalted(n) & (haltGroup(n) === g.U(2))).reduce(_ | _)
     }
+    val groupFire = (0 until harts).map { n =>
+      (1 to 3).map(g => (haltGroup(n) === g.U(2)) & groupTriggered(g - 1)).reduce(_ | _)
+    }
     for n <- 0 until harts do
-      prevMode(n) := io.harts(n).mode
+      prevMode(n) := !hartReset(n) & io.harts(n).mode
       val quickHalt = (quickState === 1.U(2)) & (owner === n.U(selectBits))
       io.harts(n).haltReq := active & (halt(n) | resetHaltPending(n) | quickHalt | haltGroupPending(n))
       io.harts(n).entryPc := base.U(64)
       io.harts(n).exceptionPc := (base + DebugProgram.exception).U(64)
-      val myGroupFire = (1 to 3).map(g => (haltGroup(n) === g.U(2)) & groupTriggered(g - 1)).reduce(_ | _)
-      when(active & !io.hartsReset & myGroupFire & !io.harts(n).mode) { haltGroupPending(n) := true.B }
-      when(io.harts(n).mode) { resetHaltPending(n) := false.B; haltGroupPending(n) := false.B }
-      when(resume(n) & !io.harts(n).mode & !io.hartsReset) { resume(n) := false.B; acknowledged(n) := true.B }
-      when(io.hartsReset) {
+      when(active & groupFire(n) & (!io.harts(n).mode | resume(n))) { haltGroupPending(n) := true.B }
+      when(io.harts(n).mode) {
+        resetHaltPending(n) := false.B
+        when(!resume(n)) { haltGroupPending(n) := false.B }
+      }
+      when(resume(n) & !io.harts(n).mode) { resume(n) := false.B; acknowledged(n) := true.B }
+      when(hartReset(n)) {
         haveReset(n) := true.B; resume(n) := false.B; acknowledged(n) := false.B; haltGroupPending(n) := false.B
         when(active & resetHaltReq(n)) { resetHaltPending(n) := true.B }
       }
 
     // Quick Access FSM transitions
     val ownerHalted = (0 until harts).map(n => (owner === n.U(selectBits)) & io.harts(n).mode).reduce(_ | _)
-    when(active & !io.hartsReset) {
-      when((quickState === 1.U(2)) & ownerHalted) { quickState := 2.U(2) }
+    val ownerHaltedByReq = (0 until harts).map(n => (owner === n.U(selectBits)) & io.harts(n).haltedByReq).reduce(_ | _)
+    val ownerReset = (0 until harts).map(n => (owner === n.U(selectBits)) & hartReset(n)).reduce(_ | _)
+    val wrongHalt = (quickState === 1.U(2)) & ownerHalted & !ownerHaltedByReq
+    when(active & !ownerReset) {
+      when((quickState === 1.U(2)) & ownerHalted & ownerHaltedByReq) { quickState := 2.U(2) }
       when((quickState === 3.U(2)) & !ownerHalted) { quickState := 0.U(2); busy := false.B; started := false.B }
     }
 
@@ -129,12 +140,13 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val selMask = (0 until harts).map(n => (selected === n.U(selectBits)) | (hasel & hawindow.asBits.bit(n)))
     val anySelExist = selMask.reduce(_ | _)
     val haltedPrimary = (0 until harts).map(n => (selected === n.U(selectBits)) & io.harts(n).mode).reduce(_ | _)
-    val anyHalted = (0 until harts).map(n => selMask(n) & !io.hartsReset & io.harts(n).mode).reduce(_ | _)
-    val allHalted = exists & (0 until harts).map(n => !selMask(n) | (!io.hartsReset & io.harts(n).mode)).reduce(_ & _)
-    val anyRunning = (0 until harts).map(n => selMask(n) & !io.hartsReset & !io.harts(n).mode).reduce(_ | _)
-    val allRunning = exists & (0 until harts).map(n => !selMask(n) | (!io.hartsReset & !io.harts(n).mode)).reduce(_ & _)
-    val anyUnavail = anySelExist & io.hartsReset
-    val allUnavail = exists & io.hartsReset
+    val primaryReset = (0 until harts).map(n => (selected === n.U(selectBits)) & hartReset(n)).reduce(_ | _)
+    val anyHalted = (0 until harts).map(n => selMask(n) & !hartReset(n) & io.harts(n).mode).reduce(_ | _)
+    val allHalted = exists & (0 until harts).map(n => !selMask(n) | (!hartReset(n) & io.harts(n).mode)).reduce(_ & _)
+    val anyRunning = (0 until harts).map(n => selMask(n) & !hartReset(n) & !io.harts(n).mode).reduce(_ | _)
+    val allRunning = exists & (0 until harts).map(n => !selMask(n) | (!hartReset(n) & !io.harts(n).mode)).reduce(_ & _)
+    val anyUnavail = (0 until harts).map(n => selMask(n) & hartReset(n)).reduce(_ | _)
+    val allUnavail = exists & (0 until harts).map(n => !selMask(n) | hartReset(n)).reduce(_ & _)
     val anyNonexistent = !exists
     val allNonexistent = !anySelExist
     val anyAck = (0 until harts).map(n => selMask(n) & acknowledged(n)).reduce(_ | _)
@@ -265,8 +277,9 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         sbState := 0.U(3)
       }
 
-      val sbRegTouch = (address === 0x39.U(7)) | (address === 0x3a.U(7)) | (address === 0x3c.U(7)) | (address === 0x3d.U(7))
-      when(active & (reading | writing) & sbBusy & sbRegTouch) { sbBusyError := true.B }
+      val sbAddrWrite = writing & ((address === 0x39.U(7)) | (address === 0x3a.U(7)))
+      val sbDataTouch = (reading | writing) & ((address === 0x3c.U(7)) | (address === 0x3d.U(7)))
+      when(active & sbBusy & (sbAddrWrite | sbDataTouch)) { sbBusyError := true.B }
       when(active & writing & (address === 0x38.U(7))) {
         when(value.asBits.bit(22)) { sbBusyError := false.B }
         when(!sbBusy) {
@@ -292,12 +305,12 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           }
         }
         when(address === 0x3a.U(7)) { sbAddr := (value.asBits ## sbAddr.asBits.bits(31, 0)).asUInt }
+      }
+      when(sbReadyToStart & writing) {
         when(address === 0x3c.U(7)) {
           sbData := (sbData.asBits.bits(63, 32) ## value.asBits).asUInt
-          when(!sbBusyError & (sbError === 0.U(3))) {
-            when(badSize) { sbError := 4.U(3) }
-              .otherwise { when(badAlign) { sbError := 3.U(3) }.otherwise { sbState := 3.U(3); sbAwDone := false.B; sbWDone := false.B } }
-          }
+          when(badSize) { sbError := 4.U(3) }
+            .otherwise { when(badAlign) { sbError := 3.U(3) }.otherwise { sbState := 3.U(3); sbAwDone := false.B; sbWDone := false.B } }
         }
         when(address === 0x3d.U(7)) { sbData := (value.asBits ## sbData.asBits.bits(31, 0)).asUInt }
       }
@@ -330,7 +343,6 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     when(address === 0x14.U(7)) { readData := 0.U(32) }
     when(address === 0x15.U(7)) { readData := (if harts < 32 then (0.B(32 - harts) ## hawindow.asBits) else hawindow.asBits).asUInt }
     when(address === 0x16.U(7)) { readData := (8.B(8) ## 0.B(11) ## busy.asBits ## 0.B(1) ## error.asBits ## 4.B(8)).asUInt }
-    when(address === 0x17.U(7)) { readData := command }
     when(address === 0x18.U(7)) { readData := (0.B(8) ## autoexecProgbuf.asBits ## 0.B(12) ## autoexecDataHi.asBits ## autoexec.asBits).asUInt }
     when(address === 0x32.U(7)) { readData := (0.B(28) ## selectedGroup.asBits ## 0.B(2)).asUInt }
     when(address === 0x40.U(7)) { readData := haltsum0 }
@@ -345,7 +357,9 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       replyStatus := ((request.bits.op === 1.U(2)) | (request.bits.op === 2.U(2))).?(0.U(2), 2.U(2))
     }
 
-    val blockedAccess = active & access & busy & (stateAccess | writing & ((address === 0x16.U(7)) | (address === 0x17.U(7)) | (address === 0x18.U(7))))
+    val abortCommand = busy & (ownerReset | wrongHalt)
+    val blockedAccess = active & access & busy & !abortCommand &
+      (stateAccess | writing & ((address === 0x16.U(7)) | (address === 0x17.U(7)) | (address === 0x18.U(7))))
     when(blockedAccess & (error === 0.U(3))) { error := 1.U(3) }
     val clrResetHaltMask = Seq.fill(harts)(Wire(Bool()))
     for n <- 0 until harts do clrResetHaltMask(n) := false.B
@@ -362,9 +376,15 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
             val hit = (nextSelected === n.U(selectBits)) | (nextHasel & hawindow.asBits.bit(n))
             when(hit) {
               halt(n) := value.asBits.bit(31)
-              when(value.asBits.bit(30) & !value.asBits.bit(31) & !io.hartsReset) { resume(n) := true.B; acknowledged(n) := false.B }
-              when(value.asBits.bit(28) & !io.hartsReset) { haveReset(n) := false.B }
-              when(value.asBits.bit(3)) { resetHaltReq(n) := true.B }
+              when(value.asBits.bit(30) & !value.asBits.bit(31) & !hartReset(n)) {
+                resume(n) := true.B; acknowledged(n) := false.B
+                when(groupFire(n)) { haltGroupPending(n) := true.B }
+              }
+              when(value.asBits.bit(28) & !hartReset(n)) { haveReset(n) := false.B }
+              when(value.asBits.bit(3)) {
+                resetHaltReq(n) := true.B
+                when(hartReset(n)) { resetHaltPending(n) := true.B }
+              }
               when(value.asBits.bit(2)) {
                 resetHaltReq(n) := false.B; resetHaltPending(n) := false.B
                 clrResetHaltMask(n) := true.B
@@ -426,11 +446,11 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       command := nextCommand
       when(!supported) { error := 2.U(3) }.otherwise {
         when(cmd1Supported) {
-          when(!exists | haltedPrimary | io.hartsReset) { error := 4.U(3) }.otherwise {
+          when(!exists | haltedPrimary | primaryReset) { error := 4.U(3) }.otherwise {
             busy := true.B; started := false.B; owner := selected; quickState := 1.U(2)
           }
         }.otherwise {
-          when(!exists | !haltedPrimary | io.hartsReset) { error := 4.U(3) }.otherwise {
+          when(!exists | !haltedPrimary | primaryReset) { error := 4.U(3) }.otherwise {
             busy := true.B; started := false.B; owner := selected; quickState := 0.U(2)
           }
         }
@@ -510,6 +530,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val loadSavedMstatus = (DebugProgram.csr(8, 0x7b3, 0, 2).toLong & 0xffffffffL).U(32)
     val writeMstatus = (DebugProgram.csr(0, 0x300, 8, 1).toLong & 0xffffffffL).U(32)
     val luiMprv = (DebugProgram.lui(8, 0x20).toLong & 0xffffffffL).U(32)
+    val setMprv = DebugProgram.csr(0, 0x300, 8, 2).U(32)
     val clrMprv = (DebugProgram.csr(0, 0x300, 8, 3).toLong & 0xffffffffL).U(32)
     val luiFs = (DebugProgram.lui(8, 0x2).toLong & 0xffffffffL).U(32)
     val setFs = (DebugProgram.csr(0, 0x300, 8, 2).toLong & 0xffffffffL).U(32)
@@ -540,10 +561,10 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       (isCmd2 & cmdWrite).?(loadDataX10, nopU)))
     val w6 = isFprWrite.?(setDscratch1Fs,
       isCsrCmd.?(isSstatusWrite.?(luiMprv, csrSwap8),
-      (isCmd2 & aamVirtual).?(loadSavedMstatus, nopU)))
+      (isCmd2 & aamVirtual).?(luiMprv, nopU)))
     val w7 = isFprWrite.?(csrSwap8,
       isSstatusWrite.?(andX9X8,
-      (isCmd2 & aamVirtual).?(writeMstatus, nopU)))
+      (isCmd2 & aamVirtual).?(setMprv, nopU)))
     val w8 = isSstatusWrite.?(readMstatusX8, isCmd2.?(cmdWrite.?(memStoreInsn, memLoadInsn), nopU))
     val w9 = isSstatusWrite.?(orX8X9, (isCmd2 & aamVirtual).?(luiMprv, nopU))
     val w10 = isSstatusWrite.?(writeDscratch1X8, (isCmd2 & aamVirtual).?(clrMprv, nopU))
@@ -591,7 +612,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val flagsHit = offset === DebugProgram.flags.U(12)
     val flags = Wire(UInt(32))
     flags := 0.U(32)
-    val canStartCmd = busy & !started & sameHart & ((quickState === 0.U(2)) | (quickState === 2.U(2)))
+    val canStartCmd = busy & !ownerReset & !started & sameHart & ((quickState === 0.U(2)) | (quickState === 2.U(2)))
     for n <- 0 until harts do when(io.memoryHart === n.U(4)) {
       flags := canStartCmd.?(2.U(32), resume(n).?(1.U(32), 0.U(32)))
     }
@@ -612,7 +633,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         (dataHiHit & (offset <= (DebugProgram.dataHi + 8 - bytes).U(12))) |
         (scr0Hit & (offset <= (DebugProgram.scratch0 + 8 - bytes).U(12))) |
         (scr1Hit & (offset <= (DebugProgram.scratch1 + 8 - bytes).U(12)))
-      val registerData = inDataWindow & busy & sameHart
+      val registerData = inDataWindow & busy & sameHart & !ownerReset
       val notification = (offset === DebugProgram.halted.U(12)) | (offset === DebugProgram.failed.U(12))
       when((m.size === size.U(3)) & aligned) {
         allowed := m.write.?(mask & !m.fetch & (registerData | (size == 2).B & notification),
@@ -622,7 +643,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       (m.address >= base.U(64)) & (m.address < (base + 4096).U(64)) & !m.atomic & (m.cacheOperation === 0.U(2))
     val accepted = memory.request.valid & memory.request.ready
     val completing = Wire(Bool())
-    completing := accepted & authorized & allowed & m.write & (offset === DebugProgram.halted.U(12)) & busy & started & sameHart
+    completing := accepted & authorized & allowed & m.write & (offset === DebugProgram.halted.U(12)) & busy & started & sameHart & !ownerReset
     when(memory.response.valid & memory.response.ready) { pending := false.B }
     when(accepted) {
       pending := true.B; memoryData := readValue; memoryFault := !authorized | !allowed; tag := m.tag
@@ -639,6 +660,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         }
         when(!m.write & scr0Hit & !inAccessFault) { savedX9 := false.B; savedX10 := false.B }
         when(m.write & (offset === DebugProgram.failed.U(12)) & busy & sameHart) {
+          when(quickState === 2.U(2)) { quickFailed := true.B }
           when(savedX9) { inAccessFault := true.B }
           when((error === 0.U(3)) & !blockedAccess) { error := 3.U(3) }
         }
@@ -652,26 +674,30 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
               dataHi := (dataHi + (1.U(64) << cmdSize).asBits.bits(63, 0).asUInt).asBits.bits(63, 0).asUInt
             }
           }
-          when(quickState === 2.U(2)) {
+          when((quickState === 2.U(2)) & !quickFailed) {
             quickState := 3.U(2); started := false.B
-            for n <- 0 until harts do when(owner === n.U(selectBits)) { resume(n) := true.B; acknowledged(n) := false.B }
+            for n <- 0 until harts do when(owner === n.U(selectBits)) {
+              resume(n) := true.B; acknowledged(n) := false.B
+              when(groupFire(n)) { haltGroupPending(n) := true.B }
+            }
           }.otherwise {
-            busy := false.B; started := false.B
+            busy := false.B; started := false.B; quickState := 0.U(2); quickFailed := false.B
           }
         }
       }
     }
-    when(io.hartsReset) {
-      pending := false.B; busy := false.B; started := false.B; quickState := 0.U(2)
+    when(io.hartsReset) { pending := false.B }
+    when(abortCommand) {
+      busy := false.B; started := false.B; quickState := 0.U(2); quickFailed := false.B
       savedX9 := false.B; savedX10 := false.B; inAccessFault := false.B
-      when(busy & (error === 0.U(3))) { error := 4.U(3) }
+      error := 4.U(3)
     }
     when(!active | controlClear) {
       ndmreset := false.B; selected := 0.U(selectBits); hasel := false.B; hawindow := 0.U(harts)
       data := 0.U(64); dataHi := 0.U(64); scratch0 := 0.U(64); scratch1 := 0.U(64)
       savedX9 := false.B; savedX10 := false.B; inAccessFault := false.B
       command := 0.U(32); autoexec := false.B; autoexecDataHi := 0.U(3); autoexecProgbuf := 0.U(8)
-      busy := false.B; started := false.B; error := 0.U(3); quickState := 0.U(2)
+      busy := false.B; started := false.B; error := 0.U(3); quickState := 0.U(2); quickFailed := false.B
       for n <- 0 until harts do
         halt(n) := false.B; resume(n) := false.B; acknowledged(n) := false.B
         resetHaltReq(n) := false.B; resetHaltPending(n) := false.B

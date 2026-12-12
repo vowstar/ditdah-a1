@@ -279,6 +279,7 @@ class DebugHartPort extends Bundle:
   val entryPc = Flipped(UInt(64))
   val exceptionPc = Flipped(UInt(64))
   val mode = Aligned(Bool())
+  val haltedByReq = Aligned(Bool())
 class HwTracePort extends Bundle:
   val itype = Aligned(UInt(4))
   val iaddr = Aligned(UInt(64))

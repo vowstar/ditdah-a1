@@ -179,6 +179,7 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
           cl.io.debug.get(h).entryPc := dbg(c * 4 + h).entryPc
           cl.io.debug.get(h).exceptionPc := dbg(c * 4 + h).exceptionPc
           dbg(c * 4 + h).mode := cl.io.debug.get(h).mode
+          dbg(c * 4 + h).haltedByReq := cl.io.debug.get(h).haltedByReq
       }
       io.hwTrace.foreach { tr =>
         for h <- 0 until localHarts do tr(c * 4 + h) :<>= cl.io.hwTrace.get(h)
@@ -371,8 +372,9 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
         val hnGroup = (0 until nStations).filter(s => (s % parameter.axiMemPorts) == p)
         aggregateHomeNodes(hnGroup, io.memPorts.get(p))
 
-    // Aggregate status & global cluster MSHR activity (up to 4 x 16 = 64!)
     io.status.trap := clusters.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
     io.status.busy := clusters.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
     io.status.sleep := clusters.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
-    io.activeMshrs := clusters.map(c => (0.B(2) ## c.io.activeMshrs.asBits).asUInt).reduce((a, b) => (a + b).asBits.bits(6, 0).asUInt)
+    val clusterActive = clusters.map(c => (0.B(2) ## c.io.activeMshrs.asBits).asUInt)
+    val homeActive = homeNodes.map(h => (0.B(4) ## h.io.activeMshrs.asBits).asUInt)
+    io.activeMshrs := (clusterActive ++ homeActive).reduce((a, b) => (a + b).asBits.bits(6, 0).asUInt)
