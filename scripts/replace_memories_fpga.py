@@ -43,13 +43,14 @@ SP_RE = re.compile(
     re.MULTILINE,
 )
 
-UNPATCHED_X_RE = re.compile(r"Memory\[_(?:R0_addr|RW0_raddr)_d0\]\s*:\s*[0-9]+'bx;")
-RAW_MEMORY_ARRAY_RE = re.compile(r"(?m)^\s*reg\s+(?:\[[0-9]+:0\]\s+)?Memory\[0:[0-9]+\];")
+UNPATCHED_X_RE = re.compile(r"Memory\s*\[_(?:R0_addr|RW0_raddr)_d0\]\s*:\s*(?:[0-9]*'bx|'x)\s*;")
+RAW_MEMORY_ARRAY_RE = re.compile(r"(?m)^\s*reg\s+(?:\[[0-9]+:0\]\s+)?Memory\s*\[0:[0-9]+\]\s*;")
 
 
 def _parse_depth(depth_range: str) -> int:
     m = re.fullmatch(r"\[0:([0-9]+)\]", depth_range)
-    assert m, f"Unexpected depth range: {depth_range}"
+    if not m:
+        raise ValueError(f"Unexpected depth range: {depth_range}")
     return int(m.group(1)) + 1
 
 
@@ -98,7 +99,8 @@ def replace_file(text: str, filename: str, shallow_limit: int, l2_l3_style: str)
                 f"  assign R0_data = _R0_data_q;"
             )
         out = text[: m.start()] + repl + text[m.end() :]
-        assert not UNPATCHED_X_RE.search(out), f"Residual X-read pattern in {filename}"
+        if UNPATCHED_X_RE.search(out) or RAW_MEMORY_ARRAY_RE.search(out):
+            raise ValueError(f"Residual behavioral StorageArray in {filename}")
         return out, {"file": filename, "kind": "sdp", "depth": depth, "style": style}
 
     m = SP_RE.search(text)
@@ -122,11 +124,14 @@ def replace_file(text: str, filename: str, shallow_limit: int, l2_l3_style: str)
             f"  assign RW0_rdata = _RW0_rdata_q;"
         )
         out = text[: m.start()] + repl + text[m.end() :]
-        assert not UNPATCHED_X_RE.search(out), f"Residual X-read pattern in {filename}"
+        if UNPATCHED_X_RE.search(out) or RAW_MEMORY_ARRAY_RE.search(out):
+            raise ValueError(f"Residual behavioral StorageArray in {filename}")
         return out, {"file": filename, "kind": "sp", "depth": depth, "style": style}
 
-    assert not UNPATCHED_X_RE.search(text), f"Unrecognized behavioral StorageArray in {filename}"
-    assert not RAW_MEMORY_ARRAY_RE.search(text), f"Unannotated StorageArray reg Memory[...] in {filename}"
+    if UNPATCHED_X_RE.search(text):
+        raise ValueError(f"Unrecognized behavioral StorageArray in {filename}")
+    if RAW_MEMORY_ARRAY_RE.search(text):
+        raise ValueError(f"Unannotated StorageArray reg Memory[...] in {filename}")
     return text, None
 
 
@@ -141,7 +146,8 @@ def main() -> int:
     src_dir = args.input.resolve()
     dst_dir = args.output.resolve()
     fl_path = src_dir / "filelist.f"
-    assert fl_path.is_file(), f"Missing {fl_path}"
+    if not fl_path.is_file():
+        raise ValueError(f"Missing {fl_path}")
     dst_dir.mkdir(parents=True, exist_ok=True)
 
     kept_entries: list[str] = []
@@ -163,6 +169,9 @@ def main() -> int:
             shutil.copy2(src_file, dst_file)
         kept_entries.append(entry)
 
+    config = src_dir / "ditdah_a1_config.json"
+    if config.is_file():
+        shutil.copy2(config, dst_dir / config.name)
     (dst_dir / "filelist.f").write_text("\n".join(kept_entries) + "\n")
     manifest = {
         "inputDir": str(src_dir),
