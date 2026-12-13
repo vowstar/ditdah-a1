@@ -18,26 +18,33 @@ Generate an independent component with:
 build-ditdah-a1 --top DitDahA1Core --config result/checked.json --output result/core
 ```
 
-Other production components include `DitDahA1Frontend`, `DitDahA1Backend` and `DitDahA1MemoryFabric`.
-Add `--trace` to retain separate DV bind files; `--no-trace` omits them.
+Other production components include `DitDahA1Frontend`, `DitDahA1Backend`, `DitDahA1Cluster`, `DitDahA1MemoryFabric`, `DitDahA1Plic` and `DitDahA1DmaCoherenceBridge`.
+Add `--trace` to retain separate DV bind files (`--no-trace` omits them) and `--formal-layers` to emit separated SVA formal layers under `formal/`.
 
 | Parameter | Supported RTL values |
 | --- | --- |
 | `hartCount`, `issueWidth` | 1–16 harts, 1–3 issue lanes |
 | `physicalAddressBits`, `axiDataBits` | 32–56 address bits; 64/128/256/512 data bits |
-| `pmpEntries`, `virtualAddressBits` | 0/16 PMP entries. Address width 48 (default) enables Sv39 and Sv48, 39 selects Sv39 only, and 0 selects Bare |
-| `iCacheBytes`, `dCacheBytes` | 0 or 8192/16384/32768/65536 bytes per hart |
-| `dCacheWays`, `dCacheRefillBytes` | 1/2 ways; 8/64-byte refills |
-| `l2CacheBytes` | 0 or 131072 bytes |
-| `loadQueueEntries`, `fabricReadSlots` | 1/2 data-read contexts; 0–4 fabric read slots, subject to client count |
-| `tlbEntries`, `iTlbEntries`, `dTlbEntries`, `asidBits` | 0/2/4 entries per bank; 0/4 ASID bits |
-| `branchPredictorEntries` | 0/8/16; nonzero requires `enableBranchPrediction` |
-| `floatingPointBits`, `hpmCounters` | 0/32/64 FP bits; 0–29 implemented HPM counters |
-| `enableSvnapot`, `enableSvpbmt` | Optional 64 KiB mappings and page memory types; both require paged translation |
-| `enableSvinval`, `enableSsnpm` | Optional supervisor invalidation and host/guest pointer masking; both require supervisor mode |
-| `enableHypervisorMode` | Optional H with HS/VS/VU; requires paged translation |
-| `enableVector`, `vectorVlen`, `vectorDlen` | Optional RVV 1.0 (`ELEN=64`, default false); VLEN 128–2048, DLEN 64–2048 (`DLEN <= VLEN`) |
-| `vectorMemBits`, `enableZvfhmin`, `enableZvbb` | Vector wide-path width 64–512; optional Zvfhmin and Zvbb (Zvkt enabled with V) |
+| `pmpEntries`, `virtualAddressBits` | 0/16/32 PMP entries (schema also reserves 64). Width 48 (default) enables Sv39/Sv48, 39 enables Sv39, 0 selects Bare |
+| `iCacheBytes`, `iCacheWays` | 0 or 8192/16384/32768/65536 bytes per hart; 1/2 ways |
+| `dCacheBytes`, `dCacheWays`, `dCacheRefillBytes` | 0 or 8192/16384/32768/65536 bytes per hart; 1/2/4 ways; 8/64-byte refills |
+| `dCacheWriteback`, `dCacheWriteAllocate`, `dCacheMshrs` | Optional MOESI writeback, write-allocate, and 1/2/4 MSHRs |
+| `loadQueueEntries`, `storeBufferEntries` | 1/2 data-read contexts; 0/4/8-entry STLF store buffer |
+| `clusterInterconnect`, `coherentDataBits` | Optional 1–4H ClusterCrossbar + 2×2 ClusterRing/HomeNode (5–16H); 128/256-bit CoherentLink |
+| `l2CacheBytes`, `l3CacheBytes`, `enableL2Prefetch` | Shared cache 0/128 KiB, or cluster 4-bank L2 0/128/256/512 KiB with optional stride prefetcher; L3 0/512/1024/2048 KiB (2+ clusters) |
+| `axiMemPorts`, `axiWriteSlots`, `enableSplitMmioAxi` | 1/2/4 memory AXI4 ports; 1/2/4 non-blocking write slots; optional split MMIO AXI4 and write combining (legacy fabric) |
+| `enableCoherentDmaPort`, `dmaMaxOutstanding` | Optional coherent DMA AXI4 slave port (with `clusterInterconnect`); 1/2/4 outstanding bursts |
+| `fabricReadSlots` | 0–4 legacy fabric read slots, subject to client count |
+| `tlbEntries`, `iTlbEntries`, `dTlbEntries`, `l2TlbEntries`, `asidBits` | 0/2/4 shared, 0/2/4/8 L1 I/D, 0/16/32 L2 STLB entries; 0/4/9 ASID bits |
+| `branchPredictorEntries` | 0/8/16/64/128/256/512 (FBTB/TAGE/BHT/BTB + 8-entry RAS); nonzero requires `enableBranchPrediction` |
+| `floatingPointBits`, `hpmCounters` | 0/32/64 FP bits; 0–29 HPM counters (17 microarchitectural events with Sscofpmf) |
+| `enableZbc`, `enableZfh`, `enableZfbfmin` | Optional carry-less multiply, full FP16, and BF16 conversions |
+| `enableSvnapot`, `enableSvpbmt`, `enableSvinval`, `enableSsnpm`, `enableHypervisorMode` | Optional 64 KiB NAPOT, PBMT, Svinval, host/guest pointer masking, and H (HS/VS/VU) |
+| `enableVector`, `vectorVlen`, `vectorDlen`, `vectorQueueEntries` | Optional RVV 1.0 (`ELEN=64`, default false); VLEN 128–2048, DLEN 64–2048 (`DLEN <= VLEN`); 1/4/8-entry vector ROB |
+| `vectorMemBits`, `vectorFmaPipes`, `enableZvfh*`, `enableZvfbf*`, `enableZvbb` | 64–512b wide vector memory; 1/2 FMA pipes; optional Zvfhmin/Zvfh, Zvfbfmin/Zvfbfwma, Zvbb (Zvkt enabled with V) |
+| `enableSmrnmi`, `enableCacheEcc`, `reriRecords`, `enablePowerControl`, `enablePerHartReset`, `enableDft` | Optional RNMI (`rnmiVector`), SECDED cache ECC, RERI 1.0 (0–8 records), Q-Channel power, per-hart reset fence, DFT hooks |
+| `enableJtag`, `triggerCount`, `enableDebugSba`, `enableHwTrace` | Debug 1.0 JTAG/DMI (`jtagIdcode`, `debugBase`), 0/2/4/8 Sdtrig triggers, optional SBA AXI4, and hardware trace ingress |
+| `enableAclintSswi`, `enableSupervisorExternalInterrupt`, `asyncTimeTick`, `plicSources`, `plicPriorityBits` | Optional ACLINT SSWI, SEIP pin, async timebase CDC, and PLIC 1.0 (1–1023 sources, 1–8 priority bits) |
 
 The generated default has one M-mode hart, M/A enabled, Bare addressing and AXI128.
 Caches, PMP, interrupts, prediction and JTAG are disabled; RAM is 64 KiB at zero with `atomic=false`.
@@ -48,16 +55,16 @@ Fabric slots cannot exceed `hartCount * (1 + loadQueueEntries)`; automatic selec
 ## ISA and execution
 
 The manifest records the selected extensions and instructions; it is not a full-ISA compliance certificate.
-M/A, C, F/D, Zba/Zbb/Zbs, Zicond/Zimop/Zcb/Zcmop, Zfa/Zfhmin, Zawrs/Zicbom/Zicboz and counters/timers are configurable.
+M/A, C, F/D, Zba/Zbb/Zbc/Zbs, Zicond/Zimop/Zcb/Zcmop, Zfa/Zfhmin/Zfh/Zfbfmin, Zawrs/Zicbom/Zicboz and counters/timers are configurable.
 Zihintpause, Zihintntl, Zicbop and Zkt appear in every core manifest.
-Zcb/Zcmop require C; Zfa/Zfhmin require F; Zawrs requires A.
-Zfhmin supplies half-precision transfers and conversions, not general FP16 arithmetic.
+Zcb/Zcmop require C; Zfa/Zfhmin/Zfh/Zfbfmin require F; Zawrs requires A.
+Zfhmin supplies half-precision transfers and conversions, while Zfh adds full FP16 arithmetic and Zfbfmin adds BF16 conversions.
 Shared iterative multiplication takes 64 iterations, or 32 for MULW; long operations retain ownership through completion or cancellation draining.
 Floating-point registers, FCSR and FS update at retirement.
-Branches recover in EX. Prediction provides static backward/direct-jump prediction and optional two-bit direction/indirect-target entries, without a return stack.
-Compressed instructions retain raw encodings. Word-aligned 32-bit instructions use one authorized word snapshot; other 32-bit instructions use separately checked halfword parcels.
-Optional RVV 1.0 (`enableVector`, default false) requires `floatingPointBits=64` and adds V, Zvkt and optional Zvfhmin/Zvbb with single-in-flight retirement, per-lane word-striped VRF storage, and shared scalar translation/PMP/PMA and coherent cache paths.
-Precise vector memory faults retain completed elements and `vstart` across Sv39 and Sv39x4 page boundaries without replaying completed stores or issuing masked-off bus accesses.
+Branches recover in EX. Prediction supports static backward/direct-jump prediction and optional FBTB, TAGE/BHT direction predictors, BTB indirect targets and an 8-entry return address stack.
+Compressed instructions retain raw encodings with optional RVC wide-fetch parcel alignment. Word-aligned 32-bit instructions use one authorized word snapshot; other 32-bit instructions use separately checked halfword parcels.
+Optional RVV 1.0 (`enableVector`, default false) requires `floatingPointBits=64` and adds V, Zvkt and optional Zvfhmin/Zvfh/Zvfbfmin/Zvfbfwma/Zvbb with chained multi-bank VRF execution, optional persistent VTLB, and shared scalar translation/PMP/PMA and coherent cache paths.
+Precise vector memory faults retain completed elements and `vstart` across Sv39/Sv48 and Sv39x4/Sv48x4 page boundaries without replaying completed stores or issuing masked-off bus accesses.
 
 ## Memory, protection and ordering
 
@@ -88,17 +95,15 @@ Cache-management memory faults are store-class faults at the original effective 
 
 ## Caches and translation
 
-The instruction cache is blocking and direct-mapped, with 64-byte lines.
+The instruction cache is blocking and 1- or 2-way set-associative, with 64-byte lines.
 Default refills use authorized four-byte requests. `enableBurstRefill` selects protected 64-byte INCR refills.
 Expanded-refill denial or errors fall back to the original demand; accepted error beats drain without installing a partial line.
-Data caches use eight-byte sectors and optional 64-byte refills; narrow refills require whole-word permission.
-Two-way data caches use one LRU bit per set. Write-through stores update hits after completion and do not allocate misses.
-`dCacheWriteback` adds dirty-byte ownership, probes and masked writeback; errors retain dirty data and retry.
+Data caches use eight-byte sectors, 1/2/4 ways (LRU/tree-PLRU), optional 64-byte refills, optional 1–4 MSHRs and an optional 4/8-entry STLF store buffer.
+Write-through stores update hits after completion and do not allocate misses; `dCacheWriteback` adds dirty-byte ownership, optional `dCacheWriteAllocate`, probes and masked writeback.
 Ordinary writes invalidate peer copies; atomic service invalidates target-line copies.
-Writeback cacheable service is serialized; maintenance completes previously authorized dirty bytes while new demands retain protection checks.
-External writers require platform coordination; DMA coherence and persistence across global cold reset are not provided.
-The shared cache is direct-mapped, non-inclusive and write-through without write allocation, with one active read.
-Private caches retain dirty ownership. Writes invalidate shared copies; exclusive and device traffic bypass shared storage.
+With `clusterInterconnect`, 1–4 harts share a 4×4 `ClusterCrossbar` and 4-bank writeback L2 (with optional stride prefetcher); 5–16 harts connect clusters via a bi-directional 2×2 `ClusterRing` and distributed `HomeNode` snoop directory with optional inclusive writeback L3.
+`enableCoherentDmaPort` adds a coherent AXI4 slave DMA bridge snooping L1D, L2 and L3; without it, external writers require platform coordination. Persistence across global cold reset is not provided.
+Without `clusterInterconnect`, the legacy shared cache is direct-mapped, non-inclusive and write-through without write allocation, with one active read; private caches retain dirty ownership.
 
 Sv39 supports 4 KiB, 2 MiB and 1 GiB leaves. Sv48 adds a fourth level with 512 GiB leaves. Each hart has one walker with S-mode PMP/PMA checks on PTE reads and Svade faults on clear A/D bits.
 Local I/D entries clear on satp writes. Shared entries can survive same-mode ASID changes. Changing between Sv39 and Sv48 invalidates every bank.
@@ -123,10 +128,11 @@ HLVX target translations check PTE X, with separate physical read and execute ch
 
 ## Time and interrupts
 
-`enableInterrupts` exposes per-hart software, timer and external interrupt levels.
-`localInterruptBase` maps protected software/timer registers; `timeTick` supplies their synchronous timebase.
+`enableInterrupts` exposes per-hart software, timer and external interrupt levels, with optional `enableSupervisorExternalInterrupt`, `enableAclintSswi`, `asyncTimeTick` CDC and `DitDahA1Plic` (PLIC 1.0, 1–1023 sources).
+`localInterruptBase` maps protected software/timer registers; `timeTick` supplies their timebase.
 `enableCounters` adds cycle/time/instret and counter controls; supervisor mode adds Sscounterenw.
-HPM events 0/1/2 select none/cycles/successful retirements; nonzero `hpmCounters` requires counters and interrupts and adds Sscofpmf/IRQ13.
+HPM selectors cover 17 microarchitectural events; nonzero `hpmCounters` requires counters and interrupts and adds Sscofpmf/IRQ13.
+`enableSmrnmi` adds resumable NMI (`mnscratch`, `mnepc`, `mncause`, `mnstatus`, `mnret`) at `rnmiVector`; `enableCacheEcc` and `reriRecords` add SECDED cache ECC and RERI 1.0 error reporting.
 `enableSstc` requires counters, supervisor mode and interrupts and adds stimecmp/STCE.
 With H, counter controls include `hcounteren` and `htimedelta`; Sstc adds independent `vstimecmp` and guest timer delivery.
 Without local timer registers, enabled system counters require coherent external `timeValue`; enabled standalone Core/Backend counters always require it.
@@ -137,8 +143,8 @@ All system harts share the reset vector and receive their index through `mhartid
 System `enableJtag` adds TAP/DTM, DMI clock crossing and an execution-based Debug 1.0 subset shared across harts.
 It requires an explicit odd unsigned 32-bit `jtagIdcode` and a dedicated aligned, non-overlapping `debugBase` page.
 The uncached debug window is reachable only in Debug Mode; ordinary memory retains protection and coherence.
-The module supports halt/resume, single-step, abstract register commands and an eight-word Program Buffer.
-Authentication, triggers, system bus access, hart groups and independent hart reset are not implemented.
+The module supports halt/resume, halt groups (`hawindow`), single-step, abstract register commands, an eight-word Program Buffer, optional Sdtrig triggers (`triggerCount`), optional System Bus Access (`enableDebugSba`) and hardware trace ingress (`enableHwTrace`).
+Optional `enablePowerControl` adds Q-Channel handshakes and `enablePerHartReset` adds `HartResetFence` isolation; debug authentication remains unimplemented.
 With `enableJtag`, Core and Backend builds expose `DebugHartPort`; they do not instantiate a complete JTAG transport.
 `reset` resets debug and processor state. `systemReset` and `ndmreset` reset processor/fabric state while preserving the debug transport/module.
 Reset attached AXI peers with `systemResetActive`, the same non-debug reset domain.

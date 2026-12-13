@@ -3,35 +3,25 @@
 DitDah-A1 is a configurable 64-bit RISC-V processor with up to sixteen coherent harts.
 It uses an eight-stage, in-order pipeline with one to three issue lanes.
 
+## Architecture
+
+![DitDah-A1 64-bit RISC-V superscalar core and coherent multi-hart SoC architecture](doc/ditdah_a1_microarchitecture.drawio.svg)
+
 ## Features
 
 | Component | Current implementation |
 | --- | --- |
-| ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D, standard scalar extensions, and RVV 1.0 (V, Zvfhmin, Zvbb, Zvkt) |
-| Execution | Independent integer ALUs can follow one ordinary load/store; other resources and optional vector ops issue alone |
-| Privilege | M, optional M/U or M/S/U and H with HS/VS/VU; Bare, Sv39, Sv48 (default maximum), Svade, Sv39x4 and Sv48x4 |
-| Protection | Zero or sixteen PMP entries per hart, including internal memory and device paths |
-| Memory | Private instruction/data caches, CPU data coherence, optional 128 KiB shared cache |
-| Interfaces | AXI4 with 64/128/256/512-bit data; optional system-level JTAG Debug 1.0 subset |
+| ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D, Zba/b/c/s, Zfh/Zfbfmin/Zfa, Zicond/Zimop/Zcb/Zcmop, Zawrs, Zicbo*, and RVV 1.0 (V, Zvfh/min, Zvfbfmin/wma, Zvbb, Zvkt) |
+| Execution | 1–3 issue in-order scalar core (FBTB/TAGE/RAS, RVC wide fetch, 0/4/8-entry STLF store buffer); optional chained RVV 1.0 (VLEN 128–2048, DLEN 64–2048, ELEN=64) |
+| Privilege | M, optional M/U, M/S/U, H (HS/VS/VU), Smrnmi, Sstc, Sscofpmf (17 HPM events); Bare, Sv39, Sv48 (default max), Svade, Sv39x4/Sv48x4 with I/D TLB and L2 STLB |
+| Protection | 0, 16, or 32 PMP entries per hart (including internal memory and device paths); optional SECDED cache ECC, RERI 1.0, and per-hart reset fence |
+| Memory | Private L1I/L1D (MOESI WB/WA, 1–4 MSHRs), 1–4H ClusterCrossbar + 4-bank L2 (optional stride prefetcher), optional 2×2 ClusterRing + HomeNode directory and L3 |
+| Interfaces | 1–4× Memory AXI4 (64–512b), optional split MMIO AXI4, Coherent DMA AXI4, ACLINT/PLIC 1.0, JTAG Debug 1.0 (SBA, Sdtrig, HW trace), Q-Channel power |
 
 The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no caches, PMP, interrupts, vector unit or JTAG.
 Atomic accesses require a qualified memory region and end-to-end exclusive monitoring.
 Optional Svnapot, Svpbmt, Svinval and host/guest pointer masking extend the supervisor memory system.
-Optional RVV 1.0 execution supports parameterized VLEN 128–2048 and DLEN 64–2048 (`ELEN=64`, disabled by default).
-All mandatory RVA23S64 ISA extensions are engineering / pre-certification verified in a single unified configuration; Sv48 is not implemented.
-
-Module hierarchy:
-
-```mermaid
-flowchart TD
-  T[DitDahA1] --> C[1 to 16 cores]
-  T --> M[Memory fabric]
-  T --> D[Optional JTAG DTM, DMI bridge and Debug Module]
-  T --> P[Optional private data caches]
-  T --> S[Optional shared cache]
-  C --> F[Frontend]
-  C --> B[Backend]
-```
+All mandatory RVA23S64 ISA extensions are engineering verified in a single unified configuration (Sv39 and Sv48 implemented; Sv57 is not implemented).
 
 See the [system top](ditdah_a1/src/DitDahA1.scala), [core](ditdah_a1/src/DitDahA1Core.scala) and [parameters](ditdah_a1/src/DitDahA1Parameter.scala).
 
@@ -48,6 +38,8 @@ build-ditdah-a1 --config result/checked.json --output result/rtl
 ```
 
 `result/rtl` contains SystemVerilog, `filelist.f` and the selected configuration in `ditdah_a1_config.json`.
+Pass `--formal-layers` to emit separated SystemVerilog formal bind files under `result/rtl/formal/`; omit `--trace` with `--no-trace`.
+Replace behavioral `StorageArray` modules with FPGA primitives via [replace_memories_fpga.py](scripts/replace_memories_fpga.py) before synthesis.
 `make rtl` independently generates the default configuration; it does not read the output of `make config`.
 Software and external-debug tests need additional tools listed in [Verification](doc/verification.md).
 
@@ -68,7 +60,7 @@ make verify-simulation  # scalar and multicore RTL checks
 make verify-signoff     # full hardware verification campaign
 ```
 
-The campaign includes software, protocol checks, formal properties and negative controls; its runtime depends on configuration and workload.
+The campaign includes software, protocol checks, separated formal-layer SVA properties, logic-depth gates and negative controls; its runtime depends on configuration and workload.
 See [Verification](doc/verification.md) for prerequisites, individual gates, reports and acceptance limits.
 Official RVA23 certification and physical signoff are tracked separately from RTL verification.
 

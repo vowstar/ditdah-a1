@@ -45,7 +45,22 @@ External software and model runs record their actual versions and inputs; unavai
 | `make verify-vector-rva23` | Single unified RVA23S64 configuration across V, Zicclsm, H, Sv48x4, CBO, Sstc and 2-hart SMP | `result/vector-rva23` |
 | `make verify-vector-all` | Full vector ISA, system/H-ext, formal, SMP and VLEN/DLEN matrix campaign | `result/vector-all` |
 
+Targeted standalone Python runners exercise individual subsystems with formal proofs, logic-depth gates and negative controls:
+
+| Runner | Scope |
+| --- | --- |
+| `test/lsu_dcache_perf.py` | STLF store buffer, 1–4 MSHR L1D, 4-core RVWMO/LR-SC litmus, SBY proofs and logic depth |
+| `test/rvc_wide_fetch.py` | RVC wide fetch parcel alignment, FBTB/TAGE/RAS uplift and formal checks |
+| `test/fp16_bf16_zbc_verify.py` | Scalar/vector Zbc, Zfh, Zfbfmin, Zvfh, Zvfbfmin, Zvfbfwma and Zvkt timing checks |
+| `test/hpm_mmu_pmp_verify.py` | 32-entry PMP, 32-entry L2 STLB, 9-bit ASID, persistent VTLB, 17 HPM events and depth |
+| `test/ras_power_verify.py` | SECDED ECC, RERI 1.0, Smrnmi, Q-Channel power, HartResetFence, formal proofs and mutations |
+| `test/prefetch_dma_verify.py` | L2 stride prefetcher bandwidth, multi-outstanding coherent DMA, OOO AXI writes, SBY and depth |
+| `test/debug_triggers_verify.py` | Sdtrig triggers, Debug 1.0 SBA, hardware trace ingress and formal checks |
+| `test/platform_sim.py`, `test/irq_dma_torture.py` | PLIC/ACLINT SSWI/CDC platform bring-up and 4H/8H concurrent IRQ + coherent DMA torture |
+| `test/syntheke_fpga_uart_verify.py` | Syntheke protocol negotiation, FPGA memory replacement, Verilator lint, and UART/PLIC E2E |
+
 Full campaigns and software matrices are separate from the initial RTL build and can take hours.
+Pass `--formal-layers` to `build-ditdah-a1` to generate separated SystemVerilog formal bind files (`formal/`) without polluting simulation RTL.
 Use [Makefile](../Makefile) for component gates, output overrides and prerequisites.
 `FORMAL_JOBS` controls independent proof partitions; `SOFTWARE_JOBS` controls software schedules.
 These settings do not automatically parallelize one simulated processor.

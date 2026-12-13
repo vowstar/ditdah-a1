@@ -10,14 +10,10 @@
 /test/**/*.xml
 /test/**/*.log
 /test/**/*.fst
-/test/**/*.fsdb
 /test/**/*.vcd
 /test/**/__pycache__/
 /test/**/.pytest_cache/
-/test/**/ucli.key
-/test/**/novas.*
-/test/**/verdiLog/
-/test/**/xrun.*
+witness.vcd
 
 # Python
 __pycache__/
@@ -34,17 +30,3 @@ __pycache__/
 # Local environment
 .env
 .env.*
-
-# Commercial verification output
-jgproj/
-jgproject/
-vcst_rtdb/
-novas.*
-*.vcf
-jg.log
-vcf.log
-*.jg.log
-verdiLog/
-DVEfiles/
-ucli.key
-witness.vcd
