@@ -14,11 +14,16 @@ object DitDahA1RegisterFile:
       writes: Seq[(Referable[Bool], Referable[UInt], Referable[UInt])])(
       using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Seq[Referable[UInt]] =
     val registers = Seq.fill(if zero then 31 else 32)(if zero then RegInit(0.U(width)) else Reg(UInt(width)))
+    def orTree(values: Seq[Referable[Bits]]): Referable[Bits] =
+      if values.size == 1 then values.head
+      else
+        val (left, right) = values.splitAt(values.size / 2)
+        orTree(left) | orTree(right)
     val outputs = addresses.map { address =>
-      val value = Wire(UInt(width))
-      value := 0.U(width)
-      for i <- registers.indices do when(address === (i + (if zero then 1 else 0)).U(5)) { value := registers(i) }
-      value
+      orTree(registers.indices.map { i =>
+        val selected = address === (i + (if zero then 1 else 0)).U(5)
+        selected.?(registers(i).asBits, 0.B(width))
+      }).asUInt
     }
     for (enable, address, data) <- writes; i <- registers.indices do
       when(enable & (address === (i + (if zero then 1 else 0)).U(5))) { registers(i) := data.asBits.bits(width - 1, 0).asUInt }

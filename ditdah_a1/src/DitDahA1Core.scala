@@ -30,6 +30,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       debug.entryPc := io.debug.get.entryPc
       debug.exceptionPc := io.debug.get.exceptionPc
       io.debug.get.mode := debug.mode
+      io.debug.get.haltedByReq := debug.haltedByReq
     }
     io.hwTrace.foreach(_ :<>= backend.io.hwTrace.get)
     if parameter.enableInterrupts then backend.io.interrupts.get :<= io.interrupts.get
@@ -76,15 +77,26 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       translation.io.reset := io.reset
       translation.io.state :<= backend.io.translationState.get
       translation.io.cancelInstruction := backend.io.redirect
-      if parameter.hasTranslationCache then translation.io.invalidate.get := backend.io.invalidateTranslation.get
+      // A masked-off PPN bit can hide a mode switch from the raw write-data check.
+      val changedMode = if parameter.hasTranslationCache && parameter.asidBits != 0 &&
+          parameter.virtualAddressBits == 48 && parameter.physicalAddressBits < 56 && !parameter.enableHypervisorMode then
+        val previousSv48 = RegInit(false.B)
+        val retained = RegInit(false.B)
+        val sv48 = backend.io.translationState.get.satp.asBits.bit(60)
+        val maintenance = backend.io.translationMaintenance.get
+        previousSv48 := sv48
+        retained := maintenance.valid & !maintenance.fence & !backend.io.invalidateTranslation.get
+        retained & (previousSv48 ^ sv48)
+      else false.B
+      if parameter.hasTranslationCache then translation.io.invalidate.get := backend.io.invalidateTranslation.get | changedMode
       if parameter.preciseTranslationMaintenance then translation.io.maintenance.get :<= backend.io.translationMaintenance.get
       if parameter.pmpEntries != 0 then translation.io.pmp.get :<= backend.io.pmp.get
       translation.io.ports(0) :<>= frontend.io.translation.get
-      frontend.io.translationLocalReady.foreach(_ := translation.io.instructionLocalReady.get)
-      frontend.io.translationLocalResponseValid.foreach(_ := translation.io.instructionLocalResponseValid.get)
+      frontend.io.translationLocalReady.foreach(_ := translation.io.instructionLocalReady.get & !changedMode)
+      frontend.io.translationLocalResponseValid.foreach(_ := translation.io.instructionLocalResponseValid.get & !changedMode)
       val dataTranslation = backend.io.translation.get
       translation.io.ports(1).request :<>= dataTranslation.request
-      translation.io.ports(1).response.ready := dataTranslation.response.ready
+      translation.io.ports(1).response.ready := dataTranslation.response.ready & translation.io.registeredDataValid
       dataTranslation.response.valid := translation.io.registeredDataValid
       dataTranslation.response.bits :<= translation.io.registeredDataResponse
       iTlbMissWire.foreach(_ := translation.io.iTlbMiss.get)

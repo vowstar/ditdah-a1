@@ -50,13 +50,6 @@ object DitDahA1Ecc:
       val (left, right) = bits.splitAt(bits.size / 2)
       orTree(left) | orTree(right)
 
-  private def andTree(bits: Seq[Referable[Bool]])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
-    if bits.isEmpty then true.B
-    else if bits.size == 1 then bits.head
-    else
-      val (left, right) = bits.splitAt(bits.size / 2)
-      andTree(left) & andTree(right)
-
   private def packBits(bits: Seq[Referable[Bool]])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
     bits.reverse.map[Referable[Bits]](_.asBits).reduce(_ ## _).asUInt
 
@@ -89,15 +82,13 @@ object DitDahA1Ecc:
     val sec = anyErr & oddParity
     val ded = anyErr & !oddParity
 
-    val correctedData = (0 until dataBits).map { j =>
-      val col = cols(j)
-      val hit = andTree((0 until checkBits).map(r => if ((col >> r) & 1) == 1 then synBits(r) else !synBits(r)))
-      dBits.bit(j) ^ hit
-    }
-    val correctedCheck = (0 until checkBits).map { r =>
-      val hit = andTree((0 until checkBits).map(b => if b == r then synBits(b) else !synBits(b)))
-      cBits.bit(r) ^ hit
-    }
+    val low = syndrome.asBits.bits(3, 0)
+    val high = syndrome.asBits.bits(checkBits - 1, 4)
+    val lowMatch = Seq.tabulate(16)(k => low === k.B(4))
+    val highMatch = Seq.tabulate(1 << (checkBits - 4))(k => high === k.B(checkBits - 4))
+    def hit(column: Int): Referable[Bool] = lowMatch(column & 15) & highMatch(column >> 4)
+    val correctedData = (0 until dataBits).map(j => dBits.bit(j) ^ hit(cols(j)))
+    val correctedCheck = (0 until checkBits).map(r => cBits.bit(r) ^ hit(1 << r))
     (packBits(correctedData), packBits(correctedCheck), syndrome, sec, ded)
 
 class DitDahA1Ecc64IO(parameter: DitDahA1Parameter) extends HWBundle(parameter):

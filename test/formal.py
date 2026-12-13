@@ -5390,12 +5390,16 @@ def hypervisor_csr_case(parameters, source):
     host_ppn = (1 << (parameters['physicalAddressBits'] - 12)) - 1
     asid_ppn = (1 << (44 + parameters.get('asidBits', 0))) - 1
     for address, name in ((0x180, 'satp'), (0x280, 'vsatp'), (0x680, 'hgatp')):
-        mask = (15 << 60) | (host_ppn & ~3 if name == 'hgatp' else asid_ppn)
-        fits = f"writeData[43:0] <= 44'h{host_ppn:x}" if name == 'satp' else "1'b1"
-        unsupported = f'translationState_{name}'
+        ppn_mask = host_ppn & ~3 if name == 'hgatp' else (host_ppn | (((1 << parameters.get('asidBits', 0)) - 1) << 44) if name == 'satp' else asid_ppn)
+        mask = (15 << 60) | ppn_mask
+        if name == 'satp':
+            unsupported = f'translationState_{name}'
+        else:
+            unsupported = (f"(virtualMode ? translationState_{name} : ((translationState_{name} & 64'hf000000000000000) | (writeData & 64'h{ppn_mask:x})))"
+                           if name == 'vsatp' else f"((translationState_{name} & 64'hf000000000000000) | (writeData & 64'h{ppn_mask:x}))")
         body += f"""
   wire [63:0] hc_next_{name} = !write || hc_write_address != 12'h{address:x} ? translationState_{name} :
-    writeData[63:60] == 0 ? 0 : paged_mode(writeData[63:60]) && ({fits}) ? writeData & 64'h{mask:x} : {unsupported};
+    writeData[63:60] == 0 ? 0 : paged_mode(writeData[63:60]) ? writeData & 64'h{mask:x} : {unsupported};
   always @(posedge clock) if (hc_past)
     assert(translationState_{name} == ($past(reset) ? 0 : $past(hc_next_{name})));
 """
@@ -9693,11 +9697,16 @@ endmodule''', 1)
                 row, port = bank + '_0', owner or 0
                 guest = f'{row}_guest == ports_{port}_request_bits_virtualMode'
                 identity = next(wire for wire in re.findall(r'wire\s+\w+\s*=[^;]+;', original) if guest in wire)
-                granule = re.search(rf'& \(~{row}_gPaged \|[^;]+?\)(?=\s*& \({row}_asid|\s*;)', original).group()
-                refill = re.search(r'refillAllowed <= ~\(invalidate \| maintenance_valid\) & [^;]+;', original).group()
-                stored = re.search(rf'{row}_pte <= [^;]+;', original).group()
+                granule_m = re.search(rf'& \(~{row}_gPaged \|[^;]+?\)(?=\s*& \({row}_asid|\s*;)', original)
+                if granule_m:
+                    granule_pair = ('mutation-cache-granule', granule_m.group(), '')
+                else:
+                    ign_m = re.search(rf'{row}_ignore <=\s*[^;]+;', original)
+                    granule_pair = ('mutation-cache-granule', ign_m.group(), f"{row}_ignore <= 4'hf;")
+                refill = re.search(r'refillAllowed <=\s*~\(invalidate \| maintenance_valid\) & [^;]+;', original).group()
+                stored = re.search(rf'{row}_pte <=\s*[^;]+;', original).group()
                 cleared = re.search(rf'if \(invalidate\)(?: begin)?\s+{valid} <=|{valid} <=\s*~invalidate\b', original).group()
-                checks += [('mutation-cache-guest', identity, identity.replace(guest, "1'h1")), ('mutation-cache-granule', granule, ''),
+                checks += [('mutation-cache-guest', identity, identity.replace(guest, "1'h1")), granule_pair,
                            ('mutation-cache-refill', refill, refill.replace('~(invalidate | maintenance_valid)', "1'h1")),
                            ('mutation-cache-flush', cleared, cleared.replace('invalidate', "1'h0")),
                            ('mutation-cache-global', stored, stored[:-1] + " | (memory_response_bits_data & 64'h20);")]

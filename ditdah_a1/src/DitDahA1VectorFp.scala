@@ -269,8 +269,8 @@ object VectorFpDecode:
   private def checkOverlap(vd: Referable[UInt], vs1: Referable[UInt], vs2: Referable[UInt],
       lmul: Referable[UInt], wideLmul: Referable[UInt], vm: Referable[Bool],
       kind: Referable[UInt], wid: Referable[Bool], nar: Referable[Bool], wideVs2: Referable[Bool],
-      readsVs1: Referable[Bool], readsVs2: Referable[Bool], writesMask: Referable[Bool],
-      vstartZero: Referable[Bool])
+      readsVs1: Referable[Bool], readsVs2: Referable[Bool], readsVd: Referable[Bool],
+      writesMask: Referable[Bool], isWidenRed: Referable[Bool], vstartZero: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): Referable[Bool] =
     val isRed      = kind === VectorFpOp.KindReduction.U(3)
     val isMvFS     = kind === VectorFpOp.KindMvFS.U(3)
@@ -307,9 +307,13 @@ object VectorFpDecode:
     val nRegs6 = (0.B(2) ## nRegs.asBits).asUInt
 
     val vdWideHi6   = (vd6 + nRegs6).asBits.bits(5, 0).asUInt
+    val vs2WideHi6 = (vs2_6 + nRegs6).asBits.bits(5, 0).asUInt
+    val mixedVs = wideVs2 & readsVs1 & ((vs1 === vs2) | (lmulGe1 & (vs1_6 === vs2WideHi6)))
+    val mixedSeed = isWidenRed & (vs1_6 >= vs2_6) & (vs1_6 < vs2WideHi6)
+    val mixedAcc = wid & readsVd & lmulGe1 & ((vs2_6 === vdWideHi6) | (readsVs1 & (vs1_6 === vdWideHi6)))
+    val maskSourceBad = !vm & ((readsVs1 & (vs1 === 0.U(5))) | (readsVs2 & (vs2 === 0.U(5))))
     val wVs2Bad     = wid & !wideVs2 & readsVs2 & lmulGe1.?((vs2_6 >= vd6) & (vs2_6 < vdWideHi6), vs2 === vd)
     val wVs1Bad     = wid & readsVs1 & lmulGe1.?((vs1_6 >= vd6) & (vs1_6 < vdWideHi6), vs1 === vd)
-    val vs2WideHi6  = (vs2_6 + nRegs6).asBits.bits(5, 0).asUInt
     val vs2WideEnd6 = (vs2WideHi6 + nRegs6).asBits.bits(5, 0).asUInt
     val nVs2Bad     = nar & lmulGe1 & (vd6 >= vs2WideHi6) & (vd6 < vs2WideEnd6)
     val lmulGt1     = (lmul >= 1.U(3)) & (lmul <= 3.U(3))
@@ -317,7 +321,7 @@ object VectorFpDecode:
     val maskVs1Bad  = writesMask & readsVs1 & lmulGt1 & (vd6 > vs1_6) & (vd6 < (vs1_6 + nRegs6).asBits.bits(5, 0).asUInt)
 
     emulOk & vdAlignOk & vs2AlignOk & vs1AlignOk &
-      !maskOverlapBad & !slideOverlapBad & !vstartBad &
+      !mixedVs & !mixedSeed & !mixedAcc & !maskSourceBad & !maskOverlapBad & !slideOverlapBad & !vstartBad &
       !wVs2Bad & !wVs1Bad & !nVs2Bad & !maskVs2Bad & !maskVs1Bad
 
   def decode(parameter: DitDahA1Parameter, insn: Referable[UInt],
@@ -365,7 +369,7 @@ object VectorFpDecode:
     val sewOk      = cvtHit.?(cvtSewOk, pSewOk)
 
     val overlapOk = checkOverlap(vd, vs1, vs2, lmul, wideLmul, vm, kind, wid, nar,
-      wideVs2, readsVs1, readsVs2, writesMask, vstartZero)
+      wideVs2, readsVs1, readsVs2, readsVd, writesMask, isWidenRed, vstartZero)
     val legal = hit & fpEnabled & !vill & (frm <= 4.U(3)) & sewOk & overlapOk
 
     DecodedVectorFp(

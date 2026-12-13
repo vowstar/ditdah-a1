@@ -120,23 +120,6 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
           else (lineHi >= minLine.U(58)) & (lineHi <= maxLine.U(58))
       }.reduce(_ | _)
 
-    def incFast58(x: Referable[UInt])(using Block): Referable[UInt] =
-      val slices = Seq((0, 7), (8, 15), (16, 23), (24, 31), (32, 39), (40, 47), (48, 55), (56, 57))
-      val parts = slices.map { case (lo, hi) =>
-        val w = hi - lo + 1
-        val seg = x.asBits.bits(hi, lo).asUInt
-        val segInc = (seg + 1.U(w)).asBits.bits(w - 1, 0).asUInt
-        val allOnes = seg === ((BigInt(1) << w) - 1).U(w)
-        (seg, segInc, allOnes)
-      }
-      val carries = parts.indices.map { i =>
-        if i == 0 then true.B
-        else parts.take(i).map(_._3).reduce(_ & _)
-      }
-      parts.zip(carries).reverse.map { case ((seg, segInc, _), c) =>
-        c.?(segInc, seg).asBits
-      }.reduce(_ ## _).asUInt
-
     def advanceBurst(
       addr: Referable[UInt],
       burst: Referable[UInt],
@@ -144,23 +127,21 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       aMask6: Referable[UInt],
       wm10: Referable[UInt]
     )(using Block): (Referable[UInt], Referable[UInt], Referable[Bool]) =
-      val lo6 = (addr.asBits.bits(5, 0) & aMask6.asBits).asUInt
-      val incrSum7 = ((0.B(1) ## lo6.asBits).asUInt + step7).asBits.bits(6, 0).asUInt
-      val incrCarry = incrSum7.asBits.bit(6)
-      val curHi58 = addr.asBits.bits(63, 6).asUInt
-      val nextHi58 = incFast58(curHi58)
-      val incrHi58 = incrCarry.?(nextHi58, curHi58)
-      val incrNext = (incrHi58.asBits ## incrSum7.asBits.bits(5, 0)).asUInt
-      val lo10 = addr.asBits.bits(9, 0).asUInt
-      val wrapSum10 = (lo10 + (0.B(3) ## step7.asBits).asUInt).asBits.bits(9, 0).asUInt
-      val wrapLo10 = (wrapSum10.asBits & wm10.asBits) | (lo10.asBits & ~wm10.asBits)
-      val wrapNext = (addr.asBits.bits(63, 10) ## wrapLo10).asUInt
-      val wrapCrossed = wrapLo10.bits(9, 6) =/= lo10.asBits.bits(9, 6)
+      val offset = addr.asBits.bits(11, 0)
+      val lo6 = offset.bits(5, 0) & aMask6.asBits
+      val incrSum7 = ((0.B(1) ## lo6).asUInt + step7).asBits.bits(6, 0)
+      val incrCarry = incrSum7.bit(6)
+      val hi6 = offset.bits(11, 6)
+      val nextHi6 = incrCarry.?((hi6.asUInt + 1.U(6)).asBits.bits(5, 0), hi6)
+      val incremented = nextHi6 ## incrSum7.bits(5, 0)
+      val wrapMask = 0.B(2) ## wm10.asBits
+      val wrapped = (incremented & wrapMask) | (offset & ~wrapMask)
       val isFixed = burst === 0.U(2)
       val isWrap = burst === 2.U(2)
-      val nextAddr = isFixed.?(addr, isWrap.?(wrapNext, incrNext))
+      val nextOffset = isFixed.?(offset, isWrap.?(wrapped, incremented))
+      val nextAddr = (addr.asBits.bits(63, 12) ## nextOffset).asUInt
       val nextLine = (nextAddr.asBits.bits(63, 6) ## 0.B(6)).asUInt
-      val crossedLine = isFixed.?(false.B, isWrap.?(wrapCrossed, incrCarry))
+      val crossedLine = isFixed.?(false.B, isWrap.?(wrapped.bits(9, 6) =/= offset.bits(9, 6), incrCarry))
       (nextAddr, nextLine, crossedLine)
 
     def isLegalBurst(addr: Referable[UInt], burst: Referable[UInt], sz: Referable[UInt], len: Referable[UInt])
@@ -170,18 +151,44 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       val isWrap = burst === 2.U(2)
       val wrapLenOk = (len === 1.U(8)) | (len === 3.U(8)) | (len === 7.U(8)) | (len === 15.U(8))
       val addrAligned = (addr.asBits.bits(5, 0) & ~alignMask6(sz, axiSizeLog).asBits) === 0.B(6)
-      (sz <= axiSizeLog.U(3)) & (isIncr | isFixed | (isWrap & wrapLenOk & addrAligned))
+      // (len << s) <= ~addr[11:0] holds iff len <= (~addr[11:0]) >> s, avoiding dynamic shifters.
+      val invOff12 = ~addr.asBits.bits(11, 0)
+      val incrFits = (0 to axiSizeLog).map { s =>
+        val limitW = 12 - s
+        val fits =
+          if limitW > 9 then
+            (invOff12.bits(11, s + 8) =/= 0.B(limitW - 8)) | (len <= invOff12.bits(s + 7, s).asUInt)
+          else if limitW == 9 then
+            invOff12.bit(11) | (len <= invOff12.bits(10, s).asUInt)
+          else if limitW == 8 then
+            len <= invOff12.bits(11, s).asUInt
+          else if limitW == 7 then
+            !len.asBits.bit(7) & (len.asBits.bits(6, 0).asUInt <= invOff12.bits(11, s).asUInt)
+          else
+            (len.asBits.bits(7, limitW) === 0.B(8 - limitW)) &
+              (len.asBits.bits(limitW - 1, 0).asUInt <= invOff12.bits(11, s).asUInt)
+        (sz === s.U(3)) & fits
+      }.reduce(_ | _)
+      (sz <= axiSizeLog.U(3)) & ((isIncr & incrFits) | (isFixed & (len <= 15.U(8))) |
+        (isWrap & wrapLenOk & addrAligned))
 
     def isMultiLineBurst(addr: Referable[UInt], burst: Referable[UInt], sz: Referable[UInt], len: Referable[UInt])
       (using Block): Referable[Bool] =
       val wm10 = wrapMask10(sz, len, axiSizeLog)
-      val lo6 = (addr.asBits.bits(5, 0) & alignMask6(sz, axiSizeLog).asBits).asUInt
-      val span = Wire(UInt(14))
-      span := (0.B(6) ## len.asBits).asUInt
-      for s <- 1 to axiSizeLog do
-        when(sz === s.U(3)) { span := (0.B(6 - s) ## len.asBits ## 0.B(s)).asUInt }
-      val endOff = ((0.B(8) ## lo6.asBits).asUInt + span).asBits.bits(13, 0).asUInt
-      val incrMulti = endOff.asBits.bits(13, 6) =/= 0.B(8)
+      // (len << s) > ~addr[5:0] holds iff len > (~addr[5:0]) >> s.
+      val invOff6 = ~addr.asBits.bits(5, 0)
+      val incrMulti = (0 to axiSizeLog).map { s =>
+        val limitW = 6 - s
+        val multi =
+          if limitW == 0 then
+            len =/= 0.U(8)
+          else if limitW == 1 then
+            (len.asBits.bits(7, 1) =/= 0.B(7)) | (len.asBits.bit(0) & !invOff6.bit(5))
+          else
+            (len.asBits.bits(7, limitW) =/= 0.B(8 - limitW)) |
+              (len.asBits.bits(limitW - 1, 0).asUInt > invOff6.bits(5, s).asUInt)
+        (sz === s.U(3)) & multi
+      }.reduce(_ | _)
       val wrapMulti = wm10.asBits.bits(9, 6) =/= 0.B(4)
       (burst === 0.U(2)).?(false.B, (burst === 2.U(2)).?(wrapMulti, incrMulti))
 
@@ -204,6 +211,8 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     val sLen = Seq.fill(maxOut)(RegInit(0.U(8)))
     val sSize = Seq.fill(maxOut)(RegInit(0.U(3)))
     val sBurst = Seq.fill(maxOut)(RegInit(1.U(2)))
+    val sNonMod = Seq.fill(maxOut)(RegInit(false.B))
+    val sPrivileged = Seq.fill(maxOut)(RegInit(false.B))
     val sStep = Seq.fill(maxOut)(RegInit(1.U(7)))
     val sAlignMask = Seq.fill(maxOut)(RegInit(63.U(6)))
     val sWrapMask = Seq.fill(maxOut)(RegInit(1.U(10)))
@@ -274,6 +283,8 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
           sLen(s) := axi.ar.bits.len
           sSize(s) := axi.ar.bits.size
           sBurst(s) := axi.ar.bits.burst
+          sNonMod(s) := !axi.ar.bits.cache.asBits.bit(1)
+          sPrivileged(s) := axi.ar.bits.prot.asBits.bit(0)
           sStep(s) := beatStep7(axi.ar.bits.size, axiSizeLog)
           sAlignMask(s) := alignMask6(axi.ar.bits.size, axiSizeLog)
           sWrapMask(s) := wrapMask10(axi.ar.bits.size, axi.ar.bits.len, axiSizeLog)
@@ -303,6 +314,8 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
           sLen(s) := axi.aw.bits.len
           sSize(s) := axi.aw.bits.size
           sBurst(s) := axi.aw.bits.burst
+          sNonMod(s) := !axi.aw.bits.cache.asBits.bit(1)
+          sPrivileged(s) := axi.aw.bits.prot.asBits.bit(0)
           sStep(s) := beatStep7(axi.aw.bits.size, axiSizeLog)
           sAlignMask(s) := alignMask6(axi.aw.bits.size, axiSizeLog)
           sWrapMask(s) := wrapMask10(axi.aw.bits.size, axi.aw.bits.len, axiSizeLog)
@@ -334,9 +347,9 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
           val samePage = sLineAddr(k).asBits.bits(paHi, 12) === sLineAddr(s).asBits.bits(paHi, 12)
           val sameLine = samePage & (sLineAddr(k).asBits.bits(11, 6) === sLineAddr(s).asBits.bits(11, 6))
           val kInFlight = (sState(k) === 2.U(4)) | (sState(k) === 6.U(4)) | (sState(k) === 7.U(4))
+          val pendingFixed = (sState(k) === 3.U(4)) & sNonMod(k) & (sBurst(k) === 0.U(2)) & (sBeat(k) =/= sLen(k))
           val kOlderActive = sOlderAll(s).bit(k) &
-            ((sState(k) === 1.U(4)) | (sState(k) === 2.U(4)) | (sState(k) === 4.U(4)) |
-              (sState(k) === 5.U(4)) | (sState(k) === 6.U(4)) | (sState(k) === 7.U(4)))
+            ((sState(k) === 1.U(4)) | kInFlight | pendingFixed | (sState(k) === 4.U(4)) | (sState(k) === 5.U(4)))
           val kOlderMulti = sOlderAll(s).bit(k) & sMultiLine(k) &
             (sState(k) =/= 0.U(4)) & (sState(k) =/= 8.U(4)) &
             !((sState(k) === 3.U(4)) & (sBeat(k) === sLen(k)))
@@ -357,11 +370,14 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       reqLock.?(true.B, rawReqCands.reduce(_ | _))
 
     val reqIsWr = Wire(Bool()); reqIsWr := sState(0) === 5.U(4)
+    val reqPrivileged = Wire(Bool())
+    reqPrivileged := sPrivileged.head
     val reqLineAddr = Wire(UInt(64)); reqLineAddr := sLineAddr(0)
     val reqTxn = Wire(UInt(lp.txnIdBits)); reqTxn := slotTxnId(0)
     for s <- 1 until maxOut do
       when(reqSlot === s.U(slotBits)) {
         reqIsWr := sState(s) === 5.U(4)
+        reqPrivileged := sPrivileged(s)
         reqLineAddr := sLineAddr(s)
         reqTxn := slotTxnId(s)
       }
@@ -378,7 +394,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     io.link.req.bits.atomicOp := 0.U(5)
     io.link.req.bits.pbmt := 0.U(2)
     io.link.req.bits.fetch := false.B
-    io.link.req.bits.privileged := true.B
+    io.link.req.bits.privileged := reqPrivileged
     io.link.req.bits.scEligible := false.B
     io.link.req.bits.write := reqIsWr
     io.link.req.bits.cacheOp := 0.U(2)
@@ -388,15 +404,6 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
         reqLock := false.B
         if maxOut > 1 then
           reqRr := (reqSlot + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt
-        for s <- 0 until maxOut do
-          when(reqSlot === s.U(slotBits)) {
-            when(sState(s) === 1.U(4)) {
-              sState(s) := 2.U(4)
-            }.otherwise {
-              sLinkBeat(s) := 0.U(beatBits)
-              sState(s) := 6.U(4)
-            }
-          }
       }.otherwise {
         reqLock := true.B
         reqLockSlot := reqSlot
@@ -422,7 +429,11 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     }
 
     // Single shared per-slot burst advancement (reused by both RD_SEND_R and WR_COLLECT_W)
-    val slotAdv = (0 until maxOut).map(s => advanceBurst(sAddr(s), sBurst(s), sStep(s), sAlignMask(s), sWrapMask(s)))
+    val slotAdv = (0 until maxOut).map { s =>
+      val (nextAddr, nextLine, crossedLine) = advanceBurst(sAddr(s), sBurst(s), sStep(s), sAlignMask(s), sWrapMask(s))
+      val fixedNonMod = sNonMod(s) & (sBurst(s) === 0.U(2))
+      (nextAddr, nextLine, crossedLine | fixedNonMod)
+    }
 
     // -----------------------------------------------------------------------
     // RD_SEND_R (state 3): stream AXI R beats (OOO across different ARIDs,
@@ -505,10 +516,8 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     axi.w.ready := wSlotInCollect
 
     val wFire = axi.w.valid & wSlotInCollect
-    val wLastNow = (0 until maxOut).map(s =>
-      (wCurSlot === s.U(slotBits)) & (axi.w.bits.last | (sBeat(s) === sLen(s)))).reduce(_ | _)
     val wPush = acceptAw
-    val wPop = wFire & wLastNow
+    val wPop = wFire & axi.w.bits.last
     when(wPush) {
       for i <- 0 until maxOut do when(wTail === i.U(slotBits)) { wFifo(i) := freeSlot }
       if maxOut > 1 then wTail := (wTail + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt
@@ -522,10 +531,16 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     when(wFire) {
       for s <- 0 until maxOut do
         when(wCurSlot === s.U(slotBits)) {
+          val expectedLast = sBeat(s) === sLen(s)
+          val mismatch = axi.w.bits.last ^ expectedLast
+          // A missing WLAST holds the FIFO head and discards data until the next WLAST.
+          when(mismatch) {
+            sFault(s) := true.B
+          }
           val wrSliceIdx = if (64 / axiBytes) == 1 then 0.U(1) else sAddr(s).asBits.bits(5, axiSizeLog).asUInt
           for b <- 0 until (64 / axiBytes) do
             val hitSlice = if (64 / axiBytes) == 1 then true.B else wrSliceIdx === b.U(6 - axiSizeLog)
-            when(hitSlice) {
+            when(hitSlice & sBurstOk(s) & !sFault(s) & !mismatch) {
               for w <- 0 until axiWords do
                 val slot = b * axiWords + w
                 val wd = axi.w.bits.data.asBits.bits(w * 64 + 63, w * 64).asUInt
@@ -533,15 +548,9 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
                 sLineBuf(s)(slot) := mergeWord(sLineBuf(s)(slot), wd, ws)
                 sMaskBuf(s)(slot) := (sMaskBuf(s)(slot).asBits | ws.asBits).asUInt
             }
-          val isLastW = axi.w.bits.last | (sBeat(s) === sLen(s))
-          val (nextAddr, nextLine, rawCrossed) = slotAdv(s)
-          val crossedLine = !isLastW & rawCrossed
-          val linePmaOk = sBurstOk(s) & pmaAllowed(sLineAddr(s), true)
-          when(!isLastW) {
-            sAddr(s) := nextAddr
-            sBeat(s) := (sBeat(s) + 1.U(8)).asBits.bits(7, 0).asUInt
-          }
-          when(isLastW) {
+          val (nextAddr, nextLine, crossedLine) = slotAdv(s)
+          val linePmaOk = sBurstOk(s) & !sFault(s) & !mismatch & pmaAllowed(sLineAddr(s), true)
+          when(axi.w.bits.last) {
             sWrDone(s) := true.B
             when(linePmaOk) {
               sState(s) := 5.U(4)
@@ -549,7 +558,10 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
               sFault(s) := true.B
               sState(s) := 8.U(4)
             }
-          }.otherwise {
+          }
+          when(!axi.w.bits.last & !expectedLast) {
+            sAddr(s) := nextAddr
+            sBeat(s) := (sBeat(s) + 1.U(8)).asBits.bits(7, 0).asUInt
             when(crossedLine) {
               when(linePmaOk) {
                 sState(s) := 5.U(4)
@@ -568,11 +580,10 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
     // -----------------------------------------------------------------------
     val datOutLock = RegInit(false.B)
     val datOutLockSlot = RegInit(0.U(slotBits))
+    val datOutRr = RegInit(0.U(slotBits))
     val datOutCands = (0 until maxOut).map(s => sState(s) === 6.U(4))
     val datOutSlot = if maxOut == 1 then 0.U(1) else
-      datOutLock.?(datOutLockSlot, datOutCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(slotBits)) {
-        case (p, (v, i)) => v.?(i.U(slotBits), p)
-      })
+      datOutLock.?(datOutLockSlot, DitDahA1MemoryArbiter.select(datOutCands, datOutRr))
     val datOutValid = if maxOut == 1 then datOutCands.head else
       datOutLock.?(true.B, datOutCands.reduce(_ | _))
 
@@ -621,6 +632,7 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       when(io.link.datOut.ready) {
         when(dCurBeat === (lineBeats - 1).U(beatBits)) {
           datOutLock := false.B
+          if maxOut > 1 then datOutRr := (datOutSlot + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt
           for s <- 0 until maxOut do
             when(datOutSlot === s.U(slotBits)) {
               sLinkBeat(s) := 0.U(beatBits)
@@ -694,10 +706,19 @@ object DitDahA1DmaCoherenceBridge extends Generator[DitDahA1Parameter, DitDahA1U
       }
     }
 
+    // Keep the arbitrated grant out of the per-slot response and collection mux chains.
+    when(reqValid & io.link.req.ready) {
+      for s <- 0 until maxOut do
+        when(reqSlot === s.U(slotBits)) {
+          sState(s) := sIsWr(s).?(6.U(4), 2.U(4))
+          when(sIsWr(s)) { sLinkBeat(s) := 0.U(beatBits) }
+        }
+    }
+
     DitDahA1InterconnectFormal.dmaBridge(
       parameter, io, sState, sIsWr, sWrDone, sAddr, sStartAddr, sLineAddr, sId, sLen, sSize, sBurst,
       sStep, sAlignMask, sWrapMask, sBeat, sBurstOk,
-      sOlderAll, sOlderSameId, reqLock, reqLockSlot, datOutLock, datOutLockSlot, rLock, rLockSlot, rSlot, bLock, bLockSlot,
+      sOlderAll, sOlderSameId, reqLock, reqLockSlot, datOutLock, datOutLockSlot, rLock, rLockSlot, rSlot, bLock, bLockSlot, bSlot,
       wCnt, wFifo, wHead, wTail
     )
 
@@ -828,7 +849,7 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
       when(d.last) { state := 2.U(4) }
     }
 
-    val setWaitStaleWbPorts = Seq.fill(nPorts)(Wire(Bool()))
+    val snpTransfers = Seq.fill(nPorts)(Wire(Bool()))
     // Per-port wiring between clusterLinks(p), memLinks(p), and the DMA coordinator
     for p <- 0 until nPorts do
       val cl = io.clusterLinks(p)
@@ -858,7 +879,9 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
 
       // 2. Intercept SnpResp on cl.rspOut (always drain!)
       cl.rspOut.ready := true.B
-      when(cl.rspOut.valid & isTarget & ((state === 2.U(4)) | (state === 3.U(4))) & (cl.rspOut.bits.txnId === dmaSnpTxn)) {
+      val snooping = isTarget & ((state === 2.U(4)) | (state === 3.U(4)))
+      val snpRspFire = snooping & cl.rspOut.valid & cl.rspOut.ready & (cl.rspOut.bits.txnId === dmaSnpTxn)
+      when(snpRspFire) {
         gotSnpRsp := true.B
         when(cl.rspOut.bits.dirty) {
           snpWasDirty := true.B
@@ -866,12 +889,11 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
         }
       }
 
-      // 3. REQ channel -> memLinks(p).req (stall-locked 2-to-1 mux; block non-WB in states 2/4/6 for bounded drain,
-      //    and unblock cl.req while waitStaleWb drains an uncancelled in-flight WriteBackFull ahead of DMA DRAM access)
+      // Stale writebacks may drain without reopening the DMA line to other requests.
       val blockAddr = dmaActive.?(dmaReq.addr, io.dmaLink.req.bits.addr)
       val blockPortHit = dmaActive.?(isTarget, portOfAddr(io.dmaLink.req.bits.addr) === p.U(portBits))
       val drainBlock = ((state === 2.U(4)) | (state === 4.U(4)) | (state === 6.U(4))) & !waitStaleWb & isTarget & !clIsWb
-      val sameLineBlock = (dmaActive | dmaAcceptNow) & !waitStaleWb & blockPortHit & sameLine(cl.req.bits.addr, blockAddr) & !clIsWb
+      val sameLineBlock = (dmaActive | dmaAcceptNow) & blockPortHit & sameLine(cl.req.bits.addr, blockAddr) & !clIsWb
       val clLineBlocked = !clReqLocked & (sameLineBlock | drainBlock | snpDrive)
       val dmaMemReady = !waitStaleWb & inflightZero & !clIsWb
       val dmaMemReqV = isTarget & ((state === 4.U(4)) | (state === 6.U(4))) & ((reqLock & reqLockDma) | dmaMemReady)
@@ -884,9 +906,7 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
         sawStaleWb := true.B
         waitStaleWb := false.B
       }
-      val setWaitStaleWb = cl.rspOut.valid & isTarget & ((state === 2.U(4)) | (state === 3.U(4))) &
-        (cl.rspOut.bits.txnId === dmaSnpTxn) & cl.rspOut.bits.exclusiveOk & !sawStaleWb & !staleWbFireNow
-      setWaitStaleWbPorts(p) := setWaitStaleWb
+      val setWaitStaleWb = snpRspFire & cl.rspOut.bits.exclusiveOk & !sawStaleWb & !staleWbFireNow
       when(setWaitStaleWb) { waitStaleWb := true.B }
 
       mm.req.valid := useDmaReq | useClReq
@@ -904,7 +924,7 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
         mm.req.bits.atomicOp := 0.U(5)
         mm.req.bits.pbmt := 0.U(2)
         mm.req.bits.fetch := false.B
-        mm.req.bits.privileged := true.B
+        mm.req.bits.privileged := dmaReq.privileged
         mm.req.bits.scEligible := false.B
         mm.req.bits.write := isWb
         mm.req.bits.cacheOp := 0.U(2)
@@ -953,7 +973,11 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
       }
       cl.datOut.ready := isSnpDat | (useClDat & mm.datOut.ready)
 
-      when(cl.datOut.valid & isSnpDat & isTarget & ((state === 2.U(4)) | (state === 3.U(4))) & (cl.datOut.bits.txnId === dmaSnpTxn)) {
+      val snpDatFire = snooping & cl.datOut.valid & cl.datOut.ready & isSnpDat & (cl.datOut.bits.txnId === dmaSnpTxn)
+      snpTransfers(p) := snpRspFire | snpDatFire
+      when((snpRspFire & cl.rspOut.bits.fault) | (snpDatFire & cl.datOut.bits.fault)) { fault := true.B }
+      when(snpDatFire) {
+        expectSnpDat := true.B
         for b <- 0 until lineBeats do
           when(cl.datOut.bits.beat === b.U(beatBits)) { baseLine(b) := cl.datOut.bits.data }
         when(cl.datOut.bits.dirty) { snpWasDirty := true.B }
@@ -1032,9 +1056,14 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
       }
 
     // Complete WAIT_SNP (state 3): wait until SnpResp (and any dirty SnpRespData) arrived and any stale WB drained
-    val setWaitStaleWbNow = setWaitStaleWbPorts.foldLeft[Referable[Bool]](false.B)(_ | _)
-    val snpDataDone = gotSnpRsp & (!expectSnpDat | gotSnpDat) & !waitStaleWb & !setWaitStaleWbNow
-    when((state === 3.U(4)) & snpDataDone) {
+    val snpTransferNow = snpTransfers.foldLeft[Referable[Bool]](false.B)(_ | _)
+    val snpDataDone = gotSnpRsp & (!expectSnpDat | gotSnpDat) & !waitStaleWb & !snpTransferNow
+    val snpDone = (state === 3.U(4)) & snpDataDone
+    when(snpDone & fault) {
+      beat := 0.U(beatBits)
+      state := dmaIsWr.?(10.U(4), 9.U(4))
+    }
+    when(snpDone & !fault) {
       beat := 0.U(beatBits)
       when(dmaIsWr) {
         when(fullMask) {
@@ -1075,7 +1104,7 @@ object DitDahA1SingleClusterDmaCoord extends Generator[DitDahA1Parameter, DitDah
     io.dmaLink.datIn.bits.dstId := dmaReq.srcId
     io.dmaLink.datIn.bits.beat := beat
     io.dmaLink.datIn.bits.last := beat === (lineBeats - 1).U(beatBits)
-    io.dmaLink.datIn.bits.data := dmaRetBeat
+    io.dmaLink.datIn.bits.data := fault.?(0.U(dataBits), dmaRetBeat)
     io.dmaLink.datIn.bits.mask := allMask
     io.dmaLink.datIn.bits.dirty := false.B
     io.dmaLink.datIn.bits.fault := fault

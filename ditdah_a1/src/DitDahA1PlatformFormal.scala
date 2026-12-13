@@ -45,19 +45,16 @@ object DitDahA1PlatformFormal:
         io.memory.response.valid, io.memory.response.ready, respBits, 74, "plic_mem_resp_stable"
       )
 
-      for ctx <- 0 until numContexts do
-        val anyAbove = (0 until numSources).map(s => pending(s) & enables(ctx)(s) & (priorities(s) > thresholds(ctx))).reduce(_ | _)
-        DitDahA1Formal.assertActive(notify(ctx) === anyAbove, s"plic_notify_exact_ctx_$ctx")
-        DitDahA1Formal.assertActive(!notify(ctx) | (bestPrio(ctx) > thresholds(ctx)), s"plic_best_above_thresh_ctx_$ctx")
-        DitDahA1Formal.assertActive(!notify(ctx) | (bestSrc(ctx) >= 1.U(srcIdBits)), s"plic_best_src_nonzero_ctx_$ctx")
-        // Verify bestSrc is highest priority with lowest-ID tie-break
-        for s <- 0 until numSources do
-          val isBest = notify(ctx) & (bestSrc(ctx) === (s + 1).U(srcIdBits))
-          DitDahA1Formal.assertActive(!isBest | (pending(s) & enables(ctx)(s) & (priorities(s) === bestPrio(ctx))), s"plic_best_valid_c${ctx}_s${s}")
-          for t <- 0 until numSources if t != s do
-            val candT = pending(t) & enables(ctx)(t)
-            val beats = if t < s then priorities(t) >= priorities(s) else priorities(t) > priorities(s)
-            DitDahA1Formal.assertActive(!(isBest & candT) | !beats, s"plic_best_prio_c${ctx}_s${s}_t${t}")
+      def winner(lo: Int, hi: Int, ctx: Int): (Referable[UInt], Referable[UInt]) =
+        if hi - lo == 1 then
+          val eligible = pending(lo) & enables(ctx)(lo) & (priorities(lo) =/= 0.U(prioBits))
+          (eligible.?(priorities(lo), 0.U(prioBits)), eligible.?((lo + 1).U(srcIdBits), 0.U(srcIdBits)))
+        else
+          val mid = (lo + hi) / 2
+          val (lp, li) = winner(lo, mid, ctx)
+          val (rp, ri) = winner(mid, hi, ctx)
+          val left = lp >= rp
+          (left.?(lp, rp), left.?(li, ri))
 
       val prevClaim = RegInit(false.B)
       val prevClaimId = RegInit(0.U(srcIdBits))
@@ -74,23 +71,52 @@ object DitDahA1PlatformFormal:
         DitDahA1Formal.assertActive(!wasClaimed | (!pending(s) & inService(s)), s"plic_claim_updates_state_s$s")
         val wasCompleted = (prevCompleteId === (s + 1).U(srcIdBits)) & !wasClaimed
         DitDahA1Formal.assertActive(!wasCompleted | !inService(s), s"plic_complete_clears_in_service_s$s")
-        // Gateway must not re-pend a source while it is in-service
-        DitDahA1Formal.assertActive(!(prevInService(s) & !prevPending(s)) | !pending(s), s"plic_no_repend_in_service_s$s")
+        // Gateway must not re-pend a source while it remains in-service (level rearm allowed on completion)
+        DitDahA1Formal.assertActive(!(prevInService(s) & !prevPending(s) & !wasCompleted) | !pending(s), s"plic_no_repend_in_service_s$s")
 
       // RISC-V PLIC §7: claim is independent of priority threshold (polling works when notify == 0)
       val req = io.memory.request.bits
       val accepted = io.memory.request.valid & io.memory.request.ready
       val wordAccess = (req.size === 2.U(3)) & (req.address.asBits.bits(1, 0) === 0.B(2)) & !req.fetch & !req.atomic
       val offset = req.address.asBits.bits(25, 0).asUInt
+      val resp = io.memory.response
+      val prevTag = Reg(UInt(8))
+      prevTag := req.tag
+      val readOk = resp.valid & !resp.bits.fault & resp.bits.last & (resp.bits.tag === prevTag)
       val prevSrc0Rd = RegInit(false.B)
       prevSrc0Rd := accepted & wordAccess & !req.write & (offset === 0.U(26))
-      DitDahA1Formal.assertActive(!prevSrc0Rd | (io.memory.response.bits.data === 0.U(64)), "plic_src0_prio_zero")
-      for ctx <- 0 until numContexts do
-        val claimHit = accepted & wordAccess & !req.write & (offset === (0x200004 + 0x1000 * ctx).U(26))
+      DitDahA1Formal.assertActive(!prevSrc0Rd | (readOk & (resp.bits.data === 0.U(64))), "plic_src0_prio_zero")
+
+      val wWord = req.data.asBits.bits(31, 0).asUInt
+      val events = (0 until numContexts).map { ctx =>
+        val hit = accepted & wordAccess & (offset === (0x200004 + 0x1000 * ctx).U(26))
+        val claimHit = hit & !req.write
+        val (highest, id) = winner(0, numSources, ctx)
+        val claim = claimHit & (id =/= 0.U(srcIdBits))
+        val enabledId = (0 until numSources).map(s => enables(ctx)(s) & (wWord === (s + 1).U(32))).reduce(_ | _)
+        val complete = hit & req.write & (req.mask === 15.U(8)) & enabledId
+        DitDahA1Formal.assertActive(notify(ctx) === (highest > thresholds(ctx)), s"plic_notify_exact_ctx_$ctx")
+        DitDahA1Formal.assertActive((bestSrc(ctx) === id) & (bestPrio(ctx) === highest), s"plic_best_pending_ctx_$ctx")
         DitDahA1Formal.assertActive(
-          !(claimHit & (bestSrc(ctx) =/= 0.U(srcIdBits))) | (claimFired & (claimId === bestSrc(ctx))),
+          !claimHit | ((claimId === id) & (!claim | (claimCtx === ctx.U(ctxBits)))),
           s"plic_claim_ignores_threshold_ctx_$ctx"
         )
+        val prevClaimHit = RegInit(false.B)
+        val prevWinner = Reg(UInt(srcIdBits))
+        prevClaimHit := claimHit
+        prevWinner := id
+        DitDahA1Formal.assertActive(
+          !prevClaimHit | (readOk & (resp.bits.data === (0.B(64 - srcIdBits) ## prevWinner.asBits).asUInt)),
+          s"plic_claim_read_data_ctx_$ctx"
+        )
+        (claim, complete)
+      }
+      val expectClaim = events.map(_._1).reduce(_ | _)
+      val expectComplete = events.map(_._2).reduce(_ | _)
+      DitDahA1Formal.assertActive((claimFired === expectClaim) & (expectClaim | (claimId === 0.U(srcIdBits))), "plic_claim_exact")
+      DitDahA1Formal.assertActive(
+        completeId === expectComplete.?(wWord.asBits.bits(srcIdBits - 1, 0).asUInt, 0.U(srcIdBits)), "plic_complete_exact"
+      )
 
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(claimFired, "plic_cover_claim_fire")
@@ -133,6 +159,9 @@ object DitDahA1PlatformFormal:
         val base = parameter.localInterruptBase.get
         val req = io.memory.request.bits
         val accepted = io.memory.request.valid & io.memory.request.ready
+        val prevTag = Reg(UInt(8))
+        prevTag := req.tag
+        val resp = io.memory.response
         val permitted = !req.fetch & !req.atomic
         val word = (req.size === 2.U(3)) & (!req.write | (req.mask === 15.U(8)))
         for h <- 0 until parameter.hartCount do
@@ -140,7 +169,8 @@ object DitDahA1PlatformFormal:
           val prevSswiRd = RegInit(false.B)
           prevSswiRd := accepted & permitted & !req.write & sswiHit
           DitDahA1Formal.assertActive(
-            !prevSswiRd | (!io.memory.response.bits.fault & (io.memory.response.bits.data === 0.U(64))),
+            !prevSswiRd | (resp.valid & resp.bits.last & (resp.bits.tag === prevTag) &
+              !resp.bits.fault & (resp.bits.data === 0.U(64))),
             s"aclint_sswi_reads_zero_h$h"
           )
           val sswiWr1 = accepted & permitted & req.write & sswiHit & req.data.asBits.bit(0)

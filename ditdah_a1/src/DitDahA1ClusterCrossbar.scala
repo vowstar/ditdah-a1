@@ -53,6 +53,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
     val coreReqReady = Seq.fill(localHarts)(Wire(Bool()))
     val coreReqBits = Seq.fill(localHarts)(Wire(new ClusterBankReq(parameter)))
     val coreIsCacheable = Seq.fill(localHarts)(Wire(Bool()))
+    val bypassAllowed = Seq.fill(localHarts)(Wire(Bool()))
     val coreBankSel = Seq.fill(localHarts)(Wire(UInt(2)))
 
     for h <- 0 until localHarts do
@@ -73,12 +74,14 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       coreReqBits(h).hartId := h.U(2)
       coreReqBits(h).clientKind := sel
       coreReqBits(h).mem :<= dPort.request.bits
-      coreReqBits(h).wideData.foreach(_ := io.wideMem.get(h).request.bits.data)
-      coreReqBits(h).wideMask.foreach(_ := io.wideMem.get(h).request.bits.mask)
+      coreReqBits(h).wideData.foreach(_ := 0.U(parameter.vectorMemBits))
+      coreReqBits(h).wideMask.foreach(_ := 0.U(parameter.vectorMemBytes))
       when(sel === 0.U(2)) { coreReqBits(h).mem :<= iPort.request.bits }
       io.wideMem.foreach { wp =>
         when(sel === 2.U(2)) {
           val wr = wp(h).request.bits
+          coreReqBits(h).wideData.get := wr.data
+          coreReqBits(h).wideMask.get := wr.mask
           val b = coreReqBits(h).mem
           b.address := wr.address
           b.data := wr.data.asBits.bits(63, 0).asUInt
@@ -133,9 +136,14 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         ((mr.size === 6.U(3)) & (addrLow === 0.B(6))) |
         mr.wide.getOrElse(false.B)
       val fastPerm = (mr.cacheOperation =/= 0.U(2)) | fastAligned
-      val pmaOk = (mr.cacheOperation === 2.U(2)) | DitDahA1Memory.permitted(parameter, mr)
-      val isCmoRam = (mr.cacheOperation === 3.U(2)) & isCacheRam & !isDbg & !isLoc & pmaOk
-      coreIsCacheable(h) := (isCacheableRegion & (pbmt === 0.U(2)) & !isDev & !isDbg & !isLoc & fastPerm & pmaOk) | isCmoRam
+      val permitted = DitDahA1Memory.permitted(parameter, mr)
+      val pmaOk = (mr.cacheOperation === 2.U(2)) | permitted
+      val dbgAllowed = DitDahA1Memory.debugWindow(parameter, mr.address, mr.size) &
+        (mr.cacheOperation === 0.U(2)) & (pbmt =/= 3.U(2))
+      bypassAllowed(h) := (permitted | dbgAllowed) & !mr.atomic & (mr.size <= 3.U(3))
+      val isCmoRam = (mr.cacheOperation === 3.U(2)) & isCacheRam
+      val cacheAccess = isCacheableRegion & (pbmt === 0.U(2)) & !isDev & fastPerm
+      coreIsCacheable(h) := ((cacheAccess | isCmoRam) & !isDbg & !isLoc) & pmaOk
       coreBankSel(h) := mr.address.asBits.bits(7, 6).asUInt
 
     // -----------------------------------------------------------------------
@@ -146,29 +154,14 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
     val bypReq = Reg(new ClusterBankReq(parameter))
     val bypFault = RegInit(false.B)
     val bypData = RegInit(0.U(64))
+    val bypReqFire = Wire(Bool()); bypReqFire := false.B
+    val bypDatFire = Wire(Bool()); bypDatFire := false.B
 
     val bypReqValids = (0 until localHarts).map(h => coreReqValid(h) & !coreIsCacheable(h))
     val bypRr = RegInit(0.U(2))
     val bypSel = if localHarts == 1 then 0.U(2) else DitDahA1MemoryArbiter.select(bypReqValids, bypRr)
     val bypAny = bypReqValids.reduce(_ | _)
     val bypAccept = (bypState === 0.U(3)) & bypAny
-
-    when(bypAccept) {
-      bypReq :<= coreReqBits(0)
-      for h <- 1 until localHarts do when(bypSel === h.U(2)) { bypReq :<= coreReqBits(h) }
-      val chosenMem = Wire(new MemoryRequest(parameter))
-      chosenMem :<= coreReqBits(0).mem
-      for h <- 1 until localHarts do when(bypSel === h.U(2)) { chosenMem :<= coreReqBits(h).mem }
-      val dbgAllowed = DitDahA1Memory.debugWindow(parameter, chosenMem.address, chosenMem.size) &
-        (chosenMem.cacheOperation === 0.U(2)) & (chosenMem.pbmt.getOrElse(0.U(2)) =/= 3.U(2))
-      val allowed = (DitDahA1Memory.permitted(parameter, chosenMem) | dbgAllowed) &
-        !chosenMem.atomic & (chosenMem.size <= 3.U(3))
-      bypFault := !allowed
-      bypData := 0.U(64)
-      bypState := (allowed & (chosenMem.cacheOperation =/= 3.U(2))).?(1.U(3), 4.U(3))
-      if localHarts > 1 then
-        bypRr := (bypSel === (localHarts - 1).U(2)).?(0.U(2), (bypSel + 1.U(2)).asBits.bits(1, 0).asUInt)
-    }
 
     // -----------------------------------------------------------------------
     // 3. 4x4 Non-Blocking Bank Request Arbitration (PA[7:6] interleaved!)
@@ -202,7 +195,9 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
     }
 
     for h <- 0 until localHarts do
-      val bankReady = (0 until 4).map(b => (coreBankSel(h) === b.U(2)) & (bankGrant(b)._1 === h.U(2)) & io.bankReq(b).ready).reduce(_ | _)
+      val bankReady = balancedReduce((0 until 4).map { b =>
+        ((coreBankSel(h) === b.U(2)) & io.bankReq(b).ready) & (bankGrant(b)._1 === h.U(2))
+      })(_ | _)
       val bypReady = (bypState === 0.U(3)) & (bypSel === h.U(2))
       coreReqReady(h) := coreIsCacheable(h).?(bankReady, bypReady)
 
@@ -240,10 +235,11 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       for kind <- 0 until (if parameter.hasNativeVectorMemory then 3 else 2) do
         val lockValid = RegInit(false.B)
         val lockSrc = RegInit(0.U(3)) // 0..3 = bank, 4 = bypass
+        val respRr = RegInit(0.U(3))
         val cands = (0 until 4).map(b =>
           io.bankResp(b).valid & (io.bankResp(b).bits.hartId === h.U(2)) & (io.bankResp(b).bits.clientKind === kind.U(2))
         ) :+ ((bypState === 4.U(3)) & (bypReq.hartId === h.U(2)) & (bypReq.clientKind === kind.U(2)))
-        val chosen = lockValid.?(lockSrc, DitDahA1MemoryArbiter.select(cands, 0.U(3)))
+        val chosen = lockValid.?(lockSrc, DitDahA1MemoryArbiter.select(cands, respRr))
         val anyC = lockValid.?(
           (0 until 5).map(s => (lockSrc === s.U(3)) & cands(s)).reduce(_ | _),
           cands.reduce(_ | _))
@@ -297,8 +293,10 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         when(anyC & (chosen === 4.U(3)) & sinkReady) { bypRespReady := true.B }
 
         when(anyC) {
-          when(sinkReady & respLast) { lockValid := false.B }
-            .otherwise { lockValid := true.B; lockSrc := chosen }
+          when(sinkReady & respLast) {
+            lockValid := false.B
+            respRr := (chosen === 4.U(3)).?(0.U(3), (chosen + 1.U(3)).asBits.bits(2, 0).asUInt)
+          }.otherwise { lockValid := true.B; lockSrc := chosen }
         }
 
     for b <- 0 until 4 do io.bankResp(b).ready := bankRespReady(b)
@@ -437,7 +435,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
               pReqLock := false.B
               pReqRr := (pReqSel === (nReqSrc - 1).U(srcBits)).?(0.U(srcBits), (pReqSel + 1.U(srcBits)).asBits.bits(srcBits - 1, 0).asUInt)
               if hasByp then
-                when(pReqSel === banksHere.size.U(srcBits)) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
+                when(pReqSel === banksHere.size.U(srcBits)) { bypReqFire := true.B }
             }.otherwise {
               pReqLock := true.B
               pReqLockSrc := pReqSel
@@ -503,8 +501,8 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
               outPort.datOut.bits.dstId := 4.U(link.nodeIdBits)
               outPort.datOut.bits.beat := 0.U(link.beatBits)
               outPort.datOut.bits.last := true.B
-              outPort.datOut.bits.data := (0.B(dataBits - 64) ## bypReq.mem.data.asBits).asUInt
-              outPort.datOut.bits.mask := (0.B(dataBytes - 8) ## bypReq.mem.mask.asBits).asUInt
+              outPort.datOut.bits.data := bypReq.mem.data
+              outPort.datOut.bits.mask := bypReq.mem.mask
               outPort.datOut.bits.dirty := false.B
               outPort.datOut.bits.fault := false.B
               outPort.datOut.bits.exclusiveOk := false.B
@@ -513,7 +511,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
             io.bankLink(b).datOut.ready := pDatAny & (pDatSel === idx.U(srcBits)) & outPort.datOut.ready
           when(pDatAny) {
             when(outPort.datOut.ready) {
-              if hasByp then when(pDatSel === banksHere.size.U(srcBits)) { bypState := 3.U(3) }
+              if hasByp then when(pDatSel === banksHere.size.U(srcBits)) { bypDatFire := true.B }
               when(outPort.datOut.bits.last) {
                 pDatLock := false.B
                 pDatRr := (pDatSel === (nReqSrc - 1).U(srcBits)).?(0.U(srcBits), (pDatSel + 1.U(srcBits)).asBits.bits(srcBits - 1, 0).asUInt)
@@ -534,11 +532,6 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         for b <- banksHere do
           io.bankLink(b).rspIn.valid := outPort.rspIn.valid & !pRspIsByp & (if banksHere.size == 1 then true.B else pRspBank === b.U(2))
           io.bankLink(b).rspIn.bits :<= outPort.rspIn.bits
-        if hasByp then
-          when(outPort.rspIn.valid & pRspIsByp & (bypState === 3.U(3))) {
-            bypFault := outPort.rspIn.bits.fault
-            bypState := 4.U(3)
-          }
 
         val pDatIsByp = if hasByp then outPort.datIn.bits.txnId.asBits.bit(link.txnIdBits - 1) else false.B
         val pDatBank = outPort.datIn.bits.txnId.asBits.bits(3, 2).asUInt
@@ -546,12 +539,6 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         for b <- banksHere do
           io.bankLink(b).datIn.valid := outPort.datIn.valid & !pDatIsByp & (if banksHere.size == 1 then true.B else pDatBank === b.U(2))
           io.bankLink(b).datIn.bits :<= outPort.datIn.bits
-        if hasByp then
-          when(outPort.datIn.valid & pDatIsByp & (bypState === 3.U(3))) {
-            bypData := outPort.datIn.bits.data.asBits.bits(63, 0).asUInt
-            bypFault := outPort.datIn.bits.fault
-            bypState := 4.U(3)
-          }
     else
       // REQ (5-to-1 stall-locked RR: banks 0..3 + bypass=4; bypass uses txnId[5]=1)
       val reqLock = RegInit(false.B)
@@ -587,7 +574,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         when(io.link.req.ready) {
           reqLock := false.B
           reqRr := (reqSel === 4.U(3)).?(0.U(3), (reqSel + 1.U(3)).asBits.bits(2, 0).asUInt)
-          when(reqSel === 4.U(3)) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
+          when(reqSel === 4.U(3)) { bypReqFire := true.B }
         }.otherwise {
           reqLock := true.B
           reqLockSrc := reqSel
@@ -645,8 +632,8 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
         io.link.datOut.bits.dstId := 4.U(link.nodeIdBits)
         io.link.datOut.bits.beat := 0.U(link.beatBits)
         io.link.datOut.bits.last := true.B
-        io.link.datOut.bits.data := (0.B(dataBits - 64) ## bypReq.mem.data.asBits).asUInt
-        io.link.datOut.bits.mask := (0.B(dataBytes - 8) ## bypReq.mem.mask.asBits).asUInt
+        io.link.datOut.bits.data := bypReq.mem.data
+        io.link.datOut.bits.mask := bypReq.mem.mask
         io.link.datOut.bits.dirty := false.B
         io.link.datOut.bits.fault := false.B
         io.link.datOut.bits.exclusiveOk := false.B
@@ -654,7 +641,7 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       for b <- 0 until 4 do io.bankLink(b).datOut.ready := (datSel === b.U(3)) & io.link.datOut.ready
       when(datAny) {
         when(io.link.datOut.ready) {
-          when(datSel === 4.U(3)) { bypState := 3.U(3) }
+          when(datSel === 4.U(3)) { bypDatFire := true.B }
           when(io.link.datOut.bits.last) {
             datLock := false.B
             datRr := (datSel === 4.U(3)).?(0.U(3), (datSel + 1.U(3)).asBits.bits(2, 0).asUInt)
@@ -675,10 +662,6 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       for b <- 0 until 4 do
         io.bankLink(b).rspIn.valid := io.link.rspIn.valid & !rspInIsByp & (rspInBank === b.U(2))
         io.bankLink(b).rspIn.bits :<= io.link.rspIn.bits
-      when(io.link.rspIn.valid & rspInIsByp & (bypState === 3.U(3))) {
-        bypFault := io.link.rspIn.bits.fault
-        bypState := 4.U(3)
-      }
 
       val datInIsByp = io.link.datIn.bits.txnId.asBits.bit(link.txnIdBits - 1)
       val datInBank = io.link.datIn.bits.txnId.asBits.bits(3, 2).asUInt
@@ -686,22 +669,47 @@ object DitDahA1ClusterCrossbar extends Generator[DitDahA1Parameter, DitDahA1Unit
       for b <- 0 until 4 do
         io.bankLink(b).datIn.valid := io.link.datIn.valid & !datInIsByp & (datInBank === b.U(2))
         io.bankLink(b).datIn.bits :<= io.link.datIn.bits
-      when(io.link.datIn.valid & datInIsByp & (bypState === 3.U(3))) {
-        bypData := io.link.datIn.bits.data.asBits.bits(63, 0).asUInt
-        bypFault := io.link.datIn.bits.fault
-        bypState := 4.U(3)
-      }
+
+    val bypLink = io.memLinks.map(_(0)).getOrElse(io.link)
+    val bypRsp = bypLink.rspIn
+    val bypDat = bypLink.datIn
+    val gotRsp = bypRsp.valid & bypRsp.bits.txnId.asBits.bit(link.txnIdBits - 1)
+    val gotDat = bypDat.valid & bypDat.bits.txnId.asBits.bit(link.txnIdBits - 1)
+    val bypDone = RegInit(false.B)
+    val bypCompletion = (gotRsp | gotDat) & (bypReqFire | (bypState === 2.U(3)) | (bypState === 3.U(3)))
+    when(bypReqFire) { bypState := bypReq.mem.write.?(2.U(3), 3.U(3)) }
+    when(bypDatFire) { bypState := 3.U(3) }
+    when(bypCompletion) {
+      bypDone := true.B
+      bypFault := (gotRsp & bypRsp.bits.fault) | (gotDat & bypDat.bits.fault)
+      when(gotDat) { bypData := bypDat.bits.data.asBits.bits(63, 0).asUInt }
+    }
+    when((bypDone | bypCompletion) & (bypDatFire | (bypReqFire & !bypReq.mem.write) | (bypState === 3.U(3)))) {
+      bypDone := false.B
+      bypState := 4.U(3)
+    }
+    when(bypAccept) {
+      bypReq :<= coreReqBits(0)
+      for h <- 1 until localHarts do when(bypSel === h.U(2)) { bypReq :<= coreReqBits(h) }
+      val chosen = (0 until localHarts).map(h => bypSel === h.U(2))
+      val issue = chosen.indices.map(h => bypassAllowed(h) & (coreReqBits(h).mem.cacheOperation =/= 3.U(2)))
+      bypFault := !balancedReduce(chosen.indices.map(h => chosen(h) & bypassAllowed(h)))(_ | _)
+      bypData := 0.U(64)
+      bypState := balancedReduce(chosen.indices.map(h => chosen(h) & issue(h)))(_ | _).?(1.U(3), 4.U(3))
+      if localHarts > 1 then
+        bypRr := (bypSel === (localHarts - 1).U(2)).?(0.U(2), (bypSel + 1.U(2)).asBits.bits(1, 0).asUInt)
+    }
 
     io.idle.foreach { xbarIdle =>
-      val noCoreReq = !coreReqValid.map[Referable[Bool]](identity).reduce(_ | _)
-      val noBankIo = !(0 until 4).map[Referable[Bool]](b => io.bankReq(b).valid | io.bankResp(b).valid).reduce(_ | _)
-      val noProbe = !(0 until localHarts).map[Referable[Bool]](h => io.probe(h).request.valid | io.probe(h).response.valid).reduce(_ | _)
+      val noCoreReq = !balancedReduce(coreReqValid.map[Referable[Bool]](identity))(_ | _)
+      val noBankResp = !balancedReduce((0 until 4).map[Referable[Bool]](b => io.bankResp(b).valid))(_ | _)
+      val noProbe = !balancedReduce((0 until localHarts).map(h => io.probe(h).request.valid | io.probe(h).response.valid))(_ | _)
       def linkQuiet(lp: Referable[CoherentLinkPort]): Referable[Bool] =
-        !lp.req.valid & !lp.snp.valid & !lp.rspOut.valid & !lp.rspIn.valid & !lp.datOut.valid & !lp.datIn.valid
+        !((lp.req.valid | lp.snp.valid) | (lp.rspOut.valid | lp.rspIn.valid) | (lp.datOut.valid | lp.datIn.valid))
       val noLinks = if parameter.clusterCount == 1 && parameter.axiMemPorts > 1 then
-        (0 until parameter.axiMemPorts).map[Referable[Bool]](p => linkQuiet(io.memLinks.get(p))).reduce(_ & _)
+        balancedReduce((0 until parameter.axiMemPorts).map(p => linkQuiet(io.memLinks.get(p))))(_ & _)
       else linkQuiet(io.link)
-      xbarIdle := (bypState === 0.U(3)) & noCoreReq & noBankIo & noProbe & noLinks
+      xbarIdle := ((bypState === 0.U(3)) & noCoreReq & noBankResp) & (noProbe & noLinks)
     }
 
     DitDahA1InterconnectFormal.clusterCrossbar(parameter, io, bypAccept, bypState, bypReq, bypFault)

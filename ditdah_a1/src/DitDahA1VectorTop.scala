@@ -812,11 +812,11 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       d0VsetNewTypeOk: Reg[Bool], d0VsetNewVlmax: Reg[UInt], d0VsetOldVlmax: Reg[UInt],
       d0VsetAvlHiZero: Reg[Bool], d0VsetAvlLo: Reg[UInt], d0VstartZero: Reg[Bool],
       d0IntValid: Reg[Bool], d0IntUseScalar: Reg[Bool], d0IntImmZext: Reg[Bool], d0IntIsVrorVi: Reg[Bool],
-      intWidReg: Reg[Bool], intNarReg: Reg[Bool], intWideVs2Reg: Reg[Bool], intMaskDestReg: Reg[Bool],
+      intWidReg: Reg[Bool], intNarReg: Reg[Bool], intWideVs2Reg: Reg[Bool], intWideVdReg: Reg[Bool], intMaskDestReg: Reg[Bool],
       intNeedsVs1Reg: Reg[Bool], intNeedsVs2Reg: Reg[Bool], intExtShiftReg: Reg[UInt],
       d0FpIsOpcode: Reg[Bool], d0FpHitSew: Reg[Bool], fpOpReg: Reg[UInt], fpKindReg: Reg[UInt],
       fpWidReg: Reg[Bool], fpNarReg: Reg[Bool], fpWideVs2Reg: Reg[Bool],
-      fpRdVs1Reg: Reg[Bool], fpRdVs2Reg: Reg[Bool], fpWrMaskReg: Reg[Bool],
+      fpRdVs1Reg: Reg[Bool], fpRdVs2Reg: Reg[Bool], fpRdVdReg: Reg[Bool], fpWrMaskReg: Reg[Bool], fpWidenRedReg: Reg[Bool],
       d0PermMatched: Reg[Bool], permOpReg: Reg[UInt], d0PermCat: Reg[UInt],
       d0LsuIsOp: Reg[Bool], lsuIsStoreReg: Reg[Bool], lsuFofReg: Reg[Bool],
       lsuWholeReg: Reg[Bool], lsuMaskMemReg: Reg[Bool], lsuNfReg: Reg[UInt],
@@ -851,6 +851,13 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val vdAlWFp = regGroupAligned(cVd, d0WideLmulFp)
     val vs2AlWFp = regGroupAligned(cVs2, d0WideLmulFp)
 
+    // Aligned wide groups cover two narrow groups, or one register for fractional LMUL.
+    val mixedVs = (cVs1 === cVs2) | (lmulGe1 & (vs1_6 === vs2End6))
+    val vs1InVs2 = (vs1_6 >= vs2_6) & (vs1_6 < vs2End6)
+    val vs1HighVd = lmulGe1 & (vs1_6 === vdEnd6)
+    val vs2HighVd = lmulGe1 & (vs2_6 === vdEnd6)
+    val maskVs1 = !cVm & (cVs1 === 0.U(5))
+    val maskVs2 = !cVm & (cVs2 === 0.U(5))
     val intLegal = balancedAnd(Seq(
       d0IntValid, !cOldVill, d0VstartZero,
       !(intWidReg | intNarReg) | d0WideEmulOk,
@@ -858,9 +865,12 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       intMaskDestReg | intWidReg.?(vdAlW, vdAlL),
       !intNeedsVs2Reg | (intWideVs2Reg | intNarReg).?(vs2AlW, (intExtShiftReg =/= 0.U(2)).?(true.B, vs2AlL)),
       !intNeedsVs1Reg | vs1AlL,
+      !(intNeedsVs1Reg & maskVs1), !(intNeedsVs2Reg & maskVs2),
+      !((intWideVs2Reg | intNarReg) & intNeedsVs1Reg & mixedVs),
       cVm | intMaskDestReg | (cVd =/= 0.U(5)),
       !(intWidReg & !intWideVs2Reg & intNeedsVs2Reg & (cVs2 === cVd)),
       !(intWidReg & intNeedsVs1Reg & (cVs1 === cVd)),
+      !(intWideVdReg & (vs2HighVd | (intNeedsVs1Reg & vs1HighVd))),
       !(intNarReg & lmulGe1 & (cVd === ((cVs2 + nRegs5).asBits.bits(4, 0).asUInt))),
       !(intMaskDestReg & lmulGt1 & (cVd > cVs2) & (vd6 < vs2End6)),
       !(intMaskDestReg & intNeedsVs1Reg & lmulGt1 & (cVd > cVs1) & (vd6 < vs1End6))
@@ -876,6 +886,9 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       fpIsRed | fpIsMvFS | fpIsMvSF | fpWrMaskReg | fpWidReg.?(vdAlWFp, vdAlL),
       !fpRdVs2Reg | fpIsMvFS | (fpWideVs2Reg | fpNarReg).?(vs2AlWFp, vs2AlL),
       !fpRdVs1Reg | fpIsRed | vs1AlL,
+      !(fpRdVs1Reg & maskVs1), !(fpRdVs2Reg & maskVs2),
+      !(fpWideVs2Reg & fpRdVs1Reg & mixedVs), !(fpWidenRedReg & vs1InVs2),
+      !(fpWidReg & fpRdVdReg & (vs2HighVd | (fpRdVs1Reg & vs1HighVd))),
       !(!cVm & !fpWrMaskReg & !fpIsRed & (cVd === 0.U(5))),
       !(fpIsSl1U & (cVd === cVs2)),
       !(fpWidReg & !fpWideVs2Reg & fpRdVs2Reg & lmulGe1.?((vs2_6 >= vd6) & (vs2_6 < vdEnd6), cVs2 === cVd)),
@@ -890,6 +903,10 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val vs2InVd = (vs2_6 >= vd6) & (vs2_6 < vdEnd6)
     val vs1InVd = (vs1_6 >= vd6) & (vs1_6 < vdEnd6)
     val vdVs1E16Ov = (vd6 < vs1E16End6) & (vs1_6 < vdEnd6)
+    val indexDataOverlap = (vs2_6 < vs1E16End6) & (vs1_6 < vs2End6)
+    val dataMaskOk = maskDestOk & !maskVs2
+    val gatherMaskOk = dataMaskOk & !maskVs1
+    val redSourcesOk = vs2AlL & !maskVs1 & !maskVs2
     val permCatOk = muxTreeBool(d0PermCat, Seq(
       cVm,
       true.B,
@@ -899,13 +916,14 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       cVm & !cVd.asBits.bit(0) & !cVs2.asBits.bit(0),
       cVm & (cVd.asBits.bits(1, 0) === 0.B(2)) & (cVs2.asBits.bits(1, 0) === 0.B(2)),
       cVm & (cVd.asBits.bits(2, 0) === 0.B(3)) & (cVs2.asBits.bits(2, 0) === 0.B(3)),
-      vdAlL & vs2AlL & (cVd =/= cVs2) & maskDestOk,
-      vdAlL & vs2AlL & maskDestOk,
-      vdAlL & vs2AlL & vs1AlL & (cVd =/= cVs2) & (cVd =/= cVs1) & maskDestOk,
-      d0Emul16Ok & vdAlL & vs2AlL & regGroupAligned(cVs1, d0Emul16U3) & (cVd =/= cVs2) & !vdVs1E16Ov & maskDestOk,
-      cVm & vdAlL & vs2AlL & (cVd =/= cVs2) & !vs1InVd,
-      vs2AlL,
-      (cSew < 3.U(2)) & vs2AlL,
+      vdAlL & vs2AlL & (cVd =/= cVs2) & dataMaskOk,
+      vdAlL & vs2AlL & dataMaskOk,
+      vdAlL & vs2AlL & vs1AlL & (cVd =/= cVs2) & (cVd =/= cVs1) & gatherMaskOk,
+      d0Emul16Ok & vdAlL & vs2AlL & regGroupAligned(cVs1, d0Emul16U3) & (cVd =/= cVs2) & !vdVs1E16Ov &
+        ((cSew === 1.U(2)) | !indexDataOverlap) & gatherMaskOk,
+      cVm & vdAlL & vs2AlL & (cVd =/= cVs2) & !vs1InVd & !vs1InVs2,
+      redSourcesOk,
+      (cSew < 3.U(2)) & redSourcesOk & !vs1InVs2,
       false.B
     ))
     val permLegal = d0PermMatched & !cOldVill & d0VstartZero & permCatOk
@@ -917,9 +935,9 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val lsuVs2End = (vs2_7 + (0.B(3) ## d0LsuIdxEmulRegs.asBits).asUInt).asBits.bits(6, 0).asUInt
     val lsuCommonOk = balancedAnd(Seq(
       !cOldVill, !lsuMew, d0LsuEmulEncOk, d0LsuTotDataRegs <= 8.U(7),
-      regGroupAligned2(cVd, lsuEmulLog2Reg), lsuVdEnd <= 32.U(7), lsuIsStoreReg | cVm | (cVd =/= 0.U(5))))
+      regGroupAligned2(cVd, lsuEmulLog2Reg), lsuVdEnd <= 32.U(7), cVm | (cVd =/= 0.U(5))))
     val idxOverlaps = (vd7 < lsuVs2End) & (vs2_7 < lsuVdEnd)
-    val idxOvLegal = lsuIsStoreReg | !idxOverlaps | (
+    val idxOvLegal = !idxOverlaps | (lsuIsStoreReg & (cSew === d0LsuEncEew)) | (!lsuIsStoreReg &
       (lsuNfReg === 0.U(3)) & (
         (cSew === d0LsuEncEew) |
         ((cSew < d0LsuEncEew) & (cVd === cVs2)) |
@@ -931,7 +949,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (cVd.asBits & (0.B(2) ## lsuNfReg.asBits)).asUInt === 0.U(5)))
     val maskMemLegal = balancedAnd(Seq(lsuMaskMemReg, !cOldVill, !lsuMew, lsuNfReg === 0.U(3), cVm, d0LsuEncEew === 0.U(2)))
     val normalLegal = (d0LsuIsUnitNorm | lsuFofReg | lsuStrideS2Reg) & lsuCommonOk
-    val indexedLegal = balancedAnd(Seq(d0LsuIsIndexed, lsuCommonOk, regGroupAligned2(cVs2, d0LsuEmulEncLog2), idxOvLegal))
+    val indexedLegal = balancedAnd(Seq(d0LsuIsIndexed, lsuCommonOk, !maskVs2, regGroupAligned2(cVs2, d0LsuEmulEncLog2), idxOvLegal))
     val lsuLegal = d0LsuIsOp & balancedOr(Seq(wholeLegal, maskMemLegal, normalLegal, indexedLegal))
 
     val idxEmulLt1Ov = d0LsuIsOp & d0LsuIsIndexed & !lsuIsStoreReg & (cSew > d0LsuEncEew) & idxOverlaps & !d0LsuEmulEncGe1
@@ -967,6 +985,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
   private def connectDecodePipeline(
       parameter: DitDahA1Parameter,
       dispatch: Referable[Decoupled[VectorDispatch]],
+      commit: Referable[Decoupled[VectorCommit]],
       flush: Referable[Bool],
       decPopIdle: Referable[Bool],
       decPopQ: Referable[Bool])
@@ -1073,7 +1092,9 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val decQFull = decQCount === decQDepth.U(decQCntBits)
 
     val d1CanAdvance = !decQFull
-    dispatch.ready := (!d1Valid | d1CanAdvance) & !flush
+    val fofPending = RegInit(false.B)
+    val fofTag = Reg(UInt(parameter.vectorQueueIdBits))
+    dispatch.ready := (!d1Valid | d1CanAdvance) & !flush & !fofPending
 
     // D0 decode logic from registered dispatch.bits
     val d0In = dispatch.bits
@@ -1105,6 +1126,11 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val fpD0 = decodeFpDecOps(parameter, d0In.instruction, d0In.csr.vtype)
     val permD0 = decodePermDecOps(d0In.instruction)
     val lsuD0 = decodeLsuDecOps(d0In)
+    when(dispatch.valid & dispatch.ready & lsuD0.isLsuOp & lsuD0.fof) {
+      fofPending := true.B
+      fofTag := d0In.tag
+    }
+    when(flush | (fofPending & commit.valid & commit.ready & (commit.bits.tag === fofTag))) { fofPending := false.B }
     val narrowRegs = emulRegs(c0OldLmul)
     val beatsVal = if wordsShift == 0 then narrowRegs else (narrowRegs.asBits ## 0.B(wordsShift)).asUInt
 
@@ -1151,8 +1177,8 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       d1IsVset, d1IsVsetivli, d1VsetRawLo, d1VsetNewTypeOk, d1VsetNewVlmax, d1VsetOldVlmax,
       d1VsetAvlHiZero, d1VsetAvlLo, d1VstartZero,
       d1IntValid, d1IntUseScalar, d1IntImmZext, d1IntIsVrorVi,
-      d1IntWid, d1IntNar, d1IntWideVs2, d1IntMaskDest, d1IntNeedsVs1, d1IntNeedsVs2, d1IntExtShift,
-      d1FpIsOpcode, d1FpHitSew, d1FpOp, d1FpKind, d1FpWid, d1FpNar, d1FpWideVs2, d1FpRdVs1, d1FpRdVs2, d1FpWrMask,
+      d1IntWid, d1IntNar, d1IntWideVs2, d1IntWideVd, d1IntMaskDest, d1IntNeedsVs1, d1IntNeedsVs2, d1IntExtShift,
+      d1FpIsOpcode, d1FpHitSew, d1FpOp, d1FpKind, d1FpWid, d1FpNar, d1FpWideVs2, d1FpRdVs1, d1FpRdVs2, d1FpRdVd, d1FpWrMask, d1FpWidenRed,
       d1PermMatched, d1PermOp, d1PermCat,
       d1LsuIsOp, d1LsuIsStore, d1LsuFof, d1LsuWhole, d1LsuMaskMem, d1LsuNf,
       d1LsuEncEew, d1LsuStrideS2, d1LsuEmulLog2, d1LsuEmulEncLog2, d1LsuEmulEncOk, d1LsuEmulEncGe1,
@@ -1175,8 +1201,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val d1MaskAlZ = (c1Sew === 0.U(2)).?(d1E0Z, (c1Sew === 1.U(2)).?(d1E1Z, (c1Sew === 2.U(2)).?(d1E2Z, d1E3Z)))
     val d1StreamMaskCmp = if lanes == 8 && wordsShift == 0 then
       d1SelInt & !noBody & d1VstartZero &
-        (d1IntOp >= VectorIntOp.Mseq.U(7)) & (d1IntOp <= VectorIntOp.Msgt.U(7)) &
-        d1Vm & d1MaskAlZ
+        VectorIntOp.isMaskDestOp(d1IntOp) & (d1Vm | d1IntCarryMask) & d1MaskAlZ
     else false.B
     val d1StreamVid = d1SelPerm & !noBody & d1VstartZero &
       (d1PermOp === VectorPermOp.Vid.U(6)) & d1Vm
@@ -1202,7 +1227,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (((0.B(1) ## d1Disp.scalar1.asBits.bits(8, 6)).asUInt + (0.B(1) ## d1LsuLen3.asBits).asUInt) < 8.U(4))
     val fast512Burst = parameter.vectorReadBursts && parameter.vectorMemBits == 512 && parameter.vectorDlen == 512
     val d1FastUnitOk = fast512Burst.B & (nextEngine === EngLsu.U(3)) & !noBody &
-      d1LsuIsUnitNorm & !d1LsuMasked & d1VstartZero & !d1Disp.pointerMask.getOrElse(false.B) &
+      d1LsuIsUnitNorm & (d1LsuNf === 0.U(3)) & !d1LsuMasked & d1VstartZero & !d1Disp.pointerMask.getOrElse(false.B) &
       (d1Disp.scalar1.asBits.bits(5, 0) === 0.B(6)) & d1LsuBeatsOk
     val d1IsFastUnitLoad = d1FastUnitOk & !d1LsuIsStore & !d1LsuFof
     val d1IsFastUnitStore = d1FastUnitOk & d1LsuIsStore
@@ -1289,7 +1314,12 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     d1Entry.vsetVtypeLo := vsetVtypeLo
     d1Entry.noBody := noBody
     d1Entry.vstartNonZero := !d1VstartZero
-    d1Entry.lastBeat := d1LastBeat
+    val beatShift = Integer.numberOfTrailingZeros(lanes) + 3
+    val activeLast = muxTreeUInt(c1Sew, (0 until 4).map(sew =>
+      shiftRightResize(d1VlMinus1, vlBits, beatShift - sew, vlBits)))
+    val laneOp = d1SelInt | (d1SelFp & (d1FpKind === VectorFpOp.KindLane.U(3))) | d1StreamVid
+    d1Entry.lastBeat := (laneOp & !noBody & (activeLast < d1LastBeat)).?(
+      activeLast.asBits.bits(groupBeatBits - 1, 0).asUInt, d1LastBeat)
     d1Entry.vlMinus1 := d1VlMinus1
     d1Entry.intOp := d1StreamVid.?(VectorIntOp.Mv.U(7), d1IntOp)
     d1Entry.intSigned := d1IntSigned
@@ -1338,6 +1368,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     d1Entry.lsuLastBeat := d1LsuLastBeat
     d1Entry.rdMask32 := d1RdMask32
     d1Entry.wrMask32 := d1WrMask32
+    if fast512Burst then DitDahA1VectorFormal.vectorTopFastUnit(parameter, d1Valid, d1Entry)
 
     val d1VsetBypass = d1Valid & d1Disp.csr.vectorEnabled & d1IsVset
     val bypassTake = decQEmpty & d1VsetBypass & decPopIdle
@@ -1685,6 +1716,16 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     // Independent concurrent LSU and Perm execution pipe latches + safe non-speculative load-ahead buffer
     val fast512Burst = parameter.vectorReadBursts && parameter.vectorMemBits == 512 && parameter.vectorDlen == 512
     val lsuActive = RegInit(false.B)
+    // An accepted burst keeps its VRF read port and source registers through flush.
+    val storeBeatsDue = if fast512Burst then
+      val remaining = RegInit(0.U(3))
+      val req = lsu.io.wideMem.request
+      val beat = lsu.io.wideMem.writeBeat.get
+      when(req.valid & req.ready & req.bits.write) { remaining := req.bits.writeLen.get }
+      when(beat.valid & beat.ready) { remaining := (remaining - 1.U(3)).asBits.bits(2, 0).asUInt }
+      remaining =/= 0.U(3)
+    else false.B
+    val drainingStore = storeBeatsDue & !lsuActive
     val lsuDisp = Reg(new VectorDecEntry(parameter))
     val lsuWrBeatBusy = RegInit(0.B(numBusy))
     val lsuRdBeatBusy = RegInit(0.B(numBusy))
@@ -1739,6 +1780,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val streamCommitValid = Wire(Bool()); streamCommitValid := false.B
     val streamCommitTag = Wire(UInt(qIdxBits)); streamCommitTag := 0.U(qIdxBits)
     val streamCommitVd = Wire(UInt(5)); streamCommitVd := 0.U(5)
+    val streamCommitSat = Wire(Bool()); streamCommitSat := false.B
     val streamCommitFp = Wire(Bool()); streamCommitFp := false.B
     val streamCommitFlags = Wire(UInt(5)); streamCommitFlags := 0.U(5)
     val streamPriWrActive = Wire(Bool()); streamPriWrActive := false.B
@@ -1752,7 +1794,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val permLaunchPop = Wire(Bool()); permLaunchPop := false.B
     val laConsumePop = Wire(Bool()); laConsumePop := false.B
     val (decValid, decHead, decQOnlyValid, decQOnlyHead, decQ1Valid, decQ1Head, decIdle) =
-      connectDecodePipeline(parameter, io.dispatch, io.flush, decPopIdle,
+      connectDecodePipeline(parameter, io.dispatch, io.commit, io.flush | drainingStore, decPopIdle,
         decPopQ | lsuLaunchPop | permLaunchPop | vmvXsSnoopFire | vcpopSnoopFire | laConsumePop)
     val streamVs1Addr = RegInit(0.U(addrBits))
     val streamVs2Addr = RegInit(0.U(addrBits))
@@ -1784,7 +1826,12 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       isStreamMaskCmpReg := e.isStreamMaskCmp
       isStreamVidReg := e.isStreamVid
       curStreamRdMask32 := e.rdMask32
-      curStreamWrRem := expandReg32(e.wrMask32)
+      val vd = e.disp.instruction.asBits.bits(11, 7).asUInt
+      val base = if wordsShift == 0 then vd else (vd.asBits ## 0.B(wordsShift)).asUInt
+      val active = (0 until (1 << groupBeatBits)).reverse.map(i =>
+        (e.lastBeat >= i.U(groupBeatBits)).asBits).reduce(_ ## _)
+      val activeWrites = (active.asUInt << base).asBits.bits(numBusy - 1, 0)
+      curStreamWrRem := expandReg32(e.wrMask32) & activeWrites
       vlMinus1Reg := e.vlMinus1
       intOpReg := e.intOp
       intSignedReg := e.intSigned
@@ -1885,24 +1932,48 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       val commitOutFire = io.commit.valid & io.commit.ready
       when(commitOutFire) {
         when(io.commit.bits.fault) { faulted := true.B }
-        for t <- 0 until qDepth do when(commitHeadTag === t.U(qIdxBits)) { commitSlotValid(t) := false.B }
         if qDepth > 1 then commitHeadTag := (commitHeadTag + 1.U(qIdxBits)).asBits.bits(qIdxBits - 1, 0).asUInt
       }
-      def storeCommitSlot(valid: Referable[Bool], bits: Referable[VectorCommit])(using Block): Unit =
-        when(valid & !io.flush) {
-          for t <- 0 until qDepth do
-            when(bits.tag === t.U(qIdxBits)) {
-              commitSlots.ref(t.U(qIdxBits)) :<= bits
-              commitSlotValid(t) := true.B
-            }
+      val writers: Seq[(Referable[Bool], Referable[VectorCommit])] = Seq(
+        (lsuCommitFire, lsuCommit), (permCommitFire, permCommit), (streamCommitValid, streamCommit),
+        (mainCommitFire, mainCommitBits), (vmvXsSnoopFire, vmvXsCommit),
+        (vcpopCommitFire, vcpopCommit), (laCommitFire, laCommit))
+      for t <- 0 until qDepth do
+        val tag = t.U(qIdxBits)
+        val hits = writers.map((valid, bits) => valid & (bits.tag === tag))
+        val write = balancedOr(hits)
+        val retire = commitOutFire & (commitHeadTag === tag)
+        commitSlotValid(t) := write | (commitSlotValid(t) & !retire)
+        DitDahA1Formal.safety(parameter):
+          val collisions = for i <- hits.indices; j <- 0 until i yield hits(i) & hits(j)
+          DitDahA1Formal.assertActive(io.flush | !balancedOr(collisions), s"vtop_unique_commit_$t")
+        def bit(f: Referable[VectorCommit] => Referable[Bool])(using Block): Referable[Bool] =
+          balancedOr(writers.indices.map(i => hits(i) & f(writers(i)._2)))
+        def word(width: Int, f: Referable[VectorCommit] => Referable[UInt])(using Block): Referable[UInt] =
+          oneHotOrUInt(width, writers.indices.map(i => (hits(i), f(writers(i)._2))))
+        when(write & !io.flush) {
+          val dst = commitSlots.ref(tag)
+          dst.tag := tag
+          dst.rdWrite := bit(_.rdWrite)
+          dst.fpWrite.foreach(_ := bit(_.fpWrite.get))
+          dst.rd := word(5, _.rd)
+          dst.scalarResult := word(64, _.scalarResult)
+          dst.writeVtypeVl := bit(_.writeVtypeVl)
+          dst.nextVl := word(vlBits, _.nextVl)
+          dst.nextVtype := word(64, _.nextVtype)
+          dst.writeVstart := bit(_.writeVstart)
+          dst.nextVstart := word(vstartBits, _.nextVstart)
+          dst.setVxsat := bit(_.setVxsat)
+          dst.setVsDirty := bit(_.setVsDirty)
+          dst.fpFlags.foreach(_ := word(5, _.fpFlags.get))
+          dst.setFpDirty.foreach(_ := bit(_.setFpDirty.get))
+          dst.fault := bit(_.fault)
+          dst.cause := word(64, _.cause)
+          dst.tval := word(64, _.tval)
+          dst.guestValue.foreach(_ := word(62, _.guestValue.get))
+          dst.implicitRead.foreach(_ := bit(_.implicitRead.get))
+          dst.gva.foreach(_ := bit(_.gva.get))
         }
-      storeCommitSlot(lsuCommitFire, lsuCommit)
-      storeCommitSlot(permCommitFire, permCommit)
-      storeCommitSlot(streamCommitValid, streamCommit)
-      storeCommitSlot(mainCommitFire, mainCommitBits)
-      storeCommitSlot(vmvXsSnoopFire, vmvXsCommit)
-      storeCommitSlot(vcpopCommitFire, vcpopCommit)
-      storeCommitSlot(laCommitFire, laCommit)
 
       when(io.flush) {
         activeLoaded := false.B
@@ -2117,14 +2188,14 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       permActive & !permDisp.vstartNonZero & decQOnlyHead.isFastUnitLoad &
       ((decQOnlyHead.wrMask32 & (permWrReg32 | permRdReg32)) === 0.B(32))
     val lsuCanLaunch = headIsLsu & inIdleOrStream & !lsuActive & !laArmed & (!permActive | permStoreChainOk | permLoadChainOk) & !laFetching &
-      !(laReady & (hDisp.tag === laTag)) & !laDrainLsuHaz & !lsuStreamHaz & !needPreWait & !blockLaunchOnFault & !io.flush
+      !(laReady & (hDisp.tag === laTag)) & !laDrainLsuHaz & !lsuStreamHaz & !needPreWait & !faultInFlight & !io.flush
     val laCond = if useLaBuf then
-      val headStoreStalled = headIsLsu & decQOnlyHead.isFastUnitStore & decQOnlyHead.lsuFitsPg &
-        (state === SBeatStream.U(6)) & (storeBeat0Busy | !preValidForHead)
+      val headStoreStalled = headIsLsu & decQOnlyHead.isFastUnitStore & (decQOnlyHead.lsuNf === 0.U(3)) &
+        decQOnlyHead.lsuFitsPg & (state === SBeatStream.U(6)) & (storeBeat0Busy | !preValidForHead)
       val nextIsLaCand = decQ1Valid & (decQ1Head.engine === EngLsu.U(3)) & decQ1Head.isFastUnitLoad &
         decQ1Head.lsuFitsPg & (decQ1Head.lsuLastBeat <= 3.U(groupBeatBits))
       headStoreStalled & nextIsLaCand & !lsuActive & !permActive &
-        !laFetching & !laReady & !laDrainActive & !(laTried & (laTag === decQ1Head.disp.tag)) & !blockLaunchOnFault & !io.flush
+        !laFetching & !laReady & !laDrainActive & !(laTried & (laTag === decQ1Head.disp.tag)) & !faultInFlight & !io.flush
     else false.B
     val laLaunch = if useLaBuf then laArmed & laCond else false.B
     laLaunchWire := laLaunch
@@ -2452,6 +2523,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           (qNotEmpty & !lsuBeatBusy, qAddr0, qNotFull)
         else (lsuReader.req.valid, lsuReader.req.bits.addr, !sbAuxReqValid & auxR.req.ready)
         val permReader = perm.io.vrfRead(l)
+        val cancelledRead = Wire(Bool()); cancelledRead := false.B
         val (permReadValid, permReadAddr, permReadReady, permPopOpt, permEffBusyOpt) = if pipelineAux then
           val pQCnt = RegInit(0.U(2))
           val pQAddr0 = Reg(UInt(addrBits))
@@ -2462,9 +2534,14 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           val pBeatBusy = (state === SBeatStream.U(6)) & permIsIntRedActive & pEffBusy
           val pPop = isPermSt & !isLsuAuxRd & permIsIntRedActive & pQNotEmpty & permAuxRdFree & !sbAuxReqValid & !pBeatBusy & auxR.req.ready
           val pPush = isPermSt & !isLsuAuxRd & permIsIntRedActive & permReader.req.valid & pQNotFull
-          when(!isPermSt | !permIsIntRedActive | io.flush) {
-            pQCnt := 0.U(2)
-          }.otherwise {
+          // Return one discarded response per queued request after cancellation.
+          cancelledRead := !isPermSt & pQNotEmpty
+          when(!isPermSt) {
+            when(pQNotEmpty & permReader.resp.ready) {
+              pQCnt := (pQCnt - 1.U(2)).asBits.bits(1, 0).asUInt
+            }
+          }
+          when(isPermSt & !io.flush) {
             pQCnt := ((pQCnt + pPush.?(1.U(2), 0.U(2))) - pPop.?(1.U(2), 0.U(2))).asBits.bits(1, 0).asUInt
             when(pPop) {
               pQAddr0 := (pQCnt === 2.U(2)).?(pQAddr1, permReader.req.bits.addr)
@@ -2488,13 +2565,13 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           isLsuAuxRd.?(lsuReadValid,
             isPermSt.?(permReadValid,
               intAuxWant | (fpAuxRdEn & fpLaneHit))))
-        val sbAddrSel = (lsuActive & lsuDisp.isFastUnitStore & lsu.io.fastWrBurst) |
+        val sbAddrSel = drainingStore | (lsuActive & lsuDisp.isFastUnitStore & lsu.io.fastWrBurst) |
           (inIdleOrStream & !lsuActive & headIsLsu & decQOnlyHead.isFastUnitStore & (!isPermSt | perm.io.readIdle))
         auxR.req.bits.addr := sbAddrSel.?(sbAuxReqAddr,
           isLsuAuxRd.?(lsuReadAddr,
             isPermSt.?(permReadAddr,
               isIntRdSt.?(intAuxHiAddr, fpAuxAddr))))
-        auxR.resp.ready := io.flush | sbAuxOwnsResp.?(sbAuxRespReady,
+        auxR.resp.ready := (io.flush & !storeBeatsDue) | sbAuxOwnsResp.?(sbAuxRespReady,
           isLsuAuxRd.?(lsu.io.vrfRead(l).resp.ready,
             isPermSt.?(perm.io.vrfRead(l).resp.ready,
               (state === SIdle.U(6)) | isIntRdSt | isIntRdWaitSt | (isFpAuxRdResp & fpLaneHit))))
@@ -2503,7 +2580,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         lsu.io.vrfRead(l).resp.valid := isLsuAuxRd & !sbAuxOwnsResp & auxR.resp.valid
         lsu.io.vrfRead(l).resp.bits.data := auxR.resp.bits.data
         permReader.req.ready := isPermSt & !isLsuAuxRd & permReadReady
-        perm.io.vrfRead(l).resp.valid := isPermSt & !isLsuAuxRd & !sbAuxOwnsResp & auxR.resp.valid
+        permReader.resp.valid := cancelledRead | (isPermSt & !isLsuAuxRd & !sbAuxOwnsResp & auxR.resp.valid)
         perm.io.vrfRead(l).resp.bits.data := auxR.resp.bits.data
         if l == 0 then
           val permDirectFire = (if pipelineAux then !permIsIntRedActive else true.B) &
@@ -2623,8 +2700,8 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         DitDahA1VectorFormal.vectorTopStoreSnoop(
           parameter, sbSnoopHitReqPri, sbReqInRem, sbSnoopHitRetryPri, specRetryInRem, sbSnoopHitSpec1Pri, spec1InRem
         )
-        val sbCanSend = lsuActive & sbReq.valid & !sbBeatBusy & r0ActiveAvail & !specBeat1Retry
-        val specBeat1RetryGo = specBeat1Retry & !specBeat1RetryBusy & r0ActiveAvail
+        val sbCanSend = (lsuActive | drainingStore) & sbReq.valid & !sbBeatBusy & r0ActiveAvail & !specBeat1Retry & !io.flush
+        val specBeat1RetryGo = specBeat1Retry & !specBeat1RetryBusy & r0ActiveAvail & !io.flush
         val specBeat1Now = headIsLsu & decQOnlyHead.isFastUnitStore & (decQOnlyHead.lsuLastBeat =/= 0.U(groupBeatBits)) &
           inIdleOrStream & !lsuActive & !laArmed & !laFetching & !laDrainLsuHaz &
           !((state === SBeatStream.U(6)) & storeBeat0Busy) & preValidForHead &
@@ -2632,9 +2709,10 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         val preNeedReq = headStoreWantPre & !prePending & !sbCanSend & !specBeat1Retry & r0IdleAvail
 
         sbAuxReqValid := specBeat1RetryGo | sbCanSend | preNeedReq | specBeat1Now
-        sbAuxReqAddr := lsuActive.?(specBeat1Retry.?(specBeat1Addr, sbReq.bits), preValidForHead.?(headTargetBeat1, headTarget))
+        sbAuxReqAddr := (lsuActive | drainingStore).?(
+          specBeat1Retry.?(specBeat1Addr, sbReq.bits), preValidForHead.?(headTargetBeat1, headTarget))
         sbAuxOwnsResp := storeBeatPend | prePending | specDrain
-        sbAuxRespReady := io.flush.?(true.B, storeBeatPend.?(sbResp.ready, true.B))
+        sbAuxRespReady := !storeBeatPend | sbResp.ready
 
         sbReq.ready := sbSnoopHitReq | (sbCanSend & auxRAllReady)
         sbResp.valid := sbSnoopValid | (storeBeatPend & auxRRespValid)
@@ -2726,10 +2804,12 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           preValid := false.B
           prePending := false.B
           prePendBad := false.B
-          storeBeatPend := false.B
-          specBeat1Retry := false.B
-          sbSnoopValid := false.B
-          specDrain := (storeBeatPend | prePending | specDrain) & !auxRRespValid
+          when(!storeBeatsDue) {
+            storeBeatPend := false.B
+            specBeat1Retry := false.B
+            sbSnoopValid := false.B
+            specDrain := (storeBeatPend | prePending | specDrain) & !auxRRespValid
+          }
         }
         preValidForHead := preValid & (preAddr === headTarget)
         lsu.io.preReadValid.get := preValidForHead
@@ -2872,7 +2952,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (decQOnlyHead.streamClass === curStreamClass) & (curStreamClass =/= 2.U(2)) &
       ((curStreamClass =/= 0.U(2)) | (decQOnlyHead.disp.vtypeLo.asBits.bits(4, 3).asUInt === cSew)) &
       !streamEntryHaz(decQOnlyHead)
-    DitDahA1VectorTopEngines.connectBeatStream(parameter, vrf, fpUnits, fpUnits2, intUnits, intBeat, intOpReg, intSignedReg, disp.scalar1,
+    DitDahA1VectorTopEngines.connectBeatStream(parameter, vrf, fpUnits, fpUnits2, intUnits, intBeat, intOpReg, intSignedReg, intCarryMaskReg, intExtShiftReg, disp.scalar1,
       Seq(intNeedsVs1Reg, intNeedsVs2Reg, intNeedsVdReg), beatActMask, isBeatStreamReg, nextStateTable, disp,
       SBeatStream, SIdle, io.flush, beatIdx, lastBeatReg, rdSent,
       beatV0Mask, fpParActReg, fpParBmReg, sharedBeatV0, sharedBeatAct, v0Full,
@@ -2887,15 +2967,15 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       sqBusyOut, sqPreLsuBusyOut, sqEffBusyOut, sqBusyReg32, streamRdReg32,
       streamPriWrActive, streamPriFullWr, streamPriWrAddr, streamPriWrData,
       dualAuxWrValid, dualAuxWrAddr, dualAuxWrData, dualAuxWrMask, streamDualHeadWire,
-      streamR1Free, streamChainFire, streamCommitValid, streamCommitTag, streamWriteTag, streamCommitVd, streamCommitFp, streamCommitFlags)
+      streamR1Free, streamChainFire, streamCommitValid, streamCommitTag, streamWriteTag, streamCommitVd, streamCommitSat, streamCommitFp, streamCommitFlags)
     when(streamChainFire) {
       decPopQ := true.B
       loadActiveFrom(decQOnlyHead)
       loadStreamAddrsFrom(decQOnlyHead.disp.instruction)
     }
     perm.io.vrfRead2.foreach { pr2 =>
-      val canUseR1Resp = (permR2Pending | (state === SIdle.U(6)) | ((state === SBeatStream.U(6)) & streamR1Free)) & permActive & !io.flush
-      val canUseR1Req = canUseR1Resp & !streamStartFromIdle & !streamChainFire
+      val canUseR1Resp = (permR2Pending | (state === SIdle.U(6)) | ((state === SBeatStream.U(6)) & streamR1Free)) & permActive
+      val canUseR1Req = canUseR1Resp & !io.flush & !streamStartFromIdle & !streamChainFire
       DitDahA1VectorFormal.vectorTopR1DecPop(parameter, canUseR1Req, decPopQ)
       for l <- 0 until lanes do
         val vrfR1 = vrf.io.lanes(l).read(1)
@@ -2924,6 +3004,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     streamCommit.writeVstart := true.B
     streamCommit.nextVstart := 0.U(vstartBits)
     streamCommit.setVsDirty := true.B
+    streamCommit.setVxsat := streamCommitSat
     streamCommit.fpFlags.foreach(_ := streamCommitFp.?(streamCommitFlags, 0.U(5)))
     streamCommit.setFpDirty.foreach(_ := streamCommitFp & (streamCommitFlags =/= 0.U(5)))
 
@@ -3234,6 +3315,19 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 private[a1] object DitDahA1VectorTopEngines:
   import DitDahA1VectorTop.*
 
+  private def extensionSource(flat: Referable[Bits], lanes: Int, lane: Int,
+      beat: Referable[UInt], shift: Referable[UInt])
+      (using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val choices = (0 to 3).map { sh =>
+      val width = 64 >> sh
+      if sh == 0 then flat.bits(lane * 64 + 63, lane * 64).asUInt
+      else muxTreeUInt(beat.asBits.bits(sh - 1, 0).asUInt, (0 until (1 << sh)).map { part =>
+        val lo = (part * lanes + lane) * width
+        (0.B(64 - width) ## flat.bits(lo + width - 1, lo)).asUInt
+      })
+    }
+    muxTreeUInt(shift, choices)
+
   def connectLaneSequencer(
       parameter: DitDahA1Parameter,
       flush: Referable[Bool],
@@ -3364,7 +3458,7 @@ private[a1] object DitDahA1VectorTopEngines:
         }
         beatActMask(l) := activeBits.reverse.reduce(_ ## _).asUInt
 
-      val sentDone = (0 until 4).map(p => !portNeed(p) | rdSent(p)(0))
+      val sentDone = for p <- 0 until 4; l <- 0 until lanes yield !portNeed(p) | rdSent(p)(l)
       when(balancedAnd(sentDone)) { nextStateTable(SIntRdReq) := SIntRdWait.U(6) }
     }
 
@@ -3384,19 +3478,7 @@ private[a1] object DitDahA1VectorTopEngines:
     when(state === SIntExecReq.U(6)) {
       val sentExec = (0 until lanes).map { l =>
         val laneVs1 = intNeedsVs1Reg.?(rdData(0)(l), intSplatScalarReg)
-        val ext32Lo = (0.B(32) ## extSrcFlat.bits(l * 32 + 31, l * 32)).asUInt
-        val ext32Hi = (0.B(32) ## extSrcFlat.bits((lanes + l) * 32 + 31, (lanes + l) * 32)).asUInt
-        val ext32 = beatIdx.asBits.bit(0).?(ext32Hi, ext32Lo)
-        val ext16 = muxTreeUInt(beatIdx.asBits.bits(1, 0).asUInt, (0 until 4).map { p4 =>
-          val idx = p4 * lanes + l
-          (0.B(48) ## extSrcFlat.bits(idx * 16 + 15, idx * 16)).asUInt
-        })
-        val ext8 = muxTreeUInt(beatIdx.asBits.bits(2, 0).asUInt, (0 until 8).map { p8 =>
-          val idx = p8 * lanes + l
-          (0.B(56) ## extSrcFlat.bits(idx * 8 + 7, idx * 8)).asUInt
-        })
-        val extVs2 = muxTreeUInt(intExtShiftReg, Seq(rdData(1)(l), ext32, ext16, ext8))
-
+        val extVs2 = extensionSource(extSrcFlat, lanes, l, beatIdx, intExtShiftReg)
         val laneVs2 = intWideVs2Reg.?(wideVs2All(2 * l), extVs2)
         val laneVs2Hi = intWideVdReg.?(wideVdAll(2 * l + 1), wideVs2All(2 * l + 1))
         val laneVd = intWideVdReg.?(wideVdAll(2 * l), rdData(2)(l))
@@ -3675,7 +3757,8 @@ private[a1] object DitDahA1VectorTopEngines:
       fpUnits: Seq[Instance[DitDahA1VectorFpIO, DitDahA1UnitProbe]],
       fpUnits2: Seq[Instance[DitDahA1VectorFpIO, DitDahA1NoProbe]],
       intUnits: Seq[Instance[DitDahA1VectorIntIO, DitDahA1UnitProbe]],
-      intBeat: Referable[Bool], intOp: Reg[UInt], intSigned: Reg[Bool], intScalar: Referable[UInt],
+      intBeat: Referable[Bool], intOp: Reg[UInt], intSigned: Reg[Bool],
+      intCarry: Reg[Bool], intExtShift: Reg[UInt], intScalar: Referable[UInt],
       intReads: Seq[Reg[Bool]], intActive: Seq[Reg[UInt]],
       running: Referable[Bool], nextStateTable: Seq[Wire[UInt]], disp: Reg[VectorDecDisp],
       SBeatStream: Int, SIdle: Int, flush: Referable[Bool],
@@ -3703,7 +3786,7 @@ private[a1] object DitDahA1VectorTopEngines:
       streamDualHeadOut: Option[Wire[Bool]],
       streamR1Free: Wire[Bool], streamChainFire: Wire[Bool], streamCommitValid: Wire[Bool],
       streamCommitTag: Wire[UInt], streamWriteTag: Wire[UInt], streamCommitVd: Wire[UInt],
-      streamCommitFp: Wire[Bool], streamCommitFlags: Wire[UInt])
+      streamCommitSat: Wire[Bool], streamCommitFp: Wire[Bool], streamCommitFlags: Wire[UInt])
       (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree]): Unit =
     val lanes = parameter.vectorLanes
     val dualFma = parameter.vectorFmaPipes == 2
@@ -3716,15 +3799,16 @@ private[a1] object DitDahA1VectorTopEngines:
     val numBusy = 1 << busyBits
     val tagBits = parameter.vectorQueueIdBits
     val streamIntMode = curStreamClass === 1.U(2)
-    val continuous = curStreamClass =/= 2.U(2)
 
     val operands = RegInit(false.B)
     val lastRead = RegInit(false.B)
-    val credit = RegInit(false.B)
+    val satAcc = RegInit(false.B)
 
     // Latched beat controls between VRF read and ALU/FPU issue (allows 0-bubble instruction switch)
     val opIntOp = Reg(UInt(7))
     val opIntSigned = Reg(Bool())
+    val opIntCarry = Reg(Bool())
+    val opExtShift = Reg(UInt(2))
     val opIntScalar = Reg(UInt(64))
     val opIntNeedVs1 = Reg(Bool())
     val opIsMaskCmp = Reg(Bool())
@@ -3796,20 +3880,15 @@ private[a1] object DitDahA1VectorTopEngines:
     val sqWrVreg1Head = sqWrVreg1.map(v => muxTreeUInt(sqHead, v)).getOrElse(0.U(5))
     val olderLsuSq = (lsuActiveIn & sqOlderLsuHeadReg) | (laDrainActiveIn & sqOlderLaHeadReg)
     val olderLsuCur = olderLsuDispIn | olderLaDispIn
-    val fp0RespValid = fpUnits(0).io.resp.valid
-    val fp2RespValid = if dualFma then fpUnits2(0).io.resp.valid else false.B
-    val fp1RespValid = if dualFma then (!sqDualHead | fp2RespValid) else true.B
-    val unitRespValid = streamIntMode.?(intUnits(0).io.resp.valid, fp0RespValid & fp1RespValid)
-    val complete = running & sqNotEmptyReg & unitRespValid & !flush &
-      !olderLsuSq & (!sqLastHead | !commitQFull)
-    val fp0Ready = !fp0RespValid | complete
-    val fpLaneReady = if dualFma then fp0Ready & (!fp2RespValid | (complete & sqDualHead)) else fp0Ready
-    val intRespReady = running & streamIntMode & !flush & !olderLsuSq & (!sqLastHead | !commitQFull)
-    val intCanLoad = !intUnits(0).io.resp.valid | !olderLsuSq
-    val fpCanLoad = (!fp0RespValid & !fp2RespValid) |
-      (sqNotEmptyReg & fp0RespValid & (!sqDualHead | fp2RespValid) & (!fp2RespValid | sqDualHead) & !olderLsuSq)
-    val issue = running & operands & credit & !commitQFull & !flush &
-      streamIntMode.?(intCanLoad, !continuous | fpCanLoad)
+    val intReady = balancedAnd(intUnits.map(_.io.req.ready))
+    val fpReady = balancedAnd(fpUnits.map(_.io.req.ready))
+    val secondReady = if dualFma then !opDual.get | balancedAnd(fpUnits2.map(_.io.req.ready)) else true.B
+    val intValid = balancedAnd(intUnits.map(_.io.resp.valid))
+    val fpValid = balancedAnd(fpUnits.map(_.io.resp.valid))
+    val secondValid = if dualFma then !sqDualHead | balancedAnd(fpUnits2.map(_.io.resp.valid)) else true.B
+    val complete = running & sqNotEmptyReg & !flush & !olderLsuSq & (!sqLastHead | !commitQFull) &
+      streamIntMode.?(intValid, fpValid & secondValid)
+    val issue = running & operands & !commitQFull & !flush & streamIntMode.?(intReady, fpReady & secondReady)
 
     val needed = intReads.zip(Seq(fpRdVs1Reg, fpRdVs2Reg, fpRdVdReg)).map((i, f) => intBeat.?(i, f))
     val addresses = Seq(streamVs1Addr, streamVs2Addr, streamVdAddr)
@@ -3855,8 +3934,7 @@ private[a1] object DitDahA1VectorTopEngines:
       rVs1 | rVs2 | rVd | rV0
     else curStreamRdMask32
     streamRdReg32 := (running & !lastRead).?(curStreamRdMask32, 0.B(32))
-    val fpBypEn = !streamIntMode & sqNotEmptyReg & fp0RespValid & fp1RespValid &
-      !olderLsuSq & (!sqLastHead | !commitQFull)
+    val fpBypEn = !streamIntMode & complete
     def fpBypHit(k: Referable[UInt])(using Block): Referable[Bool] =
       fpBypEn & ((k === headKey) | (if dualFma then sqDualHead & (k === headKey1) else false.B))
     val lsuAllBusy = lsuWrBeatBusy | lsuRdBeatBusy
@@ -3885,7 +3963,7 @@ private[a1] object DitDahA1VectorTopEngines:
     DitDahA1VectorFormal.vectorTopStreamPreLsu(parameter, numBusy, olderLsuDispIn, sqPreLsuBusyOut, sqPreLsuBusy)
 
     when(!running | flush) {
-      credit := false.B
+      satAcc := false.B
       operands := false.B
       lastRead := false.B
       opOlderLsu := false.B
@@ -3913,7 +3991,6 @@ private[a1] object DitDahA1VectorTopEngines:
     }.otherwise {
       if wordsShift == 0 then
         when(!lastRead & !isStreamMaskCmpReg) { curStreamRdMask32 := exactStreamRd32 }
-      credit := issue.?(continuous, streamIntMode.?(!commitQFull, continuous.?(fpLaneReady, fpUnits(0).io.req.ready)))
       def vrfBank(addr: Referable[UInt])(using Block): Referable[Bits] =
         val b4 = (0.B(1) ## addr.asBits.bit(4).asBits).asUInt
         (addr.asBits.bits(1, 0).asUInt + addr.asBits.bits(3, 2).asUInt + b4).asBits.bits(1, 0)
@@ -4026,6 +4103,8 @@ private[a1] object DitDahA1VectorTopEngines:
         opOlderLa := olderLaDispIn
         opIntOp := intOp
         opIntSigned := intSigned
+        opIntCarry := intCarry
+        opExtShift := intExtShift
         opIntScalar := intScalar
         opIntNeedVs1 := intReads.head
         opIsMaskCmp := isStreamMaskCmpReg
@@ -4061,7 +4140,11 @@ private[a1] object DitDahA1VectorTopEngines:
           val stepAddr = if dualFma then doDual.?(2.U(addrBits), 1.U(addrBits)) else 1.U(addrBits)
           beatIdx := (if dualFma then doDual.?(beatIdxPlus2, beatIdxPlus1) else beatIdxPlus1)
           streamVs1Addr := (streamVs1Addr + stepAddr).asBits.bits(addrBits - 1, 0).asUInt
-          streamVs2Addr := (streamVs2Addr + stepAddr).asBits.bits(addrBits - 1, 0).asUInt
+          val extAdvance = muxTreeBool(intExtShift, Seq(true.B, beatIdx.asBits.bit(0),
+            beatIdx.asBits.bits(1, 0) === 3.B(2), beatIdx.asBits.bits(2, 0) === 7.B(3)))
+          when(!streamIntMode | extAdvance) {
+            streamVs2Addr := (streamVs2Addr + stepAddr).asBits.bits(addrBits - 1, 0).asUInt
+          }
           when(!isStreamMaskCmpReg) {
             streamVdAddr := (streamVdAddr + stepAddr).asBits.bits(addrBits - 1, 0).asUInt
             curStreamWrRem := curStreamWrRem & ~(setMask0 | setMask1)
@@ -4157,6 +4240,7 @@ private[a1] object DitDahA1VectorTopEngines:
         val m3 = sharedBeatAct(l).?(0xff.U(8), 0.U(8))
         muxTreeUInt(cSew, Seq(m0, m1, m2, m3))
       val fgMasks = (0 until lanes).map(fgLaneMask)
+      val extSrcFlat = (0 until lanes).reverse.map(l => vrf.io.lanes(l).read(1).resp.bits.data.asBits).reduce(_ ## _)
       streamPriWrActive := (complete | fastGenActive) & !flush
       streamPriFullWr := complete & streamIntMode & !sqMaskCmpHead &
         balancedAnd((0 until lanes).map(l => intUnits(l).io.resp.bits.byteMask === 0xff.U(8))) & !flush
@@ -4173,12 +4257,13 @@ private[a1] object DitDahA1VectorTopEngines:
         integer.req.bits.signed := opIntSigned
         integer.req.bits.sew := opSew
         integer.req.bits.vs1 := opIsVid.?(vidWord, opIntNeedVs1.?(lane.read(0).resp.bits.data, opIntScalar))
-        integer.req.bits.vs2 := lane.read(1).resp.bits.data
+        integer.req.bits.vs2 := extensionSource(extSrcFlat, lanes, l, opBeatIdx, opExtShift)
         integer.req.bits.vd := lane.read(2).resp.bits.data
         integer.req.bits.masked := !opVm
+        integer.req.bits.carryMask := opIntCarry
         integer.req.bits.mask := beatV0Mask(l)
         integer.req.bits.activeMask := intActive(l)
-        integer.resp.ready := intRespReady
+        integer.resp.ready := complete & streamIntMode
         streamPriWrData(l) := integer.resp.bits.result
         u.req.valid := issue & !streamIntMode & !flush
         u.req.bits.op := opFpOp
@@ -4271,6 +4356,8 @@ private[a1] object DitDahA1VectorTopEngines:
         val flags1 = if dualFma then sqDualHead.?(fpUnits2.map(_.io.resp.bits.fflags.asBits).reduce(_ | _), 0.B(5)) else 0.B(5)
         val flags = flags0 | flags1
         val nextFlags = (fpFlagsAcc.asBits | flags).asUInt
+        val nextSat = satAcc | balancedOr(intUnits.map(_.io.resp.bits.vxsat))
+        satAcc := streamIntMode & !sqLastHead & nextSat
         sqHead := sqHeadPlus1
         when(sqLastHead) {
           streamCommitValid := true.B
@@ -4278,6 +4365,7 @@ private[a1] object DitDahA1VectorTopEngines:
           streamCommitVd := sqVd.ref(sqHead)
           streamCommitFp := !streamIntMode
           streamCommitFlags := nextFlags
+          streamCommitSat := streamIntMode & nextSat
           fpFlagsAcc := 0.U(5)
         }.otherwise {
           when(!streamIntMode) { fpFlagsAcc := nextFlags }

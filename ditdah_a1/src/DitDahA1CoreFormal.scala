@@ -122,22 +122,16 @@ object DitDahA1CoreFormal:
           val prevSwToActive = RegInit(false.B)
           prevSwToActive := parkedMatchInv & sw & matchSelVec(p)
           DitDahA1Formal.assertActive(!prevSwToActive | activeInvalidated, s"dcache_probe_miss_invalidates_switched_to_active_$p")
-        // Downstream request handshake stability under backpressure.
-        val prevDownStall = RegInit(false.B)
-        val prevDownAddr = Reg(UInt(64))
-        val prevDownTag = Reg(UInt(8))
-        val prevDownWr = Reg(Bool())
-        prevDownStall := io.downstream.request.valid & !io.downstream.request.ready
-        prevDownAddr := io.downstream.request.bits.address
-        prevDownTag := io.downstream.request.bits.tag
-        prevDownWr := io.downstream.request.bits.write
-        DitDahA1Formal.assertActive(!prevDownStall | io.downstream.request.valid, "dcache_down_req_valid_stable")
-        DitDahA1Formal.assertActive(
-          !prevDownStall | ((io.downstream.request.bits.address === prevDownAddr) &
-            (io.downstream.request.bits.tag === prevDownTag) &
-            (io.downstream.request.bits.write === prevDownWr)),
-          "dcache_down_req_bits_stable"
-        )
+          val prevRestore = RegInit(false.B)
+          prevRestore := rst & firstSelVec(p) & (parkedMatchInv | parkedCtxVec(p).invalidated)
+          DitDahA1Formal.assertActive(!prevRestore | activeInvalidated, s"dcache_probe_invalidated_restore_to_active_$p")
+      val (downBits, downWidth) = DitDahA1Formal.packMemoryRequest(parameter, io.downstream.request.bits)
+      val prevDownStall = RegInit(false.B)
+      val prevDownBits = Reg(Bits(downWidth))
+      prevDownStall := io.downstream.request.valid & !io.downstream.request.ready
+      prevDownBits := downBits
+      DitDahA1Formal.assertActive(!prevDownStall | io.downstream.request.valid, "dcache_down_req_valid_stable")
+      DitDahA1Formal.assertActive(!prevDownStall | (downBits === prevDownBits), "dcache_down_req_bits_stable")
     if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate then
       DitDahA1Formal.cover(parameter):
         if parkedValidVec.nonEmpty then
@@ -265,6 +259,7 @@ object DitDahA1CoreFormal:
 
   def frontend(
     parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1FrontendIO],
     returned: Referable[Bool],
     flush: Referable[Bool],
     stop: Referable[Bool],
@@ -295,6 +290,17 @@ object DitDahA1CoreFormal:
   ): Unit =
     if parameter.enableC && parameter.fetchWords > 1 then
       val words = parameter.frontendMaxPackets
+      if parameter.enableTranslation && parameter.fastFetchLocal then
+        DitDahA1Formal.assume(parameter):
+          val t = io.translation.get
+          DitDahA1Formal.assumeActive(
+            flush | (t.request.ready === io.translationLocalReady.get),
+            "frontend_assume_trans_local_ready"
+          )
+          DitDahA1Formal.assumeActive(
+            flush | !t.request.valid | (t.response.valid === io.translationLocalResponseValid.get),
+            "frontend_assume_trans_local_resp"
+          )
       DitDahA1Formal.safety(parameter):
         val prevFlush = RegInit(false.B)
         val prevPredStop = RegInit(false.B)
@@ -443,7 +449,7 @@ object DitDahA1CoreFormal:
           DitDahA1Formal.assertActive(!prevSswi | mipPending.bit(1), "csr_sswi_sets_ssip")
         }
     io.pmp.foreach { pmp =>
-      if parameter.pmpEntries >= 32 then
+      if parameter.pmpEntries > 0 then
         val wb = parameter.physicalAddressBits - 2
         DitDahA1Formal.safety(parameter):
           val prevCfg = RegInit(0.U(parameter.pmpEntries * 8))
@@ -493,43 +499,49 @@ object DitDahA1CoreFormal:
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
-    if parameter.pmpEntries >= 32 then
+    if parameter.pmpEntries > 0 then
       val wb = parameter.physicalAddressBits - 2
       val allOnesWord = ((BigInt(1) << wb) - 1).B(wb)
+      val label = s"pmp${parameter.pmpEntries}"
       val cfg0 = pmpState.config.asBits.bits(7, 0)
       val addr0 = pmpState.address.asBits.bits(wb - 1, 0)
       val last = parameter.pmpEntries - 1
       val cfgLast = pmpState.config.asBits.bits(last * 8 + 7, last * 8)
       val addrLast = pmpState.address.asBits.bits((last + 1) * wb - 1, last * wb)
-      val lowerOff = (0 until last).map(i => pmpState.config.asBits.bits(i * 8 + 4, i * 8 + 3) === 0.B(2)).reduce(_ & _)
-      val fits = (checkedSize <= 3.U(3)) & (checkedAddress < ((BigInt(1) << parameter.physicalAddressBits) - 8).U(64))
+      val lowerOff = (0 until last).foldLeft[Referable[Bool]](true.B) { (off, i) =>
+        off & (pmpState.config.asBits.bits(i * 8 + 4, i * 8 + 3) === 0.B(2))
+      }
+      val accessBytes = (1.U(8) << checkedSize).asBits.bits(7, 0)
+      val endExclusive = (0.B(1) ## checkedAddress.asBits).asUInt + (0.B(57) ## accessBytes).asUInt
+      val fits = (checkedSize <= 3.U(3)) & (endExclusive <= (BigInt(1) << parameter.physicalAddressBits).U(66))
       val e0NapotAll = (cfg0.bits(4, 3) === 3.B(2)) & (addr0 === allOnesWord)
       val eLastNapotAll = (cfgLast.bits(4, 3) === 3.B(2)) & (addrLast === allOnesWord)
       DitDahA1Formal.safety(parameter):
         DitDahA1Formal.assertActive(
           !(e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 7.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & fits) | pmpAllowed,
-          "pmp32_entry0_beats_entry31_allow"
+          s"${label}_entry0_beats_entry${last}_allow"
         )
         DitDahA1Formal.assertActive(
           !(e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 0.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 7.B(3))) | !pmpAllowed,
-          "pmp32_entry0_beats_entry31_deny"
+          s"${label}_entry0_beats_entry${last}_deny"
         )
         DitDahA1Formal.assertActive(
           !(lowerOff & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3))) | !pmpAllowed,
-          "pmp32_entry31_enforces_locked_deny"
+          s"${label}_entry${last}_enforces_locked_deny"
         )
-        DitDahA1Formal.assertActive(
-          !(lowerOff & (cfgLast.bits(4, 3) === 0.B(2)) & (checkedPrivilege =/= 3.U(2))) | !pmpAllowed,
-          "pmp32_default_deny_non_machine"
-        )
+        if parameter.enableUserMode then
+          DitDahA1Formal.assertActive(
+            !(lowerOff & (cfgLast.bits(4, 3) === 0.B(2)) & (checkedPrivilege =/= 3.U(2))) | !pmpAllowed,
+            s"${label}_default_deny_non_machine"
+          )
       DitDahA1Formal.cover(parameter):
         DitDahA1Formal.coverActive(
           e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 7.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & fits & pmpAllowed,
-          "pmp32_cover_entry0_beats_entry31"
+          s"${label}_cover_entry0_beats_entry$last"
         )
         DitDahA1Formal.coverActive(
           lowerOff & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & !pmpAllowed,
-          "pmp32_cover_entry31_locked_deny"
+          s"${label}_cover_entry${last}_locked_deny"
         )
 
   def readQueue(
@@ -542,9 +554,13 @@ object DitDahA1CoreFormal:
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
     for (lockOpt, i) <- portLocks.zipWithIndex do
-      lockOpt.foreach { case (held, saved, selected) =>
-        val port = io.ports(i)
-        DitDahA1Formal.safety(parameter):
+      val port = io.ports(i)
+      DitDahA1Formal.safety(parameter):
+        val resp = port.response.bits
+        val payload = resp.data.asBits ## resp.tag.asBits ## resp.fault.asBits ## resp.last.asBits
+        DitDahA1Formal.assertDecoupledStable(port.response.valid, port.response.ready,
+          payload, payload.width, s"read_queue_resp_stable_$i")
+        lockOpt.foreach { case (held, saved, selected) =>
           val inFrame = RegInit(false.B)
           val prevSlot = Reg(UInt(slotBits))
           val prevTag = Reg(UInt(8))
@@ -554,13 +570,13 @@ object DitDahA1CoreFormal:
           when(doneFrame) { inFrame := false.B }
           DitDahA1Formal.assertActive(!inFrame | (held & (saved === prevSlot) & (selected === prevSlot)), s"read_queue_resp_frame_atomic_slot_$i")
           DitDahA1Formal.assertActive(!(inFrame & port.response.valid) | (port.response.bits.tag === prevTag), s"read_queue_resp_frame_atomic_tag_$i")
+        }
+      if lockOpt.nonEmpty then
         DitDahA1Formal.cover(parameter):
           val inFrame = RegInit(false.B)
-          when(port.response.valid & (!port.response.ready | !port.response.bits.last)) { inFrame := true.B }
-          when(port.response.valid & port.response.ready & port.response.bits.last) { inFrame := false.B }
+          when(port.response.valid & port.response.ready) { inFrame := !port.response.bits.last }
           DitDahA1Formal.coverActive(port.response.valid & port.response.ready & !port.response.bits.last, s"read_queue_cover_multibeat_beat_$i")
           DitDahA1Formal.coverActive(inFrame & port.response.valid & port.response.ready & port.response.bits.last, s"read_queue_cover_multibeat_finish_$i")
-      }
 
   def translation(
     parameter: DitDahA1Parameter,
@@ -582,7 +598,7 @@ object DitDahA1CoreFormal:
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
-  ): Unit =
+  )(using ports: Interface[DitDahA1TranslationIO] = null): Unit =
     if parameter.enableHypervisorMode || parameter.enableSvpbmt then
       DitDahA1Formal.safety(parameter):
         if parameter.enableSvpbmt then
@@ -617,12 +633,47 @@ object DitDahA1CoreFormal:
         val prevValid = RegInit(0.B(n))
         val prevAsidMatchNonGlobal = RegInit(0.B(n))
         val prevGlobal = RegInit(0.B(n))
+        val prevAddressHits = RegInit(0.B(n))
         val invNow = invalidate.getOrElse(false.B)
         val mValid = maintenance.map(_.valid).getOrElse(false.B)
         val mFence = maintenance.map(_.fence).getOrElse(false.B)
         val mAddrV = maintenance.map(_.addressValid).getOrElse(false.B)
         val mAsidV = maintenance.map(_.asidValid).getOrElse(false.B)
         val mAsid = maintenance.map(_.asid).getOrElse(0.U(1))
+        val address = maintenance.map(_.address.asBits).getOrElse(0.B(64))
+        def signExtended(bits: Int): Referable[Bool] =
+          val width = 64 - bits
+          address.bits(63, bits) === address.bit(bits - 1).?(((BigInt(1) << width) - 1).B(width), 0.B(width))
+        val sv39 = signExtended(39)
+        val sv48 = signExtended(48)
+        val (hostCanonical, guestCanonical) = Option(ports) match
+          case Some(io) =>
+            val roots = io.state
+            val host = if parameter.virtualAddressBits == 48 then roots.satp.asBits.bit(60).?(sv48, sv39) else sv39
+            val guest = roots.vsatp.map { vs =>
+              val g = roots.hgatp.get.asBits
+              val guestPhysical = (g.bits(63, 61) === 4.B(3)) & (g.bits(1, 0) === 0.B(2)) &
+                g.bit(60).?(address.bits(63, 50) === 0.B(14), address.bits(63, 41) === 0.B(23))
+              (vs.asBits.bits(63, 61) === 4.B(3)).?(vs.asBits.bit(60).?(sv48, sv39), guestPhysical)
+            }.getOrElse(false.B)
+            (host, guest)
+          case None => (sv39, false.B)
+        prevAddressHits := (0 until n).reverse.map { i =>
+          val entry = entries(i)
+          val vpn = entry.vpn.asBits
+          def matches(skip: Int): Referable[Bool] =
+            vpn.bits(vpn.width - 1, skip) === address.bits(vpn.width + 11, skip + 12)
+          val canonical = entry.guest.getOrElse(false.B).?(guestCanonical, hostCanonical)
+          val vs = entry.vsPaged.getOrElse(true.B)
+          val level = vs.?(entry.level, entry.gLevel.getOrElse(entry.level))
+          val pte = vs.?(entry.pte, entry.gPte.getOrElse(entry.pte))
+          val napot = parameter.enableSvnapot.B & pte.asBits.bit(63)
+          val leaf = (level === 0.U(2)) & napot.?(matches(4), matches(0))
+          val superpage = ((level === 1.U(2)) & matches(9)) | ((level === 2.U(2)) & matches(18)) |
+            (if parameter.virtualAddressBits == 48 then (level === 3.U(2)) & matches(27) else false.B)
+          val matchAsid = !mAsidV | (!entry.pte.asBits.bit(5) & (entry.asid.getOrElse(0.U(1)) === mAsid))
+          (mValid & mFence & mAddrV & canonical & sValid.bit(i) & matchAsid & (leaf | superpage)).asBits
+        }.reduce(_ ## _)
         prevInv := invNow
         prevMaint := maintaining
         prevSfenceAll := mValid & mFence & !mAddrV & !mAsidV
@@ -632,12 +683,14 @@ object DitDahA1CoreFormal:
         prevSt6Maint := (state === 6.U(3)) & maintaining & !cancelled
         prevValid := sValid
         prevAsidMatchNonGlobal := (0 until n).reverse.map { i =>
-          val matchAsid = entries(i).asid.map(_ === mAsid).getOrElse(true.B)
+          val matchAsid = entries(i).asid.getOrElse(0.U(1)) === mAsid
           (sValid.bit(i) & !entries(i).pte.asBits.bit(5) & matchAsid).asBits
         }.reduce(_ ## _)
         prevGlobal := (0 until n).reverse.map { i =>
           (sValid.bit(i) & entries(i).pte.asBits.bit(5)).asBits
         }.reduce(_ ## _)
+        DitDahA1Formal.assertActive((prevAddressHits & sValid) === 0.B(n), "translation_stlb_sfence_address_clears_matches")
+        DitDahA1Formal.assertActive(!prevMaint | ((sValid & ~prevValid) === 0.B(n)), "translation_stlb_no_refill_on_maintenance")
         DitDahA1Formal.assertActive(!prevInv | (sValid === 0.B(n)), "translation_stlb_invalidate_clears_all")
         DitDahA1Formal.assertActive(!prevSfenceAll | (sValid === 0.B(n)), "translation_stlb_sfence_all_clears_all")
         DitDahA1Formal.assertActive(
@@ -714,9 +767,20 @@ object DitDahA1CoreFormal:
       // STLF byte-mask consistency: full hit covers every requested byte and never leaks to memory.
       DitDahA1Formal.assertActive(!stlfFire | ((fwdMask.asBits & ldReqMask.asBits).asUInt === ldReqMask), "lsu_stlf_mask_covers_load")
       DitDahA1Formal.assertActive(!stlfFire | !demandFire, "lsu_stlf_suppresses_mem_req")
+      val ages = sbValid.indices.map(i => (i.U(sbBits) - sbHead).asBits.bits(sbBits - 1, 0).asUInt)
       for b <- 0 until 8 do
-        val anyByteSource = (0 until sbN).map(i => sbValid(i) & (sbAddr(i) === ldDw) & sbMask(i).asBits.bit(b)).reduce(_ | _)
-        DitDahA1Formal.assertActive(!(stlfFire & ldReqMask.asBits.bit(b)) | anyByteSource, s"lsu_stlf_byte_${b}_has_sb_source")
+        val sources = sbValid.indices.map { i =>
+          val hit = sbValid(i) & (sbAddr(i) === ldDw) & sbMask(i).asBits.bit(b)
+          (hit, ages(i), sbData(i).asBits.bits(8 * b + 7, 8 * b))
+        }
+        val (found, _, data) = sources.reduce { (a, c) =>
+          val newer = c._1 & (!a._1 | (c._2 > a._2))
+          (a._1 | c._1, newer.?(c._2, a._2), newer.?(c._3, a._3))
+        }
+        val requested = stlfFire & ldReqMask.asBits.bit(b)
+        DitDahA1Formal.assertActive(!requested | found, s"lsu_stlf_byte_${b}_has_sb_source")
+        DitDahA1Formal.assertActive(!requested | (fwdData.asBits.bits(8 * b + 7, 8 * b) === data),
+          s"lsu_stlf_byte_${b}_youngest_data")
 
       // Drain-before-AMO / LR-SC / cbo / Device / NC / partial-STLF invariants.
       val orderedDemand = demandFire & (currentAtomic | block | curDevice | (curPbmt =/= 0.U(2)))
@@ -731,27 +795,13 @@ object DitDahA1CoreFormal:
       )
 
       // Memory request channel handshake stability under stall.
+      val (reqBits, reqWidth) = DitDahA1Formal.packMemoryRequest(parameter, io.memory.request.bits)
       val prevStall = RegInit(false.B)
-      val prevAddr = Reg(UInt(64))
-      val prevWr = Reg(Bool())
-      val prevMask = Reg(UInt(8))
-      val prevData = Reg(UInt(64))
-      val prevTag = Reg(UInt(8))
+      val prevBits = Reg(Bits(reqWidth))
       prevStall := io.memory.request.valid & !io.memory.request.ready
-      prevAddr := io.memory.request.bits.address
-      prevWr := io.memory.request.bits.write
-      prevMask := io.memory.request.bits.mask
-      prevData := io.memory.request.bits.data
-      prevTag := io.memory.request.bits.tag
+      prevBits := reqBits
       DitDahA1Formal.assertActive(!prevStall | io.memory.request.valid, "lsu_mem_req_valid_stable")
-      DitDahA1Formal.assertActive(
-        !prevStall | ((io.memory.request.bits.address === prevAddr) &
-          (io.memory.request.bits.write === prevWr) &
-          (io.memory.request.bits.mask === prevMask) &
-          (io.memory.request.bits.data === prevData) &
-          (io.memory.request.bits.tag === prevTag)),
-        "lsu_mem_req_bits_stable"
-      )
+      DitDahA1Formal.assertActive(!prevStall | (reqBits === prevBits), "lsu_mem_req_bits_stable")
     DitDahA1Formal.cover(parameter):
       DitDahA1Formal.coverActive(sbEnqFire, "lsu_cover_sb_enq")
       DitDahA1Formal.coverActive(sbCoalesceFire, "lsu_cover_sb_coalesce")

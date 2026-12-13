@@ -84,7 +84,9 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       readAccepted | (state === 1.U(3)) | (state === 4.U(3)), io.clock)
     val storedTag = StorageArray("sharedTags", parameter.l2CacheBytes / 64, parameter.physicalAddressBits - capacityBits,
       up.ar.bits.addr.asBits.bits(capacityBits - 1, 6).asUInt, set, tag, publish, readAccepted, io.clock)
-    val hit = cacheable & (storedTag === tag) & ((valid & requested) === requested)
+    val sameTag = storedTag === tag
+    val sectorsValid = (valid & requested) === requested
+    val hit = cacheable & sameTag & sectorsValid
     val maintaining = io.maintenance.map(_.valid).getOrElse(false.B)
     val fastArLock = RegInit(false.B)
     val awLock = RegInit(false.B)
@@ -125,7 +127,8 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     when(readAccepted) { address :<= up.ar.bits; beat := 0.U(8); failed := false.B; state := fastBurst.?(3.U(3), 1.U(3)) }
     when(state === 1.U(3)) {
       state := fastHit.?(up.r.ready.?(0.U(3), 4.U(3)), hit.?(4.U(3), 2.U(3)))
-      when((!hit & allocate) | address.lock) { valid := valid & ~lineMask }
+      val replace = !sameTag | (line & !sectorsValid)
+      when((allocate & replace) | address.lock) { valid := valid & ~lineMask }
     }
     when(down.ar.valid & down.ar.ready & (state === 2.U(3))) { state := 3.U(3) }
     when(responseAccepted) {

@@ -68,6 +68,7 @@ object DitDahA1DebugFormal:
 
       val prevDebug = RegInit(false.B)
       prevDebug := io.csr.debugMode
+      var predecessorsMatch: Referable[Bool] = true.B
       for i <- 0 until n do
         val prevDmode = RegInit(false.B)
         val prevType = RegInit(15.U(4))
@@ -78,7 +79,9 @@ object DitDahA1DebugFormal:
         val prevAcc = RegInit(0.U(3))
         val prevData2 = RegInit(0.U(64))
         val prevMsel = RegInit(false.B)
+        val prevMvalue = RegInit(0.U(13))
         val prevSsel = RegInit(false.B)
+        val prevSvalue = RegInit(0.U(32))
         prevDmode := tDmode(i)
         prevType := tType(i)
         prevAct := tAction(i)
@@ -88,7 +91,9 @@ object DitDahA1DebugFormal:
         prevAcc := tAccess(i)
         prevData2 := tdata2(i)
         prevMsel := tMselect(i)
+        prevMvalue := tMvalue(i)
         prevSsel := tSselect(i)
+        prevSvalue := tSvalue(i)
 
         // Pre-registered context match equals live combinational context match on every cycle.
         val expectedCtx = (!tMselect(i) | (mcontext === tMvalue(i))) &
@@ -99,7 +104,8 @@ object DitDahA1DebugFormal:
         val nonDebugOnDmode = seen & !prevDebug & prevDmode
         val stateStable = (tDmode(i) === prevDmode) & (tType(i) === prevType) & (tAction(i) === prevAct) &
           (tChain(i) === prevCh) & (tMatch(i) === prevMt) & (tPriv(i) === prevPv) & (tAccess(i) === prevAcc) &
-          (tdata2(i) === prevData2) & (tMselect(i) === prevMsel) & (tSselect(i) === prevSsel)
+          (tdata2(i) === prevData2) & (tMselect(i) === prevMsel) & (tMvalue(i) === prevMvalue) &
+          (tSselect(i) === prevSsel) & (tSvalue(i) === prevSvalue)
         DitDahA1Formal.assertActive(!nonDebugOnDmode | stateStable, s"triggers_dmode_protects_slot_$i")
         DitDahA1Formal.assertActive(!(seen & !prevDebug & !prevDmode) | !tDmode(i), s"triggers_nondebug_cannot_set_dmode_$i")
         DitDahA1Formal.assertActive(!tAction(i) | tDmode(i), s"triggers_action1_requires_dmode_$i")
@@ -114,17 +120,17 @@ object DitDahA1DebugFormal:
         // Chain semantics: chained triggers never fire alone; non-debug never chains into a dmode=1 trigger.
         DitDahA1Formal.assertActive(!rawChain(i) | !mcFires(i), s"triggers_chain_nonterminal_no_fire_$i")
         if i > 0 then
-          DitDahA1Formal.assertActive(!(tChain(i - 1) & !tDmode(i - 1) & tDmode(i)), s"triggers_no_nondebug_chain_into_dmode_$i")
+          DitDahA1Formal.assertActive(!(tChain(i - 1) & (tDmode(i - 1) =/= tDmode(i))), s"triggers_no_nondebug_chain_into_dmode_$i")
           DitDahA1Formal.assertActive(!(tDmode(i - 1) =/= tDmode(i)) | !isChain(i - 1), s"triggers_chain_dmode_boundary_$i")
-          DitDahA1Formal.assertActive(
-            !(isChain(i - 1) & mcFires(i)) | (rawMatch(i - 1) & (tDmode(i - 1) === tDmode(i))),
-            s"triggers_chain_requires_pred_$i"
-          )
+          predecessorsMatch = !isChain(i - 1) | (predecessorsMatch & rawMatch(i - 1))
+          DitDahA1Formal.assertActive(!mcFires(i) | predecessorsMatch, s"triggers_chain_requires_pred_$i")
 
     DitDahA1Formal.cover(parameter):
       val curDmode = (0 until n).map(i => (tselect === i.U(idxBits)) & tDmode(i)).reduce(_ | _)
       DitDahA1Formal.coverActive(!io.csr.debugMode & io.csr.write & (io.csr.writeAddress === 0x7a1.U(12)) & curDmode,
         "triggers_cover_dmode_write_blocked")
+      if n >= 3 then
+        DitDahA1Formal.coverActive(isChain(0) & isChain(1) & mcFires(2), "triggers_cover_three_slot_chain")
       if n >= 2 then
         DitDahA1Formal.coverActive(isChain(0) & mcFires(1), "triggers_cover_chain_fire")
         DitDahA1Formal.coverActive(
@@ -224,44 +230,22 @@ object DitDahA1DebugFormal:
 
       // SBA AXI4 VALID/payload stability and error/NOP contracts.
       for (axi, (sbBusy, sbBusyError, sbError, sbBusErr)) <- io.sba.zip(sbaStateOpt) do
-        val prevArValid = RegInit(false.B)
-        val prevArReady = RegInit(false.B)
-        val prevArAddr = RegInit(0.U(parameter.physicalAddressBits))
-        val prevArSize = RegInit(0.U(3))
-        val prevAwValid = RegInit(false.B)
-        val prevAwReady = RegInit(false.B)
-        val prevAwAddr = RegInit(0.U(parameter.physicalAddressBits))
-        val prevAwSize = RegInit(0.U(3))
-        val prevWValid = RegInit(false.B)
-        val prevWReady = RegInit(false.B)
-        val prevWData = RegInit(0.U(64))
-        val prevWStrb = RegInit(0.U(8))
+        val bus = AxiParameter(parameter.physicalAddressBits, 64, 1)
+        for (name, channel) <- Seq(("ar", axi.ar), ("aw", axi.aw)) do
+          val (bits, width) = DitDahA1InterconnectFormal.packAxiAddress(bus, channel.bits)
+          DitDahA1Formal.assertDecoupledStable(channel.valid, channel.ready, bits, width, s"dm_sba_${name}_valid_stable")
+        val w = axi.w.bits
+        val payload = w.data.asBits ## w.strb.asBits ## w.last.asBits
+        DitDahA1Formal.assertDecoupledStable(axi.w.valid, axi.w.ready, payload, payload.width, "dm_sba_w_valid_stable")
+        DitDahA1Formal.assertActive(!axi.w.valid | w.last, "dm_sba_single_beat")
         val prevDmiAccess = RegInit(false.B)
         val prevDmiOp = RegInit(0.U(2))
         val prevSbBusyError = RegInit(false.B)
         val prevSbBusErr = RegInit(false.B)
 
-        prevArValid := axi.ar.valid; prevArReady := axi.ar.ready
-        prevArAddr := axi.ar.bits.addr; prevArSize := axi.ar.bits.size
-        prevAwValid := axi.aw.valid; prevAwReady := axi.aw.ready
-        prevAwAddr := axi.aw.bits.addr; prevAwSize := axi.aw.bits.size
-        prevWValid := axi.w.valid; prevWReady := axi.w.ready
-        prevWData := axi.w.bits.data; prevWStrb := axi.w.bits.strb
         prevDmiAccess := dmiAccess; prevDmiOp := io.dmi.request.bits.op
         prevSbBusyError := sbBusyError; prevSbBusErr := sbBusErr
 
-        DitDahA1Formal.assertActive(
-          !(seen & prevArValid & !prevArReady) | (axi.ar.valid & (axi.ar.bits.addr === prevArAddr) & (axi.ar.bits.size === prevArSize)),
-          "dm_sba_ar_valid_stable"
-        )
-        DitDahA1Formal.assertActive(
-          !(seen & prevAwValid & !prevAwReady) | (axi.aw.valid & (axi.aw.bits.addr === prevAwAddr) & (axi.aw.bits.size === prevAwSize)),
-          "dm_sba_aw_valid_stable"
-        )
-        DitDahA1Formal.assertActive(
-          !(seen & prevWValid & !prevWReady) | (axi.w.valid & (axi.w.bits.data === prevWData) & (axi.w.bits.strb === prevWStrb) & axi.w.bits.last),
-          "dm_sba_w_valid_stable"
-        )
         DitDahA1Formal.assertActive(
           !(stayActive & prevDmiAccess & (prevDmiOp === 0.U(2)) & !prevSbBusyError) | !sbBusyError,
           "dm_sba_nop_no_busyerror"
@@ -275,6 +259,8 @@ object DitDahA1DebugFormal:
       DitDahA1Formal.coverActive(active & resetHaltPending(0) & !io.hartsReset, "dm_cover_resethaltreq_asserts_halt")
       DitDahA1Formal.coverActive(dmiAccess & (dmiAddress === 0x40.U(7)) & (dmiReadData =/= 0.U(32)), "dm_cover_haltsum0_nonzero")
       DitDahA1Formal.coverActive(blockedAccess & (error === 0.U(3)), "dm_cover_busy_cmderr1")
-      io.sba.foreach { axi =>
-        DitDahA1Formal.coverActive(!active & (axi.ar.valid | axi.aw.valid), "dm_cover_sba_abort_drains")
-      }
+      for (axi, (busy, _, _, _)) <- io.sba.zip(sbaStateOpt) do
+        val abortPending = RegInit(false.B)
+        val done = (axi.r.valid & axi.r.ready & axi.r.bits.last) | (axi.b.valid & axi.b.ready)
+        abortPending := (abortPending | (!active & busy)) & !done
+        DitDahA1Formal.coverActive(abortPending & done, "dm_cover_sba_abort_drains")

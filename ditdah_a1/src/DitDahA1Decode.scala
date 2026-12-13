@@ -99,6 +99,7 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     if parameter.floatingPointBits != 0 then
       val hasHalfMem = parameter.enableZfhmin || parameter.enableZfh || parameter.enableZfbfmin
       val hasHalfCvt = parameter.enableZfhmin || parameter.enableZfh
+      val hasHalfFli = parameter.enableZfh || parameter.enableZvfh
       val halfFormat = insn.bits(26, 25) === 2.B(2)
       val sdFormat = (insn.bits(26, 25) === 0.B(2)) | ((parameter.floatingPointBits == 64).B & (insn.bits(26, 25) === 1.B(2)))
       val format = sdFormat | (parameter.enableZfh.B & halfFormat)
@@ -120,7 +121,7 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       val halfMove = hasHalfMem.B & halfFormat & unary & (funct3 === 0.B(3)) &
         ((function === 28.B(5)) | (function === 30.B(5)))
       val additional = parameter.enableZfa.B & (
-        ((format | (hasHalfCvt.B & halfFormat)) & (function === 30.B(5)) & (out.rs2 === 1.U(5)) & (funct3 === 0.B(3))) |
+        ((sdFormat | (hasHalfFli.B & halfFormat)) & (function === 30.B(5)) & (out.rs2 === 1.U(5)) & (funct3 === 0.B(3))) |
         (format & (
           ((function === 5.B(5)) & ((funct3 === 2.B(3)) | (funct3 === 3.B(3)))) |
           ((function === 20.B(5)) & ((funct3 === 4.B(3)) | (funct3 === 5.B(3)))) |

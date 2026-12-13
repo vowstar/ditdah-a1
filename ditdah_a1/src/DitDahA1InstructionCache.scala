@@ -41,6 +41,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val tagBits = parameter.physicalAddressBits - indexBits - 6
     val banks = parameter.fetchWords
     val bankBits = Integer.numberOfTrailingZeros(banks)
+    val pairedRefill = parameter.enableBurstRefill && banks >= 2
     val state = RegInit(0.U(3))
     val address = Reg(UInt(64))
     val pbmt = Option.when(parameter.enableSvpbmt)(Reg(UInt(2)))
@@ -67,8 +68,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       else if banks == 1 then parcelWord(value)
       else address.asBits.bit(1).?((0.B(16) ## value.asBits.bits(32 * banks - 1, 16)).asUInt, value)
     val killed = RegInit(false.B)
-    val upperWord = Option.when(parameter.enableBurstRefill)(Reg(UInt(32)))
-    val terminal = Option.when(parameter.enableBurstRefill)(Reg(Bool()))
+    val upperWord = Option.when(parameter.enableBurstRefill && banks == 1)(Reg(UInt(32)))
     val up = io.upstream
     val down = io.downstream
     val pending = Option.when(banks > 1)(Reg(new MemoryRequest(parameter)))
@@ -141,19 +141,23 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     val responseFault = down.response.bits.fault | (down.response.bits.tag =/= tag)
     val received = down.response.valid & down.response.ready
     val lineFault = fault | responseFault | (down.response.bits.last =/= (word === 14.U(4)))
-    val filling = if parameter.enableBurstRefill then
+    val filling = if pairedRefill then received & !bypass & !abort & !lineFault
+    else if parameter.enableBurstRefill then
       !bypass & !abort & (((state === 6.U(3)) & !fault) | (received & !lineFault))
     else received & !responseFault & !bypass & !abort
-    val writeData = upperWord.map(value => (state === 6.U(3)).?(value, down.response.bits.data.asBits.bits(31, 0).asUInt))
-      .getOrElse(down.response.bits.data.asBits.bits(31, 0).asUInt)
-    val complete = word === 15.U(4)
-    val refillPair = if banks == 2 && parameter.enableBurstRefill then wide.get & !address.asBits.bit(2) else false.B
+    val low = down.response.bits.data.asBits.bits(31, 0).asUInt
+    val high = down.response.bits.data.asBits.bits(63, 32).asUInt
+    val writeLow = upperWord.map(value => (state === 6.U(3)).?(value, low)).getOrElse(low)
+    val complete = word === (if pairedRefill then 14 else 15).U(4)
 
     val wayWordReads = (0 until ways).map { w =>
       val wayWr = if ways == 1 then filling else filling & (selectedWay === w.U(1))
       val bankReads = (0 until banks).map { bank =>
         val selected = if banks == 1 then true.B else offered.address.asBits.bits(bankBits + 1, 2).asUInt === bank.U(bankBits)
-        val writing = if banks == 1 then wayWr else wayWr & (word.asBits.bits(bankBits - 1, 0).asUInt === bank.U(bankBits))
+        val writing = if banks == 1 || (pairedRefill && banks == 2) then wayWr
+          else if pairedRefill then wayWr & (word.asBits.bits(bankBits - 1, 1).asUInt === (bank / 2).U(bankBits - 1))
+          else wayWr & (word.asBits.bits(bankBits - 1, 0).asUInt === bank.U(bankBits))
+        val writeData = if pairedRefill && bank % 2 == 1 then high else writeLow
         val writeWord = if banks == 1 then word else word.asBits.bits(3, bankBits).asUInt
         StorageArray("instructions", parameter.iCacheBytes / (4 * banks * ways), 32,
           offered.address.asBits.bits(indexBits + 5, bankBits + 2).asUInt,
@@ -202,11 +206,9 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       ready := !pendingValid.get | localPromote
     }
 
-    val refillCompleteNonBurst = received & !burst & !abort & !responseFault & !bypass & complete
-    val refillCompleteBurst = if parameter.enableBurstRefill then (state === 6.U(3)) & terminal.get & !abort & !fault else false.B
     if ways == 2 then
       val lruBit = (1.U(wayLines) << index).asBits.bits(wayLines - 1, 0)
-      when(lookupHit | refillCompleteNonBurst | refillCompleteBurst) {
+      when(lookupHit | (filling & complete)) {
         lru.get := (lru.get & ~lruBit) | (selectedWay === 0.U(1)).?(lruBit, 0.B(wayLines))
       }
 
@@ -217,7 +219,7 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
           count.foreach(_ := lookupCount)
           state := up.response.ready.?(0.U(3), 5.U(3))
         }.otherwise {
-          valid := valid & ~mask
+          when(!bypass) { valid := valid & ~mask }
           state := 2.U(3)
         }
       }
@@ -254,32 +256,42 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       }
     }
     if parameter.enableBurstRefill then
-      when(received & burst) {
-        upperWord.get := down.response.bits.data.asBits.bits(63, 32).asUInt
-        terminal.get := down.response.bits.last
-        fault := lineFault
-        when(word =/= 15.U(4)) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
-        when((word === demandWord) & !abort & !lineFault) {
-          val low = parcelWord(down.response.bits.data.asBits.bits(31, 0).asUInt)
-          data := (if banks == 2 then refillPair.?(parcelBlock(down.response.bits.data), low) else low)
+      def finishBurst(failed: Referable[Bool])(using Block): Unit =
+        state := 5.U(3)
+        when(!abort) {
+          when(failed) { bypass := true.B; fault := false.B; state := 2.U(3) }
+            .otherwise { valid := valid | mask }
         }
-        state := 6.U(3)
-      }
-      when(state === 6.U(3)) {
-        when((word === demandWord) & !abort & !fault) { data := parcelWord(upperWord.get) }
-        state := 4.U(3)
-        when(word =/= 15.U(4)) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
-        when(terminal.get) {
-          state := 5.U(3)
-          when(!abort) {
-            when(fault) { bypass := true.B; fault := false.B; state := 2.U(3) }
-              .otherwise {
-                valid := valid | mask
-                if banks == 2 then when(refillPair) { count.get := 2.U(parameter.fetchCountBits) }
-              }
+      if pairedRefill then
+        val refillPair = wide.get & !address.asBits.bit(2)
+        when(received & burst) {
+          fault := lineFault
+          when(!complete) { word := (word + 2.U(4)).asBits.bits(3, 0).asUInt }
+          when(filling & (word.asBits.bits(3, 1) === demandWord.asBits.bits(3, 1))) {
+            val single = parcelWord(address.asBits.bit(2).?(high, low))
+            data := refillPair.?(parcelBlock(down.response.bits.data), single)
+          }
+          when(down.response.bits.last) {
+            finishBurst(lineFault)
+            when(filling & refillPair) { count.get := 2.U(parameter.fetchCountBits) }
           }
         }
-      }
+      else
+        val terminal = Reg(Bool())
+        when(received & burst) {
+          upperWord.get := high
+          terminal := down.response.bits.last
+          fault := lineFault
+          when(!complete) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
+          when(filling & (word === demandWord)) { data := parcelWord(low) }
+          state := 6.U(3)
+        }
+        when(state === 6.U(3)) {
+          when(filling & (word === demandWord)) { data := parcelWord(upperWord.get) }
+          state := 4.U(3)
+          when(!complete) { word := (word + 1.U(4)).asBits.bits(3, 0).asUInt }
+          when(terminal) { finishBurst(fault) }
+        }
     when(completed) { state := 0.U(3) }
     when(cancel & !idle) { killed := true.B }
     when(io.invalidate) { valid := 0.B(lines) }

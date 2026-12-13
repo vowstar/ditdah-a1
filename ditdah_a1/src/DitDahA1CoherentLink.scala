@@ -9,6 +9,10 @@ import me.jiuyang.zaozi.valuetpe.*
 import java.lang.foreign.Arena
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
+private[a1] def balancedReduce[T](values: Seq[T])(combine: (T, T) => T): T =
+  if values.size == 1 then values.head
+  else balancedReduce(values.grouped(2).map(_.reduce(combine)).toSeq)(combine)
+
 /** Standard 4-channel deadlock-free on-chip coherence link parameters.
   *
   * Channel ordering hierarchy: REQ (class 0) < SNP (class 1) < {RSP, DAT} (class 2).
@@ -21,12 +25,18 @@ case class CoherentLinkParameter(
   txnIdBits: Int = 6,
   nodeIdBits: Int = 4
 ):
-  require(Set(128, 256).contains(dataBits), "CoherentLink dataBits must be 128 or 256")
+  require(Set(64, 128, 256, 512).contains(dataBits), "CoherentLink dataBits must be 64, 128, 256 or 512")
   require(txnIdBits >= 1 && txnIdBits <= 8, "CoherentLink txnIdBits must be between 1 and 8")
   require(nodeIdBits >= 1 && nodeIdBits <= 6, "CoherentLink nodeIdBits must be between 1 and 6")
   val dataBytes: Int = dataBits / 8
   val lineBeats: Int = 64 / dataBytes
-  val beatBits: Int = math.max(1, Integer.numberOfTrailingZeros(lineBeats))
+  val rowBeatBits: Int = Integer.numberOfTrailingZeros(lineBeats)
+  val beatBits: Int = math.max(1, rowBeatBits)
+
+  def dataRow(set: Referable[UInt], beat: Referable[UInt])
+    (using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    if lineBeats == 1 then set
+    else (set.asBits ## beat.asBits.bits(rowBeatBits - 1, 0)).asUInt
 
 object CoherentReqOp:
   val ReadShared    = 0
@@ -132,6 +142,7 @@ class DitDahA1CoherentLinkSliceIO(parameter: DitDahA1Parameter) extends HWBundle
   val reset = Flipped(Reset())
   val upstream = Flipped(new CoherentLinkPort(parameter.coherentLinkParameter))
   val downstream = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 @generator
 object DitDahA1CoherentLinkSlice extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1CoherentLinkSliceIO, DitDahA1UnitProbe]:
@@ -179,8 +190,12 @@ object DitDahA1CoherentLinkSlice extends Generator[DitDahA1Parameter, DitDahA1Un
     val link = parameter.coherentLinkParameter
     val reqState = skid(new CoherentReq(link), io.upstream.req, io.downstream.req)
     val snpState = skid(new CoherentSnp(link), io.downstream.snp, io.upstream.snp)
-    skid(new CoherentRsp(link), io.upstream.rspOut, io.downstream.rspOut)
-    skid(new CoherentRsp(link), io.downstream.rspIn, io.upstream.rspIn)
-    skid(new CoherentDat(link), io.upstream.datOut, io.downstream.datOut)
+    val rspOutState = skid(new CoherentRsp(link), io.upstream.rspOut, io.downstream.rspOut)
+    val rspInState = skid(new CoherentRsp(link), io.downstream.rspIn, io.upstream.rspIn)
+    val datOutState = skid(new CoherentDat(link), io.upstream.datOut, io.downstream.datOut)
     val datInState = skid(new CoherentDat(link), io.downstream.datIn, io.upstream.datIn)
+    io.idle.foreach { idle =>
+      val channels = Seq(reqState, snpState, rspOutState, rspInState, datOutState, datInState)
+      idle := channels.map(s => !s._1 & !s._2).reduce(_ & _)
+    }
     DitDahA1InterconnectFormal.coherentLinkSlice(parameter, io, reqState, snpState, datInState)

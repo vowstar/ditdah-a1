@@ -23,8 +23,7 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val io = summon[Interface[DitDahA1MemoryArbiterIO]]
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
-    val owner = arbitrate(parameter, (0 until parameter.fabricRequesters).map(io.ports(_)), io.downstream,
-      enableBypass = parameter.hasNativeVectorMemory)
+    val owner = arbitrate(parameter, (0 until parameter.fabricRequesters).map(io.ports(_)), io.downstream)
     io.hartId := 0.U(4)
     for hart <- 1 until parameter.hartCount do
       val scalar = (owner === (2 * hart).U) | (owner === (2 * hart + 1).U)
@@ -39,13 +38,13 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val bits = 32 - Integer.numberOfLeadingZeros(count - 1)
     val owner = Reg(UInt(bits))
     val next = RegInit(0.U(bits))
-    val fetchWait = Option.when(enableBypass && count == 3)(RegInit(0.U(3)))
+    val fetchWait = Option.when(parameter.hasNativeVectorMemory && count == 3)(RegInit(0.U(3)))
     val request = Reg(new MemoryRequest(parameter))
     val idle = state === 0.U(2)
     val valid = (0 until count).map(i => ports(i).request.valid)
     val rrSelected = select(valid, next)
     val anyValid = valid.foldLeft[Referable[Bool]](false.B)(_ | _)
-    val selected = if enableBypass && count == 3 then
+    val selected = if fetchWait.isDefined then
       val fw = fetchWait.get
       val vecPreferFetch = valid(2) & valid(0) & !valid(1) & (fw =/= 7.U(3))
       val chosen = vecPreferFetch.?(2.U(bits), rrSelected)
@@ -57,22 +56,22 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       }
       chosen
     else rrSelected
+    val captured = selectRequest(ports.map(_.request.bits), selected)
     val bypass = enableBypass.B & idle & anyValid
     down.request.valid := (state === 1.U(2)) | bypass
     down.request.bits :<= request
     if enableBypass then
-      for i <- 0 until count do
-        when(bypass & (selected === i.U(bits))) { down.request.bits :<= ports(i).request.bits }
+      when(bypass) { down.request.bits :<= captured }
+    when(idle & anyValid) {
+      request :<= captured
+      owner := selected
+      state := 1.U(2)
+    }
     for i <- 0 until count do
       val port = ports(i)
       port.request.ready := idle & (selected === i.U(bits))
       port.response.valid := (state === 2.U(2)) & (owner === i.U(bits)) & down.response.valid
       port.response.bits :<= down.response.bits
-      when(port.request.valid & port.request.ready) {
-        request :<= port.request.bits
-        owner := i.U(bits)
-        state := 1.U(2)
-      }
     down.response.ready := (state === 2.U(2)) & (0 until count).map { i =>
       (owner === i.U(bits)) & ports(i).response.ready
     }.reduce(_ | _)
@@ -105,13 +104,23 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     translation.response.bits.tag := 0.U(8)
     down.response.ready := translated.?(translation.response.ready, data.response.ready)
 
+  def selectRequest(requests: Seq[Referable[MemoryRequest]], index: Referable[UInt])
+    (using Arena, Context, Block, InstanceContext): Referable[MemoryRequest] =
+    if requests.size == 1 then requests.head else
+      val split = Integer.highestOneBit(requests.size - 1)
+      val high = index.asBits.bit(Integer.numberOfTrailingZeros(split))
+      high.?(selectRequest(requests.drop(split), index), selectRequest(requests.take(split), index))
+
   def select(valid: Seq[Referable[Bool]], next: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[UInt] =
-    val bits = 32 - Integer.numberOfLeadingZeros(valid.size - 1)
+    val bits = math.max(1, 32 - Integer.numberOfLeadingZeros(valid.size - 1))
+    def first(candidates: Seq[Referable[Bool]], lo: Int, hi: Int): (Referable[Bool], Referable[UInt]) =
+      if hi - lo == 1 then (candidates(lo), lo.U(bits)) else
+        val mid = (lo + hi) / 2
+        val (left, i) = first(candidates, lo, mid)
+        val (right, j) = first(candidates, mid, hi)
+        (left | right, left.?(i, j))
     val following = valid.indices.map(i => valid(i) & (next <= i.U(bits)))
-    val choices = Seq(valid, following).map { candidates =>
-      candidates.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(bits)) {
-        case (selected, (present, index)) => present.?(index.U(bits), selected)
-      }
-    }
-    following.reduce(_ | _).?(choices(1), choices(0))
+    val (any, wrapped) = first(valid, 0, valid.size)
+    val (found, selected) = first(following, 0, valid.size)
+    found.?(selected, any.?(wrapped, 0.U(bits)))

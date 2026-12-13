@@ -20,6 +20,7 @@ class TranslationEntry(asidBits: Int, hypervisor: Boolean, fastExec: Boolean, vp
   val gPaged = Option.when(hypervisor)(Aligned(Bool()))
   val gPte = Option.when(hypervisor)(Aligned(UInt(64)))
   val gLevel = Option.when(hypervisor)(Aligned(UInt(2)))
+  val ignore = Option.when(hypervisor)(Aligned(Bits(4)))
 
 class DitDahA1TranslationIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
@@ -76,7 +77,6 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val heldResponse = Seq.fill(2)(Reg(new TranslationResponse(parameter)))
     val fastExec = parameter.iCacheBytes != 0
     val walkExecAllowed = Option.when(fastExec)(RegInit(false.B))
-    // Keep the narrow walker expressions local so its elaborated netlist stays identical.
     val sv48 = parameter.virtualAddressBits == 48
     val vpnBits = if parameter.enableHypervisorMode then 52 else parameter.virtualAddressBits - 12
     val tlb = Option.when(parameter.tlbEntries != 0)(Reg(Vec(parameter.tlbEntries, new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, vpnBits))))
@@ -176,30 +176,24 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           (pageLevel === 2.U(2)).?((0.B(8) ## pte.bits(53, 28) ## va.asBits.bits(29, 0)).asUInt,
           (pageLevel === 1.U(2)).?((0.B(8) ## pte.bits(53, 19) ## va.asBits.bits(20, 0)).asUInt,
             (0.B(8) ## pte.bits(53, 10) ## va.asBits.bits(11, 0)).asUInt)))
-    def matches(left: Referable[UInt], right: Referable[UInt], pageLevel: Referable[UInt], pte: Referable[UInt])
+    // Each bit suppresses one VPN comparison, from 64 KiB through 512 GiB.
+    def pageMask(pageLevel: Referable[UInt], pte: Referable[UInt])
+      (using Arena, Context, Block, InstanceContext): Referable[Bits] =
+      val superpage = pageLevel =/= 0.U(2)
+      (pageLevel === 3.U(2)).asBits ## pageLevel.asBits.bit(1).asBits ## superpage.asBits ##
+        (superpage | (parameter.enableSvnapot.B & pte.asBits.bit(63))).asBits
+    def effectiveMask(entry: Referable[TranslationEntry])
+      (using Arena, Context, Block, InstanceContext): Referable[Bits] =
+      entry.ignore.getOrElse(pageMask(entry.level, entry.pte))
+    def matches(left: Referable[UInt], right: Referable[UInt], ignore: Referable[Bits])
       (using Arena, Context, Block, InstanceContext): Referable[Bool] =
-      if sv48 then
-        def equal(high: Int, low: Int) = left.asBits.bits(high, low) === right.asBits.bits(high, low)
-        val superpage = pageLevel =/= 0.U(2)
-        equal(vpnBits - 1, 27) & ((pageLevel === 3.U(2)) | equal(26, 18)) &
-          (pageLevel.asBits.bit(1) | equal(17, 9)) & (superpage | equal(8, 4)) &
-          (superpage | (parameter.enableSvnapot.B & pte.asBits.bit(63)) | equal(3, 0))
-      else
-        (left.asBits.bits(vpnBits - 1, 18) === right.asBits.bits(vpnBits - 1, 18)) &
-          ((pageLevel === 2.U(2)) | ((left.asBits.bits(17, 9) === right.asBits.bits(17, 9)) &
-            ((pageLevel === 1.U(2)) | (parameter.enableSvnapot.B & pte.asBits.bit(63)).?(
-              left.asBits.bits(8, 4) === right.asBits.bits(8, 4), left.asBits.bits(8, 0) === right.asBits.bits(8, 0)))))
+      def equal(high: Int, low: Int) = left.asBits.bits(high, low) === right.asBits.bits(high, low)
+      val upper = if sv48 then equal(vpnBits - 1, 27) & (ignore.bit(3) | equal(26, 18)) else equal(vpnBits - 1, 18)
+      (upper & (ignore.bit(2) | equal(17, 9))) &
+        ((ignore.bit(1) | equal(8, 4)) & (ignore.bit(0) | equal(3, 0)))
     def entryMatches(entry: Referable[TranslationEntry], va: Referable[UInt])
       (using Arena, Context, Block, InstanceContext): Referable[Bool] =
-      val vsMatch = !entry.vsPaged.getOrElse(true.B) |
-        matches(entry.vpn, va.asBits.bits(vpnBits + 11, 12).asUInt, entry.level, entry.pte)
-      if parameter.enableHypervisorMode then
-        val oldVa = (entry.vpn.asBits ## 0.B(12)).asUInt
-        val oldGpa = entry.vsPaged.get.?(mapped(entry.pte.asBits, entry.level, oldVa), oldVa)
-        val gpa = entry.vsPaged.get.?(mapped(entry.pte.asBits, entry.level, va), va)
-        vsMatch & (!entry.gPaged.get | matches(oldGpa.asBits.bits(63, 12).asUInt,
-          gpa.asBits.bits(63, 12).asUInt, entry.gLevel.get, entry.gPte.get))
-      else vsMatch
+      matches(entry.vpn, va.asBits.bits(vpnBits + 11, 12).asUInt, effectiveMask(entry))
     def copyEntry(target: Referable[TranslationEntry], source: Referable[TranslationEntry])
       (using Arena, Context, Block, InstanceContext): Unit =
       target.vpn := source.vpn; target.pte := source.pte; target.level := source.level
@@ -210,6 +204,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       target.gPaged.foreach(_ := source.gPaged.get)
       target.gPte.foreach(_ := source.gPte.get)
       target.gLevel.foreach(_ := source.gLevel.get)
+      target.ignore.foreach(_ := source.ignore.get)
     def update(bank: Int, candidate: Referable[TranslationEntry], allocate: Referable[Bool])
       (using Arena, Context, Block, InstanceContext): Unit =
       banks(bank).foreach { entries =>
@@ -218,8 +213,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           val selected = allocate & positions(bank).map(_ === n.U(bits)).getOrElse(true.B)
           val sameSpace = (entries(n).guest.getOrElse(false.B) === candidate.guest.getOrElse(false.B)) &
             (entries(n).asid.map(_ === candidate.asid.get).getOrElse(true.B) | entries(n).pte.asBits.bit(5) | candidate.pte.asBits.bit(5))
-          val overlap = sameSpace & (entryMatches(entries(n), (candidate.vpn.asBits ## 0.B(12)).asUInt) |
-            entryMatches(candidate, (entries(n).vpn.asBits ## 0.B(12)).asUInt))
+          val overlap = sameSpace & matches(entries(n).vpn, candidate.vpn, effectiveMask(entries(n)) | effectiveMask(candidate))
           when(selected) { copyEntry(entries(n), candidate) }
           (selected | (valid(bank).get.bit(n) & !overlap)).asBits
         }.reduce(_ ## _)
@@ -256,6 +250,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         out.gPaged.foreach(_ := sel.?(a.gPaged.get, b.gPaged.get))
         out.gPte.foreach(_ := sel.?(a.gPte.get, b.gPte.get))
         out.gLevel.foreach(_ := sel.?(a.gLevel.get, b.gLevel.get))
+        out.ignore.foreach(_ := sel.?(a.ignore.get, b.ignore.get))
         out
       var cur: Seq[(Referable[Bool], Referable[TranslationEntry])] = hitBits.zip(candidates)
       while cur.size > 1 do
@@ -290,6 +285,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       entry.execAllowed.foreach(_ := false.B)
       entry.guest.foreach(_ := false.B); entry.vsPaged.foreach(_ := false.B); entry.gPaged.foreach(_ := false.B)
       entry.gPte.foreach(_ := 0.U(64)); entry.gLevel.foreach(_ := 0.U(2))
+      entry.ignore.foreach(_ := 0.B(4))
       if choices.nonEmpty then
         val picked = selectEntryTree(hits, choices.map(_._1))
         when(hit) { copyEntry(entry, picked) }
@@ -337,7 +333,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       when(walked & !held(i)) {
         saved.pbmt.foreach(_ := fault.?(0.U(2), pbmt.get))
         saved.translated.foreach(_ := true.B)
-        saved.execAllowed.foreach(_ := !fault & (pbmt.getOrElse(0.U(2)) === 0.U(2)) & walkExecAllowed.get)
+        saved.execAllowed.foreach(_ := !cancelled & !fault & (pbmt.getOrElse(0.U(2)) === 0.U(2)) & walkExecAllowed.get)
         saved.address := address
         saved.fault := fault
         saved.cause := fault.?(pageFault.?(guestFault.getOrElse(false.B).?(guestCause, pageCause), accessCause), 0.U(64))
@@ -381,6 +377,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         fault := false.B
         pageFault := false.B
         killed := false.B
+        walkExecAllowed.foreach(_ := false.B)
         refillAllowed.foreach(_ := true.B)
         state := (if stlb.isDefined then 5.U(3) else 1.U(3))
         if parameter.enableHypervisorMode then
@@ -425,15 +422,24 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           (0.B(8) ## walkPte.bits(53, 10) ## 0.B(12)).asUInt)))
     val leafPageCode = walkNapot.?(2.U(3), (level === 2.U(2)).?(4.U(3), (level === 1.U(2)).?(3.U(3), 1.U(3))))
     val checkingLeaf = if fastExec then state === 3.U(3) else false.B
+    if parameter.pmpEntries > 0 then
+      DitDahA1Formal.safety(parameter):
+        val checkPte = (state === 1.U(3)) | ((state === 5.U(3)) & !stlbWalkRootFault.getOrElse(false.B))
+        DitDahA1Formal.assertActive(!checkPte | (address.asBits.bits(2, 0) === 0.B(3)), "translation_pte_aligned")
+        if fastExec then
+          for (shift, index) <- Seq(12, 16, 21, 30).zipWithIndex do
+            val selected = checkingLeaf & (leafPageCode === (index + 1).U(3))
+            DitDahA1Formal.assertActive(!selected | (leafPageBase.asBits.bits(shift - 1, 0) === 0.B(shift)),
+              s"translation_leaf_aligned_$shift")
     val protectedRead = if parameter.pmpEntries == 0 then true.B else
       val pmp = DitDahA1Pmp.instantiate(parameter)
       pmp.io.state :<= io.pmp.get
-      pmp.io.address := checkingLeaf.?(leafPageBase, address)
+      pmp.io.address := checkingLeaf.?(leafPageBase, (address.asBits.bits(63, 3) ## 0.B(3)).asUInt)
       pmp.io.size := 3.U(3)
       pmp.io.pageSize.foreach(_ := checkingLeaf.?(leafPageCode, 0.U(3)))
       pmp.io.write := false.B
       pmp.io.fetch := checkingLeaf
-      pmp.io.alignedAccess.foreach(_ := false.B)
+      pmp.io.alignedAccess.foreach(_ := true.B)
       pmp.io.executeRead.foreach(_ := false.B)
       pmp.io.atomic := false.B
       pmp.io.management.foreach(_ := false.B)
@@ -467,14 +473,8 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     read.bits.refillSize := 0.U(3)
     read.bits.pbmt.foreach(_ := pageTablePbmt.getOrElse(0.U(2)))
     response.ready := state === 3.U(3)
-    when(state === 1.U(3)) {
-      state := 2.U(3)
-      when(!allowed | cancelled) {
-        address := request.address
-        fault := !cancelled
-        state := 4.U(3)
-      }
-    }
+    val checkRead = Wire(Bool())
+    checkRead := state === 1.U(3)
     when(read.valid & read.ready) { state := 3.U(3) }
     when(response.valid & response.ready) {
       address := request.address
@@ -552,6 +552,11 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
                   entry.gPaged.foreach(_ := request.virtualMode.get & (guestRoot.get.asBits.bits(63, 60) =/= 0.B(4)))
                   entry.gPte.foreach(_ := translatingGuest.?(pte.asUInt, 0.U(64)))
                   entry.gLevel.foreach(_ := level)
+                  entry.ignore.foreach { mask =>
+                    val vsMask = entry.vsPaged.get.?(pageMask(entry.level, entry.pte), 15.B(4))
+                    val gMask = entry.gPaged.get.?(pageMask(level, pte.asUInt), 15.B(4))
+                    mask := vsMask & gMask
+                  }
                   for bank <- banks.indices do
                     val allocate = if bank == 3 then owner & request.atomic else (bank == 0 || bank == 4).B | (owner === (bank == 2).B)
                     update(bank, entry, allocate)
@@ -613,7 +618,8 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
               guestFault.foreach(_ := true.B)
               state := 4.U(3)
             }.otherwise {
-              state := 1.U(3)
+              when(maintaining) { state := 1.U(3) }
+                .otherwise { checkRead := true.B }
             }
           }
         }
@@ -661,19 +667,35 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         }
       }
     }
+    when(checkRead) {
+      val issue = allowed & !cancelled
+      state := issue.?(2.U(3), 4.U(3))
+      fault := !allowed & !cancelled
+      when(!issue) { address := request.address }
+    }
     io.iTlbMiss.foreach(_ := iMissFire)
     io.dTlbMiss.foreach(_ := dMissFire)
     io.sTlbMiss.foreach(_ := stlbMissFire)
-    when(io.cancelInstruction & !owner & (state =/= 0.U(3))) { killed := true.B }
+    when(io.cancelInstruction & !owner & (state =/= 0.U(3))) {
+      killed := true.B
+      walkExecAllowed.foreach(_ := false.B)
+    }
     io.maintenance.foreach { maintenance =>
       when(maintenance.valid) {
-        val canonical = if sv48 then canonicalForMode(maintenance.address, io.state.satp) else
+        val hostCanonical = if sv48 then canonicalForMode(maintenance.address, io.state.satp) else
           maintenance.address.asBits.bits(63, 39) ===
             maintenance.address.asBits.bit(38).?(((BigInt(1) << 25) - 1).B(25), 0.B(25))
+        val guestCanonical = io.state.vsatp.map { root =>
+          pagedMode(root).?(canonicalForMode(maintenance.address, root), !invalidGuestAddress(maintenance.address, io.state.hgatp.get))
+        }
+        val vpn = maintenance.address.asBits.bits(vpnBits + 11, 12).asUInt
         for bank <- banks.indices do banks(bank).foreach { entries =>
           valid(bank).get := (0 until capacities(bank)).reverse.map { n =>
-            val addressMatches = !maintenance.addressValid | (canonical &
-              matches(entries(n).vpn, maintenance.address.asBits.bits(vpnBits + 11, 12).asUInt, entries(n).level, entries(n).pte))
+            val entry = entries(n)
+            val canonical = entry.guest.map(_.?(guestCanonical.get, hostCanonical)).getOrElse(hostCanonical)
+            // A VS fence covers the entire VS leaf even when G-stage pages are smaller.
+            val mask = entry.vsPaged.getOrElse(true.B).?(pageMask(entry.level, entry.pte), effectiveMask(entry))
+            val addressMatches = !maintenance.addressValid | (canonical & matches(entry.vpn, vpn, mask))
             val asidMatches = !maintenance.asidValid | (!entries(n).pte.asBits.bit(5) &
               (entries(n).asid.getOrElse(currentAsid) === maintenance.asid))
             val discard = maintenance.fence.?(addressMatches & asidMatches, (bank != 0 && bank != 4).B)

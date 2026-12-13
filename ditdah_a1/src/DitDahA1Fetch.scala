@@ -462,11 +462,17 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
         when(fault) { packet.instruction := 0.U(32) }
         when(killed | flush) { state := 0.U(stateBits) }
       else
+        state := (if cached then 0 else 3).U(stateBits)
         if !cached then
-          val fault = response.bits.fault | (response.bits.tag =/= packet.tag)
+          val tagMismatch = response.bits.tag =/= packet.tag
+          val retryLine = lineFetch.getOrElse(false.B) & response.bits.fault & !tagMismatch
+          val fault = (response.bits.fault & !retryLine) | tagMismatch
           packet.instruction := fault.?(0.U(32), response.bits.data.asBits.bits(31, 0).asUInt)
           if wideUncached then
-            when(lineFetch.get & !fault & !killed & !flush) {
+            lineFetch.get := false.B
+            when(discard) { state := 0.U(stateBits) }
+            when(retryLine & !discard) { state := 1.U(stateBits) }
+            when(lineFetch.get & !response.bits.fault & !tagMismatch & !discard) {
               lineValid.get := true.B
               lineBase.get := physicalAddress.getOrElse(packet.pc).asBits.bits(63, 6).asUInt
               lineData.get := io.fetchLine.get
@@ -477,7 +483,6 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           packet.cause := fault.?(1.U(64), 0.U(64))
           packet.tval := fault.?(packet.pc, 0.U(64))
           packet.gva.foreach(_ := fault & virtualMode.get)
-        state := (if cached then 0 else 3).U(stateBits)
     }
     if wideUncached then when(io.invalidate.get) { lineValid.get := false.B }
     when(flush & (state =/= 0.U(stateBits))) { killed := true.B }
@@ -598,7 +603,8 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           val barePageOk = (demandPrivilege === 3.U(2)) & !pmpAnyLocked & !debugging &
             (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2)) &
             DitDahA1Memory.executable(parameter, pageBase, 4096)
-          val pagedPageOk = t.response.bits.execAllowed.get & !debugging
+          val pagedPageOk = t.response.bits.execAllowed.get & !debugging &
+            (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2))
           fastPageOk.foreach(_ := enqueued & !second.get & !t.response.bits.fault &
             t.response.bits.translated.get.?(pagedPageOk, barePageOk))
         when(t.response.bits.fault | (if wide then discard else (!accepting & killed) | flush)) { state := 3.U(stateBits) }

@@ -57,16 +57,29 @@ object DitDahA1Plic extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Dit
     val bestPrio = Wire(Vec(numContexts, UInt(prioBits)))
     val bestSrc = Wire(Vec(numContexts, UInt(srcIdBits)))
     val notify = Wire(Vec(numContexts, Bool()))
+    // Small priority fields allow each subtree to report all thresholds it exceeds in parallel.
+    val levels = if prioBits <= 4 then (1 << prioBits) - 1 else 0
+    val above = Option.when(levels > 0)(priorities.map { priority =>
+      (0 until levels).reverse.map(t => (priority > t.U(prioBits)).asBits).reduce(_ ## _)
+    })
     for ctx <- 0 until numContexts do
-      var bp: Referable[UInt] = 0.U(prioBits)
-      var bs: Referable[UInt] = 0.U(srcIdBits)
-      for s <- 0 until numSources do
-        val cand = pending(s) & enables(ctx)(s) & (priorities(s) > bp)
-        bp = cand.?(priorities(s), bp)
-        bs = cand.?((s + 1).U(srcIdBits), bs)
-      bestPrio(ctx) := bp
-      bestSrc(ctx) := bs
-      notify(ctx) := bp > thresholds(ctx)
+      type Winner = (Referable[UInt], Referable[UInt], Referable[Bool], Option[Referable[Bits]])
+      def tournament(lo: Int, hi: Int): Winner =
+        if hi - lo == 1 then
+          val active = pending(lo) & enables(ctx)(lo)
+          val eligible = active & (priorities(lo) =/= 0.U(prioBits))
+          (active.?(priorities(lo), 0.U(prioBits)), eligible.?((lo + 1).U(srcIdBits), 0.U(srcIdBits)),
+            active & (priorities(lo) > thresholds(ctx)), above.map(bits => active.?(bits(lo), 0.B(levels))))
+        else
+          val mid = (lo + hi) / 2
+          val (lp, ls, ln, lm) = tournament(lo, mid)
+          val (rp, rs, rn, rm) = tournament(mid, hi)
+          val left = lm.map(mask => (rm.get & ~mask) === 0.B(levels)).getOrElse(lp >= rp)
+          (left.?(lp, rp), left.?(ls, rs), ln | rn, lm.map(_ | rm.get))
+      val (priority, source, aboveThreshold, _) = tournament(0, numSources)
+      bestPrio(ctx) := priority
+      bestSrc(ctx) := source
+      notify(ctx) := aboveThreshold
 
     for h <- 0 until numHarts do
       if hasSup then
@@ -160,7 +173,8 @@ object DitDahA1Plic extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Dit
       val trig = edge.?(raw & !prevIrq.asBits.bit(s), raw)
       val claimedS = claimFired & (claimId === (s + 1).U(srcIdBits))
       val completedS = completeId === (s + 1).U(srcIdBits)
-      when(trig & !inService(s)) { pending(s) := true.B }
+      val levelRearm = !edge & raw & completedS
+      when((trig & !inService(s)) | levelRearm) { pending(s) := true.B }
       when(completedS) { inService(s) := false.B }
       when(claimedS) {
         pending(s) := false.B

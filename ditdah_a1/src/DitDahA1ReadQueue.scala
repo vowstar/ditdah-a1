@@ -62,10 +62,7 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     val valid = (0 until count).map(i => io.ports(i).request.valid & available(i))
     val selected = DitDahA1MemoryArbiter.select(valid, next)
-    val captured = Wire(new MemoryRequest(parameter))
-    captured :<= io.ports(0).request.bits
-    for i <- 1 until count do
-      when(selected === i.U(ownerBits)) { captured :<= io.ports(i).request.bits }
+    val captured = DitDahA1MemoryArbiter.selectRequest(valid.indices.map(i => io.ports(i).request.bits), selected)
     val accept = valid.reduce(_ | _) & free.reduce(_ | _) & !poisoned
     val slot = if depth == 1 then 0.U(1) else DitDahA1MemoryArbiter.select(free, 0.U(slotBits))
     io.empty := free.reduce(_ & _) & !poisoned
@@ -120,21 +117,15 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       responseLock
     }
     val addressActive = state.map(_ === 2.U(3)).reduce(_ | _)
-    val addressNext = Option.when(depth > 1)(RegInit(0.U(slotBits)))
-    val addressSelected = addressNext.map(DitDahA1MemoryArbiter.select(state.map(_ === 1.U(3)), _)).getOrElse(0.U(1))
-    val addressSlot = state.zipWithIndex.foldLeft[Referable[UInt]](0.U(slotBits)) {
-      case (selected, (value, index)) => (value === 2.U(3)).?(index.U(slotBits), selected)
-    }
-    val addressRequest = Wire(new MemoryRequest(parameter))
-    addressRequest :<= request(0)
-    for n <- 1 until depth do
-      when(state(n) === 2.U(3)) { addressRequest :<= request(n) }
+    val addressSlot = RegInit((depth - 1).U(slotBits))
+    val addressNext = (addressSlot === (depth - 1).U(slotBits)).?(0.U(slotBits),
+      (addressSlot + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt)
+    val addressSelected = DitDahA1MemoryArbiter.select(state.map(_ === 1.U(3)), addressNext)
+    val addressRequest = DitDahA1MemoryArbiter.selectRequest(request, addressSlot)
     DitDahA1Axi.readAddress(parameter, io.ar.bits, addressRequest, addressSlot)
     io.ar.valid := addressActive
-    when(io.ar.valid & io.ar.ready) {
-      addressNext.foreach(_ := (addressSlot === (depth - 1).U(slotBits)).?(0.U(slotBits),
-        (addressSlot + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt))
-    }
+    val arFire = io.ar.valid & io.ar.ready
+    val canPromote = !addressActive | arFire
     val portLockedOther = (0 until depth).map { n =>
       (0 until count).map { i =>
         portLocks(i).map { case (held, saved, _) =>
@@ -157,9 +148,12 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         fault(n) := true.B
         state(n) := 4.U(3)
       }
-      when(!poisoned & !unexpected & !addressActive & (state(n) === 1.U(3)) & permitted &
-        (addressSelected === n.U(slotBits))) { state(n) := 2.U(3) }
-      when(io.ar.valid & io.ar.ready & (addressSlot === n.U(slotBits))) { state(n) := 3.U(3) }
+      when(!poisoned & !unexpected & canPromote & (state(n) === 1.U(3)) & permitted &
+        (addressSelected === n.U(slotBits))) {
+        addressSlot := n.U(slotBits)
+        state(n) := 2.U(3)
+      }
+      when(arFire & (addressSlot === n.U(slotBits))) { state(n) := 3.U(3) }
       val laneBits = Integer.numberOfTrailingZeros(parameter.axiDataBits / 8)
       val shift = (request(n).address.asBits.bits(laneBits - 1, 0) ## 0.B(3)).asUInt
       when(io.r.valid & io.r.ready & matches(n)) {

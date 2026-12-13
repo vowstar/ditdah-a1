@@ -5,6 +5,13 @@ package com.vowstar.ditdah.a1
 import java.nio.file.{Files, Path}
 
 object DitDahA1Config:
+  private[a1] def readBigInt(v: ujson.Value): BigInt = v match
+    case ujson.Str(s) => BigInt(s)
+    case ujson.Num(n) =>
+      require(n.isWhole && math.abs(n) <= (1L << 53).toDouble, "Use a decimal string for integers outside the exact JSON number range")
+      BigInt(n.toLong)
+    case other => upickle.default.read[BigInt](other)
+
   def parameter(input: ujson.Value): DitDahA1Parameter =
     val original = if input.obj.contains("parameters") then input("parameters") else input
     val payload = ujson.read(ujson.write(original))

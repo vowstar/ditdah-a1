@@ -73,37 +73,46 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     parameter.enableZicbom.B & region & !request.write & !request.fetch & !request.atomic &
       (request.size === 3.U(3)) & (request.mask === 0.U(8)) & (request.address.asBits.bits(5, 0) === 0.B(6))
 
+  def vectorSpanAllowed(parameter: DitDahA1Parameter, request: Referable[MemoryRequest], len: Referable[UInt])
+    (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val bytes = parameter.vectorMemBytes
+    val shift = Integer.numberOfTrailingZeros(bytes)
+    val address = request.address.asBits
+    val aligned = (request.size === shift.U(3)) & (address.bits(shift - 1, 0) === 0.B(shift))
+    // Add in beat units with a carry out of the page, including at the top of the address space.
+    val lastBeat = ((0.B(1) ## address.bits(11, shift)).asUInt + len).asBits
+    val lastByte = (address.bits(63, 12) ## lastBeat.bits(11 - shift, 0) ## (bytes - 1).B(shift)).asUInt
+    val inRegion = parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device && r.size >= bytes)
+      .foldLeft[Referable[Bool]](false.B) { (allowed, r) =>
+        allowed | ((!request.write | r.writable.B) & (request.address >= r.base.U(64)) &
+          (lastByte <= (r.base + r.size - 1).U(64)))
+      }
+    aligned & !lastBeat.bit(12 - shift) & inRegion
+
   def permitted(parameter: DitDahA1Parameter, request: Referable[MemoryRequest])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
-    val allowed = Wire(Bool())
-    allowed := false.B
     val operation = request.atomicOperation
     val lr = operation === 2.U(5)
-    val writeAtomic = (DitDahA1Isa.atomicOperations :+ 3).map(op => operation === op.U(5)).reduce(_ | _)
+    val writeOps = DitDahA1Isa.atomicOperations :+ 3
+    val writeAtomic = writeOps.map(op => (operation === op.U(5)).asBits).reduce(_ ## _) =/= 0.B(writeOps.size)
     val atomicMask = (request.size === 2.U(3)).?(15.U(8), 255.U(8))
     val atomicShape = parameter.enableA.B & !request.fetch & ((request.size === 2.U(3)) | (request.size === 3.U(3))) &
       ((lr & !request.write) | (writeAtomic & request.write & (request.mask === atomicMask)))
-    for size <- 0 to 3 do
+    val scalarShape = (0 to 3).map { size =>
       val bytes = 1 << size
       val aligned = if size == 0 then true.B else request.address.asBits.bits(size - 1, 0).asUInt === 0.U(size)
       val validMask = (request.mask =/= 0.U(8)) & ((request.mask.asBits & (255 ^ ((1 << bytes) - 1)).B(8)).asUInt === 0.U(8))
-      when((request.size === size.U(3)) & aligned & (!request.write | validMask) & (!request.atomic | atomicShape)) {
-        when(request.fetch & !request.write & !request.atomic) {
-          allowed := executable(parameter, request.address, bytes)
-        }
-        for region <- parameter.memoryRegions do
-          val inRegion = (request.address >= region.base.U(64)) & (request.address <= (region.base + region.size - bytes).U(64))
-          when(inRegion & !request.fetch) {
-            when(request.atomic) {
-              if region.atomic && region.readable && region.writable && !region.device then allowed := true.B
-            }.otherwise {
-              when(request.write) {
-                if region.writable then allowed := true.B
-              }.otherwise {
-                if region.readable then allowed := true.B
-              }
-            }
-          }
-      }
+      (request.size === size.U(3)) & aligned & (!request.write | validMask)
+    }.reduce(_ | _)
+    // Region boundaries are doubleword aligned, so every aligned scalar fits in its starting doubleword.
+    val scalarRegion = parameter.memoryRegions.foldLeft[Referable[Bool]](false.B) { (ok, region) =>
+      val inRegion = (request.address >= region.base.U(64)) & (request.address < (region.base + region.size).U(64))
+      val atomic = (region.atomic && region.readable && region.writable && !region.device).B
+      val data = request.atomic.?(atomic, request.write.?(region.writable.B, region.readable.B))
+      val fetch = (region.executable && !region.device).B & !request.write & !request.atomic
+      ok | (inRegion & request.fetch.?(fetch, data))
+    }
+    val allowed = Wire(Bool())
+    allowed := scalarShape & (!request.atomic | atomicShape) & scalarRegion
     if parameter.enableBurstRefill || parameter.wideUncachedFetch then
       when(request.fetch & !request.write & !request.atomic & (request.size === 6.U(3)) &
         (request.address.asBits.bits(5, 0) === 0.B(6))) { allowed := executable(parameter, request.address, 64) }
@@ -111,15 +120,10 @@ object DitDahA1Memory extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       when(!request.fetch & !request.write & !request.atomic & (request.size === 6.U(3)) &
         (request.address.asBits.bits(5, 0) === 0.B(6))) { allowed := dataCacheable(parameter, request.address, 64) }
     request.wide.foreach { wide =>
-      val bytes = parameter.memoryPortBits / 8
-      val shift = Integer.numberOfTrailingZeros(bytes)
-      val writable = parameter.memoryRegions.filter(r => r.writable && r.readable && r.dataCacheable && !r.device && r.size >= bytes)
-        .map(r => (request.address >= r.base.U(64)) & (request.address <= (r.base + r.size - bytes).U(64)))
-        .foldLeft[Referable[Bool]](false.B)(_ | _)
+      val len = if parameter.vectorReadBursts then request.refillSize else 0.U(3)
       when(wide) {
         allowed := !request.fetch & !request.atomic & (request.cacheOperation === 0.U(2)) &
-          (request.size === shift.U(3)) & (request.address.asBits.bits(shift - 1, 0) === 0.B(shift)) &
-          request.write.?(writable & (request.mask =/= 0.U(8)), dataCacheable(parameter, request.address, bytes))
+          (!request.write | (request.mask =/= 0.U(8))) & vectorSpanAllowed(parameter, request, len)
       }
     }
     when(request.cacheOperation === 3.U(2)) { allowed := managementPermitted(parameter, request) }

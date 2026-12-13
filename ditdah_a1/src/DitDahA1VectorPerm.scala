@@ -229,54 +229,59 @@ object VectorPermOp:
       }
     }
 
+    val dataMaskOk = maskDestOk & (vm | (vs2 =/= 0.U(5)))
+
     // 6. Integer slides (6)
     when((isOpiVx | isOpiVi) & (f6 === 0x0e.B(6))) {
       matched := true.B; op := isOpiVx.?(VslideupVx.U(6), VslideupVi.U(6))
-      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & maskDestOk
+      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & dataMaskOk
     }
     when((isOpiVx | isOpiVi) & (f6 === 0x0f.B(6))) {
       matched := true.B; op := isOpiVx.?(VslidedownVx.U(6), VslidedownVi.U(6))
-      legal := baseOk & vdAlign & vs2Align & maskDestOk
+      legal := baseOk & vdAlign & vs2Align & dataMaskOk
     }
     when(isOpmVx & (f6 === 0x0e.B(6))) {
       matched := true.B; op := Vslide1upVx.U(6)
-      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & maskDestOk
+      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & dataMaskOk
     }
     when(isOpmVx & (f6 === 0x0f.B(6))) {
       matched := true.B; op := Vslide1downVx.U(6)
-      legal := baseOk & vdAlign & vs2Align & maskDestOk
+      legal := baseOk & vdAlign & vs2Align & dataMaskOk
     }
 
     // 7. Gather & compress (5)
+    val gatherMaskOk = dataMaskOk & (vm | (vs1 =/= 0.U(5)))
     when(isOpiVv & (f6 === 0x0c.B(6))) {
       matched := true.B; op := VrgatherVv.U(6)
-      legal := baseOk & vdAlign & vs2Align & vs1Align & (vd =/= vs2) & (vd =/= vs1) & maskDestOk
+      legal := baseOk & vdAlign & vs2Align & vs1Align & (vd =/= vs2) & (vd =/= vs1) & gatherMaskOk
     }
     when((isOpiVx | isOpiVi) & (f6 === 0x0c.B(6))) {
       matched := true.B; op := isOpiVx.?(VrgatherVx.U(6), VrgatherVi.U(6))
-      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & maskDestOk
+      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & dataMaskOk
     }
     when(isOpiVv & (f6 === 0x0e.B(6))) {
       matched := true.B; op := Vrgatherei16Vv.U(6)
       legal := baseOk & emul16Ok & vdAlign & vs2Align & regAligned(vs1, emul16U3) &
-        (vd =/= vs2) & !groupsOverlap(vd, lmul, vs1, emul16U3) & maskDestOk
+        (vd =/= vs2) & !groupsOverlap(vd, lmul, vs1, emul16U3) & gatherMaskOk &
+        ((sew === 1.U(2)) | !groupsOverlap(vs2, lmul, vs1, emul16U3))
     }
     when(isOpmVv & (f6 === 0x17.B(6))) {
       matched := true.B; op := VcompressVm.U(6)
-      legal := baseOk & vm & vdAlign & vs2Align & (vd =/= vs2) & !regInGroup(vs1, vd, lmul)
+      legal := baseOk & vm & vdAlign & vs2Align & (vd =/= vs2) & !regInGroup(vs1, vd, lmul) & !regInGroup(vs1, vs2, lmul)
     }
 
     // 8. Integer reductions (10)
+    val redSourcesOk = vs2Align & (vm | ((vs1 =/= 0.U(5)) & (vs2 =/= 0.U(5))))
     when(isOpmVv & (f6.asUInt <= 0x07.U(6))) {
       matched := true.B
       op := (Vredsum.U(6) + f6.asUInt).asBits.bits(5, 0).asUInt
-      legal := baseOk & vs2Align
+      legal := baseOk & redSourcesOk
     }
     when(isOpiVv & ((f6 === 0x30.B(6)) | (f6 === 0x31.B(6)))) {
       matched := true.B
       op := (f6 === 0x30.B(6)).?(Vwredsumu.U(6), Vwredsum.U(6))
       widening := true.B
-      legal := baseOk & (sew < 3.U(2)) & vs2Align
+      legal := baseOk & (sew < 3.U(2)) & redSourcesOk & !regInGroup(vs1, vs2, lmul)
     }
 
     DecodeResult(matched, legal, op, widening, ordered, !vm, isFpRed)
@@ -538,7 +543,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       math.max(1, math.min(4, maxWinElems / (dlenBytes >> sewIdx)))
 
     // One-hot FSM states (with compact 4-bit binary sub-state inside sParallel)
-    val stateBits = 19
+    val stateBits = 20
     def stateBit(index: Int) = (BigInt(1) << index).U(stateBits)
     val sIdle = stateBit(0)
     val sBeatRdReq = stateBit(1)
@@ -559,6 +564,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     val sDone = stateBit(16)
     val sResp = stateBit(17)
     val sParallel = stateBit(18)
+    val sWhole = stateBit(19)
 
     val pMaskLoad = 0.U(4)
     val pMaskPop1 = 1.U(4)
@@ -610,7 +616,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     val respBuf = Reg(new VectorPermResp(parameter))
     val didWriteVrf = RegInit(false.B)
 
-    // Beat-parallel state (vmv{1,2,4,8}r.v and mask-register logical)
+    // Whole-register and mask-register addressing
     val beatIdx = RegInit(0.U(groupBeatBits))
     val totalBeats = RegInit(0.U(groupBeatBits + 1))
     val beatSub = RegInit(0.U(2))
@@ -800,7 +806,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       if xs.size == 1 then xs.head else balOr(xs.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq)
 
     // Default tie-offs for all VRF ports
-    val inParState = stateIs(sParallel)
+    val inParState = stateIs(sParallel) | stateIs(sWhole)
     val parRdRespAll = parRdInFlight & balAnd((0 until lanes).map(l => parRdGot(l) | io.vrfRead(l).resp.valid))
     val parRdFire = inParState & parRdRespAll & parRdAccept
     val parRdData = (0 until lanes).map(l => parRdGot(l).?(parRdBuf(l), io.vrfRead(l).resp.bits.data))
@@ -815,16 +821,16 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
 
     val parWrDrive = inParState | stateIs(sDone)
     for l <- 0 until lanes do
-      io.vrfRead(l).req.valid := parRdCanIssue & !parRdSent(l)
+      io.vrfRead(l).req.valid := !io.flush & (parRdCanIssue & !parRdSent(l))
       io.vrfRead(l).req.bits.addr := parRdAddr
       io.vrfRead(l).resp.ready := stateIs(sIdle) | (inParState & parRdInFlight & !parRdGot(l))
       if l == 0 then
-        io.vrfWrite(l).req.valid := (parWrDrive & parWrValid & !parWrSent(l) & parWrLaneAct(l)) | directRedWrActive
+        io.vrfWrite(l).req.valid := !io.flush & ((parWrDrive & parWrValid & !parWrSent(l) & parWrLaneAct(l)) | directRedWrActive)
         io.vrfWrite(l).req.bits.addr := directRedWrActive.?(directRedAddr, parWrAddr)
         io.vrfWrite(l).req.bits.data := directRedWrActive.?(directRedData, parWrData(l))
         io.vrfWrite(l).req.bits.byteMask := directRedWrActive.?(0x0f.U(8), parWrMask(l))
       else
-        io.vrfWrite(l).req.valid := parWrDrive & parWrValid & !parWrSent(l) & parWrLaneAct(l)
+        io.vrfWrite(l).req.valid := !io.flush & (parWrDrive & parWrValid & !parWrSent(l) & parWrLaneAct(l))
         io.vrfWrite(l).req.bits.addr := parWrAddr
         io.vrfWrite(l).req.bits.data := parWrData(l)
         io.vrfWrite(l).req.bits.byteMask := parWrMask(l)
@@ -853,7 +859,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       parIdxRdReqAll := reqAll
       parIdxRdFire := fire
       for l <- 0 until lanes do
-        r2(l).req.valid := canIss & !sent(l)
+        r2(l).req.valid := !io.flush & (canIss & !sent(l))
         r2(l).req.bits.addr := parIdxRdAddr
         r2(l).resp.ready := stateIs(sIdle) | (inParState & inFlight & !got(l))
         parIdxRdData(l) := got(l).?(buf(l), r2(l).resp.bits.data)
@@ -941,13 +947,22 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     io.fpRedReq.bits.byteMaskHi := 0.U(8)
     io.fpRedResp.ready := true.B
 
-    io.req.ready := (stateIs(sIdle) | (stateIs(sDone) & parWrDone & io.resp.ready)) & !io.flush
-    io.resp.valid := stateIs(sResp)
-    io.resp.bits :<= respBuf
+    // A cancelled read still owns its untagged response, including partial beats.
+    def outstanding(port: Referable[VectorVrfReadPort])(using Block): Referable[Bool] =
+      val count = RegInit(0.U(2))
+      val sent = port.req.valid & port.req.ready
+      val received = port.resp.valid & port.resp.ready
+      val pending = count =/= 0.U(2)
+      when(sent & !received) { count := (count + 1.U(2)).asBits.bits(1, 0).asUInt }
+      when(!sent & received & pending) { count := (count - 1.U(2)).asBits.bits(1, 0).asUInt }
+      pending
+    val pendingReads = balOr((0 until lanes).flatMap { l =>
+      Seq(outstanding(io.vrfRead(l))) ++ io.vrfRead2.map(r => outstanding(r(l)))
+    })
+    io.req.ready := (stateIs(sIdle) | (stateIs(sDone) & parWrDone & io.resp.ready)) & !io.flush & !pendingReads
 
     // Op classifications on latched reqBuf.op
     val op = reqBuf.op
-    val isMaskLogic = op <= VectorPermOp.Vmxnor.U(6)
     val isSlideUp = (op === VectorPermOp.VslideupVx.U(6)) | (op === VectorPermOp.VslideupVi.U(6))
     val isSlideDown = (op === VectorPermOp.VslidedownVx.U(6)) | (op === VectorPermOp.VslidedownVi.U(6))
     val isSlide1Up = op === VectorPermOp.Vslide1upVx.U(6)
@@ -1089,7 +1104,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       gatherP1Valid := false.B
       gatherConsumed := 0.U(groupBeatBits + 1)
 
-      when(r.vstart =/= 0.U(vstartBits)) {
+      when((r.vstart =/= 0.U(vstartBits)) | (r.op > VectorPermOp.Vwredsum.U(6))) {
           respBuf.tag := r.tag
           respBuf.hasScalar := false.B
           respBuf.scalarResult := 0.U(64)
@@ -1125,7 +1140,6 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
           regDirectSum := rDirectSum
           redVs2Addr := baseLaneAddr(r.vs2)
           redInitPending := (if lanes >= 8 then !rDirectSum else true.B)
-          val rRed = rop >= VectorPermOp.Vredsum.U(6)
           val rRedDestSew = r.widening.?((r.sew + 1.U(2)).asBits.bits(1, 0).asUInt, r.sew)
 
           val slideUp = (rop === VectorPermOp.VslideupVx.U(6)) | (rop === VectorPermOp.VslideupVi.U(6))
@@ -1211,18 +1225,19 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
           val goSlide = rIsSlide & !rVlZero
           val goComp = rIsComp & !rVlZero
           val goGatherPar = rGatherPar & !rVlZero
-          val goIntRed = rRed & rIntRed & !rVlZero
+          val goIntRed = rIntRed & !rVlZero
           val goParDirect = goMaskPop | goVid | goViota | goSlide | goComp | goGatherPar | goIntRed
           val goMaskScan = rMaskScan & !rVlZero
           val goGatherSc = rGatherSc & !rVlZero
           val goSingleRd = scalarMoveOut | goGatherSc
           val goSingleWr = scalarMoveIn
           val goDone = rVlZero & !goWholeMask & !scalarMoveOut & !scalarMoveIn
-          val goElem = !goWholeMask & !goParDirect & !goMaskScan & !goSingleRd & !goSingleWr & !goDone
+          val goElem = (rop === VectorPermOp.Vrgatherei16Vv.U(6)) & (r.sew =/= 1.U(2)) & !rVlZero
 
           // Flat mutually exclusive next-state and parallel sub-state encoding (<= 5 LUT6)
           currentNext := (
-            goWholeMask.?(sBeatRdReq.asBits, 0.B(stateBits)) |
+            rWhole.?(sWhole.asBits, 0.B(stateBits)) |
+            rMaskLog.?(sBeatRdReq.asBits, 0.B(stateBits)) |
             goParDirect.?(sParallel.asBits, 0.B(stateBits)) |
             goMaskScan.?(sMaskWordLoop.asBits, 0.B(stateBits)) |
             goSingleRd.?(sSingleRdReq.asBits, 0.B(stateBits)) |
@@ -1315,7 +1330,30 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     }
 
     // =========================================================================
-    // Beat-Parallel Path: vmv{1,2,4,8}r.v and Mask-Register Logical (12 DIEL)
+    // Whole-register moves ignore VL and transfer every byte.
+    // =========================================================================
+    inState(sWhole) {
+      parRdWant := parRdBeat < totalBeats
+      parRdAddr := beatVs2Addr
+      parRdAccept := parWrDone
+      when(parRdReqAll) {
+        parRdBeat := (parRdBeat + 1.U(groupBeatBits + 1)).asBits.bits(groupBeatBits, 0).asUInt
+        beatVs2Addr := (beatVs2Addr + 1.U(addrBits)).asBits.bits(addrBits - 1, 0).asUInt
+      }
+      when(parRdFire) {
+        parWrPush := true.B
+        parWrPushAddr := beatVdAddr
+        for l <- 0 until lanes do
+          parWrPushData(l) := parRdData(l)
+          parWrPushMask(l) := 0xff.U(8)
+        val next = (parWrBeat + 1.U(groupBeatBits + 1)).asBits.bits(groupBeatBits, 0).asUInt
+        parWrBeat := next
+        beatVdAddr := (beatVdAddr + 1.U(addrBits)).asBits.bits(addrBits - 1, 0).asUInt
+        when(next === totalBeats) { currentNext := sDone }
+      }
+    }
+
+    // Mask-register logic
     // =========================================================================
     def laneBeatGlobalWord(l: Int)(using Block): Referable[UInt] =
       if wordsShift == 0 then l.U(vlenWordBits)
@@ -1338,7 +1376,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
 
     inState(sBeatRdReq) {
       for l <- 0 until lanes do
-        io.vrfRead(l).req.valid := !rdSent(l)
+        io.vrfRead(l).req.valid := !io.flush & (!rdSent(l))
         io.vrfRead(l).req.bits.addr := beatRdAddr
         when(io.vrfRead(l).req.valid & io.vrfRead(l).req.ready) { rdSent(l) := true.B }
       val allSent = (0 until lanes).map(l => rdSent(l) | (io.vrfRead(l).req.valid & io.vrfRead(l).req.ready)).reduce(_ & _)
@@ -1351,8 +1389,8 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
           val mask = vlMask64(laneBeatGlobalWord(l), reqBuf.vl)
           val bytes = (0 until 8).reverse.map(b => mask.asBits.bit(b * 8).asBits).reduce(_ ## _)
           beatVlMask(l) := mask
-          beatByteMask(l) := isMaskLogic.?(bytes.asUInt, 0xff.U(8))
-          beatWriteLane(l) := !isMaskLogic | mask.asBits.bit(0)
+          beatByteMask(l) := bytes.asUInt
+          beatWriteLane(l) := mask.asBits.bit(0)
       }
       val allGot = (0 until lanes).map(l => rdGot(l) | io.vrfRead(l).resp.valid).reduce(_ & _)
       when(allGot) {
@@ -1360,7 +1398,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
           rdSent(l) := false.B
           rdGot(l) := false.B
           wrSent(l) := false.B
-        when(isMaskLogic & (beatSub < 2.U(2))) {
+        when(beatSub < 2.U(2)) {
           beatSub := (beatSub + 1.U(2)).asBits.bits(1, 0).asUInt
           beatRdAddr := (beatSub === 0.U(2)).?(beatVs1Addr, beatVdAddr)
           currentNext := sBeatRdReq
@@ -1372,7 +1410,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
 
     inState(sBeatWr) {
       for l <- 0 until lanes do
-        io.vrfWrite(l).req.valid := !wrSent(l) & beatWriteLane(l)
+        io.vrfWrite(l).req.valid := !io.flush & (!wrSent(l) & beatWriteLane(l))
         io.vrfWrite(l).req.bits.addr := beatVdAddr
         io.vrfWrite(l).req.bits.data := bufA(l)
         io.vrfWrite(l).req.bits.byteMask := beatByteMask(l)
@@ -1411,7 +1449,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       val effAddr = clampGather.?(baseLaneAddr(reqBuf.vs2), singleAddr)
       for l <- 0 until lanes do
         val sel = if lanes == 1 then true.B else effLane === l.U(laneIdxBits)
-        io.vrfRead(l).req.valid := sel
+        io.vrfRead(l).req.valid := !io.flush & (sel)
         io.vrfRead(l).req.bits.addr := effAddr
         when(sel & io.vrfRead(l).req.ready) { currentNext := sSingleRdWait }
     }
@@ -1447,7 +1485,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       }.otherwise {
         for l <- 0 until lanes do
           val sel = if lanes == 1 then true.B else singleLane === l.U(laneIdxBits)
-          io.vrfWrite(l).req.valid := sel
+          io.vrfWrite(l).req.valid := !io.flush & (sel)
           io.vrfWrite(l).req.bits.addr := singleAddr
           io.vrfWrite(l).req.bits.data := singleWrData
           io.vrfWrite(l).req.bits.byteMask := singleWrMask
@@ -2442,7 +2480,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     doneResp.cause := 0.U(64)
     doneResp.tval := 0.U(64)
 
-    io.resp.valid := stateIs(sResp) | (stateIs(sDone) & parWrDone) | directRedDone
+    io.resp.valid := !io.flush & (stateIs(sResp) | (stateIs(sDone) & parWrDone) | directRedDone)
     io.resp.bits :<= respBuf
     when(stateIs(sDone) | directRedDone) { io.resp.bits :<= doneResp }
     when(directRedDone) { respBuf :<= doneResp }
@@ -2451,7 +2489,7 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
       when(parWrDone) {
         respBuf :<= doneResp
         currentNext := io.resp.ready.?(sIdle, sResp)
-        when(io.resp.ready & io.req.valid & !io.flush) {
+        when(io.req.valid & io.req.ready) {
           acceptDispatch()
         }
       }
@@ -2482,6 +2520,9 @@ object DitDahA1VectorPerm extends Generator[DitDahA1Parameter, DitDahA1UnitLayer
     state := transitions.result().reduce(_ | _).asUInt
 
     when(io.flush) {
+      for l <- 0 until lanes do
+        io.vrfRead(l).resp.ready := true.B
+        io.vrfRead2.foreach(_(l).resp.ready := true.B)
       parRdOutCnt := 0.U(2)
       parWrValid := false.B
       iotaPhase := false.B

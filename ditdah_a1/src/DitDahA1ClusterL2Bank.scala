@@ -35,6 +35,7 @@ class DitDahA1ClusterL2BankIO(parameter: DitDahA1Parameter) extends HWBundle(par
   val probe = Aligned(Vec(math.min(4, parameter.hartCount), new CacheProbePort(parameter)))
   val link = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
   val activeMshrs = Aligned(UInt(3))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
   val reservationInvalidate = Option.when(parameter.enableA)(Aligned(Vec(math.min(4, parameter.hartCount), Bool())))
 
 /** 4-way, 4-MSHR non-blocking writeback Cluster L2 bank with exact 4-bit L1 directory,
@@ -87,14 +88,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val left = sext(oldVal)
     val right = sext(srcVal)
     val less = ltFast64(left, right, op.asBits.bit(3))
-    val res = Wire(UInt(64))
-    res := addFast64(left, right)
-    when(op === 1.U(5)) { res := right }
-    when(op === 4.U(5)) { res := (left.asBits ^ right.asBits).asUInt }
-    when(op === 8.U(5)) { res := (left.asBits | right.asBits).asUInt }
-    when(op === 12.U(5)) { res := (left.asBits & right.asBits).asUInt }
-    when(op.asBits.bit(4)) { res := (less ^ op.asBits.bit(2)).?(left, right) }
-    res
+    val logical = Wire(UInt(64)); logical := right
+    when(op === 4.U(5)) { logical := (left.asBits ^ right.asBits).asUInt }
+    when(op === 8.U(5)) { logical := (left.asBits | right.asBits).asUInt }
+    when(op === 12.U(5)) { logical := (left.asBits & right.asBits).asUInt }
+    val minMax = (less ^ op.asBits.bit(2)).?(left, right)
+    val useLogical = (op === 1.U(5)) | (op === 4.U(5)) | (op === 8.U(5)) | (op === 12.U(5))
+    op.asBits.bit(4).?(minMax, useLogical.?(logical, addFast64(left, right)))
 
   private def mergeBytes(oldWord: Referable[UInt], newWord: Referable[UInt], mask: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[UInt] =
@@ -118,7 +118,320 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         resValid(h) := false.B
       }
 
+  private def buildLinkDatOut(
+    parameter: DitDahA1Parameter,
+    link: CoherentLinkParameter,
+    mshrCount: Int,
+    lineBeats: Int,
+    beatBits: Int,
+    wordsPerBeat: Int,
+    dataBytes: Int,
+    io: Interface[DitDahA1ClusterL2BankIO],
+    snpState: Reg[UInt],
+    snpBeat: Reg[UInt],
+    snpReg: Referable[CoherentSnp],
+    snpWasDirty: Referable[Bool],
+    snpLine: Seq[Referable[UInt]],
+    mState: Seq[Reg[UInt]],
+    mBeat: Seq[Reg[UInt]],
+    mVictimAddr: Seq[Referable[UInt]],
+    mLine: Seq[Seq[Referable[UInt]]]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val datOutLocked = RegInit(false.B)
+    val datOutLockSnp = RegInit(false.B)
+    val datOutLockIdx = RegInit(0.U(2))
+    val wbDatMshrs = (0 until mshrCount).map(m => mState(m) === 7.U(3))
+    val anyWbDat = wbDatMshrs.reduce(_ | _)
+    val wbDatRr = RegInit(0.U(2))
+    val rawWbDatIdx = DitDahA1MemoryArbiter.select(wbDatMshrs, wbDatRr)
+    val selSnpDat = datOutLocked.?(datOutLockSnp, snpState === 4.U(3))
+    val wbDatIdx = datOutLocked.?(datOutLockIdx, rawWbDatIdx)
+    val selWbDat = datOutLocked.?(
+      (0 until mshrCount).map(m => (datOutLockIdx === m.U(2)) & wbDatMshrs(m)).reduce(_ | _),
+      anyWbDat)
+
+    val wbCurBeat = Wire(UInt(beatBits)); wbCurBeat := mBeat(0).asBits.bits(beatBits - 1, 0).asUInt
+    val wbTargetHn = Wire(UInt(2))
+    wbTargetHn := (if parameter.clusterCount == 2 then (0.B(1) ## mVictimAddr(0).asBits.bit(8).asBits).asUInt else mVictimAddr(0).asBits.bits(9, 8).asUInt)
+    for m <- 1 until mshrCount do
+      when(wbDatIdx === m.U(2)) {
+        wbCurBeat := mBeat(m).asBits.bits(beatBits - 1, 0).asUInt
+        wbTargetHn := (if parameter.clusterCount == 2 then (0.B(1) ## mVictimAddr(m).asBits.bit(8).asBits).asUInt else mVictimAddr(m).asBits.bits(9, 8).asUInt)
+      }
+
+    val outBeatSel = selSnpDat.?(snpBeat.asBits.bits(beatBits - 1, 0).asUInt, wbCurBeat)
+    val datOutWords = Seq.tabulate(wordsPerBeat) { w =>
+      val dw = Wire(UInt(64)); dw := 0.U(64)
+      for b <- 0 until lineBeats do
+        when(outBeatSel === b.U(beatBits)) {
+          when(selSnpDat) { dw := snpLine(b * wordsPerBeat + w) }
+            .otherwise {
+              for m <- 0 until mshrCount do when(wbDatIdx === m.U(2)) { dw := mLine(m)(b * wordsPerBeat + w) }
+            }
+        }
+      dw
+    }
+
+    val datOutValid = selSnpDat.?(snpState === 4.U(3), selWbDat)
+    io.link.datOut.valid := datOutValid
+    io.link.datOut.bits.opcode := selSnpDat.?(
+      snpReg.retToSrc.?(CoherentDatOp.CompDataFwd.U(3), CoherentDatOp.SnpRespData.U(3)),
+      CoherentDatOp.CopyBackWrData.U(3))
+    io.link.datOut.bits.txnId := selSnpDat.?(
+      snpReg.txnId,
+      (0.B(link.txnIdBits - 4) ## io.bankId.asBits ## wbDatIdx.asBits).asUInt)
+    io.link.datOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+    io.link.datOut.bits.dstId := selSnpDat.?(
+      snpReg.retToSrc.?(snpReg.fwdId, snpReg.srcId),
+      (0.B(link.nodeIdBits - 3) ## 1.B(1) ## wbTargetHn.asBits).asUInt)
+    io.link.datOut.bits.beat := outBeatSel
+    io.link.datOut.bits.last := outBeatSel === (lineBeats - 1).U(beatBits)
+    io.link.datOut.bits.data := datOutWords.reverse.map(_.asBits).reduce(_ ## _).asUInt
+    io.link.datOut.bits.mask := ((BigInt(1) << dataBytes) - 1).U(dataBytes)
+    io.link.datOut.bits.dirty := selSnpDat.?(snpWasDirty, true.B)
+    io.link.datOut.bits.fault := false.B
+    io.link.datOut.bits.exclusiveOk := false.B
+
+    when(datOutValid) {
+      when(io.link.datOut.ready) {
+        when(io.link.datOut.bits.last) { datOutLocked := false.B }
+          .otherwise { datOutLocked := true.B; datOutLockSnp := selSnpDat; datOutLockIdx := wbDatIdx }
+        when(selSnpDat) {
+          when(snpBeat.asBits.bits(beatBits - 1, 0).asUInt === (lineBeats - 1).U(beatBits)) { snpBeat := 0.U(3); snpState := 5.U(3) }
+            .otherwise { snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt }
+        }.otherwise {
+          for m <- 0 until mshrCount do
+            when(wbDatIdx === m.U(2)) {
+              when(wbCurBeat === (lineBeats - 1).U(beatBits)) {
+                wbDatRr := ((m + 1) % mshrCount).U(2)
+                mBeat(m) := 0.U(3)
+                mState(m) := 3.U(3)
+              }.otherwise {
+                mBeat(m) := (mBeat(m) + 1.U(3)).asBits.bits(2, 0).asUInt
+              }
+            }
+        }
+      }.otherwise {
+        datOutLocked := true.B
+        datOutLockSnp := selSnpDat
+        datOutLockIdx := wbDatIdx
+      }
+    }
+
+  private def buildLinkRspOut(
+    parameter: DitDahA1Parameter,
+    link: CoherentLinkParameter,
+    mshrCount: Int,
+    io: Interface[DitDahA1ClusterL2BankIO],
+    snpState: Reg[UInt],
+    snpHit: Referable[Bool],
+    snpWasDirty: Referable[Bool],
+    snpReg: Referable[CoherentSnp],
+    snpUncancelledWb: Reg[Bool],
+    mReq: Seq[Referable[ClusterBankReq]],
+    mSendCompAck: Seq[Reg[Bool]]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): (Referable[Bool], Referable[Bool]) =
+    val rspOutLock = RegInit(false.B)
+    val rspOutLockSnp = RegInit(false.B)
+    val rspOutLockIdx = RegInit(0.U(2))
+    val ackMshrs = (0 until mshrCount).map[Referable[Bool]](m => mSendCompAck(m))
+    val anyAckMshr = ackMshrs.reduce(_ | _)
+    val ackRr = RegInit(0.U(2))
+    val rawAckMshrIdx = DitDahA1MemoryArbiter.select(ackMshrs, ackRr)
+    val sendSnpRsp = rspOutLock.?(rspOutLockSnp & (snpState === 5.U(3)), snpState === 5.U(3))
+    val ackMshrIdx = rspOutLock.?(rspOutLockIdx, rawAckMshrIdx)
+    val sendAckRsp = rspOutLock.?(
+      !rspOutLockSnp & (0 until mshrCount).map(m => (rspOutLockIdx === m.U(2)) & ackMshrs(m)).reduce(_ | _),
+      (snpState =/= 5.U(3)) & anyAckMshr)
+    val ackAddr = Wire(UInt(64)); ackAddr := mReq(0).mem.address
+    for m <- 1 until mshrCount do when(ackMshrIdx === m.U(2)) { ackAddr := mReq(m).mem.address }
+    val ackHnId = if parameter.clusterCount == 2 then (0.B(1) ## ackAddr.asBits.bit(8).asBits) else ackAddr.asBits.bits(9, 8)
+    val rspOutValid = sendSnpRsp | sendAckRsp
+
+    io.link.rspOut.valid := rspOutValid
+    io.link.rspOut.bits.opcode := sendSnpRsp.?(
+      (!snpHit).?(CoherentRspOp.SnpRespI.U(3),
+        snpWasDirty.?(CoherentRspOp.SnpRespDirtyFwd.U(3),
+          snpReg.invalidate.?(CoherentRspOp.SnpRespI.U(3), CoherentRspOp.SnpRespS.U(3)))),
+      CoherentRspOp.CompAck.U(3))
+    io.link.rspOut.bits.txnId := sendSnpRsp.?(
+      snpReg.txnId,
+      (0.B(link.txnIdBits - 4) ## io.bankId.asBits ## ackMshrIdx.asBits).asUInt)
+    io.link.rspOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
+    io.link.rspOut.bits.dstId := sendSnpRsp.?(
+      snpReg.srcId,
+      (0.B(link.nodeIdBits - 3) ## 1.B(1) ## ackHnId).asUInt)
+    io.link.rspOut.bits.fault := false.B
+    io.link.rspOut.bits.exclusiveOk := sendSnpRsp & snpHit &
+      (snpReg.retToSrc | (if parameter.clusterCount == 1 && parameter.enableCoherentDmaPort then snpUncancelledWb else false.B))
+    io.link.rspOut.bits.dirty := sendSnpRsp & snpWasDirty
+    when(rspOutValid) {
+      when(io.link.rspOut.ready) {
+        rspOutLock := false.B
+        when(sendSnpRsp) { snpState := 0.U(3); snpUncancelledWb := false.B }
+          .otherwise {
+            ackRr := (ackMshrIdx + 1.U(2)).asBits.bits(1, 0).asUInt
+            for m <- 0 until mshrCount do
+              when(ackMshrIdx === m.U(2)) { mSendCompAck(m) := false.B }
+          }
+      }.otherwise {
+        rspOutLock := true.B
+        rspOutLockSnp := sendSnpRsp
+        rspOutLockIdx := ackMshrIdx
+      }
+    }
+    (rspOutLock, rspOutLockSnp)
+
+  private def buildSnoopTagCheck(
+    parameter: DitDahA1Parameter,
+    localHarts: Int,
+    ways: Int,
+    mshrCount: Int,
+    sets: Int,
+    setBits: Int,
+    metaBits: Int,
+    dataBits: Int,
+    lineBeats: Int,
+    wordsPerBeat: Int,
+    acceptSnp: Referable[Bool],
+    ioSnpBits: Referable[CoherentSnp],
+    snpReg: Reg[CoherentSnp],
+    snpState: Reg[UInt],
+    snpBeat: Reg[UInt],
+    snpHit: Reg[Bool],
+    snpWay: Reg[UInt],
+    snpWasDirty: Reg[Bool],
+    snpUncancelledWb: Reg[Bool],
+    snpNeedL2Write: Reg[Bool],
+    snpProbeNeed: Reg[Bits],
+    snpProbeSent: Reg[Bits],
+    snpProbeDone: Reg[Bits],
+    snpLine: Seq[Reg[UInt]],
+    rdValidWays: Referable[Bits],
+    tagReads: Seq[Referable[UInt]],
+    metaReads: Seq[Referable[UInt]],
+    dataReads: Seq[Referable[UInt]],
+    mState: Seq[Reg[UInt]],
+    mWaitWbRsp: Seq[Referable[Bool]],
+    mVictimAddr: Seq[Referable[UInt]],
+    mLine: Seq[Seq[Referable[UInt]]],
+    mVictimDirty: Seq[Reg[Bool]],
+    mDirty: Seq[Reg[Bool]],
+    mAfterWb: Seq[Referable[UInt]],
+    anyReqMshr: Referable[Bool],
+    reqMshrIdx: Referable[UInt],
+    resValid: Seq[Reg[Bool]],
+    resAddr: Seq[Referable[UInt]],
+    resInvPulse: Seq[Wire[Bool]],
+    vbSnpClr: Seq[Wire[Bits]],
+    metaWrEn: Wire[Bool],
+    metaWrAddr: Wire[UInt],
+    metaWrWay: Wire[UInt],
+    metaWrData: Wire[UInt]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    def lineMatches(a: Referable[UInt], b: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+      a.asBits.bits(parameter.physicalAddressBits - 1, 6) === b.asBits.bits(parameter.physicalAddressBits - 1, 6)
+    when(acceptSnp) {
+      snpReg :<= ioSnpBits
+      snpState := 1.U(3)
+      snpBeat := 0.U(3)
+      snpWasDirty := false.B
+    }
+    when(snpState === 1.U(3)) {
+      val sSet = snpReg.addr.asBits.bits(setBits + 7, 8).asUInt
+      val sTag = snpReg.addr.asBits.bits(parameter.physicalAddressBits - 1, setBits + 8).asUInt
+      val sMatches = (0 until ways).map(w => rdValidWays.bit(w) & (tagReads(w) === sTag))
+      val sHit = sMatches.reduce(_ | _)
+      val sWay = sMatches(0).?(0.U(2), sMatches(1).?(1.U(2), sMatches(2).?(2.U(2), 3.U(2))))
+      val sMeta = Wire(UInt(metaBits)); sMeta := metaReads(0)
+      for w <- 1 until ways do when(sWay === w.U(2)) { sMeta := metaReads(w) }
+      val sData0 = Wire(UInt(dataBits)); sData0 := dataReads(0)
+      for w <- 1 until ways do when(sWay === w.U(2)) { sData0 := dataReads(w) }
+      val sDirty = sMeta.asBits.bit(8)
+      val sL1Dirty = sMeta.asBits.bit(7)
+      val sL1Owner = sMeta.asBits.bits(6, 5).asUInt
+      val sSharers = sMeta.asBits.bits(4, 1).bits(localHarts - 1, 0)
+      val sOwnerMask = (1.U(localHarts) << sL1Owner).asBits.bits(localHarts - 1, 0)
+      val pMask = snpReg.invalidate.?(sSharers | sL1Dirty.?(sOwnerMask, 0.B(localHarts)), sL1Dirty.?(sOwnerMask, 0.B(localHarts)))
+
+      val wbHitVec = (0 until mshrCount).map(m =>
+        ((mState(m) === 6.U(3)) | (mState(m) === 7.U(3)) | ((mState(m) === 3.U(3)) & mWaitWbRsp(m))) &
+          (mVictimDirty(m) | mDirty(m)) & lineMatches(mVictimAddr(m), snpReg.addr))
+      val wbHitAny = wbHitVec.reduce(_ | _)
+      val wbHitIdx = wbHitVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
+        case (p, (v, i)) => v.?(i.U(2), p)
+      }
+
+      when(snpReg.invalidate) {
+        for h <- 0 until localHarts do
+          when(lineMatches((resAddr(h).asBits ## 0.B(3)).asUInt, snpReg.addr)) {
+            when(resValid(h)) { resInvPulse(h) := true.B }
+            resValid(h) := false.B
+          }
+      }
+
+      when(wbHitAny) {
+        snpHit := true.B
+        snpWasDirty := true.B
+        snpNeedL2Write := false.B
+        snpProbeNeed := 0.B(localHarts)
+        snpProbeSent := 0.B(localHarts)
+        snpProbeDone := 0.B(localHarts)
+        for slot <- 0 until 8 do
+          val wv = Wire(UInt(64)); wv := mLine(0)(slot)
+          for m <- 1 until mshrCount do when(wbHitIdx === m.U(2)) { wv := mLine(m)(slot) }
+          snpLine(slot) := wv
+        when(sHit) {
+          for w <- 0 until ways do
+            when(sWay === w.U(2)) { vbSnpClr(w) := (1.U(sets) << sSet).asBits.bits(sets - 1, 0) }
+        }
+        val wbCancelled = (0 until mshrCount).map(m =>
+          (wbHitIdx === m.U(2)) & (mState(m) === 6.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))
+        ).reduce(_ | _)
+        snpUncancelledWb := !wbCancelled
+        for m <- 0 until mshrCount do
+          when(wbHitIdx === m.U(2)) {
+            // The snoop now carries this copy, even if an outstanding write later fails.
+            mVictimDirty(m) := false.B
+            mDirty(m) := false.B
+            when(wbCancelled) { mState(m) := mAfterWb(m) }
+          }
+        snpBeat := 0.U(3)
+        snpState := 4.U(3)
+      }.otherwise {
+        snpHit := sHit
+        snpWay := sWay
+        snpWasDirty := sHit & (sDirty | sL1Dirty)
+        snpUncancelledWb := false.B
+        snpNeedL2Write := sHit & !snpReg.invalidate & sL1Dirty
+        snpProbeNeed := sHit.?(pMask, 0.B(localHarts))
+        snpProbeSent := 0.B(localHarts)
+        snpProbeDone := 0.B(localHarts)
+        when(snpReg.retToSrc) {
+          for w <- 0 until wordsPerBeat do snpLine(w) := sData0.asBits.bits(w * 64 + 63, w * 64).asUInt
+        }
+
+        when(!sHit) {
+          snpState := 5.U(3)
+        }.otherwise {
+          when(snpReg.invalidate) {
+            for w <- 0 until ways do
+              when(sWay === w.U(2)) { vbSnpClr(w) := (1.U(sets) << sSet).asBits.bits(sets - 1, 0) }
+          }.otherwise {
+            metaWrEn := true.B; metaWrAddr := sSet; metaWrWay := sWay
+            metaWrData := (0.B(2) ## sMeta.asBits.bits(6, 1) ## 0.B(1)).asUInt
+          }
+          val needProbe = pMask =/= 0.B(localHarts)
+          val responseOnly = !sDirty & !sL1Dirty & !snpReg.retToSrc & !needProbe
+          val capturedLine = (lineBeats == 1).B & snpReg.retToSrc
+          snpBeat := (snpReg.retToSrc & !capturedLine).?(1.U(3), 0.U(3))
+          snpState := responseOnly.?(5.U(3), capturedLine.?(needProbe.?(3.U(3), 4.U(3)), 2.U(3)))
+        }
+      }
+    }
+
   private def buildSnoopDataStages(
+    link: CoherentLinkParameter,
     localHarts: Int,
     ways: Int,
     lineBeats: Int,
@@ -127,6 +440,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     dataBits: Int,
     setBits: Int,
     snpRdIssue: Referable[Bool],
+    snpCapValid: Referable[Bool],
+    snpCapBeat: Referable[UInt],
     snpState: Reg[UInt],
     snpBeat: Reg[UInt],
     snpWay: Referable[UInt],
@@ -142,21 +457,17 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     dataWrWay: Wire[UInt],
     dataWrData: Wire[UInt]
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
-    val snpCapValid = RegInit(false.B)
-    val snpCapBeat = RegInit(0.U(beatBits))
-    snpCapValid := snpRdIssue
-    snpCapBeat := snpBeat.asBits.bits(beatBits - 1, 0).asUInt
     when(snpRdIssue) {
-      snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt
+      snpBeat := (snpBeat === (lineBeats - 1).U(3)).?(0.U(3), (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt)
     }
-    when((snpState === 2.U(3)) & (snpBeat === lineBeats.U(3))) {
+    when(snpCapValid & (snpCapBeat === (lineBeats - 1).U(beatBits))) {
       snpBeat := 0.U(3)
       snpState := (snpProbeNeed =/= 0.B(localHarts)).?(3.U(3), (snpWasDirty | snpReg.retToSrc).?(4.U(3), 5.U(3)))
     }
     when(snpCapValid) {
       val sData = Wire(UInt(dataBits)); sData := dataReads(0)
       for w <- 1 until ways do when(snpWay === w.U(2)) { sData := dataReads(w) }
-      for b <- 1 until lineBeats do
+      for b <- 0 until lineBeats do
         when(snpCapBeat === b.U(beatBits)) {
           for w <- 0 until wordsPerBeat do
             snpLine(b * wordsPerBeat + w) := sData.asBits.bits(w * 64 + 63, w * 64).asUInt
@@ -174,7 +485,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         sw
       }
       dataWrEn := true.B
-      dataWrAddr := (snpReg.addr.asBits.bits(setBits + 7, 8) ## snpBeatIdx.asBits).asUInt
+      dataWrAddr := link.dataRow(snpReg.addr.asBits.bits(setBits + 7, 8).asUInt, snpBeatIdx)
       dataWrWay := snpWay
       dataWrData := snpWrWords.reverse.map(_.asBits).reduce(_ ## _).asUInt
       when(snpBeatIdx === (lineBeats - 1).U(beatBits)) {
@@ -192,7 +503,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     pushSrcPage: Referable[UInt],
     acceptPf: Referable[Bool],
     issueAddr: Referable[UInt],
-    issueSrcPage: Referable[UInt]
+    issueSrcPage: Referable[UInt],
+    idle: Referable[Bool]
   )
 
   private def buildPrefetcher(
@@ -303,39 +615,44 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val trainPage = pfTrainAddr.asBits.bits(63, 12).asUInt
     val trainIdx = pfTrainAddr.asBits.bits(11, 8).asUInt
     val tblHits = (0 until pfEntries).map(e => pfValid(e) & (pfPage(e) === trainPage))
-    val tblHitAny = tblHits.reduce(_ | _)
-    val tblHitIdx = tblHits.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(3)) {
-      case (p, (v, i)) => v.?(i.U(3), p)
-    }
-    val hitLastIdx = Wire(UInt(4)); hitLastIdx := pfLastIdx(0)
-    val hitStride = Wire(UInt(5)); hitStride := pfStride(0)
-    val hitConf = Wire(UInt(2)); hitConf := pfConf(0)
-    for e <- 1 until pfEntries do
-      when(tblHitIdx === e.U(3)) {
-        hitLastIdx := pfLastIdx(e); hitStride := pfStride(e); hitConf := pfConf(e)
-      }
+    val tblHitAny = balancedReduce(tblHits)(_ | _)
+    def history(entries: Seq[Referable[UInt]], width: Int): Referable[UInt] =
+      balancedReduce(tblHits.indices.map(e => tblHits(e).?(entries(e).asBits, 0.B(width))))(_ | _).asUInt
+    val hitLastIdx = history(pfLastIdx, 4)
+    val hitStride = history(pfStride, 5)
+    val hitConf = history(pfConf, 2)
 
     val delta5 = ((0.B(1) ## trainIdx.asBits).asUInt - (0.B(1) ## hitLastIdx.asBits).asUInt).asBits.bits(4, 0).asUInt
     val nonZeroDelta = (delta5 =/= 0.U(5)) & (delta5 =/= 16.U(5))
     val sameStride = (hitConf =/= 0.U(2)) & (delta5 === hitStride)
-    val useStride = sameStride.?(hitStride, delta5)
     val emitPf = trainPmaOk & tblHitAny & nonZeroDelta & ((hitConf === 0.U(2)) | sameStride | (hitConf === 1.U(2)))
 
-    val step1 = ((0.B(1) ## trainIdx.asBits).asUInt + useStride).asBits.bits(4, 0).asUInt
+    val step1 = ((0.B(1) ## trainIdx.asBits).asUInt + delta5).asBits.bits(4, 0).asUInt
+    val step2 = ((0.B(2) ## trainIdx.asBits).asUInt + (delta5.asBits ## 0.B(1)).asUInt).asBits.bits(5, 0)
     val inPage1 = !step1.asBits.bit(4)
-    val cand1Addr = (trainPage.asBits ## step1.asBits.bits(3, 0) ## io.bankId.asBits ## 0.B(6)).asUInt
-    val cand1Ok = emitPf & inPage1 & DitDahA1Memory.dataCacheable(parameter, cand1Addr, 64)
-
-    val step2 = ((0.B(1) ## step1.asBits.bits(3, 0)).asUInt + useStride).asBits.bits(4, 0).asUInt
-    val inPage2 = inPage1 & !step2.asBits.bit(4)
-    val cand2Addr = (trainPage.asBits ## step2.asBits.bits(3, 0) ## io.bankId.asBits ## 0.B(6)).asUInt
-    val cand2Ok = emitPf & inPage2 & DitDahA1Memory.dataCacheable(parameter, cand2Addr, 64)
+    val inPage2 = inPage1 & (step2.bits(5, 4) === 0.B(2))
+    val predValid = RegInit(false.B)
+    val predSecond = RegInit(false.B)
+    val predPage = Reg(UInt(52))
+    val predIdx1 = Reg(UInt(4))
+    val predIdx2 = Reg(UInt(4))
+    predValid := emitPf & inPage1
+    predSecond := inPage2
+    when(emitPf) {
+      predPage := trainPage
+      predIdx1 := step1.asBits.bits(3, 0).asUInt
+      predIdx2 := step2.bits(3, 0).asUInt
+    }
+    val cand1Addr = (predPage.asBits ## predIdx1.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
+    val cand2Addr = (predPage.asBits ## predIdx2.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
+    val cand1Ok = predValid & DitDahA1Memory.dataCacheable(parameter, cand1Addr, 64)
+    val cand2Ok = predSecond & DitDahA1Memory.dataCacheable(parameter, cand2Addr, 64)
 
     when(trainPmaOk) {
       when(tblHitAny) {
         when(nonZeroDelta) {
           for e <- 0 until pfEntries do
-            when(tblHitIdx === e.U(3)) {
+            when(tblHits(e)) {
               pfLastIdx(e) := trainIdx
               when(sameStride) {
                 when(pfConf(e) < 3.U(2)) { pfConf(e) := (pfConf(e) + 1.U(2)).asBits.bits(1, 0).asUInt }
@@ -365,7 +682,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val usePend2 = !cand1Ok & pfPend2Valid
     val rawPushV = cand1Ok | usePend2
     val rawPushAddr = cand1Ok.?(cand1Addr, pfPend2Addr)
-    val rawPushPage = cand1Ok.?(trainPage, pfPend2SrcPage)
+    val rawPushPage = cand1Ok.?(predPage, pfPend2SrcPage)
     val pushDupQ = (0 until pfQEntries).map(q => pfQValid(q) & lineMatches(pfQAddr(q), rawPushAddr)).reduce(_ | _)
     val pushFreeVec = (0 until pfQEntries).map(q => !pfQValid(q))
     val pushAnyFree = pushFreeVec.reduce(_ | _)
@@ -386,11 +703,14 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     when(cand1Ok) {
       pfPend2Valid := cand2Ok
       pfPend2Addr := cand2Addr
-      pfPend2SrcPage := trainPage
+      pfPend2SrcPage := predPage
     }.otherwise {
       when(pfPend2Valid) { pfPend2Valid := false.B }
     }
-    PrefetchOutputs(doPush, rawPushAddr, rawPushPage, acceptPf, pfSelAddr, pfSelSrcPage)
+    val pfIdle = if parameter.enablePowerControl then
+      !pfTrainValid & !predValid & !pfPend2Valid & !pfQValid.reduce[Referable[Bool]](_ | _)
+    else true.B
+    PrefetchOutputs(doPush, rawPushAddr, rawPushPage, acceptPf, pfSelAddr, pfSelSrcPage, pfIdle)
 
   def architecture(parameter: DitDahA1Parameter) =
     require(parameter.clusterInterconnect, "DitDahA1ClusterL2Bank requires clusterInterconnect")
@@ -452,11 +772,12 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val metaWrWay = Wire(UInt(2))
     val metaWrEn = Wire(Bool())
 
-    val dataRdAddr = Wire(UInt(setBits + beatBits))
+    val rowBits = setBits + link.rowBeatBits
+    val dataRdAddr = Wire(UInt(rowBits))
     val dataRdEn = Wire(Bool())
     val dataRdAllWays = Wire(Bool())
     val dataRdWay = Wire(UInt(2))
-    val dataWrAddr = Wire(UInt(setBits + beatBits))
+    val dataWrAddr = Wire(UInt(rowBits))
     val dataWrData = Wire(UInt(dataBits))
     val dataWrWay = Wire(UInt(2))
     val dataWrEn = Wire(Bool())
@@ -509,6 +830,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val mAmoOld = Seq.fill(mshrCount)(RegInit(0.U(64)))
     val mScSuccess = Seq.fill(mshrCount)(RegInit(false.B))
     val mWaitWbRsp = Seq.fill(mshrCount)(RegInit(false.B))
+    val mWbRspSeen = Seq.fill(mshrCount)(RegInit(false.B))
     val mNeedCompAck = Seq.fill(mshrCount)(RegInit(false.B))
     val mSendCompAck = Seq.fill(mshrCount)(RegInit(false.B))
     val mReleaseOwnsL1 = Seq.fill(mshrCount)(RegInit(false.B))
@@ -543,7 +865,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val lkFastLine = Seq.fill(8)(Reg(UInt(64)))
     val lkFastBeatLoad = RegInit(false.B)
 
-    val activeCount = mState.map(s => (s =/= 0.U(3)).?(1.U(3), 0.U(3))).reduce((a, b) => (a + b).asBits.bits(2, 0).asUInt)
+    val active = mState.map(_ =/= 0.U(3))
+    val activeCount = balancedReduce(active.map(_.?(1.U(3), 0.U(3))))((a, b) => (a + b).asBits.bits(2, 0).asUInt)
     io.activeMshrs := activeCount
 
     val mFree = mState.map(_ === 0.U(3))
@@ -568,21 +891,22 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           ((mState(m) === 1.U(3)) & lineMatches(mProbeAddr(m), io.link.snp.bits.addr)))
     ).reduce(_ | _) | (lkValid & lineMatches(lkReq.mem.address, io.link.snp.bits.addr))
 
-    val victimRdMshrs = (0 until mshrCount).map(m => (mState(m) === 5.U(3)) & (mBeat(m) < lineBeats.U(3)))
+    // Lookup supplies beat zero. Returning to zero stops issue during the final capture.
+    val victimRdMshrs = (0 until mshrCount).map(m => (mState(m) === 5.U(3)) & (mBeat(m) =/= 0.U(3)))
     val anyVictimRd = victimRdMshrs.reduce(_ | _)
-    val victimRdIdx = victimRdMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    }
-    val commitWrMshrs = (0 until mshrCount).map(m => (mState(m) === 4.U(3)) & !mWriteDone(m))
+    val victimRdRr = RegInit(0.U(2))
+    val victimRdIdx = DitDahA1MemoryArbiter.select(victimRdMshrs, victimRdRr)
+    val activeInvSnp = mReq.map(r => (snpState =/= 0.U(3)) & snpReg.invalidate & lineMatches(r.mem.address, snpReg.addr))
+    val commitWrMshrs = (0 until mshrCount).map(m => (mState(m) === 4.U(3)) & !mWriteDone(m) & !activeInvSnp(m))
     val anyCommitWr = commitWrMshrs.reduce(_ | _)
-    val commitWrIdx = commitWrMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    }
+    val commitRr = RegInit(0.U(2))
+    val commitLock = RegInit(false.B)
+    val commitOwner = RegInit(0.U(2))
+    val commitWrIdx = commitLock.?(commitOwner, DitDahA1MemoryArbiter.select(commitWrMshrs, commitRr))
     val respMshrs = (0 until mshrCount).map(m => (mState(m) === 4.U(3)) & mWriteDone(m) & !mRespDone(m))
     val anyRespMshr = respMshrs.reduce(_ | _)
-    val rawRespMshrIdx = respMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    }
+    val respRr = RegInit(0.U(2))
+    val rawRespMshrIdx = DitDahA1MemoryArbiter.select(respMshrs, respRr)
     // Non-preemptible frame lock on io.upResp so 8-beat cache-line refills never interleave mid-burst!
     val upRespLock = RegInit(false.B)
     val upRespLockFast = RegInit(false.B)
@@ -615,7 +939,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         snpState, snpHit, snpWay, snpReg
       )
     else
-      PrefetchOutputs(false.B, 0.U(64), 0.U(52), false.B, 0.U(64), 0.U(52))
+      PrefetchOutputs(false.B, 0.U(64), 0.U(52), false.B, 0.U(64), 0.U(52), true.B)
     val pfPushValid = pfOut.pushValid
     val pfPushAddr = pfOut.pushAddr
     val pfPushSrcPage = pfOut.pushSrcPage
@@ -623,31 +947,35 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val pfIssueAddr = pfOut.issueAddr
     val pfIssueSrcPage = pfOut.issueSrcPage
 
-    val snpRdIssue = (snpState === 2.U(3)) & (snpBeat < lineBeats.U(3))
+    val snpCapValid = RegInit(false.B)
+    val snpCapBeat = RegInit(0.U(beatBits))
+    val snpRdIssue = (snpState === 2.U(3)) & !(snpCapValid & (snpCapBeat === (lineBeats - 1).U(beatBits)))
+    snpCapValid := snpRdIssue
+    snpCapBeat := snpBeat.asBits.bits(beatBits - 1, 0).asUInt
     val victimRdGrant = anyVictimRd & !acceptSnp & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3)) & !anyCommitWr
     val lkFastRdGrant = lkFastBeatLoad & !acceptSnp & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3)) & !anyVictimRd & !anyCommitWr
 
     // Default SRAM controls
     tagRdAddr := acceptPf.?(lineSet(pfIssueAddr), upSet)
     tagRdEn := acceptUp | acceptPf
-    dataRdAddr := (upSet.asBits ## 0.B(beatBits)).asUInt
+    dataRdAddr := link.dataRow(upSet, 0.U(beatBits))
     dataRdEn := acceptUp
     dataRdAllWays := acceptUp
     dataRdWay := 0.U(2)
 
     tagWrAddr := 0.U(setBits); tagWrData := 0.U(tagBits); tagWrWay := 0.U(2); tagWrEn := false.B
     metaWrAddr := 0.U(setBits); metaWrData := 0.U(metaBits); metaWrWay := 0.U(2); metaWrEn := false.B
-    dataWrAddr := 0.U(setBits + beatBits); dataWrData := 0.U(dataBits); dataWrWay := 0.U(2); dataWrEn := false.B
+    dataWrAddr := 0.U(rowBits); dataWrData := 0.U(dataBits); dataWrWay := 0.U(2); dataWrEn := false.B
 
     when(acceptSnp) {
       tagRdAddr := lineSet(io.link.snp.bits.addr)
       tagRdEn := true.B
-      dataRdAddr := (lineSet(io.link.snp.bits.addr).asBits ## 0.B(beatBits)).asUInt
-      dataRdEn := true.B
+      dataRdAddr := link.dataRow(lineSet(io.link.snp.bits.addr), 0.U(beatBits))
+      dataRdEn := io.link.snp.bits.retToSrc
       dataRdAllWays := true.B
     }.otherwise {
       when(snpRdIssue) {
-        dataRdAddr := (lineSet(snpReg.addr).asBits ## snpBeat.asBits.bits(beatBits - 1, 0)).asUInt
+        dataRdAddr := link.dataRow(lineSet(snpReg.addr), snpBeat)
         dataRdEn := true.B
         dataRdAllWays := false.B
         dataRdWay := snpWay
@@ -657,12 +985,12 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           dataRdAllWays := false.B
           for m <- 0 until mshrCount do
             when(victimRdIdx === m.U(2)) {
-              dataRdAddr := (lineSet(mVictimAddr(m)).asBits ## mBeat(m).asBits.bits(beatBits - 1, 0)).asUInt
+              dataRdAddr := link.dataRow(lineSet(mVictimAddr(m)), mBeat(m))
               dataRdWay := mWay(m)
             }
         }.otherwise {
           when(lkFastRdGrant) {
-            dataRdAddr := (lineSet(lkReq.mem.address).asBits ## lkHitBeat.asBits.bits(beatBits - 1, 0)).asUInt
+            dataRdAddr := link.dataRow(lineSet(lkReq.mem.address), lkHitBeat)
             dataRdEn := true.B
             dataRdAllWays := false.B
             dataRdWay := lkFastWay
@@ -719,7 +1047,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val lkIsAmo = lkReq.mem.atomic & !lkIsLr & !lkIsSc
     val lkNeedsUnique = lkIsWrite | lkIsAcquire | lkIsSc | lkIsAmo
     val lkWordIdx = lkReq.mem.address.asBits.bits(5, 3).asUInt
-    val lkBeat0HasWord = lkWordIdx < wordsPerBeat.U(3)
+    val lkBeat0HasWord = if wordsPerBeat == 8 then true.B else lkWordIdx < wordsPerBeat.U(3)
 
     val lkIsPfVal = lkIsPf.getOrElse(false.B)
     val lkHitL1Dirty = (0 until ways).map(w => lkMatches(w) & metaReads(w).asBits.bit(7)).reduce(_ | _)
@@ -768,10 +1096,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         lkReq.wideMask.foreach(_ := 0.U(parameter.vectorMemBytes))
       }
 
-    val fastWordVal = Wire(UInt(64))
-    fastWordVal := lkData0.asBits.bits(63, 0).asUInt
-    for w <- 1 until wordsPerBeat do
-      when(lkWordIdx === w.U(3)) { fastWordVal := lkData0.asBits.bits(w * 64 + 63, w * 64).asUInt }
+    val fastBeat0 = balancedReduce(lkMatches.indices.map(w => lkMatches(w).?(dataReads(w).asBits, 0.B(dataBits))))(_ | _)
+    val fastWordVal = balancedReduce(lkMatches.indices.map { way =>
+      val word = balancedReduce((0 until wordsPerBeat).map { w =>
+        (lkWordIdx === w.U(3)).?(dataReads(way).asBits.bits(w * 64 + 63, w * 64), 0.B(64))
+      })(_ | _)
+      lkMatches(way).?(word, 0.B(64))
+    })(_ | _).asUInt
     val shiftFast = (lkReq.mem.address.asBits.bits(2, 0) ## 0.B(3)).asUInt
     val maskFast = Wire(UInt(64)); maskFast := ((BigInt(1) << 64) - 1).U(64)
     for sz <- 0 to 2 do when(lkReq.mem.size === sz.U(3)) { maskFast := ((BigInt(1) << (8 << sz)) - 1).U(64) }
@@ -785,41 +1116,33 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       io.upResp.bits.mem.fault := false.B
       io.upResp.bits.mem.tag := lkReq.mem.tag
       io.upResp.bits.mem.last := true.B
-      lkValid := false.B
-      when(lkReq.clientKind === 1.U(2)) {
-        val newSharers = lkSharers | (1.U(4) << lkReq.hartId).asBits.bits(3, 0)
-        metaWrEn := true.B; metaWrAddr := lkSet; metaWrWay := lkHitWay
-        metaWrData := (lkMeta.asBits.bits(8, 5) ## newSharers ## lkMeta.asBits.bit(0).asBits).asUInt
-      }
-      // If io.upResp.ready is 0, latch beat 0 into lkFastLine so dataReads is never clobbered!
       when(!io.upResp.ready) {
-        lkFastStreaming := true.B
-        lkFastWay := lkHitWay
-        lkFastBeatLoad := false.B
         upRespLock := true.B
         upRespLockFast := true.B
-        for w <- 0 until wordsPerBeat do
-          lkFastLine(w) := lkData0.asBits.bits(w * 64 + 63, w * 64).asUInt
       }
     }
 
-    when(lkCleanHit & !lkFastWordHit) {
+    val lkCapturedBeat = RegInit(0.U(3))
+    def wordBeat(idx: Referable[UInt]): Referable[UInt] =
+      if lineBeats == 1 then 0.U(3)
+      else if wordShift == 0 then idx
+      else (0.B(wordShift) ## idx.asBits.bits(2, wordShift)).asUInt
+    val lkWordBeat = wordBeat(lkWordIdx)
+    when(lkCleanHit) {
       lkValid := false.B
-      lkFastStreaming := true.B
+      lkFastStreaming := !lkFastWordHit | !io.upResp.ready
+      lkCapturedBeat := 0.U(3)
       lkFastWay := lkHitWay
       for w <- 0 until wordsPerBeat do
-        lkFastLine(w) := lkData0.asBits.bits(w * 64 + 63, w * 64).asUInt
+        lkFastLine(w) := fastBeat0.bits(w * 64 + 63, w * 64).asUInt
       if lineBeats > 1 then
-        when(lkIsLineRead | !lkBeat0HasWord) {
-          lkHitBeat := 1.U(3)
-          lkFastBeatLoad := true.B
-        }.otherwise {
-          lkFastBeatLoad := false.B
-        }
+        lkHitBeat := lkIsLineRead.?(1.U(3), lkWordBeat)
+        lkFastBeatLoad := lkIsLineRead | !lkBeat0HasWord
       when(lkReq.clientKind === 1.U(2)) {
-        val newSharers = lkSharers | (1.U(4) << lkReq.hartId).asBits.bits(3, 0)
+        val hitMeta = balancedReduce(lkMatches.indices.map(w => lkMatches(w).?(metaReads(w).asBits, 0.B(metaBits))))(_ | _)
+        val newSharers = hitMeta.bits(4, 1) | (1.U(4) << lkReq.hartId).asBits.bits(3, 0)
         metaWrEn := true.B; metaWrAddr := lkSet; metaWrWay := lkHitWay
-        metaWrData := (lkMeta.asBits.bits(8, 5) ## newSharers ## lkMeta.asBits.bit(0).asBits).asUInt
+        metaWrData := (hitMeta.bits(8, 5) ## newSharers ## hitMeta.bit(0).asBits).asUInt
       }
     }
 
@@ -828,10 +1151,11 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     lkFastCapturing := lkFastRdGrant
     lkFastCapBeat := lkHitBeat
     when(lkFastRdGrant) {
-      when(lkHitBeat === (lineBeats - 1).U(3)) { lkFastBeatLoad := false.B }
+      when(!lkIsLineRead | (lkHitBeat === (lineBeats - 1).U(3))) { lkFastBeatLoad := false.B }
         .otherwise { lkHitBeat := (lkHitBeat + 1.U(3)).asBits.bits(2, 0).asUInt }
     }
     when(lkFastCapturing) {
+      lkCapturedBeat := lkFastCapBeat
       val rdDat = Wire(UInt(dataBits)); rdDat := dataReads(0)
       for w <- 1 until ways do when(lkFastWay === w.U(2)) { rdDat := dataReads(w) }
       for b <- 1 until lineBeats do
@@ -842,13 +1166,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     }
 
     val lkStreamWord = RegInit(0.U(3))
-    val lkFastReady = lkFastStreaming & !lkFastBeatLoad & !lkFastCapturing
+    val pickIdx = lkIsLineRead.?(lkStreamWord, lkWordIdx)
+    val lkFastReady = lkFastStreaming & (wordBeat(pickIdx) <= lkCapturedBeat)
     val useFastStream = upRespLock.?(upRespLockFast & lkFastReady, !lkFastWordHit & lkFastReady)
     val useMshrResp = upRespLock.?(!upRespLockFast & anyRespMshr, !lkFastWordHit & !lkFastReady & anyRespMshr)
 
     when(useFastStream) {
       val curWord = Wire(UInt(64)); curWord := lkFastLine(0)
-      val pickIdx = lkIsLineRead.?(lkStreamWord, lkWordIdx)
       for w <- 1 until 8 do when(pickIdx === w.U(3)) { curWord := lkFastLine(w) }
       io.upResp.valid := true.B
       io.upResp.bits.hartId := lkReq.hartId
@@ -883,14 +1207,24 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       lkIsPf.foreach(_ := false.B)
     }
     val lkVictimPa = (0.B(64 - parameter.physicalAddressBits) ## lkVictimTag.asBits ## lkSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
-    val lkEvictingAny = lkValid & !lkCleanHit & !lkPfDrop & !lkHitAny & !lkIsRelease & !lkIsCmo & lkVictimValid
+    val selResV = Wire(Bool()); selResV := resValid(0)
+    val selResA = Wire(UInt(61)); selResA := resAddr(0)
+    for h <- 1 until localHarts do
+      when(lkReq.hartId === h.U(2)) { selResV := resValid(h); selResA := resAddr(h) }
+    val scLocalOk = lkIsSc & lkReq.mem.scEligible & selResV & (selResA === lkReq.mem.address.asBits.bits(63, 3).asUInt)
+    val lkNeedMshr = lkValid & !lkCleanHit & !lkPfDrop
+    val allocState = Wire(UInt(3)); allocState := 0.U(3)
+    val lkEvictingAny = lkNeedMshr & !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid
     when(lkEvictingAny) {
       clearMatchingRes(localHarts, parameter.physicalAddressBits - 1, resValid, resAddr, resInvPulse, lkVictimPa)
     }
-    val lkNeedMshr = lkValid & !lkCleanHit & !lkPfDrop
     when(lkNeedMshr) {
       lkValid := false.B
       lkIsPf.foreach(_ := false.B)
+      when(lkIsSc & !scLocalOk) {
+        for h <- 0 until localHarts do
+          when(lkReq.hartId === h.U(2)) { resValid(h) := false.B }
+      }
       val m = freeMshrIdx
       val selfBit = (1.U(4) << lkReq.hartId).asBits.bits(localHarts - 1, 0)
       val ownerBit = lkOwnerBit
@@ -904,15 +1238,18 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           needPeerInv.?(peerSharers,
             needDirtyC2c.?(ownerBit, 0.B(localHarts)))))
       val needProbe = probeMask =/= 0.B(localHarts)
-      val selResV = Wire(Bool()); selResV := resValid(0)
-      val selResA = Wire(UInt(61)); selResA := resAddr(0)
-      for h <- 1 until localHarts do
-        when(lkReq.hartId === h.U(2)) { selResV := resValid(h); selResA := resAddr(h) }
-      val scLocalOk = lkIsSc & lkReq.mem.scEligible & selResV & (selResA === lkReq.mem.address.asBits.bits(63, 3).asUInt)
       val victimNeedsWb = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid & (lkDirty | lkL1Dirty)
       val victimHasSharers = !lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk) & lkVictimValid & (allSharers =/= 0.B(localHarts))
       val victimPa = lkVictimPa
       val releaseOwnsL1 = lkHitAny & lkL1Dirty & (lkL1Owner === lkReq.hartId)
+      val probeOrLoad = (if lineBeats > 1 then 5.U(3) else 1.U(3))
+      val hitState = if lineBeats > 1 then 5.U(3) else
+        needProbe.?(1.U(3), (lkNeedsUnique & !lkExclusive).?(2.U(3),
+          lkIsCmo.?(lkDirty.?(6.U(3), 2.U(3)), 4.U(3))))
+      val wbState = if lineBeats > 1 then 5.U(3) else victimHasSharers.?(1.U(3), 6.U(3))
+      val missState = victimNeedsWb.?(wbState, victimHasSharers.?(1.U(3), 2.U(3)))
+      allocState := (lkIsSc & !scLocalOk).?(4.U(3),
+        lkIsRelease.?(releaseOwnsL1.?(probeOrLoad, 4.U(3)), lkHitAny.?(hitState, missState)))
 
       when(!lkHitAny & !lkIsRelease & !lkIsCmo & !(lkIsSc & !scLocalOk)) { victimPtr := (victimPtr + 1.U(2)).asBits.bits(1, 0).asUInt }
       // Immediately clear evicted victim or CMO line validBit
@@ -932,11 +1269,10 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           mVictimDirty(idx) := victimNeedsWb
           mVictimAddr(idx) := victimPa
           mDirty(idx) := lkHitAny & lkDirty
-          mExclusive(idx) := lkHitAny & lkExclusive
+          mExclusive(idx) := (lkHitAny | victimNeedsWb) & lkExclusive
           mSharers(idx) := lkHitAny.?(lkSharers, 0.B(4))
           mL1Dirty(idx) := lkHitAny & lkL1Dirty
           mL1Owner(idx) := lkL1Owner
-          mBeat(idx) := 0.U(3)
           mFault(idx) := false.B
           mWriteDone(idx) := false.B
           mRespDone(idx) := lkIsPfVal
@@ -944,6 +1280,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           mPfSrcPage.foreach(_(idx) := lkPfSrcPage.get)
           mScSuccess(idx) := scLocalOk
           mWaitWbRsp(idx) := false.B
+          mWbRspSeen(idx) := false.B
           mNeedCompAck(idx) := false.B
           mSendCompAck(idx) := false.B
           mSnpInv(idx) := false.B
@@ -951,7 +1288,6 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             mLine(idx)(w) := lkData0.asBits.bits(w * 64 + 63, w * 64).asUInt
           when(lkIsSc & !scLocalOk) {
             mWriteDone(idx) := true.B
-            mState(idx) := 4.U(3)
           }.otherwise {
             when(lkIsRelease) {
               when(releaseOwnsL1) {
@@ -962,10 +1298,6 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
                 mProbeAddr(idx) := lineBase(lkReq.mem.address)
                 mVictimAddr(idx) := lineBase(lkReq.mem.address)
                 mAfterWb(idx) := 4.U(3)
-                mBeat(idx) := (if lineBeats > 1 then 1.U(3) else 0.U(3))
-                mState(idx) := (if lineBeats > 1 then 5.U(3) else 1.U(3))
-              }.otherwise {
-                mState(idx) := 4.U(3)
               }
             }.otherwise {
               when(lkHitAny) {
@@ -975,45 +1307,16 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
                 mProbeInv(idx) := lkNeedsUnique | lkIsCmo | lkReq.mem.wide.getOrElse(false.B)
                 mProbeAddr(idx) := lineBase(lkReq.mem.address)
                 mVictimAddr(idx) := lineBase(lkReq.mem.address)
-                val postLoadState = needProbe.?(1.U(3),
-                  (lkNeedsUnique & !lkExclusive).?(2.U(3),
-                    lkIsCmo.?(lkDirty.?(6.U(3), 2.U(3)), 4.U(3))))
                 mAfterWb(idx) := (lkNeedsUnique & !lkExclusive).?(2.U(3),
                   lkIsCmo.?(2.U(3), 4.U(3)))
-                if lineBeats > 1 then
-                  mBeat(idx) := 1.U(3)
-                  mState(idx) := 5.U(3)
-                else
-                  mState(idx) := postLoadState
               }.otherwise {
-                when(lkIsCmo) {
-                  mState(idx) := 2.U(3)
-                }.otherwise {
-                  when(victimNeedsWb) {
-                    mProbeNeed(idx) := allSharers
-                    mProbeSent(idx) := 0.B(localHarts)
-                    mProbeDone(idx) := 0.B(localHarts)
-                    mProbeInv(idx) := true.B
-                    mProbeAddr(idx) := victimPa
-                    mAfterWb(idx) := 2.U(3)
-                    if lineBeats > 1 then
-                      mBeat(idx) := 1.U(3)
-                      mState(idx) := 5.U(3)
-                    else
-                      mState(idx) := (allSharers =/= 0.B(localHarts)).?(1.U(3), 6.U(3))
-                  }.otherwise {
-                    when(victimHasSharers) {
-                      mProbeNeed(idx) := allSharers
-                      mProbeSent(idx) := 0.B(localHarts)
-                      mProbeDone(idx) := 0.B(localHarts)
-                      mProbeInv(idx) := true.B
-                      mProbeAddr(idx) := victimPa
-                      mAfterWb(idx) := 2.U(3)
-                      mState(idx) := 1.U(3)
-                    }.otherwise {
-                      mState(idx) := 2.U(3)
-                    }
-                  }
+                when(victimNeedsWb | victimHasSharers) {
+                  mProbeNeed(idx) := allSharers
+                  mProbeSent(idx) := 0.B(localHarts)
+                  mProbeDone(idx) := 0.B(localHarts)
+                  mProbeInv(idx) := true.B
+                  mProbeAddr(idx) := victimPa
+                  mAfterWb(idx) := 2.U(3)
                 }
               }
             }
@@ -1027,9 +1330,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val snpProbeActive = snpState === 3.U(3)
     val probeMshrs = (0 until mshrCount).map(m => mState(m) === 1.U(3))
     val anyProbeMshr = probeMshrs.reduce(_ | _)
-    val rawProbeMshrIdx = probeMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    }
+    val probeRr = RegInit(0.U(2))
+    val rawProbeMshrIdx = DitDahA1MemoryArbiter.select(probeMshrs, probeRr)
     val probeLock = RegInit(false.B)
     val probeLockIsSnp = RegInit(false.B)
     val probeLockMshr = RegInit(0.U(2))
@@ -1045,6 +1347,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val activeAddr = Wire(UInt(64)); activeAddr := 0.U(64)
     val activeInv = Wire(Bool()); activeInv := false.B
     val activeProbeEn = useSnpProbe | useMshrProbe
+    when(useMshrProbe & (activeDone === activeNeed)) {
+      probeRr := (probeMshrIdx + 1.U(2)).asBits.bits(1, 0).asUInt
+    }
 
     when(useSnpProbe) {
       activeNeed := snpProbeNeed
@@ -1080,12 +1385,15 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       }
     }
 
-    // Arbitrate 1 probe response hart per cycle -> single 4-word mergeBytes datapath (160x smaller!)
-    val prRespCands = (0 until localHarts).map(h =>
-      activeProbeEn & activeNeed.bit(h) & activeSent.bit(h) & !activeDone.bit(h) & io.probe(h).response.valid)
-    val prRespAny = prRespCands.reduce(_ | _)
-    val prRespHart = prRespCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
+    // Only the locked owner can have outstanding probes. Keep arbitration off the response path.
+    val pendingMshr = balancedReduce((0 until mshrCount).map { m =>
+      (probeLockMshr === m.U(2)).?(mProbeSent(m) & ~mProbeDone(m), 0.B(localHarts))
+    })(_ | _)
+    val pendingProbe = probeLockIsSnp.?(snpProbeSent & ~snpProbeDone, pendingMshr)
+    val prRespCands = (0 until localHarts).map(h => pendingProbe.bit(h) & io.probe(h).response.valid)
+    val prRespAny = probeLock & balancedReduce(prRespCands)(_ | _)
+    val prGrant = prRespCands.indices.map { h =>
+      if h == 0 then prRespCands(h) else prRespCands(h) & !balancedReduce(prRespCands.take(h))(_ | _)
     }
 
     val prReqFires = (0 until localHarts).map { h =>
@@ -1097,39 +1405,30 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       p.request.valid := reqV
       p.request.bits.address := activeAddr
       p.request.bits.invalidate := activeInv
-      p.response.ready := prRespAny & (prRespHart === h.U(2))
+      p.response.ready := probeLock & prGrant(h)
       reqV & p.request.ready
     }
     // Single combined bitmask update -> zero lost bits when multiple harts accept probes in the same cycle!
     val prSentMask = (0 until localHarts).reverse.map(h => prReqFires(h).asBits).reduce(_ ## _)
 
-    val selRespData = Wire(UInt(dataBits)); selRespData := io.probe(0).response.bits.data
-    val selRespMask = Wire(UInt(dataBytes)); selRespMask := io.probe(0).response.bits.mask
-    val selRespWord = Wire(UInt(3)); selRespWord := io.probe(0).response.bits.word
-    val selRespLast = Wire(Bool()); selRespLast := io.probe(0).response.bits.last
-    for h <- 1 until localHarts do
-      when(prRespHart === h.U(2)) {
-        selRespData := io.probe(h).response.bits.data
-        selRespMask := io.probe(h).response.bits.mask
-        selRespWord := io.probe(h).response.bits.word
-        selRespLast := io.probe(h).response.bits.last
-      }
+    def probeField(width: Int, field: Int => Referable[UInt]): Referable[UInt] =
+      balancedReduce(prGrant.indices.map(h => prGrant(h).?(field(h).asBits, 0.B(width))))(_ | _).asUInt
+    val selRespData = probeField(dataBits, h => io.probe(h).response.bits.data)
+    val selRespMask = probeField(dataBytes, h => io.probe(h).response.bits.mask)
+    val selRespWord = probeField(3, h => io.probe(h).response.bits.word)
+    val selRespLast = balancedReduce(prGrant.indices.map(h => prGrant(h) & io.probe(h).response.bits.last))(_ | _)
     val prRespBeat = if lineBeats == 1 then 0.U(1) else selRespWord.asBits.bits(2, wordShift).asUInt
     val prRespDirty = selRespMask =/= 0.U(dataBytes)
-    val prDoneBit = (1.U(4) << prRespHart).asBits.bits(localHarts - 1, 0)
+    val prDoneBit = prGrant.reverse.map(_.asBits).reduce(_ ## _)
 
-    // Select current line words for the active beat (1 shared 4-word mergeBytes!)
     val oldBeatWords = Seq.tabulate(wordsPerBeat) { w =>
-      val ow = Wire(UInt(64)); ow := 0.U(64)
-      for b <- 0 until lineBeats do
-        when(prRespBeat === b.U(beatBits)) {
-          when(useSnpProbe) { ow := snpLine(b * wordsPerBeat + w) }
-            .otherwise {
-              for m <- 0 until mshrCount do
-                when(probeMshrIdx === m.U(2)) { ow := mLine(m)(b * wordsPerBeat + w) }
-            }
-        }
-      ow
+      balancedReduce((0 until lineBeats).map { b =>
+        val slot = b * wordsPerBeat + w
+        val old = balancedReduce((0 until mshrCount).map { m =>
+          (probeLockMshr === m.U(2)).?(mLine(m)(slot).asBits, 0.B(64))
+        })(_ | _)
+        (prRespBeat === b.U(beatBits)).?(probeLockIsSnp.?(snpLine(slot).asBits, old), 0.B(64))
+      })(_ | _).asUInt
     }
     val mergedBeatWords = Seq.tabulate(wordsPerBeat) { w =>
       val wData = selRespData.asBits.bits(w * 64 + 63, w * 64).asUInt
@@ -1201,9 +1500,10 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     for m <- 0 until mshrCount do
       when(victimRdGrant & (victimRdIdx === m.U(2))) {
         victimRdCapBeat := mBeat(m).asBits.bits(beatBits - 1, 0).asUInt
-        mBeat(m) := (mBeat(m) + 1.U(3)).asBits.bits(2, 0).asUInt
+        victimRdRr := ((m + 1) % mshrCount).U(2)
+        mBeat(m) := (mBeat(m) === (lineBeats - 1).U(3)).?(0.U(3), (mBeat(m) + 1.U(3)).asBits.bits(2, 0).asUInt)
       }
-      when((mState(m) === 5.U(3)) & (mBeat(m) === lineBeats.U(3))) {
+      when(victimRdCapture & (victimRdCapIdx === m.U(2)) & (victimRdCapBeat === (lineBeats - 1).U(beatBits))) {
         mBeat(m) := 0.U(3)
         when(mProbeNeed(m) =/= 0.B(localHarts)) { mState(m) := 1.U(3) }
           .otherwise {
@@ -1233,14 +1533,17 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     // -----------------------------------------------------------------------
     val reqOutLock = RegInit(false.B)
     val reqOutLockIdx = RegInit(0.U(2))
-    val reqMshrs = (0 until mshrCount).map(m => ((mState(m) === 2.U(3)) | (mState(m) === 6.U(3))) & !mSendCompAck(m))
+    val reqMshrs = (0 until mshrCount).map { m =>
+      val held = reqOutLock & (reqOutLockIdx === m.U(2))
+      val demand = (mState(m) === 2.U(3)) & (!activeInvSnp(m) | held)
+      (demand | (mState(m) === 6.U(3))) & !mSendCompAck(m)
+    }
     val anyReqMshr = reqOutLock.?(
       (0 until mshrCount).map(m => (reqOutLockIdx === m.U(2)) & reqMshrs(m)).reduce(_ | _),
       reqMshrs.reduce(_ | _))
     pfDownBusy := anyReqMshr
-    val reqMshrIdx = reqOutLock.?(reqOutLockIdx, reqMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    })
+    val reqRr = RegInit(0.U(2))
+    val reqMshrIdx = reqOutLock.?(reqOutLockIdx, DitDahA1MemoryArbiter.select(reqMshrs, reqRr))
 
     val selReqMem = Wire(new MemoryRequest(parameter)); selReqMem :<= mReq(0).mem
     val selReqHit = Wire(Bool()); selReqHit := mHit(0)
@@ -1283,6 +1586,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     when(anyReqMshr) {
       when(io.link.req.ready) {
         reqOutLock := false.B
+        reqRr := (reqMshrIdx + 1.U(2)).asBits.bits(1, 0).asUInt
         for m <- 0 until mshrCount do
           when(reqMshrIdx === m.U(2)) {
             mBeat(m) := 0.U(3)
@@ -1298,136 +1602,15 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     // -----------------------------------------------------------------------
     // 4. CoherentLink DAT_OUT & RSP_OUT (Frame-locked multi-beat, Snoop priority > Victim Writeback!)
     // -----------------------------------------------------------------------
-    val datOutLocked = RegInit(false.B)
-    val datOutLockSnp = RegInit(false.B)
-    val datOutLockIdx = RegInit(0.U(2))
-    val wbDatMshrs = (0 until mshrCount).map(m => mState(m) === 7.U(3))
-    val anyWbDat = wbDatMshrs.reduce(_ | _)
-    val rawWbDatIdx = wbDatMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    }
-    val selSnpDat = datOutLocked.?(datOutLockSnp, snpState === 4.U(3))
-    val wbDatIdx = datOutLocked.?(datOutLockIdx, rawWbDatIdx)
-    val selWbDat = datOutLocked.?(
-      (0 until mshrCount).map(m => (datOutLockIdx === m.U(2)) & wbDatMshrs(m)).reduce(_ | _),
-      anyWbDat)
-
-    val wbCurBeat = Wire(UInt(beatBits)); wbCurBeat := mBeat(0).asBits.bits(beatBits - 1, 0).asUInt
-    val wbTargetHn = Wire(UInt(2))
-    wbTargetHn := (if parameter.clusterCount == 2 then (0.B(1) ## mVictimAddr(0).asBits.bit(8).asBits).asUInt else mVictimAddr(0).asBits.bits(9, 8).asUInt)
-    for m <- 1 until mshrCount do
-      when(wbDatIdx === m.U(2)) {
-        wbCurBeat := mBeat(m).asBits.bits(beatBits - 1, 0).asUInt
-        wbTargetHn := (if parameter.clusterCount == 2 then (0.B(1) ## mVictimAddr(m).asBits.bit(8).asBits).asUInt else mVictimAddr(m).asBits.bits(9, 8).asUInt)
-      }
-
-    val outBeatSel = selSnpDat.?(snpBeat.asBits.bits(beatBits - 1, 0).asUInt, wbCurBeat)
-    val datOutWords = Seq.tabulate(wordsPerBeat) { w =>
-      val dw = Wire(UInt(64)); dw := 0.U(64)
-      for b <- 0 until lineBeats do
-        when(outBeatSel === b.U(beatBits)) {
-          when(selSnpDat) { dw := snpLine(b * wordsPerBeat + w) }
-            .otherwise {
-              for m <- 0 until mshrCount do when(wbDatIdx === m.U(2)) { dw := mLine(m)(b * wordsPerBeat + w) }
-            }
-        }
-      dw
-    }
-
-    val datOutValid = selSnpDat.?(snpState === 4.U(3), selWbDat)
-    io.link.datOut.valid := datOutValid
-    io.link.datOut.bits.opcode := selSnpDat.?(
-      snpReg.retToSrc.?(CoherentDatOp.CompDataFwd.U(3), CoherentDatOp.SnpRespData.U(3)),
-      CoherentDatOp.CopyBackWrData.U(3))
-    io.link.datOut.bits.txnId := selSnpDat.?(
-      snpReg.txnId,
-      (0.B(link.txnIdBits - 4) ## io.bankId.asBits ## wbDatIdx.asBits).asUInt)
-    io.link.datOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
-    io.link.datOut.bits.dstId := selSnpDat.?(
-      snpReg.retToSrc.?(snpReg.fwdId, snpReg.srcId),
-      (0.B(link.nodeIdBits - 3) ## 1.B(1) ## wbTargetHn.asBits).asUInt)
-    io.link.datOut.bits.beat := outBeatSel
-    io.link.datOut.bits.last := outBeatSel === (lineBeats - 1).U(beatBits)
-    io.link.datOut.bits.data := datOutWords.reverse.map(_.asBits).reduce(_ ## _).asUInt
-    io.link.datOut.bits.mask := ((BigInt(1) << dataBytes) - 1).U(dataBytes)
-    io.link.datOut.bits.dirty := selSnpDat.?(snpWasDirty, true.B)
-    io.link.datOut.bits.fault := false.B
-    io.link.datOut.bits.exclusiveOk := false.B
-
-    when(datOutValid) {
-      when(io.link.datOut.ready) {
-        when(io.link.datOut.bits.last) { datOutLocked := false.B }
-          .otherwise { datOutLocked := true.B; datOutLockSnp := selSnpDat; datOutLockIdx := wbDatIdx }
-        when(selSnpDat) {
-          when(snpBeat.asBits.bits(beatBits - 1, 0).asUInt === (lineBeats - 1).U(beatBits)) { snpBeat := 0.U(3); snpState := 5.U(3) }
-            .otherwise { snpBeat := (snpBeat + 1.U(3)).asBits.bits(2, 0).asUInt }
-        }.otherwise {
-          for m <- 0 until mshrCount do
-            when(wbDatIdx === m.U(2)) {
-              when(wbCurBeat === (lineBeats - 1).U(beatBits)) {
-                mBeat(m) := 0.U(3); mVictimDirty(m) := false.B; mDirty(m) := false.B; mState(m) := 3.U(3)
-              }.otherwise {
-                mBeat(m) := (mBeat(m) + 1.U(3)).asBits.bits(2, 0).asUInt
-              }
-            }
-        }
-      }.otherwise {
-        datOutLocked := true.B
-        datOutLockSnp := selSnpDat
-        datOutLockIdx := wbDatIdx
-      }
-    }
-
-    // Class-2 RSP_OUT: SnpResp (priority 1) + CompAck (priority 2, stall-locked for Decoupled stability)
-    val rspOutLock = RegInit(false.B)
-    val rspOutLockSnp = RegInit(false.B)
-    val rspOutLockIdx = RegInit(0.U(2))
-    val ackMshrs = (0 until mshrCount).map[Referable[Bool]](m => mSendCompAck(m))
-    val anyAckMshr = ackMshrs.reduce(_ | _)
-    val rawAckMshrIdx = ackMshrs.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
-    }
-    val sendSnpRsp = rspOutLock.?(rspOutLockSnp & (snpState === 5.U(3)), snpState === 5.U(3))
-    val ackMshrIdx = rspOutLock.?(rspOutLockIdx, rawAckMshrIdx)
-    val sendAckRsp = rspOutLock.?(
-      !rspOutLockSnp & (0 until mshrCount).map(m => (rspOutLockIdx === m.U(2)) & ackMshrs(m)).reduce(_ | _),
-      (snpState =/= 5.U(3)) & anyAckMshr)
-    val ackAddr = Wire(UInt(64)); ackAddr := mReq(0).mem.address
-    for m <- 1 until mshrCount do when(ackMshrIdx === m.U(2)) { ackAddr := mReq(m).mem.address }
-    val ackHnId = if parameter.clusterCount == 2 then (0.B(1) ## ackAddr.asBits.bit(8).asBits) else ackAddr.asBits.bits(9, 8)
-    val rspOutValid = sendSnpRsp | sendAckRsp
-
-    io.link.rspOut.valid := rspOutValid
-    io.link.rspOut.bits.opcode := sendSnpRsp.?(
-      (!snpHit).?(CoherentRspOp.SnpRespI.U(3),
-        snpWasDirty.?(CoherentRspOp.SnpRespDirtyFwd.U(3),
-          snpReg.invalidate.?(CoherentRspOp.SnpRespI.U(3), CoherentRspOp.SnpRespS.U(3)))),
-      CoherentRspOp.CompAck.U(3))
-    io.link.rspOut.bits.txnId := sendSnpRsp.?(
-      snpReg.txnId,
-      (0.B(link.txnIdBits - 4) ## io.bankId.asBits ## ackMshrIdx.asBits).asUInt)
-    io.link.rspOut.bits.srcId := (0.B(link.nodeIdBits - 2) ## io.clusterId.asBits).asUInt
-    io.link.rspOut.bits.dstId := sendSnpRsp.?(
-      snpReg.srcId,
-      (0.B(link.nodeIdBits - 3) ## 1.B(1) ## ackHnId).asUInt)
-    io.link.rspOut.bits.fault := false.B
-    io.link.rspOut.bits.exclusiveOk := sendSnpRsp & snpHit &
-      (snpReg.retToSrc | (if parameter.clusterCount == 1 && parameter.enableCoherentDmaPort then snpUncancelledWb else false.B))
-    io.link.rspOut.bits.dirty := sendSnpRsp & snpWasDirty
-    when(rspOutValid) {
-      when(io.link.rspOut.ready) {
-        rspOutLock := false.B
-        when(sendSnpRsp) { snpState := 0.U(3); snpUncancelledWb := false.B }
-          .otherwise {
-            for m <- 0 until mshrCount do
-              when(ackMshrIdx === m.U(2)) { mSendCompAck(m) := false.B }
-          }
-      }.otherwise {
-        rspOutLock := true.B
-        rspOutLockSnp := sendSnpRsp
-        rspOutLockIdx := ackMshrIdx
-      }
-    }
+    buildLinkDatOut(
+      parameter, link, mshrCount, lineBeats, beatBits, wordsPerBeat, dataBytes, io,
+      snpState, snpBeat, snpReg, snpWasDirty, snpLine,
+      mState, mBeat, mVictimAddr, mLine
+    )
+    val (rspOutLock, rspOutLockSnp) = buildLinkRspOut(
+      parameter, link, mshrCount, io,
+      snpState, snpHit, snpWasDirty, snpReg, snpUncancelledWb, mReq, mSendCompAck
+    )
 
     // -----------------------------------------------------------------------
     // 5. CoherentLink DAT_IN & RSP_IN Sinks (ALWAYS READY -> Deadlock-Free!)
@@ -1435,10 +1618,31 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     io.link.datIn.ready := true.B
     io.link.rspIn.ready := true.B
 
+    val reqAccepted = (0 until mshrCount).map(m => anyReqMshr & io.link.req.ready & (reqMshrIdx === m.U(2)))
+    val waitingDemand = (0 until mshrCount).map(m =>
+      ((mState(m) === 3.U(3)) & !mWaitWbRsp(m)) | ((mState(m) === 2.U(3)) & reqAccepted(m)))
+    val invalidateNow = (0 until mshrCount).map { m =>
+      val atAccept = acceptSnp & io.link.snp.bits.invalidate & lineMatches(mReq(m).mem.address, io.link.snp.bits.addr)
+      val atTag = (snpState === 1.U(3)) & lineMatches(mReq(m).mem.address, snpReg.addr)
+      val invalidate = atAccept | (atTag & snpReg.invalidate)
+      val sending = mState(m) === 2.U(3)
+      when((sending | (mState(m) === 3.U(3))) & (atAccept | atTag)) { mExclusive(m) := false.B }
+      when(active(m) & invalidate) {
+        mScSuccess(m) := false.B
+        when(sending & !(anyReqMshr & (reqMshrIdx === m.U(2)))) {
+          mHit(m) := false.B
+          mIsPf.foreach(pf => when(pf(m)) { mState(m) := 0.U(3) })
+        }.otherwise {
+          when(mHit(m) & (sending | waitingDemand(m))) { mSnpInv(m) := true.B }
+        }
+      }
+      invalidate
+    }
+
     when(io.link.datIn.valid) {
       val mIdx = io.link.datIn.bits.txnId.asBits.bits(1, 0).asUInt
       for m <- 0 until mshrCount do
-        when((mState(m) === 3.U(3)) & !mWaitWbRsp(m) & (mIdx === m.U(2))) {
+        when(waitingDemand(m) & (mIdx === m.U(2))) {
           for b <- 0 until lineBeats do
             when(io.link.datIn.bits.beat === b.U(beatBits)) {
               for w <- 0 until wordsPerBeat do
@@ -1451,31 +1655,43 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         }
     }
 
-    when(io.link.rspIn.valid) {
-      val mIdx = io.link.rspIn.bits.txnId.asBits.bits(1, 0).asUInt
-      for m <- 0 until mshrCount do
-        when((mState(m) === 3.U(3)) & (mIdx === m.U(2))) {
-          when(mWaitWbRsp(m)) {
-            when(mReq(m).mem.cacheOperation === 3.U(2)) { mFault(m) := mFault(m) | io.link.rspIn.bits.fault }
-            mWaitWbRsp(m) := false.B
-            mState(m) := mAfterWb(m)
-          }.otherwise {
-            when(mHit(m) & mSnpInv(m) & !io.link.rspIn.bits.fault & (mReq(m).mem.cacheOperation =/= 3.U(2))) {
-              // CleanUnique raced with SnpCleanInvalid -> send CompAck, then re-issue ReadUnique for fresh data!
-              mSendCompAck(m) := true.B
-              mHit(m) := false.B
-              mSnpInv(m) := false.B
-              mState(m) := 2.U(3)
-            }.otherwise {
-              mFault(m) := mFault(m) | io.link.rspIn.bits.fault
-              mExclusive(m) := io.link.rspIn.bits.exclusiveOk
-              when(mReq(m).mem.cacheOperation =/= 3.U(2)) { mNeedCompAck(m) := true.B }
-              mSnpInv(m) := false.B
-              mState(m) := 4.U(3)
-            }
-          }
+    for m <- 0 until mshrCount do
+      val rsp = io.link.rspIn.bits
+      val matched = io.link.rspIn.valid & (rsp.txnId.asBits.bits(1, 0).asUInt === m.U(2))
+      val wbRsp = matched & (mWaitWbRsp(m) | ((mState(m) === 6.U(3)) & reqAccepted(m)))
+      when(wbRsp) {
+        mWbRspSeen(m) := true.B
+        mFault(m) := mFault(m) | rsp.fault
+      }
+      val snoopVictim = acceptSnp & lineMatches(mVictimAddr(m), io.link.snp.bits.addr)
+      when((mState(m) === 3.U(3)) & mWaitWbRsp(m) & (mWbRspSeen(m) | wbRsp) & !snoopVictim) {
+        mWaitWbRsp(m) := false.B
+        mWbRspSeen(m) := false.B
+        when(mFault(m) | (wbRsp & rsp.fault)) {
+          mVictimDirty(m) := mVictimDirty(m) | mDirty(m)
+          mScSuccess(m) := false.B
+          mState(m) := 4.U(3)
+        }.otherwise {
+          mVictimDirty(m) := false.B
+          mDirty(m) := false.B
+          mState(m) := mAfterWb(m)
         }
-    }
+      }
+      when(matched & waitingDemand(m)) {
+        val needsAck = mReq(m).mem.cacheOperation =/= 3.U(2)
+        mSnpInv(m) := false.B
+        when(mHit(m) & (mSnpInv(m) | invalidateNow(m)) & !rsp.fault & needsAck) {
+          mSendCompAck(m) := true.B
+          mHit(m) := false.B
+          mSharers(m) := 0.B(4)
+          mState(m) := 2.U(3)
+        }.otherwise {
+          mFault(m) := mFault(m) | rsp.fault
+          mExclusive(m) := rsp.exclusiveOk & !rsp.fault
+          mNeedCompAck(m) := needsAck
+          mState(m) := 4.U(3)
+        }
+      }
 
     // -----------------------------------------------------------------------
     // 6. Single Shared MSHR Commit Stage (1 AMO ALU + 1 byte merger + 1 SRAM writer!)
@@ -1504,7 +1720,10 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
 
     val cmr = cReq.mem
     val cSet = lineSet(cmr.address)
-    val cTag = lineTag(cmr.address)
+    val cRestore = (0 until mshrCount).map(m => (commitWrIdx === m.U(2)) & mVictimDirty(m) & mFault(m)).reduce(_ | _)
+    val cVictimTag = balancedReduce((0 until mshrCount).map(m =>
+      (commitWrIdx === m.U(2)).?(lineTag(mVictimAddr(m)).asBits, 0.B(tagBits))))(_ | _).asUInt
+    val cTag = cRestore.?(cVictimTag, lineTag(cmr.address))
     val cWordIdx = cmr.address.asBits.bits(5, 3).asUInt
     val cShift = (cmr.address.asBits.bits(2, 0) ## 0.B(3)).asUInt
     val cShiftedMask = (cmr.mask << cmr.address.asBits.bits(2, 0).asUInt).asBits.bits(7, 0).asUInt
@@ -1550,7 +1769,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       val doScalarModify = !cFault & ((cIsWrite & !cIsWide) | (cIsSc & cScOk) | cIsAmo)
       val doWideModify = !cFault & cIsWide & cmr.write
       val cBeatIdx = cBeat.asBits.bits(beatBits - 1, 0).asUInt
-      val doInstall = !cFault & !cIsCmo & !(cIsRelease & !cReleaseOwnsL1)
+      val doInstall = cRestore | (!cFault & !cIsCmo & !(cIsRelease & !cReleaseOwnsL1))
 
       when(cBeat === 0.U(3)) {
         for m <- 0 until mshrCount do
@@ -1587,12 +1806,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       // Compute post-modify beat data so beat 0 writes the UPDATED word on the same cycle!
       when(doInstall) {
         dataWrEn := true.B
-        dataWrAddr := (cSet.asBits ## cBeatIdx.asBits).asUInt
+        dataWrAddr := link.dataRow(cSet, cBeatIdx)
         dataWrWay := cWay
         val wrWords = Seq.tabulate(wordsPerBeat) { w =>
           val slotVal = Wire(UInt(64)); slotVal := cLine(w)
           for b <- 1 until lineBeats do when(cBeatIdx === b.U(beatBits)) { slotVal := cLine(b * wordsPerBeat + w) }
-          val curSlot = (cBeatIdx.asBits ## w.U(wordShift).asBits).asUInt
+          val curSlot = if wordShift == 0 then cBeatIdx else if lineBeats == 1 then w.U(3)
+            else (cBeatIdx.asBits ## w.U(wordShift).asBits).asUInt
           val outW = Wire(UInt(64))
           outW := ((cBeat === 0.U(3)) & doScalarModify & (cWordIdx === curSlot)).?(cScalarMerged, slotVal)
           wMerged.foreach { wm =>
@@ -1607,6 +1827,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       }
 
       when(!doInstall | (cBeatIdx === (lineBeats - 1).U(beatBits))) {
+        commitLock := false.B
+        commitRr := (commitWrIdx + 1.U(2)).asBits.bits(1, 0).asUInt
         when(doInstall) {
           tagWrEn := true.B; tagWrAddr := cSet; tagWrWay := cWay; tagWrData := cTag
           val newSharers = cIsAcquire.?(
@@ -1617,7 +1839,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
           val newDirty = cDirty | cIsWrite | cIsAmo | (cIsSc & cScOk) | cIsAcquire
           val newExclusive = cIsWrite | cIsAcquire | cIsAmo | cIsSc | cExclusive
           metaWrEn := true.B; metaWrAddr := cSet; metaWrWay := cWay
-          metaWrData := (newDirty.asBits ## cIsAcquire.asBits ## cReq.hartId.asBits ## newSharers ## newExclusive.asBits).asUInt
+          val newMeta = (newDirty.asBits ## cIsAcquire.asBits ## cReq.hartId.asBits ## newSharers ## newExclusive.asBits).asUInt
+          // A failed eviction restores the merged victim in its original set and way.
+          metaWrData := cRestore.?((1.B(1) ## 0.B(7) ## cExclusive.asBits).asUInt, newMeta)
           for w <- 0 until ways do
             when(cWay === w.U(2)) { vbCommitSet(w) := (1.U(sets) << cSet).asBits.bits(sets - 1, 0) }
         }.otherwise {
@@ -1636,6 +1860,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             }
           }
       }.otherwise {
+        commitLock := true.B
+        commitOwner := commitWrIdx
         for m <- 0 until mshrCount do
           when(commitWrIdx === m.U(2)) { mBeat(m) := (mBeat(m) + 1.U(3)).asBits.bits(2, 0).asUInt }
       }
@@ -1675,24 +1901,26 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       io.upResp.valid := true.B
       io.upResp.bits.hartId := rReq.hartId
       io.upResp.bits.clientKind := rReq.clientKind
-      io.upResp.bits.mem.data := rIsSc.?(rScOk.?(0.U(64), 1.U(64)),
-        rIsAmo.?(rAmoOld, rIsLine.?(rCurWord, (rmr.write | (rmr.cacheOperation =/= 0.U(2))).?(0.U(64), rScalarRead))))
+      io.upResp.bits.mem.data := rFault.?(0.U(64), rIsSc.?(rScOk.?(0.U(64), 1.U(64)),
+        rIsAmo.?(rAmoOld, rIsLine.?(rCurWord, (rmr.write | (rmr.cacheOperation =/= 0.U(2))).?(0.U(64), rScalarRead)))))
       io.upResp.bits.mem.fault := rFault
       io.upResp.bits.mem.tag := rmr.tag
       io.upResp.bits.mem.last := !rIsLine | (rBeat === 7.U(3))
       io.upResp.bits.reservationBegin.foreach(_ := rIsLr & !rFault)
       io.upResp.bits.wideData.foreach { wOut =>
         val baseW = rmr.address.asBits.bits(5, 3).asUInt
-        wOut := (0 until wWords).reverse.map { k =>
+        val wideData = (0 until wWords).reverse.map { k =>
           val idx = (baseW + k.U(3)).asBits.bits(2, 0).asUInt
           val wv = Wire(UInt(64)); wv := rLine(0)
           for s <- 1 until 8 do when(idx === s.U(3)) { wv := rLine(s) }
           wv.asBits
         }.reduce(_ ## _).asUInt
+        wOut := rFault.?(0.U(parameter.vectorMemBits), wideData)
       }
       when(io.upResp.ready) {
         when(!rIsLine | (rBeat === 7.U(3))) {
           upRespLock := false.B
+          respRr := (respMshrIdx + 1.U(2)).asBits.bits(1, 0).asUInt
         }.otherwise {
           upRespLock := true.B
           upRespLockFast := false.B
@@ -1715,141 +1943,37 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       when((mState(m) === 4.U(3)) & mWriteDone(m) & mRespDone(m) & !mSendCompAck(m)) {
         mState(m) := 0.U(3)
       }
+      when(lkNeedMshr & (freeMshrIdx === m.U(2))) {
+        mState(m) := allocState
+        mBeat(m) := (allocState === 5.U(3)).?(1.U(3), 0.U(3))
+      }
 
     // -----------------------------------------------------------------------
     // 7. Snoop FSM transitions (TagCheck -> DataRead -> ProbeL1 -> SendDat/Rsp)
     // -----------------------------------------------------------------------
-    when(acceptSnp) {
-      snpReg :<= io.link.snp.bits
-      snpState := 1.U(3)
-      snpBeat := 0.U(3)
-      snpWasDirty := false.B
-    }
-    when(snpState === 1.U(3)) {
-      val sSet = lineSet(snpReg.addr)
-      val sTag = lineTag(snpReg.addr)
-      val sMatches = (0 until ways).map(w => rdValidWays.bit(w) & (tagReads(w) === sTag))
-      val sHit = sMatches.reduce(_ | _)
-      val sWay = sMatches(0).?(0.U(2), sMatches(1).?(1.U(2), sMatches(2).?(2.U(2), 3.U(2))))
-      val sMeta = Wire(UInt(metaBits)); sMeta := metaReads(0)
-      for w <- 1 until ways do when(sWay === w.U(2)) { sMeta := metaReads(w) }
-      val sData0 = Wire(UInt(dataBits)); sData0 := dataReads(0)
-      for w <- 1 until ways do when(sWay === w.U(2)) { sData0 := dataReads(w) }
-      val sDirty = sMeta.asBits.bit(8)
-      val sL1Dirty = sMeta.asBits.bit(7)
-      val sL1Owner = sMeta.asBits.bits(6, 5).asUInt
-      val sSharers = sMeta.asBits.bits(4, 1).bits(localHarts - 1, 0)
-      val sOwnerMask = (1.U(localHarts) << sL1Owner).asBits.bits(localHarts - 1, 0)
-      val pMask = snpReg.invalidate.?(sSharers | sL1Dirty.?(sOwnerMask, 0.B(localHarts)), sL1Dirty.?(sOwnerMask, 0.B(localHarts)))
-
-      // Check in-flight dirty victim writebacks (mState 6/7 or mState 3 awaiting WriteResp)
-      val wbHitVec = (0 until mshrCount).map(m =>
-        ((mState(m) === 6.U(3)) | (mState(m) === 7.U(3)) | ((mState(m) === 3.U(3)) & mWaitWbRsp(m))) &
-          lineMatches(mVictimAddr(m), snpReg.addr))
-      val wbHitAny = wbHitVec.reduce(_ | _)
-      val wbHitIdx = wbHitVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-        case (p, (v, i)) => v.?(i.U(2), p)
-      }
-
-      when(snpReg.invalidate) {
-        for h <- 0 until localHarts do
-          when(lineMatches((resAddr(h).asBits ## 0.B(3)).asUInt, snpReg.addr)) {
-            when(resValid(h)) { resInvPulse(h) := true.B }
-            resValid(h) := false.B
-          }
-        for m <- 0 until mshrCount do
-          when((mState(m) =/= 0.U(3)) & (mState(m) =/= 4.U(3)) & lineMatches(mReq(m).mem.address, snpReg.addr)) {
-            val isPfM = mIsPf.map(_(m)).getOrElse(false.B)
-            when(isPfM) {
-              // Cancel only unsent prefetch; already-sent ReadShared is ordered after this snoop at HomeNode
-              // and may return CompDataFwd(dirty=1) carrying dirty ownership that must install normally.
-              when((mState(m) === 2.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))) {
-                mState(m) := 0.U(3)
-              }
-            }.otherwise {
-              when((mState(m) === 2.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))) { mHit(m) := false.B }
-                .otherwise {
-                  when(((mState(m) === 2.U(3)) | (mState(m) === 3.U(3))) & mHit(m)) { mSnpInv(m) := true.B }
-                }
-            }
-            mExclusive(m) := false.B
-            mScSuccess(m) := false.B
-          }
-      }.otherwise {
-        for m <- 0 until mshrCount do
-          when(((mState(m) === 2.U(3)) | (mState(m) === 3.U(3))) & lineMatches(mReq(m).mem.address, snpReg.addr)) {
-            mExclusive(m) := false.B
-          }
-      }
-
-      when(wbHitAny) {
-        snpHit := true.B
-        snpWasDirty := true.B
-        snpNeedL2Write := false.B
-        snpProbeNeed := 0.B(localHarts)
-        snpProbeSent := 0.B(localHarts)
-        snpProbeDone := 0.B(localHarts)
-        for slot <- 0 until 8 do
-          val wv = Wire(UInt(64)); wv := mLine(0)(slot)
-          for m <- 1 until mshrCount do when(wbHitIdx === m.U(2)) { wv := mLine(m)(slot) }
-          snpLine(slot) := wv
-        when(sHit) {
-          for w <- 0 until ways do
-            when(sWay === w.U(2)) { vbSnpClr(w) := (1.U(sets) << sSet).asBits.bits(sets - 1, 0) }
-        }
-        // Cancel pending state-6 WriteBackFull if REQ is not currently presenting this MSHR;
-        // otherwise signal snpUncancelledWb via SnpResp.exclusiveOk so single-cluster DMA drains it cleanly!
-        val wbCancelled = (0 until mshrCount).map(m =>
-          (wbHitIdx === m.U(2)) & (mState(m) === 6.U(3)) & !(anyReqMshr & (reqMshrIdx === m.U(2)))
-        ).reduce(_ | _)
-        snpUncancelledWb := !wbCancelled
-        for m <- 0 until mshrCount do
-          when((wbHitIdx === m.U(2)) & (mState(m) === 6.U(3)) &
-            !(anyReqMshr & (reqMshrIdx === m.U(2)))) {
-            mVictimDirty(m) := false.B
-            mDirty(m) := false.B
-            mState(m) := mAfterWb(m)
-          }
-        snpBeat := 0.U(3)
-        snpState := 4.U(3)
-      }.otherwise {
-        snpHit := sHit
-        snpWay := sWay
-        snpWasDirty := sHit & (sDirty | sL1Dirty)
-        snpUncancelledWb := false.B
-        snpNeedL2Write := sHit & !snpReg.invalidate & sL1Dirty
-        snpProbeNeed := sHit.?(pMask, 0.B(localHarts))
-        snpProbeSent := 0.B(localHarts)
-        snpProbeDone := 0.B(localHarts)
-        for w <- 0 until wordsPerBeat do snpLine(w) := sData0.asBits.bits(w * 64 + 63, w * 64).asUInt
-
-        when(!sHit) {
-          snpState := 5.U(3)
-        }.otherwise {
-          when(snpReg.invalidate) {
-            for w <- 0 until ways do
-              when(sWay === w.U(2)) { vbSnpClr(w) := (1.U(sets) << sSet).asBits.bits(sets - 1, 0) }
-          }.otherwise {
-            metaWrEn := true.B; metaWrAddr := sSet; metaWrWay := sWay
-            metaWrData := (0.B(2) ## sMeta.asBits.bits(6, 1) ## 0.B(1)).asUInt
-          }
-          if lineBeats > 1 then
-            snpBeat := 1.U(3)
-            snpState := 2.U(3)
-          else
-            snpState := (pMask =/= 0.B(localHarts)).?(3.U(3), (sDirty | snpReg.retToSrc).?(4.U(3), 5.U(3)))
-        }
-      }
-    }
+    buildSnoopTagCheck(
+      parameter, localHarts, ways, mshrCount, sets, setBits, metaBits, dataBits, lineBeats, wordsPerBeat,
+      acceptSnp, io.link.snp.bits, snpReg, snpState, snpBeat, snpHit, snpWay, snpWasDirty,
+      snpUncancelledWb, snpNeedL2Write, snpProbeNeed, snpProbeSent, snpProbeDone, snpLine,
+      rdValidWays, tagReads, metaReads, dataReads, mState, mWaitWbRsp, mVictimAddr,
+      mLine, mVictimDirty, mDirty, mAfterWb,
+      anyReqMshr, reqMshrIdx, resValid, resAddr, resInvPulse, vbSnpClr,
+      metaWrEn, metaWrAddr, metaWrWay, metaWrData
+    )
     buildSnoopDataStages(
-      localHarts, ways, lineBeats, beatBits, wordsPerBeat, dataBits, setBits,
-      snpRdIssue, snpState, snpBeat, snpWay, snpProbeNeed, snpProbeDone, snpWasDirty,
+      link, localHarts, ways, lineBeats, beatBits, wordsPerBeat, dataBits, setBits,
+      snpRdIssue, snpCapValid, snpCapBeat, snpState, snpBeat, snpWay, snpProbeNeed, snpProbeDone, snpWasDirty,
       snpNeedL2Write, snpReg, snpLine, dataReads, dataWrEn, dataWrAddr, dataWrWay, dataWrData
     )
 
     // Atomic single-point validBits update (eliminates multi-writer clobber between evict, commit, and snoop)
     for w <- 0 until ways do
       validBits(w) := (validBits(w) | vbCommitSet(w)) & ~(vbEvictClr(w) | vbCommitClr(w) | vbSnpClr(w))
+
+    io.idle.foreach { idle =>
+      idle := !balancedReduce(active)(_ | _) & (snpState === 0.U(3)) & !lkValid & !lkFastStreaming &
+        !lkFastCapturing & !victimRdCapture & pfOut.idle
+    }
 
     DitDahA1InterconnectFormal.clusterL2Bank(
       parameter, io, setBits,

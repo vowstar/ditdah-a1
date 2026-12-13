@@ -67,6 +67,7 @@ object DitDahA1ClusterRouter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     }
 
   private def routeChannel[T <: Bundle](
+    twoStations: Boolean,
     gen: => T,
     selfId: Referable[UInt],
     localIn: Referable[Decoupled[T]],
@@ -98,6 +99,21 @@ object DitDahA1ClusterRouter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     xOutPre.valid := localIn.valid & locGoX
     xOutPre.bits :<= localIn.bits
     DitDahA1CoherentLinkSlice.skid(gen, xOutPre, xOut)
+
+    if twoStations then
+      yOut.valid := false.B
+      yOut.bits :<= yIn.bits
+      yIn.ready := false.B
+      val fromX = Wire(new Decoupled(gen))
+      val fromLocal = Wire(new Decoupled(gen))
+      fromX.valid := xIn.valid & xGoL
+      fromX.bits :<= xIn.bits
+      fromLocal.valid := localIn.valid & locGoL
+      fromLocal.bits :<= localIn.bits
+      mux2(fromX, fromLocal, localOut, isLast)
+      xIn.ready := xGoL & fromX.ready
+      localIn.ready := locGoX.?(xOutPre.ready, locGoL & fromLocal.ready)
+      return
 
     // yOut: 2-to-1 frame-locked mux (xIn turning X->Y, or localIn going Y directly)
     val yFromX = Wire(new Decoupled(gen))
@@ -157,17 +173,18 @@ object DitDahA1ClusterRouter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
 
     val lp = parameter.coherentLinkParameter
+    val twoStations = parameter.clusterCount == 2
 
     // 1. REQ channel: RN -> HN[PA[9:8]] (strict class 0)
     routeChannel(
-      new CoherentReq(lp),
+      twoStations, new CoherentReq(lp),
       io.nodeId, io.rn.req, io.hn.req,
       io.xIn.req, io.xOut.req, io.yIn.req, io.yOut.req,
       _.dstId, None)
 
     // 2. SNP channel: HN -> RN[peer] (strict class 1, never blocked by REQ!)
     routeChannel(
-      new CoherentSnp(lp),
+      twoStations, new CoherentSnp(lp),
       io.nodeId, io.hn.snp, io.rn.snp,
       io.xIn.snp, io.xOut.snp, io.yIn.snp, io.yOut.snp,
       _.dstId, None)
@@ -177,7 +194,7 @@ object DitDahA1ClusterRouter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val rspLocOut = Wire(new Decoupled(new CoherentRsp(lp)))
     mux2(io.rn.rspOut, io.hn.rspIn, rspLocIn, None)
     routeChannel(
-      new CoherentRsp(lp),
+      twoStations, new CoherentRsp(lp),
       io.nodeId, rspLocIn, rspLocOut,
       io.xIn.rsp, io.xOut.rsp, io.yIn.rsp, io.yOut.rsp,
       _.dstId, None)
@@ -193,7 +210,7 @@ object DitDahA1ClusterRouter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val datLocOut = Wire(new Decoupled(new CoherentDat(lp)))
     mux2(io.rn.datOut, io.hn.datIn, datLocIn, Some(_.last))
     routeChannel(
-      new CoherentDat(lp),
+      twoStations, new CoherentDat(lp),
       io.nodeId, datLocIn, datLocOut,
       io.xIn.dat, io.xOut.dat, io.yIn.dat, io.yOut.dat,
       _.dstId, Some(_.last))

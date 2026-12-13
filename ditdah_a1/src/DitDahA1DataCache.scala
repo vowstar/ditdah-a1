@@ -30,6 +30,7 @@ class DataCacheContext(parameter: DitDahA1Parameter) extends Bundle:
   val invalidated = Aligned(Bool())
   val sameTag = Aligned(Bool())
   val expanded = Aligned(Bool())
+  val pendingReq = Option.when(parameter.dCacheMshrs > 1)(Aligned(Bool()))
   val storeHit = Option.when(parameter.dCacheMshrs > 1)(Aligned(Bool()))
   val acquiring = Option.when(parameter.dCacheMshrs > 1 && parameter.dCacheWriteback)(Aligned(Bool()))
   val storedDirty = Option.when(parameter.dCacheMshrs > 1 && parameter.dCacheWriteback)(Aligned(UInt(8)))
@@ -39,6 +40,7 @@ class DataCacheContext(parameter: DitDahA1Parameter) extends Bundle:
   val beat = Option.when(parameter.enableDataBurstRefill)(Aligned(UInt(3)))
   val draining = Option.when(parameter.enableDataBurstRefill)(Aligned(Bool()))
   val releasing = Option.when(parameter.dCacheWriteback)(Aligned(Bool()))
+  val releaseRetries = Option.when(parameter.dCacheWriteback)(Aligned(UInt(2)))
   val victim = Option.when(parameter.dCacheWriteback)(Aligned(UInt(64)))
 
 class DitDahA1DataCacheProbe(parameter: DitDahA1Parameter) extends DVBundle[DitDahA1Parameter, DitDahA1Layers](parameter):
@@ -92,6 +94,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val storeHit = Reg(Bool())
     val acquiring = Option.when(parameter.dCacheWriteback)(Reg(Bool()))
     val releasing = Option.when(parameter.dCacheWriteback)(Reg(Bool()))
+    val releaseRetries = Option.when(parameter.dCacheWriteback)(Reg(UInt(2)))
     val victim = Option.when(parameter.dCacheWriteback)(Reg(UInt(64)))
     val storedDirty = Option.when(parameter.dCacheWriteback)(Reg(UInt(8)))
     val dirtyLines = Option.when(parameter.dCacheWriteback)(RegInit(0.B(words / 8)))
@@ -229,6 +232,10 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val storeComplete = (state === 3.U(3)) & responding & !releaseActive & request.write & !writeAllocActive
     val storeUpdating = storeComplete & storeHit & !responseFault & !fault & !invalidated & !responseCollision
     val storeFailed = if parameter.dCacheWriteback then false.B else storeComplete & responseFault
+    val releaseDone = if parameter.dCacheWriteback then
+      (state === 3.U(3)) & responding & releaseActive & down.response.bits.last &
+        !fault & !responseFault & !(dirtyLines.get.asUInt >> lineIndex).asBits.bit(0)
+    else false.B
     val waSingleLineMerge = if parameter.dCacheWriteAllocate && parameter.dCacheWriteback && parameter.enableDataBurstRefill then
       singleHartWriteback.B & lineFilling & writeAllocActive & (beat.get === request.address.asBits.bits(5, 3).asUInt)
     else false.B
@@ -326,10 +333,19 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         val b1 = (plru.get(1).asUInt >> index).asBits.bit(0)
         val b2 = (plru.get(2).asUInt >> index).asBits.bit(0)
         val plruWay = (!b0).?((!b1).?(0.U(2), 1.U(2)), (!b2).?(2.U(2), 3.U(2)))
-        (!wayPresent(0)).?(0.U(2), (!wayPresent(1)).?(1.U(2), (!wayPresent(2)).?(2.U(2), (!wayPresent(3)).?(3.U(2), plruWay))))
-      val chosenWay = (0 until ways).reverse.foldLeft[Referable[UInt]](victimWay) { (acc, w) =>
-        wayMatches(w).?(w.U(wayBits), acc)
-      }
+        val invLo = !wayPresent(0) | !wayPresent(1)
+        val invAny = invLo | !wayPresent(2) | !wayPresent(3)
+        val invWay = invLo.?((!wayPresent(0)).?(0.U(2), 1.U(2)), (!wayPresent(2)).?(2.U(2), 3.U(2)))
+        invAny.?(invWay, plruWay)
+      val chosenWay: Referable[UInt] = if ways == 4 then
+        val hitLo = wayMatches(0) | wayMatches(1)
+        val hitAny = hitLo | wayMatches(2) | wayMatches(3)
+        val hitWay = hitLo.?(wayMatches(0).?(0.U(2), 1.U(2)), wayMatches(2).?(2.U(2), 3.U(2)))
+        hitAny.?(hitWay, victimWay)
+      else
+        (0 until ways).reverse.foldLeft[Referable[UInt]](victimWay) { (acc, w) =>
+          wayMatches(w).?(w.U(wayBits), acc)
+        }
       when(state === 1.U(3)) {
         selectedWay := chosenWay
         way.get := selectedWay
@@ -409,10 +425,22 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val canLocalStoreHit = (singleHartWriteback.B | (parameter.dCacheWriteback.B & curLineDirty)) & !probeActive
     storeDataHit := ((wordRead.asBits & ~storeMask) | ((request.data << shift).asBits.bits(63, 0) & storeMask)).asUInt
     localStoreHit := canLocalStoreHit & (state === 1.U(3)) & request.write & cacheable & hit
-    val wrBytes = (0 until 8).map(b => wordRead.asBits.bits(8 * b + 7, 8 * b))
+    val hitWord = if ways == 1 then wordReads.head else
+      val hitBits = (0 until ways).map(w => wayMatches(w).?(wordReads(w).asBits, 0.B(64)))
+      Iterator.iterate(hitBits)(_.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g.head).toIndexedSeq)
+        .dropWhile(_.size > 1).next().head.asUInt
+    val wrBytes = (0 until 8).map(b => hitWord.asBits.bits(8 * b + 7, 8 * b))
     val hitOff = request.address.asBits.bits(2, 0)
-    val hb0 = (1 until 8).foldLeft[Referable[Bits]](wrBytes(0))((acc, i) => (hitOff === i.B(3)).?(wrBytes(i), acc))
-    val hb1 = (1 until 4).foldLeft[Referable[Bits]](wrBytes(1))((acc, i) => (hitOff.bits(2, 1) === i.B(2)).?(wrBytes(2 * i + 1), acc))
+    val hb0_01 = hitOff.bit(0).?(wrBytes(1), wrBytes(0))
+    val hb0_23 = hitOff.bit(0).?(wrBytes(3), wrBytes(2))
+    val hb0_45 = hitOff.bit(0).?(wrBytes(5), wrBytes(4))
+    val hb0_67 = hitOff.bit(0).?(wrBytes(7), wrBytes(6))
+    val hb0_03 = hitOff.bit(1).?(hb0_23, hb0_01)
+    val hb0_47 = hitOff.bit(1).?(hb0_67, hb0_45)
+    val hb0 = hitOff.bit(2).?(hb0_47, hb0_03)
+    val hb1_01 = hitOff.bit(1).?(wrBytes(3), wrBytes(1))
+    val hb1_23 = hitOff.bit(1).?(wrBytes(7), wrBytes(5))
+    val hb1 = hitOff.bit(2).?(hb1_23, hb1_01)
     val hb2 = hitOff.bit(2).?(wrBytes(6), wrBytes(2))
     val hb3 = hitOff.bit(2).?(wrBytes(7), wrBytes(3))
     val hitRaw = (wrBytes(7) ## wrBytes(6) ## wrBytes(5) ## wrBytes(4) ## hb3 ## hb2 ## hb1 ## hb0).asUInt
@@ -422,7 +450,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       when(request.size === size.U(3)) { readMask := ((BigInt(1) << (8 << size)) - 1).U(64) }
     val hitData = (hitRaw.asBits & readMask.asBits).asUInt
     val refillData = ((down.response.bits.data >> shift).asBits & readMask.asBits).asUInt
-    val hitResponse = (state === 1.U(3)) & ((eligible & hit) | localStoreHit)
+    val hitResponse = (state === 1.U(3)) & cacheable & hit & (!request.write | canLocalStoreHit)
     io.miss.foreach(_ := (state === 1.U(3)) & cacheable & !hit)
     if ways == 2 then
       val bit = (1.U(sets) << index).asBits.bits(sets - 1, 0)
@@ -497,7 +525,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     up.request.ready := ((state === 0.U(3)) | (up.response.valid & up.response.ready)) & !localStoreHit &
       (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
     up.response.valid := (state === 4.U(3)) | hitResponse
-    up.response.bits.data := hitResponse.?(request.write.?(0.U(64), hitData), data)
+    up.response.bits.data := (request.write & !request.atomic).?(0.U(64), hitResponse.?(hitData, data))
     up.response.bits.fault := !hitResponse & fault
     up.response.bits.tag := request.tag
     up.response.bits.last := true.B
@@ -570,9 +598,9 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       releasing.foreach(_ := needsRelease)
       storedDirty.foreach(_ := dirtyRead.get)
       victim.foreach(_ := (0.B(64 - parameter.physicalAddressBits) ## tagRead.asBits ## index.asBits ## 0.B(6)).asUInt)
-      when(request.write) { data := wordRead }
+      data := request.write.?(wordRead, hitData)
       when(hitResponse) {
-        data := request.write.?(0.U(64), hitData); fault := false.B; state := 4.U(3)
+        fault := false.B; state := 4.U(3)
       }.otherwise {
         expanded := (widening & !lineCandidate) | (writeAllocWordCand & !hit)
         line.foreach(_ := lineCandidate | (writeAllocLineCand & !hit))
@@ -587,8 +615,20 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
           fault := fault | responseFault | !down.response.bits.last
           when(down.response.bits.last) {
             state := 2.U(3)
-            when(!fault & !responseFault & !(dirtyLines.get.asUInt >> lineIndex).asBits.bit(0)) {
+            when(releaseDone) {
               releasing.get := false.B; invalidated := false.B; sameTag := false.B; fault := false.B
+            }.otherwise {
+              val retries = releaseRetries.get
+              when(retries === 3.U(2)) {
+                releasing.get := false.B
+                expanded := false.B
+                line.foreach(_ := false.B)
+                writeAlloc.foreach(_ := false.B)
+                fault := true.B
+                state := 4.U(3)
+              }.otherwise {
+                retries := (retries + 1.U(2)).asBits.bits(1, 0).asUInt
+              }
             }
           }
       }.otherwise { when(lineActive) {
@@ -650,8 +690,9 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       } }
     }
     val allocated = sameTag.?(valid, valid & ~lineMask) | mask
-    val nextValid = (startLine | storeFailed).?(valid & ~lineMask, publish.?(valid | lineMask, wordFilling.?(allocated, valid)))
-    when(startLine | storeFailed | publish | wordFilling | invalidating) { valid := invalidating.?(nextValid & ~invalidateMask, nextValid) }
+    val clearLine = startLine | storeFailed | releaseDone
+    val nextValid = clearLine.?(valid & ~lineMask, publish.?(valid | lineMask, wordFilling.?(allocated, valid)))
+    when(clearLine | publish | wordFilling | invalidating) { valid := invalidating.?(nextValid & ~invalidateMask, nextValid) }
     when(up.response.valid & up.response.ready) { state := 0.U(3) }
     when(mshrInvalidating) {
       when((state =/= 0.U(3)) & (invalidateIndex === index)) { invalidated := true.B }
@@ -671,6 +712,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       storeHit := false.B
       acquiring.foreach(_ := false.B)
       releasing.foreach(_ := false.B)
+      releaseRetries.foreach(_ := 0.U(2))
       writeAlloc.foreach(_ := false.B)
       state := 1.U(3)
     }
@@ -706,18 +748,15 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         (0 until numParked).map(p => !parkedValid(p) | (upSetIdx =/= extraIndices(p))).reduce(_ & _)
       val park = waiting & !offered.get & hasFreeParked & !down.response.valid & parkable(request) & parkable(up.request.bits) &
         disjointTag & disjointSet
-      val switch = waiting & down.response.valid & anyExtraMatch & !currentMatch
+      val switch = (waiting | ((state === 2.U(3)) & offered.get)) & down.response.valid & anyExtraMatch & !currentMatch
       val restore = up.response.valid & up.response.ready & anyParkedValid
       parkWire.foreach(_ := park)
       switchWire.foreach(_ := switch)
       restoreWire.foreach(_ := restore)
       def saveContextInto(dst: Referable[DataCacheContext])(using Arena, Context, Block, InstanceContext): Unit =
         dst.request :<= request
-        if !allowParkStore then
-          dst.request.data := 0.U(64); dst.request.mask := 0.U(8)
-          dst.request.write := false.B; dst.request.atomic := false.B; dst.request.fetch := false.B
-          dst.request.atomicOperation := 0.U(5); dst.request.cacheOperation := 0.U(2); dst.request.scEligible := false.B
         dst.fault := fault; dst.invalidated := invalidated | collision; dst.sameTag := sameTag; dst.expanded := expanded
+        dst.pendingReq.foreach(_ := state === 2.U(3))
         dst.storeHit.foreach(_ := storeHit)
         dst.acquiring.foreach(_ := acquiring.get)
         dst.storedDirty.foreach(_ := storedDirty.get)
@@ -726,6 +765,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         dst.data.foreach(_ := data); dst.line.foreach(_ := line.get); dst.beat.foreach(_ := beat.get)
         dst.draining.foreach(_ := state === 5.U(3))
         dst.releasing.foreach(_ := releasing.get); dst.victim.foreach(_ := victim.get)
+        dst.releaseRetries.foreach(_ := releaseRetries.get)
       def restoreContextFrom(src: Referable[DataCacheContext], col: Referable[Bool])(using Arena, Context, Block, InstanceContext): Unit =
         request :<= src.request
         fault := src.fault; invalidated := src.invalidated | col; sameTag := src.sameTag; expanded := src.expanded
@@ -735,8 +775,10 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         writeAlloc.foreach(w => w := src.writeAlloc.getOrElse(false.B))
         src.way.foreach(value => way.get := value)
         src.data.foreach(value => data := value); src.line.foreach(value => line.get := value); src.beat.foreach(value => beat.get := value)
-        state := src.draining.map(_.?(5.U(3), 3.U(3))).getOrElse(3.U(3))
+        val waitState = src.draining.map(_.?(5.U(3), 3.U(3))).getOrElse(3.U(3))
+        state := src.pendingReq.map(_.?(2.U(3), waitState)).getOrElse(waitState)
         src.releasing.foreach(value => releasing.get := value); src.victim.foreach(value => victim.get := value)
+        src.releaseRetries.foreach(value => releaseRetries.get := value)
       if concurrent then
         replayFire := replayValid.get & ((state === 0.U(3)) | ((state === 4.U(3)) & up.response.ready)) &
           !anyParkedValid & !poisoned.get & (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)

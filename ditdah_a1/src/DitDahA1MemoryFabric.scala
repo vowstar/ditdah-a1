@@ -110,34 +110,23 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
     probeLen := 0.U(3)
     val probeWriteLen = Wire(UInt(3))
     probeWriteLen := 0.U(3)
-    val wideArFast = Wire(Bool())
-    wideArFast := false.B
     val widePorts = io.wideMem.toSeq.flatMap { ports =>
       given ClockScope = ClockScope.posedge(io.clock)
       given ResetScope = ResetScope.syncActiveHigh(io.reset)
       val writeData = Reg(UInt(parameter.vectorMemBits))
       val writeMask = Reg(UInt(parameter.vectorMemBytes))
-      val wideBusy = RegInit(false.B)
       val wideHart = RegInit(0.U(4))
       val readLen = axi.io.vectorReadLen.map(_ => RegInit(0.U(3)))
       val writeLen = axi.io.vectorWriteLen.map(_ => RegInit(0.U(3)))
-      val liveReq = Wire(new VectorWideMemRequest(parameter))
-      liveReq :<= ports(0).request.bits
-      for h <- 1 until parameter.hartCount do
-        when(arbiter.io.hartId === h.U(4)) { liveReq :<= ports(h).request.bits }
-      val anyWideReq = (0 until parameter.hartCount).map[Referable[Bool]](h => ports(h).request.valid & wideAllowed).reduce(_ | _)
-      val useLive = anyWideReq & !wideBusy
-      axi.io.vectorWriteData.get := useLive.?(liveReq.data, writeData)
-      axi.io.vectorWriteMask.get := useLive.?(liveReq.mask, writeMask)
+      axi.io.vectorWriteData.get := writeData
+      axi.io.vectorWriteMask.get := writeMask
       readLen.foreach { reg =>
-        val v = useLive.?(liveReq.readLen.get, reg)
-        axi.io.vectorReadLen.get := v
-        probeLen := v
+        axi.io.vectorReadLen.get := reg
+        probeLen := reg
       }
       writeLen.foreach { reg =>
-        val v = useLive.?(liveReq.writeLen.get, reg)
-        axi.io.vectorWriteLen.get := v
-        probeWriteLen := v
+        axi.io.vectorWriteLen.get := reg
+        probeWriteLen := reg
       }
       axi.io.vectorWriteBeat.foreach { beatPort =>
         beatPort.valid := ports(0).writeBeat.get.valid
@@ -150,7 +139,6 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
           }
           ports(h).writeBeat.get.ready := (wideHart === h.U(4)) & beatPort.ready
       }
-      wideArFast := useLive & !liveReq.write
       (0 until parameter.hartCount).map { hart =>
         val up = ports(hart)
         val port = arbiter.io.ports(2 * parameter.hartCount + hart)
@@ -162,15 +150,11 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
         bits.data := request.data.asBits.bits(63, 0).asUInt
         bits.mask := (request.mask =/= 0.U(parameter.vectorMemBytes)).?(255.U(8), 0.U(8))
         when(port.request.valid & port.request.ready) {
-          wideBusy := true.B
           wideHart := hart.U(4)
           writeData := request.data
           writeMask := request.mask
           readLen.foreach(_ := request.readLen.get)
-          writeLen.foreach(_ := request.writeLen.get)
-        }
-        when(port.response.valid & port.response.ready & port.response.bits.last) {
-          wideBusy := false.B
+          writeLen.foreach(_ := request.write.?(request.writeLen.get, 0.U(3)))
         }
         bits.write := request.write
         bits.wide.get := true.B
@@ -182,7 +166,8 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
         bits.scEligible := false.B
         bits.atomicOperation := 0.U(5)
         bits.cacheOperation := 0.U(2)
-        bits.refillSize := 0.U(3)
+        // Wide requests carry AxLEN in the unused scalar refill field through arbitration and probes.
+        bits.refillSize := request.readLen.map(len => request.write.?(request.writeLen.get, len)).getOrElse(0.U(3))
         bits.pbmt.foreach(_ := request.pbmt.get)
         bits.debug.foreach(_ := request.debug.get)
         up.response.valid := port.response.valid
@@ -191,6 +176,17 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
         up.response.bits.tag := port.response.bits.tag
         up.response.bits.last.foreach(_ := port.response.bits.last)
         port.response.ready := up.response.ready
+        up.writeBeat.foreach { beat =>
+          // Local rejection precedes AXI issue. Consume the rest of the store before returning its fault.
+          val left = writeLen.get
+          val drain = port.response.valid & port.response.bits.fault & (left =/= 0.U(3))
+          when(drain) {
+            beat.ready := true.B
+            up.response.valid := false.B
+            port.response.ready := false.B
+          }
+          when(beat.valid & beat.ready) { left := (left - 1.U(3)).asBits.bits(2, 0).asUInt }
+        }
         port
       }
     }
@@ -219,13 +215,21 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       val allowRead = !active & (!(exclusiveWaiting | wideWaiting) | (preferRead & !widePriority))
       val allowExclusive = queue.io.empty & (!(preferRead & readWaiting) | widePriority)
       wideAllowed := allowExclusive
+      val grants = (0 until parameter.fabricRequesters).map { i =>
+        val request = arbiter.io.ports(i).request
+        (request.valid & request.ready).asBits
+      }.reduce(_ ## _)
+      val response = arbiter.io.downstream.response
+      when(grants =/= 0.B(parameter.fabricRequesters)) { active := true.B }
+      when(response.valid & response.ready & response.bits.last) {
+        active := false.B
+        preferRead := true.B
+      }
       when(!readWaiting) { wideStreak := 0.U(2) }
       for port <- widePorts do
-        when(port.request.valid & port.request.ready) {
-          active := true.B
-          when(readWaiting & (wideStreak =/= 3.U(2))) { wideStreak := (wideStreak + 1.U(2)).asBits.bits(1, 0).asUInt }
+        when(port.request.valid & port.request.ready & readWaiting & (wideStreak =/= 3.U(2))) {
+          wideStreak := (wideStreak + 1.U(2)).asBits.bits(1, 0).asUInt
         }
-        when(port.response.valid & port.response.ready & port.response.bits.last) { active := false.B; preferRead := true.B }
       for i <- ports.indices do
         val port = ports(i)
         val read = queue.io.ports(i)
@@ -241,11 +245,6 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
         read.response.ready := port.response.ready
         single.response.ready := port.response.ready
         when(read.request.valid & read.request.ready) { preferRead := false.B; wideStreak := 0.U(2) }
-        when(single.request.valid & single.request.ready) { active := true.B }
-        when(single.response.valid & single.response.ready & single.response.bits.last) {
-          active := false.B
-          preferRead := true.B
-        }
       active
     }.getOrElse(true.B)
     if readers.isEmpty then
@@ -258,7 +257,8 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       val up = arbiter.io.downstream
       val down = Wire(new MemoryPort(parameter))
       val debug = io.debugMemory.get
-      val selected = DitDahA1Memory.debugWindow(parameter, up.request.bits.address, 0.U(3))
+      val selected = !up.request.bits.wide.getOrElse(false.B) &
+        DitDahA1Memory.debugWindow(parameter, up.request.bits.address, 0.U(3))
       val responseDebug = RegInit(false.B)
       io.debugHart.get := arbiter.io.hartId
       down.request.bits :<= up.request.bits
@@ -347,11 +347,10 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       localInterrupts.io.memory.response.ready := port.response.ready & responseLocal
     io.axi :<>= axi.io.axi
     readers.foreach { queue =>
-      val axiArOwner = exclusive | wideArFast
-      io.axi.ar.valid := axiArOwner.?(axi.io.axi.ar.valid, queue.io.ar.valid)
-      when(!axiArOwner) { io.axi.ar.bits :<= queue.io.ar.bits }
-      axi.io.axi.ar.ready := io.axi.ar.ready & axiArOwner
-      queue.io.ar.ready := io.axi.ar.ready & !axiArOwner
+      io.axi.ar.valid := exclusive.?(axi.io.axi.ar.valid, queue.io.ar.valid)
+      when(!exclusive) { io.axi.ar.bits :<= queue.io.ar.bits }
+      axi.io.axi.ar.ready := io.axi.ar.ready & exclusive
+      queue.io.ar.ready := io.axi.ar.ready & !exclusive
       queue.io.r.bits :<= io.axi.r.bits
       queue.io.r.valid := io.axi.r.valid & !exclusive
       axi.io.axi.r.valid := io.axi.r.valid & exclusive

@@ -16,13 +16,14 @@ class DitDahA1WriteCombinerIO(parameter: DitDahA1Parameter) extends HWBundle(par
   val reset = Flipped(Reset())
   val upstream = Flipped(new AxiBundle(parameter.axiParameter))
   val downstream = Aligned(new AxiBundle(parameter.axiParameter))
+  val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 /** 64B cache-line AXI4 write-combining buffer.
   *
   * Coalesces consecutive modifiable, non-exclusive, single-beat writes to the
   * same 64B line into a single 64B INCR burst write (AWLEN = 64/axiBytes - 1).
   * Flushes atomically before any read, atomic, non-modifiable write, line
-  * change, full-line fill, or idle timeout so RAW coherence is strictly kept.
+  * change, full-line fill, idle timeout, or 32 combined writes.
   */
 @generator
 object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1WriteCombinerIO, DitDahA1UnitProbe]:
@@ -60,6 +61,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     //  6 = WAIT_COMB_W    (wait upstream W beat for combinable write)
     val state = RegInit(0.U(3))
     val bufValid = RegInit(false.B)
+    io.idle.foreach(_ := !bufValid & (state === 0.U(3)))
     val bufBase = RegInit(0.U(lineAddrBits))
     val bufId = RegInit(0.U(parameter.axiIdBits))
     val bufCache = RegInit(0.U(4))
@@ -68,6 +70,8 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val bufData = Seq.fill(8)(RegInit(0.U(64)))
     val bufStrb = Seq.fill(8)(RegInit(0.U(8)))
     val idleCnt = RegInit(0.U(5))
+    val mergeCount = RegInit(0.U(6))
+    val mergeLimit = mergeCount === 32.U(6)
 
     val curAw = Reg(new AxiAddress(parameter.axiParameter))
     val flushAwDone = RegInit(false.B)
@@ -84,7 +88,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val inCombinable = (awIn.len === 0.U(8)) & (awIn.burst === 1.U(2)) & !awIn.lock &
       awIn.cache.asBits.bit(0) & awIn.cache.asBits.bit(1) & (awIn.size <= 3.U(3))
     val inSameLine = bufValid & (awInBase === bufBase) & (awIn.prot === bufProt) & (awIn.cache === bufCache)
-    val canCombineIn = inCombinable & (!bufValid | inSameLine)
+    val canCombineIn = inCombinable & (!bufValid | (inSameLine & !mergeLimit))
     val allFull = bufStrb.map(_ === 255.U(8)).reduce(_ & _)
 
     val maintValid = io.maintenance.map(_.valid).getOrElse(false.B)
@@ -173,6 +177,9 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       up.b.bits.id := curAw.id
       up.b.bits.resp := pendingErr.?(pendingErrResp, 0.U(2))
     }
+    when((state === 4.U(3)) & pendingErr & (down.b.bits.resp === 0.U(2))) {
+      up.b.bits.resp := pendingErrResp
+    }
     down.b.ready := (state === 3.U(3)) | ((state === 4.U(3)) & passWaitB & up.b.ready)
 
     // Helper: merge one incoming AXI beat into the 64B line buffer at exact address slice
@@ -189,7 +196,10 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
             bufStrb(slot) := (bufStrb(slot).asBits | ws.asBits).asUInt
         }
 
-    // Idle flush counter
+    when((acceptCombWNow | acceptCombWLate) & !mergeLimit) {
+      mergeCount := (mergeCount + 1.U(6)).asBits.bits(5, 0).asUInt
+    }
+
     when((state === 0.U(3)) & bufValid & !up.aw.valid & !up.ar.valid) {
       when(idleCnt =/= 31.U(5)) { idleCnt := (idleCnt + 1.U(5)).asBits.bits(4, 0).asUInt }
     }.otherwise {
@@ -250,7 +260,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
 
     when((state === 1.U(3)) & up.b.ready) {
       pendingErr := false.B
-      when(allFull) {
+      when(allFull | mergeLimit) {
         flushAwDone := false.B
         flushWDone := false.B
         flushBeat := 0.U(4)
@@ -281,6 +291,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         pendingErrResp := down.b.bits.resp
       }
       bufValid := false.B
+      mergeCount := 0.U(6)
       for s <- 0 until 8 do { bufData(s) := 0.U(64); bufStrb(s) := 0.U(8) }
       idleCnt := 0.U(5)
       state := 0.U(3)
@@ -304,6 +315,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         passWaitB := true.B
       }
       when(passWaitB & down.b.valid & up.b.ready) {
+        pendingErr := false.B
         passWaitB := false.B
         state := 0.U(3)
       }

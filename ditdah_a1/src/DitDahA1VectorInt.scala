@@ -109,9 +109,9 @@ object VectorIntOp:
   val Wsll = 62
 
   def streams(op: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
-    (op <= Max.U(7)) | (op === Merge.U(7)) | (op === Mv.U(7)) |
-      (op === Mul.U(7)) | (op === Macc.U(7)) | (op === Andn.U(7)) |
-      ((op >= Mseq.U(7)) & (op <= Msgt.U(7)))
+    (op <= ExtVf8.U(7)) | (op === Sadd.U(7)) | (op === Ssub.U(7)) |
+      (op === Mul.U(7)) | (op === Macc.U(7)) |
+      ((op >= Andn.U(7)) & (op <= Rev8.U(7))) | (op === Rol.U(7)) | (op === Ror.U(7))
 
   def isMulOp(op: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     (op === Smul.U(7)) | ((op >= Mul.U(7)) & (op <= Wmaccus.U(7)))
@@ -1027,6 +1027,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val tileSew = Reg(UInt(2))
     val tileAcc = Reg(UInt(64))
     val tileAdd = Reg(UInt(64))
+    val tileSat = Reg(Bool())
     val tileCmpMask = Reg(UInt(8))
     val tileIsAdd = Reg(Bool())
     io.req.ready := (state === sIdle) & !io.flush & advance & (streaming | (valid === 0.B(3)))
@@ -1727,7 +1728,9 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       decSgnBFixed := (inOp === Wmaccsu.U(7)) | (inOp === Smul.U(7))
       decIsSew8 := io.req.bits.sew === 0.U(2)
       decIsSew16 := io.req.bits.sew === 1.U(2)
-      mulOpA := ((inOp === Madd.U(7)) | (inOp === Nmsub.U(7))).?(io.req.bits.vd, io.req.bits.vs2)
+      when(isMulOp(inOp)) {
+        mulOpA := ((inOp === Madd.U(7)) | (inOp === Nmsub.U(7))).?(io.req.bits.vd, io.req.bits.vs2)
+      }
       mulIsCross := false.B
       mulT1UseLo := streaming & (io.req.bits.sew === 3.U(2))
       nextState := streaming.?(sIdle, sExec)
@@ -1740,7 +1743,8 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       nextState := sResp
     }
 
-    when(((state === sExec) & decIsMul) | (valid.bit(0) & advance)) {
+    val streamMul = valid.bit(0) & advance & decIsMul
+    when(((state === sExec) & decIsMul) | streamMul) {
       for i <- 0 until 8 do
         mulP0(i) := ntP0(i)
         mulP1(i) := ntP1(i)
@@ -1761,18 +1765,23 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val tileCross10Hi = Reg(Bits(8))
     val tileMask = Reg(UInt(8))
     val tileTag = Reg(UInt(4))
-    when(advance & valid.bit(0)) {
+    when(streamMul & isSew64) {
       tileCross00Lo := cross00Lo
       tileCross00Hi := cross00Hi
       tileCross01Lo := cross01Lo
       tileCross01Hi := cross01Hi
       tileCross10Lo := cross10Lo
       tileCross10Hi := cross10Hi
-      tileAdd := fastLo
-      tileCmpMask := cmpMask
-      tileIsAdd := (op =/= Mul.U(7)) & (op =/= Macc.U(7))
+    }
+    when(streamMul) {
       tileAcc := (op === Macc.U(7)).?(reqReg.vd, 0.U(64))
       tileSew := sew
+    }
+    when(advance & valid.bit(0)) {
+      tileAdd := fastLo
+      tileSat := fastSat
+      tileCmpMask := cmpMask
+      tileIsAdd := !decIsMul
       tileMask := regByteMask
       tileTag := reqReg.tag
     }
@@ -1834,7 +1843,7 @@ object DitDahA1VectorInt extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       respBuf.byteMaskHi := 0.U(8)
       respBuf.resultHi := 0.U(64)
       respBuf.maskResult := tileIsAdd.?(tileCmpMask, 0.U(8))
-      respBuf.vxsat := false.B
+      respBuf.vxsat := tileSat
     }
 
     when(state === sExec) {

@@ -61,7 +61,9 @@ private object DitDahA1VectorLsuVtlb:
     val anyVtlbValid = Wire(Bool()); anyVtlbValid := false.B
     val vtlbRoStoreHit = Wire(Bool()); vtlbRoStoreHit := false.B
     val vtlbCrossPrivHit = Wire(Bool()); vtlbCrossPrivHit := false.B
-    val vtlbRefillOkWire = Wire(Bool()); vtlbRefillOkWire := false.B
+    // One translation can be outstanding. Invalidation ends its epoch until a fresh lookup.
+    val epochLive = RegInit(false.B)
+    when(reqAcceptedForVtlb) { epochLive := true.B }
     io.translation.foreach { xlat =>
       val valid = Seq.fill(8)(RegInit(false.B))
       val tags = Seq.fill(8)(Reg(UInt(49)))
@@ -71,7 +73,6 @@ private object DitDahA1VectorLsuVtlb:
       val virt = Option.when(parameter.enableHypervisorMode)(Seq.fill(8)(Reg(Bool())))
       val dbg = Option.when(parameter.enableDebugMemory)(Seq.fill(8)(Reg(Bool())))
       val types = lsuPbmt.map(_ => Seq.fill(8)(Reg(UInt(2))))
-      val vtlbRefillOk = RegInit(false.B)
       val index = lsuVa.asBits.bits(14, 12)
       val tag = lsuVa.asBits.bits(63, 15).asUInt
       val hits = valid.indices.map { i =>
@@ -94,14 +95,12 @@ private object DitDahA1VectorLsuVtlb:
       anyVtlbValid := balOr(valid)
       vtlbRoStoreHit := consumeHit & (!slotValid | !slotTagMatch | (reqBuf.isStore & !slotWritePerm))
       vtlbCrossPrivHit := consumeHit & (!slotPrivMatch | !slotVirtMatch)
-      vtlbRefillOkWire := vtlbRefillOk
       pageHit := balOr(hits)
       val page = hits.indices.map(i => hits(i).?(pages(i).asBits, 0.B(52))).reduce(_ | _)
       pageAddress := (page ## lsuVa.asBits.bits(11, 0)).asUInt
       types.foreach(t => pagePbmt := hits.indices.map(i => hits(i).?(t(i).asBits, 0.B(2))).reduce(_ | _).asUInt)
-      val refill = xlat.response.valid & xlat.response.ready & !xlat.response.bits.fault & !flushed & vtlbRefillOk & !vtlbFlush
-      when(xlat.request.valid & xlat.request.ready) { vtlbRefillOk := true.B }
-      when(vtlbFlush) { vtlbRefillOk := false.B }
+      val refill = xlat.response.valid & xlat.response.ready & !xlat.response.bits.fault & !flushed & epochLive & !vtlbFlush
+      when(consumeHit | (xlat.request.valid & xlat.request.ready)) { epochLive := true.B }
       for i <- valid.indices do
         when(refill & (index === i.B(3))) {
           valid(i) := true.B
@@ -115,7 +114,7 @@ private object DitDahA1VectorLsuVtlb:
         }
         when(vtlbFlush) { valid(i) := false.B }
       xlat.request.valid := ((state === sSlowXlatMiss) | (state === sWideXlatMiss)) &
-        !flushed & !io.flush & (!reqBuf.isStore | io.storeAllowed)
+        !flushed & !vtlbFlush & (!reqBuf.isStore | io.storeAllowed)
       xlat.request.bits.address := lsuVa
       xlat.request.bits.privilege := reqBuf.privilege
       xlat.request.bits.fetch := false.B
@@ -126,7 +125,8 @@ private object DitDahA1VectorLsuVtlb:
       xlat.request.bits.management.foreach(_ := false.B)
       xlat.response.ready := (state === sSlowXlatResp) | (state === sWideXlatResp)
     }
-    (pageHit, pageAddress, pagePbmt, vtlbFlush, anyVtlbValid, vtlbRoStoreHit, vtlbCrossPrivHit, vtlbRefillOkWire)
+    when(vtlbFlush) { epochLive := false.B }
+    (pageHit, pageAddress, pagePbmt, vtlbFlush, anyVtlbValid, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive)
 
 @generator
 object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1VectorLsuIO, DitDahA1UnitProbe]:
@@ -219,13 +219,13 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val vdNoWrap = vdEnd <= 32.U(7)
     val vdAligned = regGroupAligned(vd, dataEmulLog2)
     val vs2Aligned = regGroupAligned(vs2, emulEncLog2)
-    val maskNoOverlap = isStore | vm | (vd =/= 0.U(5))
+    val maskNoOverlap = vm | (vd =/= 0.U(5))
 
     val vs2End = ((0.B(2) ## vs2.asBits).asUInt + (0.B(3) ## idxEmulRegs.asBits).asUInt).asBits.bits(6, 0).asUInt
     val vdExt = (0.B(2) ## vd.asBits).asUInt
     val vs2Ext = (0.B(2) ## vs2.asBits).asUInt
     val idxOverlaps = (vdExt < vs2End) & (vs2Ext < vdEnd)
-    val idxOverlapLegal = isStore | !idxOverlaps | (
+    val idxOverlapLegal = !idxOverlaps | (isStore & (vsew === encEew)) | (!isStore &
       (nf === 0.U(3)) & (
         (vsew === encEew) |
         ((vsew < encEew) & (vd === vs2)) |
@@ -240,11 +240,12 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val normalLegal = (isUnitNormal | isFof | isStrided) & !vill & !mew & emulEncLegal &
       segCountOk & vdAligned & vdNoWrap & maskNoOverlap
     val indexedLegal = isIndexed & !vill & !mew & emulEncLegal &
-      segCountOk & vdAligned & vs2Aligned & vdNoWrap & maskNoOverlap & idxOverlapLegal
+      segCountOk & vdAligned & vs2Aligned & vdNoWrap & maskNoOverlap & (vm | (vs2 =/= 0.U(5))) & idxOverlapLegal
     val legal = isLsuOp & (wholeLegal | maskLegal | normalLegal | indexedLegal)
 
     val req = Wire(new VectorLsuReq(parameter))
     req.tag := disp.tag
+    req.retryStore.foreach(_ := disp.retryStore.get)
     req.isStore := isStore
     req.mode := mop
     req.fof := isFof
@@ -478,8 +479,11 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val flushed = RegInit(false.B)
     val vrfDrainCnt = RegInit(0.U(2))
     when(vrfDrainCnt =/= 0.U(2)) { vrfDrainCnt := (vrfDrainCnt - 1.U(2)).asBits.bits(1, 0).asUInt }
-    val widePortOnline = RegInit(false.B)
-    when(io.wideMem.request.ready) { widePortOnline := true.B }
+    val widePortOnline = if parameter.hasNativeVectorMemory then true.B else {
+      val reg = RegInit(false.B)
+      when(io.wideMem.request.ready) { reg := true.B }
+      reg
+    }
 
     val gather = Option.when(gatherLines)(RegInit(false.B))
     val gathering = gather.getOrElse(false.B)
@@ -658,6 +662,15 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       io.vrfWrite(l).req.bits.data := 0.U(64)
       io.vrfWrite(l).req.bits.byteMask := 0.U(8)
 
+    // Persistent 8-entry vector micro-TLB (shared between wide fast path and element-exact slow path)
+    val (pageHit, pageAddress, pagePbmt, vtlbFlush, anyVtlbValid, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive) =
+      DitDahA1VectorLsuVtlb.wire(
+        parameter, io, state, sSlowXlatReq, sWideXlatReq, sSlowXlatMiss, sWideXlatMiss, sSlowXlatResp, sWideXlatResp,
+        reqBuf, lsuVa, lsuPbmt, flushed
+      )
+
+    val vtlbExtFlush = io.flush | io.tlbInvalidate.getOrElse(false.B)
+    val translationCurrent = !vtlbExtFlush & (!parameter.enableTranslation.B | epochLive)
     // Wide memory port wiring
     val widePackedData = wideBuf.reverse.map(_.asBits).reduce(_ ## _).asUInt
     val wideFullMask = ((BigInt(1) << wideBytes) - 1).U(wideBytes)
@@ -719,7 +732,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val burstStride = stridedBurst.getOrElse(false.B)
     val strideLen = Wire(UInt(3))
     strideLen := 0.U(3)
-    val wideAllowed = !flushed & !io.flush & (!reqBuf.isStore | io.storeAllowed)
+    val laActive = Option.when(fast512Burst)(RegInit(false.B))
+    val wideAllowed = translationCurrent & !flushed & (!reqBuf.isStore | io.storeAllowed)
     io.wideMem.request.valid := (state === sWideMemReq) & wideAllowed
     io.wideMem.request.bits.address := wideBasePa
     io.wideMem.request.bits.data := widePackedData
@@ -754,7 +768,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     io.wideMem.response.ready := state === sWideMemResp
 
     // Slow memory port wiring
-    io.slowMem.request.valid := (state === sSlowMemReq) & !flushed & !io.flush & (!reqBuf.isStore | io.storeAllowed)
+    io.slowMem.request.valid := (state === sSlowMemReq) & !flushed & translationCurrent & (!reqBuf.isStore | io.storeAllowed)
     io.slowMem.request.bits.address := lsuPa
     io.slowMem.request.bits.data := slowStoreData
     io.slowMem.request.bits.size := slowSize
@@ -789,14 +803,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     io.slowMem.request.bits.pbmt.foreach(_ := lsuPbmt.get)
     io.slowMem.request.bits.debug.foreach(_ := reqBuf.debugMode.get)
     io.slowMem.response.ready := state === sSlowMemResp
-
-    val vtlbExtFlush = io.flush | io.tlbInvalidate.getOrElse(false.B)
-    // Persistent 8-entry vector micro-TLB (shared between wide fast path and element-exact slow path)
-    val (pageHit, pageAddress, pagePbmt, vtlbFlush, anyVtlbValid, vtlbRoStoreHit, vtlbCrossPrivHit, vtlbRefillOkWire) =
-      DitDahA1VectorLsuVtlb.wire(
-        parameter, io, state, sSlowXlatReq, sWideXlatReq, sSlowXlatMiss, sWideXlatMiss, sSlowXlatResp, sWideXlatResp,
-        reqBuf, lsuVa, lsuPbmt, flushed
-      )
 
     val inWidePerm = state === sWidePerm
     val permReq = Wire(new MemoryRequest(parameter))
@@ -860,12 +866,12 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val checkedValid = RegInit(false.B)
     val uniformChecked = Reg(Bool())
     uniformChecked := uniformPage
-    when(((state === sWidePermResult) | (state === sSlowPermResult)) & permOk & uniformChecked) {
+    when(((state === sWidePermResult) | (state === sSlowPermResult)) & permOk & uniformChecked & translationCurrent) {
       checkedValid := true.B
       checkedPage := lsuPa.asBits.bits(63, 12).asUInt
     }
     when(vtlbFlush | (io.req.valid & io.req.ready)) { checkedValid := false.B }
-    val grantedPage = checkedValid & (checkedPage === lsuPa.asBits.bits(63, 12).asUInt) &
+    val grantedPage = translationCurrent & checkedValid & (checkedPage === lsuPa.asBits.bits(63, 12).asUInt) &
       (lsuPbmt.getOrElse(0.U(2)) === 0.U(2))
     val lengths = Seq(2, 4, 8)
     def fitsVector(required: Referable[UInt]): Referable[Bool] =
@@ -939,8 +945,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       blockHit := allowed & valid & (block === address)
       blockFill := allowed & !blockHit
       when(state === sSlowMemReq) {
-        io.slowMem.request.valid := !blockHit & !blockFill & !flushed & !io.flush & (!reqBuf.isStore | io.storeAllowed)
-        io.wideMem.request.valid := blockFill & !flushed & !io.flush
+        io.slowMem.request.valid := !blockHit & !blockFill & !flushed & translationCurrent & (!reqBuf.isStore | io.storeAllowed)
+        io.wideMem.request.valid := blockFill & !flushed & translationCurrent
         io.wideMem.request.bits.address := (address.asBits ## 0.B(wideBytesShift)).asUInt
         when(io.wideMem.request.valid & io.wideMem.request.ready) { pending := strideLen === 0.U(3) }
       }
@@ -950,24 +956,19 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         when(io.wideMem.response.valid) {
           pending := false.B
           block := address
-          valid := !io.wideMem.response.bits.fault
+          valid := translationCurrent & !io.wideMem.response.bits.fault
+          // A failed speculative fill retries narrowly. Only the narrow response can fault this element.
           disabled := io.wideMem.response.bits.fault
-          when(io.wideMem.response.bits.fault) {
-            wideBeatFault.get := true.B
-            wideBeatFaultCaptured.get := true.B
-            wideBeatFaultElem.get := elem
-            wideBeatFaultVa.get := lsuVa
-            wideBeatFaultEnd.get := (elem + 1.U(vlBits)).asBits.bits(vlBits - 1, 0).asUInt
-            wideBeatFaultLineValid.get := false.B
-          }
           for w <- 0 until wideWords do
             wideBuf(w) := io.wideMem.response.bits.data.asBits.bits(64 * w + 63, 64 * w).asUInt
         }
       }
       when(io.wideMem.request.valid & io.wideMem.request.ready & (state === sWideMemReq)) { valid := false.B }
       when(gathering & (state === sWideVrfRdReq)) { valid := false.B }
+      when(state === sGatherIdxRd) { valid := false.B }
       when((state === sWideMemResp) & io.wideMem.response.valid & io.wideMem.response.bits.fault) { disabled := true.B }
       if gatherLines then when((state === sGatherResponse) & io.wideMem.response.valid & io.wideMem.response.bits.fault) { disabled := true.B }
+      when(vtlbFlush) { valid := false.B }
       when((io.req.valid & io.req.ready) | io.flush) { valid := false.B; disabled := false.B }
     }
 
@@ -982,7 +983,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val fastSplitLen = fastSplitRem.map(_ => RegInit(0.U(3)))
     val fastSplitBeat = fastSplitRem.map(_ => RegInit(0.U(4)))
     val fastSplitOff = fastSplitRem.map(_ => RegInit(0.U(4)))
-    val laActive = Option.when(fast512Burst)(RegInit(false.B))
     val laBeatCnt = Option.when(fast512Burst)(RegInit(0.U(2)))
     val fastRespBypass = if fast512Burst then
       (state === sWideMemResp) & fastBurstActive.get & !laActive.get & !fastSplitRem.get & !flushed & !io.flush &
@@ -1072,7 +1072,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val splitDraining = splitRdSent.map(s => s & !splitRdGot.get).getOrElse(false.B)
     io.req.ready := (state === sIdle) & (vrfDrainCnt === 0.U(2)) & !splitDraining
     if fast512Burst then
-      when(fastBurstActive.get & fastSplitRem.get & !fastSplitHitReady.get & !vtlbExtFlush) {
+      when(fastBurstActive.get & fastSplitRem.get & !fastSplitHitReady.get & translationCurrent) {
         val np = fastSplitNxtPg.get
         val hits = (0 until 2).map { k =>
           val vld = reqBuf.isStore.?(fastStValid.get(k), fastLdValid.get(k))
@@ -1082,7 +1082,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           val dbg = fastStDbg.map(sd => reqBuf.isStore.?(sd(k), fastLdDbg.get(k)) === reqBuf.debugMode.get).getOrElse(true.B)
           vld & (vap === np) & (prv === reqBuf.privilege) & vrt & dbg
         }
-        fastSplitHit.get := (hits(0) | hits(1)) & !vtlbExtFlush
+        fastSplitHit.get := hits(0) | hits(1)
         val pa0 = reqBuf.isStore.?(fastStPaPage.get(0), fastLdPaPage.get(0))
         val pa1 = reqBuf.isStore.?(fastStPaPage.get(1), fastLdPaPage.get(1))
         fastSplitPa.get := hits(1).?(pa1, pa0)
@@ -1282,8 +1282,10 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         writtenBytes.foreach(_ := 0.U(3))
         go(sElemCheck)
         if fast512Burst then
+          for w <- 0 until wideWords do
+            wideBuf(w) := io.preReadData.get.asBits.bits(64 * w + 63, 64 * w).asUInt
           when(io.laMode.get) {
-            when(laCanGoWire & io.wideMem.request.ready) {
+            when(laCanGoWire) {
               laActive.get := true.B
               laBeatCnt.get := 0.U(2)
               readBurst.get := true.B
@@ -1291,16 +1293,16 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
               fastBurstActive.get := false.B
               fastSplitRem.get := false.B
               stridedBurst.foreach(_ := false.B)
-              go(sWideMemResp)
+              fastLaunchPending.get := !io.wideMem.request.ready
+              fastLaunchLenReg.get := fastLaunchLen
+              go(io.wideMem.request.ready.?(sWideMemResp, sWideMemReq))
             }.otherwise {
               io.laDone.get := true.B
               io.laOk.get := false.B
               go(sIdle)
             }
-          }.otherwise {
-          for w <- 0 until wideWords do
-            wideBuf(w) := io.preReadData.get.asBits.bits(64 * w + 63, 64 * w).asUInt
-          when(fastShapeGo) {
+          }
+          when(!io.laMode.get & fastShapeGo) {
             wideMask.get := wideFullMask
             fastBurstActive.get := true.B
             fastSplitRem.get := fastLaunchSplit
@@ -1338,7 +1340,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
               fastLaunchLenReg.get := fastLaunchLen
               go(sWideMemReq)
             }
-          }
           }
         if gatherLines then
           val fastGatherIdle = !io.laMode.getOrElse(false.B) & !incoming.isStore & !incoming.masked & (incoming.mode === 1.U(2)) &
@@ -1397,7 +1398,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       val wideVrfAligned = unitElemByteOff.asBits.bits(wideBytesShift - 1, 0) === 0.B(wideBytesShift)
       val wideVaAligned = reqBuf.baseAddr.asBits.bits(wideBytesShift - 1, 0) === 0.B(wideBytesShift)
       val full = !effMasked & (remElems >= elemsPerWide)
-      wideEligible := widePortOnline & singleUnitField & !reqBuf.fof & !retryFragment & !wideBeatFaultActive & wideVrfAligned & (wideVaAligned | (shiftedWindow & (naturallyAligned | parameter.enableMisaligned.B))) &
+      wideEligible := widePortOnline & singleUnitField & !reqBuf.fof & !retryFragment & !wideBeatFaultActive &
+        wideVrfAligned & (wideVaAligned | (shiftedWindow & (naturallyAligned | parameter.enableMisaligned.B))) &
         (full | parameter.hasNativeVectorMemory.B)
       wideBeatFaultDone := wideBeatFaultActive & ((elem >= evlReg) | (elem >= wideBeatFaultEnd.getOrElse(0.U(vlBits))))
       rowMask.foreach { mask =>
@@ -1493,14 +1495,18 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
             go(sIdle)
           }.otherwise {
             val r = io.translation.get.response.bits
-            when(r.fault) {
-              triggerFault(r.guestValue, r.implicitRead)
+            when(!translationCurrent) {
+              go(sWidePageLookup)
             }.otherwise {
-              lsuPa := alignWide(r.address)
-              wideBasePa := alignWide(r.address)
-              lsuPbmt.foreach(_ := r.pbmt.get)
-              wideSubIdx := 0.U(wideSubBits)
-              go(if wideWords == 1 then sWidePerm else sWidePrep)
+              when(r.fault) {
+                triggerFault(r.guestValue, r.implicitRead)
+              }.otherwise {
+                lsuPa := alignWide(r.address)
+                wideBasePa := alignWide(r.address)
+                lsuPbmt.foreach(_ := r.pbmt.get)
+                wideSubIdx := 0.U(wideSubBits)
+                go(if wideWords == 1 then sWidePerm else sWidePrep)
+              }
             }
           }
         }
@@ -1525,7 +1531,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         when(shiftedWindow & ((!uniformChecked & !grantedPage) |
             ((secondMask =/= 0.B(wideBytes)) & (lastLine | (reqBuf.isStore & !naturallyAligned))))) { wideFallback() }
 
-    val nextWideBlock = if wideWords == 1 then wideBasePa else pipelinedAddressSum(wideBasePa, wideBytes.U(64))
+    val nextWideBlock = pipelinedAddressSum(wideBasePa, wideBytes.U(64))
     val pageEnd = wideBasePa.asBits.bits(11, wideBytesShift) === ((4096 / wideBytes) - 1).B(12 - wideBytesShift)
     val nextFull = remElems >= (elemsPerWide.asBits ## 0.B(1)).asUInt
     val continueWide = singleUnitField & !shiftedWindow & !effMasked & nextFull & grantedPage & !pageEnd
@@ -1543,7 +1549,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       elem := lastLineReady.?(evlReg, (elem + elemsPerWide).asBits.bits(vlBits - 1, 0).asUInt)
       go(sElemCheck)
       if parameter.hasNativeVectorMemory then
-        when(followingLineReady) {
+        when(followingLineReady & translationCurrent) {
           lsuPa := nextWideBlock
           wideBasePa := nextWideBlock
           lsuVa := (lsuVa.asBits.bits(63, 12) ## nextWideBlock.asBits.bits(11, 0)).asUInt
@@ -1582,11 +1588,11 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
 
     step(sWidePermResult) {
-      when(!permOk | !DitDahA1Memory.dataCacheable(parameter, wideBasePa, wideBytes)) {
+      when(!translationCurrent | !permOk | !DitDahA1Memory.dataCacheable(parameter, wideBasePa, wideBytes)) {
         wideFallback()
       }.otherwise {
         if fast512Burst then
-          when(uniformChecked & !reqBuf.pointerMask.getOrElse(false.B)) {
+          when(translationCurrent & uniformChecked & !reqBuf.pointerMask.getOrElse(false.B)) {
             when(!reqBuf.isStore) {
               val vaP = lsuVa.asBits.bits(63, 12).asUInt
               val hit0 = fastLdValid.get(0) & (fastLdVaPage.get(0) === vaP) & (fastLdPriv.get(0) === reqBuf.privilege) &
@@ -1701,6 +1707,34 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           io.storeBeatReq.get.bits := fastPendingBeat1Addr.get
           when(io.storeBeatReq.get.ready) { splitBeat1Sent.get := true.B }
         }
+      when(!translationCurrent) {
+        // Keep the first unissued element. Accepted store data reads still need draining.
+        fastLaunchPending.foreach(_ := false.B)
+        fastBurstActive.foreach(_ := false.B)
+        fastSplitRem.foreach(_ := false.B)
+        readBurst.foreach(_ := false.B)
+        prefetchStore.foreach(_ := false.B)
+        secondWrite.foreach { upper =>
+          when(upper) {
+            elem := (0.B(vlBits - vstartBits) ## upperFault.get._1.asBits).asUInt
+            completedAny := true.B
+            upper := false.B
+          }
+        }
+        go(sElemCheck)
+        if fast512Burst then
+          when(splitBeat1Sent.get) {
+            io.storeBeatResp.get.ready := true.B
+            when(io.storeBeatResp.get.valid) { splitBeat1Sent.get := false.B }
+              .otherwise { go(sWideMemReq) }
+          }
+          when(laActive.get) {
+            laActive.get := false.B
+            io.laDone.get := true.B
+            io.laOk.get := false.B
+            go(sIdle)
+          }
+      }
       when(wideAllowed & io.wideMem.request.ready) {
         if fast512Burst then
           when(fastLaunchPending.get) {
@@ -1732,13 +1766,12 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         val wb = io.wideMem.writeBeat.get
         val reqP = io.storeBeatReq.get
         val respP = io.storeBeatResp.get
-        val beatSend = (flushed | io.flush).?(true.B, respP.valid)
-        wb.valid := beatSend
-        wb.bits := (flushed | io.flush).?(0.U(parameter.vectorMemBits), respP.bits)
-        respP.ready := wb.ready | flushed | io.flush
+        wb.valid := respP.valid
+        wb.bits := respP.bits
+        respP.ready := wb.ready
         val wbFire = wb.valid & wb.ready
         val needMore = wStreamNextReq.get <= wStreamEndBeat.get
-        val canReq = !(flushed | io.flush) & needMore & (!wStreamPending.get | (respP.valid & wb.ready))
+        val canReq = needMore & (!wStreamPending.get | wbFire)
         reqP.valid := canReq
         reqP.bits := wStreamNextAddr.get
         val reqFire = canReq & reqP.ready
@@ -1765,14 +1798,14 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         when(fastBurstActive.get & reqBuf.isStore & fastSplitRem.get & !(flushed | io.flush)) {
           val reqP = io.storeBeatReq.get
           val respP = io.storeBeatResp.get
-          val splitHit = fastSplitHitReady.get & fastSplitHit.get & !vtlbExtFlush
-          val splitMiss = fastSplitHitReady.get & (!fastSplitHit.get | vtlbExtFlush)
+          val splitHit = fastSplitHitReady.get & fastSplitHit.get & translationCurrent
+          val splitMiss = !translationCurrent | (fastSplitHitReady.get & !fastSplitHit.get)
           when(splitHit & !splitRdSent.get) {
             reqP.valid := true.B
             reqP.bits := fastSplitAddr.get
             when(reqP.ready) { splitRdSent.get := true.B }
           }
-          val splitReadyNow = splitMiss | (splitHit & (splitRdGot.get | (splitRdSent.get & respP.valid)))
+          val splitReadyNow = (splitMiss & !splitDraining) | (splitHit & (splitRdGot.get | (splitRdSent.get & respP.valid)))
           storeRowReady := splitReadyNow
           io.wideMem.response.ready := splitReadyNow
         }
@@ -1837,7 +1870,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                     elem := splitEl
                     completedAny := true.B
                     fastSplitRem.get := false.B
-                    when(fastSplitHitReady.get & fastSplitHit.get & !vtlbExtFlush) {
+                    when(fastSplitHitReady.get & fastSplitHit.get & translationCurrent) {
                       lsuVa := (fastSplitNxtPg.get.asBits ## 0.B(12)).asUInt
                       lsuPa := (fastSplitPa.get.asBits ## 0.B(12)).asUInt
                       wideBasePa := (fastSplitPa.get.asBits ## 0.B(12)).asUInt
@@ -1861,7 +1894,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                   }
                 }.otherwise {
                   advanceWide()
-                  prefetchStore.foreach { prefetch => when(prefetch) { go(sWideMemReq) } }
+                  prefetchStore.foreach { prefetch => when(prefetch & translationCurrent) { go(sWideMemReq) } }
                   secondWrite.foreach { upper =>
                     when(shiftedWindow & hasUpperBytes & !upper) {
                       upper := true.B
@@ -1873,7 +1906,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                 }
               else
                 advanceWide()
-                prefetchStore.foreach { prefetch => when(prefetch) { go(sWideMemReq) } }
+                prefetchStore.foreach { prefetch => when(prefetch & translationCurrent) { go(sWideMemReq) } }
                 secondWrite.foreach { upper =>
                   when(shiftedWindow & hasUpperBytes & !upper) {
                     upper := true.B
@@ -2016,7 +2049,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                       when(fastBurstActive.get) {
                         when(fastSplitRem.get) {
                           fastSplitRem.get := false.B
-                          when(fastSplitHitReady.get & fastSplitHit.get & !vtlbExtFlush) {
+                          when(fastSplitHitReady.get & fastSplitHit.get & translationCurrent) {
                             lsuVa := (fastSplitNxtPg.get.asBits ## 0.B(12)).asUInt
                             lsuPa := (fastSplitPa.get.asBits ## 0.B(12)).asUInt
                             wideBasePa := (fastSplitPa.get.asBits ## 0.B(12)).asUInt
@@ -2194,7 +2227,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       fieldAddrBase := isStrided.?(stridedBase, reqBuf.baseAddr)
       go(sFieldAddr)
       gather.foreach { active =>
-        when(active & indexPageValid.get & (indexPage.get === savedIndexPage.get)) { go(sGatherSelect) }
+        when(active & translationCurrent & indexPageValid.get & (indexPage.get === savedIndexPage.get)) { go(sGatherSelect) }
       }
     }
 
@@ -2295,12 +2328,16 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
             go(sIdle)
           }.otherwise {
             val r = io.translation.get.response.bits
-            when(r.fault) {
-              triggerFault(r.guestValue, r.implicitRead)
+            when(!translationCurrent) {
+              go(sSlowPageLookup)
             }.otherwise {
-              lsuPa := r.address
-              lsuPbmt.foreach(_ := r.pbmt.get)
-              go(sSlowPerm)
+              when(r.fault) {
+                triggerFault(r.guestValue, r.implicitRead)
+              }.otherwise {
+                lsuPa := r.address
+                lsuPbmt.foreach(_ := r.pbmt.get)
+                go(sSlowPerm)
+              }
             }
           }
         }
@@ -2321,41 +2358,45 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       go(sSlowPermResult)
     }
     indexPageValid.foreach { valid =>
-      when(!gathering & (state === sFieldAddr)) { valid := false.B }
+      when(vtlbFlush | (!gathering & (state === sFieldAddr))) { valid := false.B }
     }
 
     step(sSlowPermResult) {
-      when(!permOk) {
-        triggerFault()
+      when(!translationCurrent) {
+        go(sSlowPageLookup)
       }.otherwise {
-        when(isFrag & fragChecking) {
-          when(subByte < lastSubByte) {
-            subByte := nextSubByte
-            lsuVa := nextFragVa
-            if parameter.enableTranslation then go(sSlowPageLookup)
-            else
-              lsuPa := nextFragVa
-              lsuPbmt.foreach(_ := 0.U(2))
-              go(sSlowPerm)
-          }.otherwise {
-            val firstByte = writtenBytes.getOrElse(0.U(3))
-            val baseMaskedVa = DitDahA1Memory.maskedAddress(
-              parameter, firstFragRawVa,
-              reqBuf.pointerMask.getOrElse(false.B),
-              reqBuf.virtualPointers.getOrElse(false.B)
-            )
-            clearFragCheck()
-            subByte := firstByte
-            lsuVa := baseMaskedVa
-            if parameter.enableTranslation then go(sSlowPageLookup)
-            else
-              lsuPa := baseMaskedVa
-              lsuPbmt.foreach(_ := 0.U(2))
-              go(sSlowMemReq)
-          }
+        when(!permOk) {
+          triggerFault()
         }.otherwise {
-          when(reqBuf.isStore & !isFrag) { go(sSlowVrfRdReq) }
-            .otherwise { go(sSlowMemReq) }
+          when(isFrag & fragChecking) {
+            when(subByte < lastSubByte) {
+              subByte := nextSubByte
+              lsuVa := nextFragVa
+              if parameter.enableTranslation then go(sSlowPageLookup)
+              else
+                lsuPa := nextFragVa
+                lsuPbmt.foreach(_ := 0.U(2))
+                go(sSlowPerm)
+            }.otherwise {
+              val firstByte = writtenBytes.getOrElse(0.U(3))
+              val baseMaskedVa = DitDahA1Memory.maskedAddress(
+                parameter, firstFragRawVa,
+                reqBuf.pointerMask.getOrElse(false.B),
+                reqBuf.virtualPointers.getOrElse(false.B)
+              )
+              clearFragCheck()
+              subByte := firstByte
+              lsuVa := baseMaskedVa
+              if parameter.enableTranslation then go(sSlowPageLookup)
+              else
+                lsuPa := baseMaskedVa
+                lsuPbmt.foreach(_ := 0.U(2))
+                go(sSlowMemReq)
+            }
+          }.otherwise {
+            when(reqBuf.isStore & !isFrag) { go(sSlowVrfRdReq) }
+              .otherwise { go(sSlowMemReq) }
+          }
         }
       }
     }
@@ -2549,7 +2590,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
               }.otherwise {
                 val basePage = reqBuf.baseAddr.asBits.bits(63, 12).asUInt
                 val gHits = (0 until 2).map { k =>
-                  fastLdValid.get(k) & !vtlbExtFlush & (curPage === 0.U(21)) &
+                  fastLdValid.get(k) & translationCurrent & (curPage === 0.U(21)) &
                     (fastLdVaPage.get(k) === basePage) & (fastLdPriv.get(k) === reqBuf.privilege) &
                     fastLdVirt.map(_(k) === reqBuf.virtualMode.get).getOrElse(true.B) &
                     fastLdDbg.map(_(k) === reqBuf.debugMode.get).getOrElse(true.B)
@@ -2630,7 +2671,11 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       step(sGatherRequest) {
         val remaining = (mask >> line).asBits
         val req = io.wideMem.request
-        req.valid := !flushed & !io.flush
+        req.valid := !flushed & translationCurrent & indexPageValid.get
+        when(!translationCurrent | !indexPageValid.get) {
+          active := false.B
+          go(sElemCheck)
+        }
         req.bits.address := (lsuPa.asBits.bits(63,12) ## line.asBits ## 0.B(6)).asUInt
         req.bits.write := false.B
         req.bits.mask := 0.U(wideBytes)
@@ -2645,18 +2690,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           val rest = mask.asBits & ~(1.U(64) << line).asBits.bits(63,0)
           mask := rest.asUInt
           line := (line+1.U(1)).asBits.bits(5,0).asUInt
-          when(r.bits.fault) {
-            when(!fault) {
-              val nBeats = ((0.B(1) ## gatherBeats.get.asBits).asUInt + 1.U(3)).asBits.bits(2,0)
-              val batchElems = (0.B(vlBits - 7) ## nBeats ## 0.B(4)).asUInt
-              wideBeatFault.foreach(_ := true.B)
-              wideBeatFaultCaptured.foreach(_ := false.B)
-              wideBeatFaultLineValid.foreach(_ := true.B)
-              wideBeatFaultLine.foreach(_ := line)
-              wideBeatFaultEnd.foreach(_ := (remElems <= batchElems).?(evlReg, (elem + batchElems).asBits.bits(vlBits - 1, 0).asUInt))
-            }
-            fault := true.B
-          }
+          // Drain this burst, then let narrow accesses determine the architectural fault.
+          when(r.bits.fault) { fault := true.B }
           for b <- 0 until 4; w <- 0 until wideWords do
             val pair = (2*w to 2*w+1).map { i =>
               val word = (0 until 16).map(n => (slotWordsB(b)(i) === n.U(4)).?(
@@ -2667,7 +2702,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           when(r.bits.last.get) {
             when(flushed | io.flush) { flushed := false.B; active := false.B; go(sIdle) }
               .otherwise {
-                when(fault | r.bits.fault) {
+                when(fault | r.bits.fault | !translationCurrent) {
                   active := false.B
                   stopGather.get := true.B
                   go(sElemCheck)
@@ -2688,6 +2723,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       }
     }
     step(sSlowMemReq) {
+      if parameter.enableTranslation then when(!translationCurrent) { go(sSlowPageLookup) }
       stridedBurst.foreach { streaming =>
         streaming := strideLen =/= 0.U
         readBurst.get := strideLen =/= 0.U
@@ -2696,8 +2732,9 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       }
       blockPending.foreach { _ =>
         when(blockHit) {
-          val word = (0 until wideWords).map(w => (lsuPa.asBits.bits(wideBytesShift - 1, 3) === w.B(wideWordsShift))
-            .?(wideBuf(w).asBits, 0.B(64))).reduce(_ | _)
+          val word = if wideWords == 1 then wideBuf.head.asBits else
+            val sel = lsuPa.asBits.bits(wideBytesShift - 1, 3)
+            (0 until wideWords).map(w => (sel === w.B(wideWordsShift)).?(wideBuf(w).asBits, 0.B(64))).reduce(_ | _)
           lsuData := (word.asUInt >> (lsuPa.asBits.bits(2, 0) ## 0.B(3)).asUInt).asBits.bits(63, 0).asUInt
           go(groupFits.?(sGroupWrite, sSlowVrfWr))
         }
@@ -2759,7 +2796,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         }
       gather.foreach { active =>
         when(active) {
-          active := grantedPage
+          when(translationCurrent) { active := grantedPage }
           when(grantedPage) {
             savedIndexPage.get := indexPage.get
             indexPageValid.get := true.B
@@ -2883,7 +2920,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       flushed, fragChecking, laActive, fastRespBypass, reqBuf, respBuf,
       fastLdValid, fastStValid, fastBurstActive, fastSplitRem, fastSplitHitReady, fastSplitHit,
       fastLaunchPending, splitBeat1Sent, splitRdSent, splitRdGot, splitDraining,
-      vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, vtlbRefillOkWire, fastLaunchGo
+      vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive, fastLaunchGo
     )
 
   private def wireFlushAndFormal(
@@ -2995,7 +3032,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       fastStValid.map(_.foldLeft[Referable[Bool]](false.B)(_ | _)).getOrElse(false.B)
     val anyFastSplitValid = fastSplitHitReady.getOrElse(false.B) | fastSplitHit.getOrElse(false.B)
     DitDahA1VectorFormal.vectorLsu(
-      parameter, io, fastRespBypass, vrfDrainCnt,
+      parameter, io, fast512Burst, fastRespBypass, vrfDrainCnt,
       state === sWideVrfWr, state === sResp, state === sWideMemResp, state === sGatherIdxRd,
       wStreamLastFire, reqBuf.isStore, respBuf.setVsDirty, groupRead.getOrElse(false.B),
       anyFastTlbValid, splitDraining,

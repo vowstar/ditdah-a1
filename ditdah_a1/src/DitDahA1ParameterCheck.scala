@@ -61,12 +61,13 @@ object DitDahA1ParameterCheck:
       (scalar.copy(enableZfh = true), "Zfh", "fmadd.h"),
       (scalar.copy(enableZfbfmin = true), "Zfbfmin", "fcvt.bf16.s"),
       (scalar.copy(enableZbc = true), "Zbc", "clmulh"),
-      (scalar.copy(enableZfa = true, enableZfhmin = true), "Zfa", "fli.h")) do
+      (scalar.copy(enableZfa = true, enableZfh = true), "Zfa", "fli.h")) do
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
       assert(DitDahA1Config.document(selected)("implementation")("extensions").arr.exists(_.str == name))
       assert(DitDahA1Isa.instructions(selected).contains(instruction))
     assert(!DitDahA1Isa.instructions(scalar.copy(enableZfa = true)).contains("fli.h"))
     assert(!DitDahA1Isa.instructions(scalar.copy(enableZfhmin = true)).contains("fli.h"))
+    assert(!DitDahA1Isa.instructions(scalar.copy(enableZfa = true, enableZfhmin = true)).contains("fli.h"))
     rejects { baseline.copy(enableZcb = true); () }
     rejects { baseline.copy(enableZcmop = true); () }
     rejects { baseline.copy(enableZfa = true); () }
@@ -406,8 +407,12 @@ object DitDahA1ParameterCheck:
     vecDualFma.validateRtl()
     assert(DitDahA1Config.parameter(DitDahA1Config.document(vecDualFma)) == vecDualFma)
     assert(DitDahA1Config.document(vecDualFma)("implementation")("vectorFmaPipes").num == 2)
-    val vecExts = DitDahA1Config.document(vecBase.copy(enableZvfhmin = true, enableZvfh = true, enableZvfbfmin = true, enableZvfbfwma = true, enableZvbb = true))("implementation")("extensions").arr.map(_.str).toSet
+    val vecExts = DitDahA1Config.document(vecBase.copy(enableZfhmin = true, enableZfbfmin = true, enableZvfhmin = true, enableZvfh = true, enableZvfbfmin = true, enableZvfbfwma = true, enableZvbb = true))("implementation")("extensions").arr.map(_.str).toSet
     assert(Set("V", "Zvkt", "Zvfhmin", "Zvfh", "Zvfbfmin", "Zvfbfwma", "Zvbb").subsetOf(vecExts))
+    rejects { vecBase.copy(enableZvfh = true); () }
+    rejects { vecBase.copy(enableZvfbfwma = true); () }
+    rejects { vecBase.copy(enableZfbfmin = true, enableZvfbfwma = true); () }
+    rejects { vecBase.copy(enableZvfbfmin = true, enableZvfbfwma = true); () }
     for vlen <- Seq(128, 256, 512, 1024, 2048); dlen <- Seq(64, 128, 256, 512, 1024, 2048) if dlen <= vlen do
       val memBits = Seq(64, 128, 256, 512).filter(_ <= dlen).last
       for q <- Seq(1, 4, 8) do

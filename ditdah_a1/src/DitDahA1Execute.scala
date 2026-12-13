@@ -10,6 +10,19 @@ import java.lang.foreign.Arena
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 object DitDahA1Alu:
+  def resolvedTaken(in: Referable[IssuedPacket])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    import DitDahA1Isa.*
+    val op = in.decoded.operation
+    val fn = in.decoded.functionCode.map(_.asBits.bits(2, 0)).getOrElse(in.decoded.instruction.instruction.asBits.bits(14, 12))
+    val a = in.operand1
+    val b = in.operand2
+    val equal = a === b
+    val less = a < b
+    val signedLess = (a.asBits.bit(63) ^ b.asBits.bit(63)).?(a.asBits.bit(63), less)
+    val condition = fn.bit(2).?(fn.bit(1).?(less, signedLess), equal) ^ fn.bit(0)
+    (op === Jal.U(operationBits)) | (op === Jalr.U(operationBits)) |
+      ((op === Beq.U(operationBits)) & equal) | ((op === Branch.U(operationBits)) & condition)
+
   def apply(parameter: DitDahA1Parameter, in: Referable[IssuedPacket])(using Arena, Context, Block, InstanceContext): (Referable[UInt], Referable[UInt], Referable[UInt]) =
     import DitDahA1Isa.*
     val d = in.decoded
@@ -283,13 +296,9 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
       ((encoding === 0x18000073.B(32)) | (encoding === 0x18100073.B(32)))
     if parameter.preciseTranslationMaintenance then when(out.sfenceVma) { out.address := a }
     out.wfi := (op === Wfi.U(operationBits)) & (encoding === 0x10500073.B(32))
-    when(csr) { out.value := io.csrValue }
     val jump = (op === Jal.U(operationBits)) | (op === Jalr.U(operationBits))
-    val branchCondition = Wire(Bool())
-    branchCondition := a === b
-    when(funct3.bits(2, 1) === 2.B(2)) { branchCondition := a.asBits.asSInt < b.asBits.asSInt }
-    when(funct3.bits(2, 1) === 3.B(2)) { branchCondition := a < b }
-    val taken = jump | ((op === Beq.U(operationBits)) & (a === b)) | ((op === Branch.U(operationBits)) & (branchCondition ^ funct3.bit(0)))
+    when(jump | csr) { out.value := jump.?(sequential, io.csrValue) }
+    val taken = DitDahA1Alu.resolvedTaken(in)
     val target = (op === Jalr.U(operationBits)).?((addImm.asBits.bits(63, 1) ## 0.B(1)).asUInt, pcImm)
     io.jumpTarget := target
     when(taken) { out.nextPc := target }
@@ -300,7 +309,6 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     else
       taken.?(pcImm =/= predictedTaken.?(insn.predictedPc.get, sequential),
         predictedTaken & (insn.predictedPc.get =/= sequential)))
-    when(jump) { out.value := sequential }
     val fpIllegal = if parameter.floatingPointBits == 0 then false.B else
       val function = encoding.bits(31, 27)
       val rounded = (encoding.bits(6, 0) =/= 0x53.B(7)) | Seq(0, 1, 2, 3, 8, 11, 24, 26).map(f => function === f.B(5)).reduce(_ | _)

@@ -40,17 +40,28 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
 
   /** Track outstanding AXI4 read and write transactions to report exact bus idleness. */
   def axiIdle(axi: Referable[AxiBundle])(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[Bool] =
-    val rdOut = RegInit(0.U(5))
-    val wrOut = RegInit(0.U(5))
+    val wInBurst = RegInit(false.B)
+    val overflow = RegInit(false.B)
     val arFire = axi.ar.valid & axi.ar.ready
     val rDone = axi.r.valid & axi.r.ready & axi.r.bits.last
     val awFire = axi.aw.valid & axi.aw.ready
+    val wFire = axi.w.valid & axi.w.ready
     val bDone = axi.b.valid & axi.b.ready
-    when(arFire & !rDone & (rdOut =/= 31.U(5))) { rdOut := (rdOut + 1.U(5)).asBits.bits(4, 0).asUInt }
-    when(!arFire & rDone & (rdOut =/= 0.U(5))) { rdOut := (rdOut - 1.U(5)).asBits.bits(4, 0).asUInt }
-    when(awFire & !bDone & (wrOut =/= 31.U(5))) { wrOut := (wrOut + 1.U(5)).asBits.bits(4, 0).asUInt }
-    when(!awFire & bDone & (wrOut =/= 0.U(5))) { wrOut := (wrOut - 1.U(5)).asBits.bits(4, 0).asUInt }
-    (rdOut === 0.U(5)) & (wrOut === 0.U(5)) & !axi.ar.valid & !axi.aw.valid & !axi.w.valid & !axi.r.valid & !axi.b.valid
+    when(wFire) { wInBurst := !axi.w.bits.last }
+    // Count the first W beat independently of AW, including a stalled partial burst.
+    def drained(start: Referable[Bool], done: Referable[Bool]): Referable[Bool] =
+      val count = RegInit(0.U(6))
+      when(start & !done) {
+        when(count === 63.U(6)) { overflow := true.B }
+          .otherwise { count := (count + 1.U(6)).asBits.bits(5, 0).asUInt }
+      }
+      when(!start & done & (count =/= 0.U(6))) { count := (count - 1.U(6)).asBits.bits(5, 0).asUInt }
+      count === 0.U(6)
+    val readsIdle = drained(arFire, rDone)
+    val addressesIdle = drained(awFire, bDone)
+    val dataIdle = drained(wFire & !wInBurst, bDone)
+    readsIdle & addressesIdle & dataIdle & !wInBurst & !overflow &
+      !axi.ar.valid & !axi.aw.valid & !axi.w.valid & !axi.r.valid & !axi.b.valid
 
   def architecture(parameter: DitDahA1Parameter) =
     val io = summon[Interface[DitDahA1PowerCtrlIO]]
@@ -124,8 +135,7 @@ class DitDahA1HartResetFenceIO(parameter: DitDahA1Parameter) extends HWBundle(pa
   *
   * FSM states:
   * - 0: RUN        - normal pass-through
-  * - 1: WAIT_STALL - hartReset requested while >=1 downstream request is stalled (valid && !ready);
-  *                   keep stalled port(s) stable until handshake, block non-stalled ports
+  * - 1: WAIT_STALL - finish stalled headers and all write beats owed to the fabric
   * - 2: DRAIN      - assert coreResetOut, block all downstream requests, force down.response.ready=1
   *                   to sink pre-reset responses until !hartResetReq and all inflight counts == 0
   */
@@ -149,26 +159,35 @@ object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitL
     val instStalled = RegInit(false.B)
     val dataStalled = RegInit(false.B)
     val wideStalled = Option.when(parameter.hasNativeVectorMemory)(RegInit(false.B))
-    val wideBeatStalled = io.downWide.flatMap(_.writeBeat).map(_ => RegInit(false.B))
+    val wideWriteBeatsLeft = io.downWide.flatMap(_.writeBeat).map(_ => RegInit(0.U(3)))
+    val wideWritePending = wideWriteBeatsLeft.map(_ =/= 0.U(3)).getOrElse(false.B)
 
-    val anyStalled = instStalled | dataStalled | wideStalled.getOrElse(false.B) | wideBeatStalled.getOrElse(false.B)
+    val anyStalled = instStalled | dataStalled | wideStalled.getOrElse(false.B)
     val inRun = state === FRun.U(2)
     val inWaitStall = state === FWaitStall.U(2)
     val inDrain = state === FDrain.U(2)
 
     // Enter drain immediately when hartResetReq asserts with no stalled downstream request
     // (including boot-time hartResetReq=1 right after global reset deasserts).
-    val enterDrainNow = inRun & io.hartResetReq & !anyStalled
+    val enterDrainNow = inRun & io.hartResetReq & !anyStalled & !wideWritePending
     val coreInReset = inDrain | enterDrainNow
     val wantFence = !inRun | io.hartResetReq
+
+    def allowHeader(inflight: Reg[UInt], stalled: Reg[Bool], done: Referable[Bool]): Referable[Bool] =
+      ((inRun & !io.hartResetReq) | (wantFence & !coreInReset & stalled)) & ((inflight =/= 15.U(4)) | done)
+
+    def account(inflight: Reg[UInt], issued: Referable[Bool], done: Referable[Bool]): Unit =
+      when(issued & !done) { inflight := (inflight + 1.U(4)).asBits.bits(3, 0).asUInt }
+      when(!issued & done & (inflight =/= 0.U(4))) { inflight := (inflight - 1.U(4)).asBits.bits(3, 0).asUInt }
 
     def wireMemPort(
       up: Referable[MemoryPort],
       down: Referable[MemoryPort],
       inflight: Reg[UInt],
       stalled: Reg[Bool]
-    ): (Referable[Bool], Referable[Bool], Referable[Bool]) =
-      val allowReq = inRun & !io.hartResetReq | (wantFence & !coreInReset & stalled)
+    ): Unit =
+      val respDone = down.response.valid & down.response.ready & down.response.bits.last
+      val allowReq = allowHeader(inflight, stalled, respDone)
       down.request.valid := allowReq & up.request.valid
       down.request.bits :<= up.request.bits
       up.request.ready := allowReq & down.request.ready
@@ -177,51 +196,49 @@ object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitL
       up.response.bits :<= down.response.bits
       down.response.ready := coreInReset | up.response.ready
 
-      val reqFire = down.request.valid & down.request.ready
-      val respDone = down.response.valid & down.response.ready & down.response.bits.last
       stalled := down.request.valid & !down.request.ready
-      when(reqFire & !respDone & (inflight =/= 15.U(4))) { inflight := (inflight + 1.U(4)).asBits.bits(3, 0).asUInt }
-      when(!reqFire & respDone & (inflight =/= 0.U(4))) { inflight := (inflight - 1.U(4)).asBits.bits(3, 0).asUInt }
-      val nextZero = (inflight === 0.U(4)) & !reqFire | ((inflight === 1.U(4)) & respDone & !reqFire)
-      (reqFire, respDone, nextZero)
+      account(inflight, down.request.valid & down.request.ready, respDone)
 
-    val (_, _, instNextZero) = wireMemPort(io.upInst, io.downInst, instInflight, instStalled)
-    val (_, _, dataNextZero) = wireMemPort(io.upData, io.downData, dataInflight, dataStalled)
+    wireMemPort(io.upInst, io.downInst, instInflight, instStalled)
+    wireMemPort(io.upData, io.downData, dataInflight, dataStalled)
 
-    val wideNextZero: Referable[Bool] = if parameter.hasNativeVectorMemory then
+    val nextWideWritePending = Wire(Bool())
+    nextWideWritePending := false.B
+    if parameter.hasNativeVectorMemory then
       val up = io.upWide.get
       val down = io.downWide.get
       val inf = wideInflight.get
       val st = wideStalled.get
-      val allowReq = inRun & !io.hartResetReq | (wantFence & !coreInReset & st)
+      val respDone = down.response.valid & down.response.ready & down.response.bits.last.getOrElse(true.B)
+      val allowReq = !wideWritePending & allowHeader(inf, st, respDone)
       down.request.valid := allowReq & up.request.valid
       down.request.bits :<= up.request.bits
       up.request.ready := allowReq & down.request.ready
+      val reqFire = down.request.valid & down.request.ready
       down.writeBeat.foreach { db =>
         val ub = up.writeBeat.get
-        val bst = wideBeatStalled.get
-        val allowBeat = inRun & !io.hartResetReq | (wantFence & !coreInReset & bst)
+        val left = wideWriteBeatsLeft.get
+        val len = down.request.bits.writeLen.get
+        val start = reqFire & down.request.bits.write & (len =/= 0.U(3))
+        val allowBeat = !coreInReset & wideWritePending
         db.valid := allowBeat & ub.valid
         db.bits := ub.bits
         ub.ready := allowBeat & db.ready
-        bst := db.valid & !db.ready
+        val beatFire = db.valid & db.ready
+        when(start) { left := len }
+        when(beatFire) { left := (left - 1.U(3)).asBits.bits(2, 0).asUInt }
+        nextWideWritePending := start | (wideWritePending & !(beatFire & (left === 1.U(3))))
       }
       up.response.valid := !coreInReset & down.response.valid
       up.response.bits :<= down.response.bits
       down.response.ready := coreInReset | up.response.ready
-      val reqFire = down.request.valid & down.request.ready
-      val respDone = down.response.valid & down.response.ready & down.response.bits.last.getOrElse(true.B)
       st := down.request.valid & !down.request.ready
-      when(reqFire & !respDone & (inf =/= 15.U(4))) { inf := (inf + 1.U(4)).asBits.bits(3, 0).asUInt }
-      when(!reqFire & respDone & (inf =/= 0.U(4))) { inf := (inf - 1.U(4)).asBits.bits(3, 0).asUInt }
-      (inf === 0.U(4)) & !reqFire | ((inf === 1.U(4)) & respDone & !reqFire)
-    else true.B
+      account(inf, reqFire, respDone)
 
     val nextInstStalled = io.downInst.request.valid & !io.downInst.request.ready
     val nextDataStalled = io.downData.request.valid & !io.downData.request.ready
     val nextWideStalled = io.downWide.map(w => w.request.valid & !w.request.ready).getOrElse(false.B)
-    val nextWideBeatStalled = io.downWide.flatMap(_.writeBeat).map(b => b.valid & !b.ready).getOrElse(false.B)
-    val nextAnyStalled = nextInstStalled | nextDataStalled | nextWideStalled | nextWideBeatStalled
+    val nextAnyStalled = nextInstStalled | nextDataStalled | nextWideStalled | nextWideWritePending
     val allDrained = (instInflight === 0.U(4)) & (dataInflight === 0.U(4)) & wideInflight.map(_ === 0.U(4)).getOrElse(true.B)
 
     when(inRun) {
@@ -243,5 +260,5 @@ object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitL
     io.coreResetOut := coreInReset
 
     DitDahA1RasFormal.hartResetFence(
-      parameter, io, state, instInflight, dataInflight, instStalled, dataStalled
+      parameter, io, state, instInflight, dataInflight, wideInflight, wideWriteBeatsLeft
     )

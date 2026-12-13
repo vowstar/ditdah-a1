@@ -160,8 +160,10 @@ case class DitDahA1Parameter(
   require(!enableVector || vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
   require(!enableZvfhmin || enableVector, "Zvfhmin requires V")
   require(!enableZvfh || enableVector, "Zvfh requires V")
+  require(!enableZvfh || enableZfhmin || enableZfh, "Zvfh requires Zfhmin")
   require(!enableZvfbfmin || enableVector, "Zvfbfmin requires V")
   require(!enableZvfbfwma || enableVector, "Zvfbfwma requires V")
+  require(!enableZvfbfwma || (enableZfbfmin && enableZvfbfmin), "Zvfbfwma requires Zfbfmin and Zvfbfmin")
   require(!enableZvbb || enableVector, "Zvbb requires V")
   require(issueWidth >= 1 && issueWidth <= 3, "issueWidth must be between 1 and 3")
   require(Set(0, 8, 16, 64, 128, 256, 512).contains(branchPredictorEntries), "branchPredictorEntries must be zero, 8, 16, 64, 128, 256 or 512")
@@ -232,7 +234,11 @@ case class DitDahA1Parameter(
     validateDataCache()
     require(!enableDataBurstRefill || dCacheBytes != 0, "Data burst refill requires a data cache")
     validateSharedCache()
-    require(memoryRegions.exists(r => r.executable && resetVector >= r.base && resetVector + (if enableC then 2 else 4) <= r.base + r.size), "Reset vector must be in executable memory")
+    def executableVector(address: BigInt): Boolean = memoryRegions.exists { r =>
+      r.executable && !r.device && address >= r.base && address + (if enableC then 2 else 4) <= r.base + r.size
+    }
+    require(executableVector(resetVector), "Reset vector must be in executable memory")
+    require(!enableSmrnmi || executableVector(rnmiVector), "RNMI vector must be in executable memory")
 
   def resolvedFabricReadSlots: Int = fabricReadSlots.getOrElse(if hartCount > 1 then 2 else 0)
 
@@ -348,11 +354,8 @@ case class DitDahA1Parameter(
   val productName: String = "DitDah-A1"
 
 given upickle.default.ReadWriter[DitDahA1Parameter] =
+  import DitDahA1Config.readBigInt
   import upickle.default.{read, writeJs}
-  def readBigInt(v: ujson.Value): BigInt = v match
-    case ujson.Str(s) => BigInt(s)
-    case ujson.Num(n) if n.isWhole => BigInt(n.toLong)
-    case other => read[BigInt](other)
   def readOpt[T: upickle.default.Reader](v: ujson.Value): Option[T] =
     if v.isNull then None else Some(read[T](v))
   def readOptBigInt(v: ujson.Value): Option[BigInt] =

@@ -180,10 +180,11 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       if parameter.enableZicbom then
         when(io.memory.request.bits.cacheOperation === 3.U(2)) { fault := true.B; state := 4.U(3) }
     }
-    when(ar.valid & ar.ready) { state := 2.U(3) }
-    when(aw.valid & aw.ready) { awDone := true.B }
-    when(w.valid & w.ready) { wDone := true.B }
-    when((state === 1.U(3)) & request.write & (awDone | (aw.valid & aw.ready)) & (wDone | (w.valid & w.ready))) { state := 3.U(3) }
+    val awFire = aw.valid & aw.ready
+    val wFire = w.valid & w.ready
+    val wLastFire = wFire & w.bits.last
+    when(awFire) { awDone := true.B }
+    when(wLastFire) { wDone := true.B }
     when(r.valid & r.ready) {
       data := readValue
       request.wide.foreach { wide =>
@@ -260,8 +261,9 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val wBeat = RegInit(0.U(3))
       val reqIn = io.memory.request.bits
       val inWide = (state === 0.U(3)) & io.memory.request.valid & reqIn.wide.get
-      val inWideRead = inWide & !reqIn.write
-      val inWideWrite = inWide & reqIn.write
+      val spanOk = DitDahA1Memory.vectorSpanAllowed(parameter, reqIn, reqIn.write.?(wLen, len))
+      val inWideRead = inWide & !reqIn.write & spanOk
+      val inWideWrite = inWide & reqIn.write & spanOk
       val inFastFetch = (state === 0.U(3)) & io.memory.request.valid & reqIn.fetch &
         !reqIn.write & !reqIn.atomic & !reqIn.wide.get & !lineRead(parameter, reqIn)
       val fastFetchResp = !request.wide.get & request.fetch & !request.write & !request.atomic & !line
@@ -272,24 +274,32 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         latchedReadLen := len
         latchedWriteLen := wLen
       }
+      when(inWide & !spanOk) {
+        fault := true.B
+        wBeat := 1.U(3)
+        state := (reqIn.write & (wLen =/= 0.U(3))).?(7.U(3), 4.U(3))
+      }
+      // Discard trailing beats of a rejected store without driving either AXI write channel.
+      when(state === 7.U(3)) {
+        wBeatPort.ready := true.B
+        when(wBeatPort.valid) {
+          wBeat := (wBeat + 1.U(3)).asBits.bits(2, 0).asUInt
+          when(wBeat === latchedWriteLen) { state := 4.U(3) }
+        }
+      }
       when(wideRead) { ar.bits.len := (0.B(5) ## latchedReadLen.asBits).asUInt }
       when(wideWrite) {
         aw.bits.len := (0.B(5) ## latchedWriteLen.asBits).asUInt
-        w.bits.last := latchedWriteLen === 0.U(3)
+        w.bits.last := wBeat === latchedWriteLen
       }
       when(inWideRead) {
         ar.valid := true.B
         readAddress(parameter, ar.bits, reqIn, inHartId)
         ar.bits.len := (0.B(5) ## len.asBits).asUInt
-        when(ar.ready) {
-          received := 0.U(3)
-          state := 2.U(3)
-        }
       }
       when(inFastFetch) {
         ar.valid := true.B
         readAddress(parameter, ar.bits, reqIn, inHartId)
-        when(ar.ready) { state := 2.U(3) }
       }
       when(inWideWrite) {
         aw.valid := true.B
@@ -299,32 +309,24 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         w.bits.data := (io.vectorWriteData.get << inByteShift).asBits.bits(parameter.axiDataBits - 1, 0).asUInt
         w.bits.strb := (io.vectorWriteMask.get << inLane).asBits.bits(parameter.axiDataBits / 8 - 1, 0).asUInt
         w.bits.last := wLen === 0.U(3)
-        awDone := aw.ready
-        wDone := w.ready
-        wBeat := 1.U(3)
-        when(aw.ready & w.ready) { state := (wLen === 0.U(3)).?(3.U(3), 7.U(3)) }
+        wBeat := wFire.?(1.U(3), 0.U(3))
       }
       when(ar.valid & ar.ready) { received := 0.U(3) }
-      when((state === 1.U(3)) & wideWrite & (awDone | (aw.valid & aw.ready)) & (wDone | (w.valid & w.ready))) {
-        wBeat := 1.U(3)
-        state := (latchedWriteLen === 0.U(3)).?(3.U(3), 7.U(3))
+      val sendingWrite = (state === 1.U(3)) & wideWrite & !wDone
+      when(sendingWrite & wFire) {
+        wBeat := (wBeat + 1.U(3)).asBits.bits(2, 0).asUInt
       }
-      when(state === 7.U(3)) {
+      when(sendingWrite & (wBeat =/= 0.U(3))) {
         w.valid := wBeatPort.valid
         w.bits.data := wBeatPort.bits
         w.bits.strb := ((BigInt(1) << (parameter.axiDataBits / 8)) - 1).U(parameter.axiDataBits / 8)
-        w.bits.last := wBeat === latchedWriteLen
         wBeatPort.ready := w.ready
         io.writeEvent.foreach { event =>
           val axiSizeLog = Integer.numberOfTrailingZeros(parameter.axiDataBits / 8)
           val beatOffset = (0.B(61 - axiSizeLog) ## wBeat.asBits ## 0.B(axiSizeLog)).asUInt
-          event.valid := w.valid & w.ready
+          event.valid := wFire
           event.address := ((request.address.asBits.bits(63, 3) ## 0.B(3)).asUInt + beatOffset).asBits.bits(63, 0).asUInt
           event.mask := ((BigInt(1) << (parameter.memoryPortBits / 8)) - 1).U(parameter.memoryPortBits / 8)
-        }
-        when(w.valid & w.ready) {
-          when(wBeat === latchedWriteLen) { state := 3.U(3) }
-            .otherwise { wBeat := (wBeat + 1.U(3)).asBits.bits(2, 0).asUInt }
         }
       }
       when(wideRead & (state === 2.U(3))) {
@@ -355,4 +357,10 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         b.ready := io.memory.response.ready
         when(b.valid & b.ready) { state := 0.U(3) }
       }
+    }
+    // Completed flags belong to the registered request only. A bypassed write starts with both clear.
+    val issuing = state === 1.U(3)
+    when(ar.valid & ar.ready) { state := 2.U(3) }
+    when(((issuing & awDone) | awFire) & ((issuing & wDone) | wLastFire)) {
+      state := 3.U(3)
     }

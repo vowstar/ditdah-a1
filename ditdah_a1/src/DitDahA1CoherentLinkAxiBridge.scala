@@ -200,10 +200,12 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           }.otherwise {
             locReq :<= reqIn
             locMask := reqIn.mask
-            locFault := false.B
+            val unsupported = !inIsLocal & !inIsCompOnly
+            val drainWrite = unsupported & (reqIn.write | (reqIn.opcode === CoherentReqOp.WriteUnique.U(4)))
+            locFault := unsupported
             locIsClint := inIsClint
-            when(inIsCompOnly | !inIsLocal) {
-              locState := 3.U(3) // Immediate Comp
+            when(!inIsLocal) {
+              locState := drainWrite.?(1.U(3), 3.U(3))
             }.otherwise {
               locState := reqIn.write.?(1.U(3), 2.U(3))
             }
@@ -212,7 +214,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       }
     }
 
-    // Collect DAT_OUT beats with (srcId, txnId)-keyed earlyWrBuf (always ready -> zero HoL deadlock or swap!)
+    // A matching transaction can finish even when all early entries are occupied.
     val earlyWrCnt = if writeSlots > 1 then 8 else 4
     val earlyWrBits = Integer.numberOfTrailingZeros(earlyWrCnt)
     val earlyWrValid = Seq.fill(earlyWrCnt)(RegInit(false.B))
@@ -222,21 +224,23 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     val earlyWrMask = Seq.fill(earlyWrCnt)(RegInit(0.U(8)))
     val earlyWrLine = Seq.fill(earlyWrCnt)(Seq.fill(8)(Reg(UInt(64))))
 
-    io.link.datOut.ready := true.B
-    when(io.link.datOut.valid) {
-      val d = io.link.datOut.bits
-      val wordsPerBeat = dataBits / 64
-      val earlyMatches = (0 until earlyWrCnt).map(e =>
-        earlyWrValid(e) & !earlyWrDone(e) & (earlyWrSrc(e) === d.srcId) & (earlyWrTxn(e) === d.txnId))
-      val hitEarly = earlyMatches.reduce(_ | _)
-      val directWrMatches = (0 until writeSlots).map(w =>
-        (wrState(w) === 1.U(3)) & !hitEarly & (wrReq(w).srcId === d.srcId) & (wrReq(w).txnId === d.txnId))
-      val anyDirectWr = directWrMatches.reduce(_ | _)
-      val directLocMatch = (locState === 1.U(3)) & !hitEarly &
-        (locReq.srcId === d.srcId) & (locReq.txnId === d.txnId)
-      val directMmioMatch = mmioState.map(ms =>
-        (ms === 1.U(3)) & !hitEarly &
-          (mmioReq.get.srcId === d.srcId) & (mmioReq.get.txnId === d.txnId)).getOrElse(false.B)
+    val d = io.link.datOut.bits
+    val wordsPerBeat = dataBits / 64
+    val earlyFree = earlyWrValid.map(v => !v)
+    val earlyHasFree = earlyFree.reduce(_ | _)
+    val earlyMatches = (0 until earlyWrCnt).map(e =>
+      earlyWrValid(e) & !earlyWrDone(e) & (earlyWrSrc(e) === d.srcId) & (earlyWrTxn(e) === d.txnId))
+    val hitEarly = earlyMatches.reduce(_ | _)
+    val directWrMatches = (0 until writeSlots).map(w =>
+      (wrState(w) === 1.U(3)) & !hitEarly & (wrReq(w).srcId === d.srcId) & (wrReq(w).txnId === d.txnId))
+    val directLocMatch = (locState === 1.U(3)) & !hitEarly &
+      (locReq.srcId === d.srcId) & (locReq.txnId === d.txnId)
+    val directMmioMatch = mmioState.map(ms =>
+      (ms === 1.U(3)) & !hitEarly &
+        (mmioReq.get.srcId === d.srcId) & (mmioReq.get.txnId === d.txnId)).getOrElse(false.B)
+    val directMatch = directWrMatches.reduce(_ | _) | directLocMatch | directMmioMatch
+    io.link.datOut.ready := directMatch | hitEarly | earlyHasFree
+    when(io.link.datOut.valid & io.link.datOut.ready) {
       for w <- 0 until writeSlots do
         when(directWrMatches(w)) {
           when(wrReq(w).opcode === CoherentReqOp.WriteBackFull.U(4)) {
@@ -259,7 +263,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       when(directLocMatch) {
         locData := d.data.asBits.bits(63, 0).asUInt
         locMask := d.mask.asBits.bits(7, 0).asUInt
-        when(d.last) { locState := 2.U(3) }
+        when(d.last) { locState := locFault.?(3.U(3), 2.U(3)) }
       }
       when(directMmioMatch) {
         mmioState.foreach { ms =>
@@ -268,19 +272,17 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           when(d.last) { ms := 4.U(3) }
         }
       }
-      when(!anyDirectWr & !directLocMatch & !directMmioMatch) {
-        val allocIdx = (0 until earlyWrCnt).reverse.foldLeft[Referable[UInt]](0.U(earlyWrBits)) { (prev, e) =>
-          (!earlyWrValid(e)).?(e.U(earlyWrBits), prev)
-        }
-        val hitEarlyIdx = (0 until earlyWrCnt).reverse.foldLeft[Referable[UInt]](0.U(earlyWrBits)) { (prev, e) =>
-          earlyMatches(e).?(e.U(earlyWrBits), prev)
-        }
-        val targetE = hitEarly.?(hitEarlyIdx, allocIdx)
+      when(!directMatch) {
+        val allocIdx = DitDahA1MemoryArbiter.select(earlyFree, 0.U(earlyWrBits))
         for e <- 0 until earlyWrCnt do
-          when(targetE === e.U(earlyWrBits)) {
+          val allocate = !hitEarly & earlyHasFree & (allocIdx === e.U(earlyWrBits))
+          when(allocate) {
             earlyWrValid(e) := true.B
+            earlyWrDone(e) := false.B
             earlyWrSrc(e) := d.srcId
             earlyWrTxn(e) := d.txnId
+          }
+          when(allocate | earlyMatches(e)) {
             earlyWrMask(e) := d.mask.asBits.bits(7, 0).asUInt
             for b <- 0 until lineBeats do
               when(d.beat === b.U(beatBits)) {
@@ -310,7 +312,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
         (earlyWrSrc(e) === locReq.srcId) & (earlyWrTxn(e) === locReq.txnId)) {
         locData := earlyWrLine(e)(0)
         locMask := earlyWrMask(e)
-        locState := 2.U(3)
+        locState := locFault.?(3.U(3), 2.U(3))
         earlyWrValid(e) := false.B
         earlyWrDone(e) := false.B
       }
@@ -390,11 +392,9 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     // -----------------------------------------------------------------------
     val arLock = RegInit(false.B)
     val arLockSlot = RegInit(0.U(rdSlotBits))
+    val arRr = RegInit(0.U(rdSlotBits))
     val arCands = (0 until readSlots).map(s => rdState(s) === 1.U(2))
-    val rawArSlot = if readSlots == 1 then 0.U(1) else
-      arCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(rdSlotBits)) {
-        case (p, (v, i)) => v.?(i.U(rdSlotBits), p)
-      }
+    val rawArSlot = if readSlots == 1 then 0.U(1) else DitDahA1MemoryArbiter.select(arCands, arRr)
     val arSlot = arLock.?(arLockSlot, rawArSlot)
     val arAny = arLock.?(
       (0 until readSlots).map(s => (arLockSlot === s.U(rdSlotBits)) & arCands(s)).reduce(_ | _),
@@ -421,6 +421,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     when(arAny) {
       when(io.axi.ar.ready) {
         arLock := false.B
+        if readSlots > 1 then arRr := (arSlot + 1.U(rdSlotBits)).asBits.bits(rdSlotBits - 1, 0).asUInt
         for s <- 0 until readSlots do
           when(arSlot === s.U(rdSlotBits)) { rdBeat(s) := 0.U(4); rdState(s) := 2.U(2) }
       }.otherwise {
@@ -463,11 +464,9 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     // -----------------------------------------------------------------------
     val awLock = RegInit(false.B)
     val awLockSlot = RegInit(0.U(wrSlotBits))
+    val awRr = RegInit(0.U(wrSlotBits))
     val awCands = (0 until writeSlots).map(w => (wrState(w) === 2.U(3)) & !wrAwDone(w))
-    val rawAwSlot = if writeSlots == 1 then 0.U(1) else
-      awCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(wrSlotBits)) {
-        case (p, (v, i)) => v.?(i.U(wrSlotBits), p)
-      }
+    val rawAwSlot = if writeSlots == 1 then 0.U(1) else DitDahA1MemoryArbiter.select(awCands, awRr)
     val awSlot = if writeSlots == 1 then 0.U(1) else awLock.?(awLockSlot, rawAwSlot)
     val awAny = if writeSlots == 1 then awCands.head else
       awLock.?(
@@ -545,6 +544,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     }
 
     if writeSlots > 1 then
+      when(awFire) { awRr := (awSlot + 1.U(wrSlotBits)).asBits.bits(wrSlotBits - 1, 0).asUInt }
       val awAlreadyWDone = (0 until writeSlots).map(w => (awSlot === w.U(wrSlotBits)) & wrWDone(w)).reduce(_ | _)
       val wFifoPush = awFire & !awAlreadyWDone & !(wLastFire & !wFromFifo)
       val wFifoPop = wLastFire & wFromFifo
@@ -595,6 +595,8 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       val mWDone = mmioWDone.get
       val mLane = mr.addr.asBits.bits(axiSizeLog - 1, 0).asUInt
       val mShift = (mLane.asBits ## 0.B(3)).asUInt
+      val mPhysAddr = if padPa > 0 then (0.B(padPa) ## mr.addr.asBits.bits(paHi, 0)).asUInt else mr.addr
+      val mCache = DitDahA1Memory.device(parameter, mPhysAddr, mr.pbmt).?(0.U(4), 2.U(4))
 
       mm.ar.valid := ms === 2.U(3)
       mm.ar.bits.addr := mr.addr.asBits.bits(paHi, 0).asUInt
@@ -603,7 +605,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.ar.bits.size := mr.size
       mm.ar.bits.burst := 1.U(2)
       mm.ar.bits.lock := false.B
-      mm.ar.bits.cache := 0.U(4)
+      mm.ar.bits.cache := mCache
       mm.ar.bits.prot := (mr.fetch.asBits ## 0.B(1) ## mr.privileged.asBits).asUInt
       mm.ar.bits.qos := 0.U(4)
       when((ms === 2.U(3)) & mm.ar.ready) { ms := 3.U(3) }
@@ -622,7 +624,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.aw.bits.size := mr.size
       mm.aw.bits.burst := 1.U(2)
       mm.aw.bits.lock := false.B
-      mm.aw.bits.cache := 0.U(4)
+      mm.aw.bits.cache := mCache
       mm.aw.bits.prot := (0.B(2) ## mr.privileged.asBits).asUInt
       mm.aw.bits.qos := 0.U(4)
 
@@ -649,21 +651,21 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     // -----------------------------------------------------------------------
     val wrRspCands = (0 until writeSlots).map(w => wrState(w) === 4.U(3))
     val anyWrRsp = wrRspCands.reduce(_ | _)
-    val rawWrRspSlot = if writeSlots == 1 then 0.U(1) else
-      wrRspCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(wrSlotBits)) {
-        case (p, (v, i)) => v.?(i.U(wrSlotBits), p)
-      }
+    val wrRspRr = RegInit(0.U(wrSlotBits))
+    val rawWrRspSlot = if writeSlots == 1 then 0.U(1) else DitDahA1MemoryArbiter.select(wrRspCands, wrRspRr)
     val locRspValid = locState === 3.U(3)
     val mmioRspValid = mmioState.map(_ === 6.U(3)).getOrElse(false.B)
     val rspLock = RegInit(false.B)
     val rspLockKind = RegInit(0.U(2)) // 0=wrSlot, 1=loc, 2=mmio
     val rspLockSlot = RegInit(0.U(wrSlotBits))
+    val rspClassRr = RegInit(0.U(2))
+    val rspKind = rspLock.?(rspLockKind, DitDahA1MemoryArbiter.select(Seq(anyWrRsp, locRspValid, mmioRspValid), rspClassRr))
     val useWrRspSlot = rspLock.?(rspLockSlot, rawWrRspSlot)
-    val useWrRsp = rspLock.?(
-      (rspLockKind === 0.U(2)) & (0 until writeSlots).map(w => (rspLockSlot === w.U(wrSlotBits)) & wrRspCands(w)).reduce(_ | _),
+    val useWrRsp = (rspKind === 0.U(2)) & rspLock.?(
+      (0 until writeSlots).map(w => (rspLockSlot === w.U(wrSlotBits)) & wrRspCands(w)).reduce(_ | _),
       anyWrRsp)
-    val useLocRsp = rspLock.?((rspLockKind === 1.U(2)) & locRspValid, !anyWrRsp & locRspValid)
-    val useMmioRsp = rspLock.?((rspLockKind === 2.U(2)) & mmioRspValid, !anyWrRsp & !locRspValid & mmioRspValid)
+    val useLocRsp = (rspKind === 1.U(2)) & locRspValid
+    val useMmioRsp = (rspKind === 2.U(2)) & mmioRspValid
 
     val selWrRspReq = Wire(new CoherentReq(link)); selWrRspReq :<= wrReq(0)
     val selWrRspFault = Wire(Bool()); selWrRspFault := wrFault(0)
@@ -685,6 +687,8 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     when(useWrRsp) {
       when(io.link.rspIn.ready) {
         rspLock := false.B
+        rspClassRr := 1.U(2)
+        if writeSlots > 1 then wrRspRr := (useWrRspSlot + 1.U(wrSlotBits)).asBits.bits(wrSlotBits - 1, 0).asUInt
         for w <- 0 until writeSlots do
           when(useWrRspSlot === w.U(wrSlotBits)) { wrState(w) := 0.U(3) }
       }.otherwise {
@@ -696,6 +700,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     when(useLocRsp) {
       when(io.link.rspIn.ready) {
         rspLock := false.B
+        rspClassRr := 2.U(2)
         locState := 0.U(3)
       }.otherwise {
         rspLock := true.B
@@ -705,6 +710,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     when(useMmioRsp) {
       when(io.link.rspIn.ready) {
         rspLock := false.B
+        rspClassRr := 0.U(2)
         mmioState.foreach(_ := 0.U(3))
       }.otherwise {
         rspLock := true.B
@@ -717,17 +723,18 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     val datInLockSlot = RegInit(0.U(rdSlotBits))
     val datSendCands = (0 until readSlots).map(s => rdState(s) === 3.U(2))
     val datSendAny = datSendCands.reduce(_ | _)
-    val datSendSlot = if readSlots == 1 then 0.U(1) else
-      datSendCands.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(rdSlotBits)) {
-        case (p, (v, i)) => v.?(i.U(rdSlotBits), p)
-      }
+    val datSendRr = RegInit(0.U(rdSlotBits))
+    val datSendSlot = if readSlots == 1 then 0.U(1) else DitDahA1MemoryArbiter.select(datSendCands, datSendRr)
+    val locDatReady = locState === 4.U(3)
     val mmioDatReady = mmioState.map(_ === 7.U(3)).getOrElse(false.B)
-    val useLocalDat = datInLock.?((datInLockKind === 1.U(2)) & (locState === 4.U(3)), locState === 4.U(3))
-    val useMmioDat = datInLock.?((datInLockKind === 2.U(2)) & mmioDatReady, !(locState === 4.U(3)) & mmioDatReady)
+    val datClassRr = RegInit(0.U(2))
+    val datKind = datInLock.?(datInLockKind, DitDahA1MemoryArbiter.select(Seq(datSendAny, locDatReady, mmioDatReady), datClassRr))
+    val useLocalDat = (datKind === 1.U(2)) & locDatReady
+    val useMmioDat = (datKind === 2.U(2)) & mmioDatReady
     val useRdSlot = datInLock.?(datInLockSlot, datSendSlot)
-    val useRdAny = datInLock.?(
-      (datInLockKind === 0.U(2)) & (0 until readSlots).map(s => (datInLockSlot === s.U(rdSlotBits)) & datSendCands(s)).reduce(_ | _),
-      !(locState === 4.U(3)) & !mmioDatReady & datSendAny)
+    val useRdAny = (datKind === 0.U(2)) & datInLock.?(
+      (0 until readSlots).map(s => (datInLockSlot === s.U(rdSlotBits)) & datSendCands(s)).reduce(_ | _),
+      datSendAny)
     val datInValid = useLocalDat | useMmioDat | useRdAny
     val wordsPerLinkBeat = dataBits / 64
 
@@ -747,6 +754,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     when(useLocalDat) {
       when(io.link.datIn.ready) {
         datInLock := false.B
+        datClassRr := 2.U(2)
         locState := 0.U(3)
       }.otherwise {
         datInLock := true.B
@@ -761,6 +769,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           io.link.datIn.bits.fault := mmioFault.get
           when(io.link.datIn.ready) {
             datInLock := false.B
+            datClassRr := 0.U(2)
             ms := 0.U(3)
           }.otherwise {
             datInLock := true.B
@@ -785,9 +794,16 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
                 assembled := (0 until wordsPerLinkBeat).reverse.map(w => rdLine(s)(b * wordsPerLinkBeat + w).asBits).reduce(_ ## _).asUInt
               }
             io.link.datIn.bits.data := assembled
+            if dataBits > 64 then
+              when(!isLine) {
+                io.link.datIn.bits.data := (0.B(dataBits - 64) ## rdLine(s)(0).asBits).asUInt
+                io.link.datIn.bits.mask := 255.U(dataBytes)
+              }
             when(io.link.datIn.ready) {
               when(isLastBeat) {
                 datInLock := false.B
+                datClassRr := 1.U(2)
+                if readSlots > 1 then datSendRr := ((s + 1) % readSlots).U(rdSlotBits)
                 rdBeat(s) := 0.U(4)
                 rdState(s) := 0.U(2)
               }.otherwise {
@@ -808,5 +824,6 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     DitDahA1InterconnectFormal.axiBridge(
       parameter, io, rdState, rdReq, wrState, wrReq, wrAwDone, wrWDone, wrFault,
       awLock, awLockSlot, axiWCnt, axiWFifo, axiWHead, axiWTail,
-      locState, locReq, locIsClint, mmioState, mmioReq
+      locState, locReq, locIsClint, mmioState, mmioReq,
+      Some(directMatch | hitEarly | earlyHasFree)
     )

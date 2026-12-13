@@ -30,9 +30,19 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val state = RegInit(0.U(3))
     val pending = RegInit(0.B(parameter.hartCount))
     val sent = RegInit(0.B(parameter.hartCount))
-    val selected = Reg(UInt(4))
+    val selected = RegInit(0.B(parameter.hartCount))
     val tag = Reg(UInt(8))
     val fault = Reg(Bool())
+    val retries = RegInit(0.U(2))
+    val abort = RegInit(false.B)
+    val recovering = RegInit(false.B)
+    // Acknowledging a probe clears its dirty bytes. Hold failed words until a later drain succeeds.
+    val savedBase = Reg(UInt(58))
+    val savedData = Seq.fill(8)(Reg(UInt(64)))
+    val savedMask = Seq.fill(8)(RegInit(0.U(8)))
+    val savedWord = Reg(UInt(3))
+    val savedValid = savedMask.map(_ =/= 0.U(8))
+    val savedAny = balancedReduce(savedValid)(_ | _)
     val acquire = request.cacheOperation === 1.U(2)
     val release = request.cacheOperation === 2.U(2)
     val special = acquire | release
@@ -66,7 +76,7 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (maintenance | (if parameter.dCacheWriteback then release.?(owner, (!acquire | !owner))
         else request.atomic | request.wide.getOrElse(false.B) | !owner)).asBits
     }.reduce(_ ## _)
-    val cleanTransfer = io.probe(0).clean.map(clean => clean & request.wide.get & !request.atomic &
+    val cleanTransfer = io.probe(0).clean.map(clean => clean & !savedAny & request.wide.get & !request.atomic &
       (request.cacheOperation === 0.U(2))).getOrElse(false.B)
     io.probe(0).dropSet.foreach(_ := (state === 0.U(3)) & up.request.valid & coherent & cleanTransfer & request.write)
     io.probe(0).dropLen.foreach(_ := io.vectorWriteLen.get)
@@ -76,14 +86,30 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (io.probe(hart).response.valid & io.probe(hart).response.ready & io.probe(hart).response.bits.last).asBits).reduce(_ ## _)
     val dirty = (0 until parameter.hartCount).map(hart =>
       pending.bit(hart) & sent.bit(hart) & io.probe(hart).response.valid & (io.probe(hart).response.bits.mask =/= 0.U(8)))
-    val choice = dirty.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(4)) {
-      case (previous, (valid, hart)) => valid.?(hart.U(4), previous)
-    }
-    val frame = Wire(new CacheProbeResponse)
-    frame :<= io.probe(0).response.bits
-    for hart <- 1 until parameter.hartCount do
-      when(selected === hart.U(4)) { frame :<= io.probe(hart).response.bits }
+    def first(valid: Seq[Referable[Bool]]): Seq[Referable[Bool]] =
+      valid.indices.map(i => if i == 0 then valid(i) else valid(i) & !balancedReduce(valid.take(i))(_ | _))
+    val groups = dirty.grouped(4).toSeq
+    val groupValid = groups.map(g => balancedReduce(g)(_ | _))
+    val choice = first(groupValid).zip(groups).flatMap { (enable, group) =>
+      first(group).map(grant => (enable & grant).asBits)
+    }.reverse.reduce(_ ## _)
+    def probeField(width: Int, field: Int => Referable[UInt]): Referable[UInt] =
+      val fields = dirty.indices.map(h => selected.bit(h).?(field(h).asBits, 0.B(width)))
+      balancedReduce(fields)(_ | _).asUInt
+    val frameWord = probeField(3, h => io.probe(h).response.bits.word)
+    val frameData = probeField(64, h => io.probe(h).response.bits.data)
+    val frameMask = probeField(8, h => io.probe(h).response.bits.mask)
+    def savedField(width: Int, words: Seq[Referable[UInt]]): Referable[UInt] =
+      balancedReduce(words.indices.map(i => (savedWord === i.U(3)).?(words(i).asBits, 0.B(width))))(_ | _).asUInt
+    val savedChoice = balancedReduce(first(savedValid).zipWithIndex.map { (valid, i) =>
+      valid.?(i.B(3), 0.B(3))
+    })(_ | _).asUInt
+    val retryData = savedField(64, savedData)
+    val retryMask = savedField(8, savedMask)
     val writebackFault = fault | down.response.bits.fault | (down.response.bits.tag =/= tag) | !down.response.bits.last
+    val writebackDone = (state === 3.U(3)) & down.response.valid & down.response.bits.last
+    val exhausted = retries === 2.U(2)
+    val saveWord = writebackDone & writebackFault & exhausted & !recovering
     for hart <- 0 until parameter.hartCount do
       val probe = io.probe(hart)
       probe.request.valid := ((state === 1.U(3)) | (state === 2.U(3)) | (state === 3.U(3))) & pending.bit(hart) & !sent.bit(hart)
@@ -91,20 +117,21 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       probe.request.bits.invalidate := invalidate
       probe.response.ready := pending.bit(hart) & sent.bit(hart) &
         (((state === 1.U(3)) & (probe.response.bits.mask === 0.U(8))) |
-          ((state === 3.U(3)) & (selected === hart.U(4)) & down.response.valid & !writebackFault))
+          (writebackDone & !recovering & selected.bit(hart) & (!writebackFault | exhausted)))
     val forwarding = ((state === 0.U(3)) & (!coherent | cleanTransfer) & !invalidOperation) |
       ((state === 4.U(3)) & !special)
     up.request.ready := (forwarding & down.request.ready) |
-      ((state === 0.U(3)) & invalidOperation) | ((state === 4.U(3)) & special)
+      ((state === 0.U(3)) & invalidOperation) | ((state === 4.U(3)) & special) | (state === 7.U(3))
     down.request.valid := ((state === 2.U(3)) | forwarding) & up.request.valid
     down.request.bits :<= request
     down.request.bits.cacheOperation := maintenance.?(3.U(2), 0.U(2))
     when(state === 2.U(3)) {
       down.request.bits.cacheOperation := 0.U(2)
       down.request.bits.debug.foreach(_ := false.B)
-      down.request.bits.address := (probeAddress.asBits.bits(63, 6) ## frame.word.asBits ## 0.B(3)).asUInt
-      down.request.bits.data := frame.data
-      down.request.bits.mask := frame.mask
+      val baseLine = recovering.?(savedBase.asBits, probeAddress.asBits.bits(63, 6))
+      down.request.bits.address := (baseLine ## recovering.?(savedWord, frameWord).asBits ## 0.B(3)).asUInt
+      down.request.bits.data := recovering.?(retryData, frameData)
+      down.request.bits.mask := recovering.?(retryMask, frameMask)
       down.request.bits.size := 3.U(3)
       down.request.bits.tag := tag
       down.request.bits.write := true.B
@@ -127,9 +154,13 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     down.response.ready := (state === 3.U(3)) | ((state === 6.U(3)) & up.response.ready)
     when(state === 0.U(3)) {
+      retries := 0.U(2)
+      abort := false.B
+      recovering := false.B
       when(up.request.valid & invalidOperation) { tag := request.tag; fault := true.B; state := 5.U(3) }
         .otherwise { when(up.request.valid & coherent) {
-          pending := targets
+          pending := savedAny.?(0.B(parameter.hartCount), targets)
+          recovering := savedAny
           sent := 0.B(parameter.hartCount)
           tag := request.tag
           fault := false.B
@@ -137,8 +168,15 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         } }
     }
     when(state === 1.U(3)) {
-      when(pending === 0.B(parameter.hartCount)) { state := 4.U(3) }
-        .otherwise { when(dirty.reduce(_ | _)) { selected := choice; state := 2.U(3) } }
+      when(recovering) {
+        when(savedAny) {
+          savedWord := savedChoice
+          state := 2.U(3)
+        }.otherwise { state := 0.U(3) }
+      }.otherwise {
+        when(pending === 0.B(parameter.hartCount)) { state := abort.?(7.U(3), 4.U(3)) }
+          .otherwise { when(balancedReduce(groupValid)(_ | _)) { selected := choice; state := 2.U(3) } }
+      }
     }
     when((state =/= 0.U(3)) & (state =/= 5.U(3)) & (state =/= 6.U(3))) {
       sent := sent | acknowledged
@@ -146,7 +184,7 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     probeLine.foreach { line =>
       when(state === 0.U(3)) { line := 0.U(3) }
-      when((state === 1.U(3)) & (pending === 0.B(parameter.hartCount)) & burst & (line < burstLen)) {
+      when((state === 1.U(3)) & !abort & !recovering & (pending === 0.B(parameter.hartCount)) & burst & (line < burstLen)) {
         line := (line + 1.U(3)).asBits.bits(2, 0).asUInt
         pending := targets
         sent := 0.B(parameter.hartCount)
@@ -159,8 +197,25 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     when((state === 3.U(3)) & down.response.valid) {
       fault := writebackFault
-      when(down.response.bits.last) { state := writebackFault.?(2.U(3), 1.U(3)) }
+      when(down.response.bits.last) {
+        val retry = writebackFault & !exhausted
+        retries := retry.?((retries + 1.U(2)).asBits.bits(1, 0).asUInt, 0.U(2))
+        state := retry.?(2.U(3), (recovering & writebackFault).?(7.U(3), 1.U(3)))
+      }
     }
+    when(saveWord) {
+      abort := true.B
+      savedBase := probeAddress.asBits.bits(63, 6).asUInt
+      for i <- savedData.indices do
+        when(frameWord === i.U(3)) {
+          savedData(i) := frameData
+          savedMask(i) := frameMask
+        }
+    }
+    when(writebackDone & recovering & !writebackFault) {
+      for i <- savedMask.indices do when(savedWord === i.U(3)) { savedMask(i) := 0.U(8) }
+    }
+    when((state === 7.U(3)) & up.request.valid) { fault := true.B; state := 5.U(3) }
     when((state === 4.U(3)) & special & up.request.valid) { state := 5.U(3) }
     when(up.response.valid & up.response.ready & up.response.bits.last) { state := 0.U(3) }
 

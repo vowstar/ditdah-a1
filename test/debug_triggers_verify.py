@@ -797,10 +797,18 @@ module debug_triggers_tb;
           $sformatf("sstatus write preserved SPP/SPIE/SIE & MPRV=1: mstatus=0x%x", v64));
     abs_wr_reg(16'h0300, v64b);                          // restore mstatus
 
-    // aarpostincrement on GPR x5 -> command[15:0] advances to 0x1006
+    // command (0x17) is WARZ (Debug Spec 1.0 §3.12.7); verify aarpostincrement via autoexecdata[0]
     abs_wr_reg(16'h1005, 64'hcafebabe00000005, 3'd3, 1'b1);
     dmi_rd(7'h17, v32);
-    check(v32[15:0] == 16'h1006, $sformatf("aarpostincrement got 0x%04x expected 0x1006", v32[15:0]));
+    check(v32 == 32'h0, $sformatf("command WARZ got 0x%08x expected 0x0", v32));
+    dmi_wr(7'h18, 32'h00000001); // autoexecdata[0] = 1
+    dmi_wr(7'h05, 32'hdeadbeef); // data1
+    dmi_wr(7'h04, 32'h00000006); // data0 -> auto-triggers post-incremented write to x6 (0x1006)!
+    for (int i = 0; i < 200; i++) begin dmi_rd(7'h16, v32); if (!v32[12]) break; end
+    check(!v32[12] && v32[10:8] == 0, "aarpostincrement autoexecdata completed cleanly");
+    dmi_wr(7'h18, 32'h0);
+    abs_rd_reg(16'h1005, v64); check(v64 == 64'hcafebabe00000005, "aarpostincrement preserved x5");
+    abs_rd_reg(16'h1006, v64); check(v64 == 64'hdeadbeef00000006, "aarpostincrement targeted x6");
 
     // autoexecprogbuf[0]: writing progbuf0 triggers execution of command (postexec=1, transfer=0)
     dmi_wr(7'h20, 32'h02a00393); // addi x7, x0, 42
@@ -944,11 +952,11 @@ module debug_triggers_tb;
     repeat (4) @(posedge clock);
     abs_rd_reg(16'h0c01, time_b);
     check(time_a == time_b, $sformatf("dcsr.stoptime=1 failed: %0d vs %0d", time_a, time_b));
-    abs_wr_reg(16'h07b0, v64 & ~64'h200); // stoptime=0 -> time resumes monotonically
+    abs_wr_reg(16'h07b0, v64 & ~64'h200); // stoptime=0 -> time restores live mtime without drift
     timeValue = timeValue + 64'd25;
     repeat (4) @(posedge clock);
     abs_rd_reg(16'h0c01, time_b);
-    check(time_b == time_a + 64'd25, $sformatf("dcsr.stoptime=0 monotonic resume failed: %0d vs %0d", time_b, time_a + 25));
+    check(time_b == time_a + 64'd125, $sformatf("dcsr.stoptime=0 live mtime restore failed: %0d vs %0d", time_b, time_a + 125));
 
     // stepie=0 vs stepie=1 with software interrupt pending
     abs_wr_reg(16'h0304, 64'h8);         // mie.MSIE = 1
@@ -1038,13 +1046,13 @@ module debug_triggers_tb;
           $sformatf("T3b NAPOT load watchpoint mismatch: cause=%0d epc=0x%x tval=0x%x", mem64(16'h700), mem64(16'h708), mem64(16'h710)));
     abs_wr_reg(16'h07a1, 64'hf << 60);
 
-    // T4: Chained range watchpoint (slot 0: GE 0x620 chain=1; slot 1: LT 0x630 chain=0, action=1)
-    abs_wr_reg(16'h07a0, 64'd0);
-    abs_wr_reg(16'h07a2, 64'h620);
-    abs_wr_reg(16'h07a1, (64'd6 << 60) | (64'd1 << 59) | (64'd1 << 11) | (64'd2 << 7) | 64'h42); // dmode=1, chain=1, match=GE, m=1, store=1
+    // T4: Chained range watchpoint (configure slot 1 dmode=1 first per Sdtrig 1.0, then slot 0 chain=1)
     abs_wr_reg(16'h07a0, 64'd1);
     abs_wr_reg(16'h07a2, 64'h630);
     abs_wr_reg(16'h07a1, (64'd6 << 60) | (64'd1 << 59) | (64'd1 << 12) | (64'd3 << 7) | 64'h42); // dmode=1, action=1, match=LT, m=1, store=1
+    abs_wr_reg(16'h07a0, 64'd0);
+    abs_wr_reg(16'h07a2, 64'h620);
+    abs_wr_reg(16'h07a1, (64'd6 << 60) | (64'd1 << 59) | (64'd1 << 11) | (64'd2 << 7) | 64'h42); // dmode=1, chain=1, match=GE, m=1, store=1
     abs_wr_reg(16'h07b1, T4_ENTRY);
     resume_hart(0);
     wait_halted(0);
@@ -1382,7 +1390,7 @@ endmodule
     )
     assert trig_cnt == 1, "Failed to inject dmode write negative-control mutation into DitDahA1Triggers.sv"
     trig_chain_text, trig_chain_cnt = re.subn(
-        r"parsedDmode \| mcChain_layerCapture",
+        r"parsedDmode == tDmode_0",
         "1'h1",
         trig_sv,
         count=1,

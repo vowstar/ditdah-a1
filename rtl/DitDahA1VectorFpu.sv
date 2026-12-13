@@ -37,20 +37,29 @@ module DitDahA1FpAdd #(parameter W = 64, parameter K = 6)(
   input [W-1:0] a, b, input cin, output [W-1:0] sum
 );
   localparam N = (W+K-1)/K;
-  wire [N-1:0] prop, genCarry;
+  localparam LEVELS = $clog2(N);
+  wire [N-1:0] prop [0:LEVELS], genCarry [0:LEVELS];
   for (genvar i = 0; i < N; i = i+1) begin : digit
     localparam B = W-i*K < K ? W-i*K : K;
     wire [B-1:0] x = a[i*K +: B], y = b[i*K +: B];
-    assign prop[i] = &(x | y);
-    assign genCarry[i] = x > ~y;
-    wire [i:0] terms;
-    if (i == 0) assign terms[0] = cin;
-    else assign terms[0] = cin && (&prop[i-1:0]);
-    for (genvar j = 0; j < i; j = j+1) begin : prior
-      if (j == i-1) assign terms[j+1] = genCarry[j];
-      else assign terms[j+1] = genCarry[j] && (&prop[i-1:j+1]);
+    assign prop[0][i] = &(x | y);
+    assign genCarry[0][i] = (x > ~y) || (i == 0 && cin && prop[0][i]);
+    wire carryIn;
+    if (i == 0) assign carryIn = cin;
+    else assign carryIn = genCarry[LEVELS][i-1];
+    assign sum[i*K +: B] = x + y + carryIn;
+  end
+  for (genvar h = 0; h < LEVELS; h = h+1) begin : prefix
+    localparam D = 1 << h;
+    for (genvar i = 0; i < N; i = i+1) begin : group
+      if (i < D) begin
+        assign genCarry[h+1][i] = genCarry[h][i];
+        assign prop[h+1][i] = prop[h][i];
+      end else begin
+        assign genCarry[h+1][i] = genCarry[h][i] | (prop[h][i] & genCarry[h][i-D]);
+        assign prop[h+1][i] = prop[h][i] & prop[h][i-D];
+      end
     end
-    assign sum[i*K +: B] = x + y + (|terms);
   end
 endmodule
 
@@ -218,6 +227,15 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   localparam LIMB = (S+N-1)/N;
   localparam P = 2*S;
   localparam MERGE_MUL = 0;
+  localparam ROUND_STG = 1;
+  localparam STG = (MERGE_MUL ? 4 : 5) + ROUND_STG;
+  reg [STG-1:0] valid;
+  wire takeProduct = enable && inValid;
+  wire takeSum = enable && (MERGE_MUL ? inValid : valid[0]);
+  wire takeAlign = enable && valid[STG-5];
+  wire takeMagnitude = enable && valid[STG-4];
+  wire takeNormalize = enable && valid[STG-3];
+  wire takeRound = enable && valid[STG-2];
   wire [N*LIMB-1:0] lhs = (N*LIMB)'(left), rhs = (N*LIMB)'(right);
   wire [N*N*P-1:0] terms;
   for (genvar i = 0; i < N; i = i+1) begin : row
@@ -227,7 +245,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
         assign terms[(N*i+j)*P +: P] = P'(product) << ((i+j)*LIMB);
       end else begin : pipe_mul
         reg [2*LIMB-1:0] product;
-        always @(posedge clock) if (enable) product <= lhs[i*LIMB +: LIMB] * rhs[j*LIMB +: LIMB];
+        always @(posedge clock) if (takeProduct) product <= lhs[i*LIMB +: LIMB] * rhs[j*LIMB +: LIMB];
         assign terms[(N*i+j)*P +: P] = P'(product) << ((i+j)*LIMB);
       end
     end
@@ -235,7 +253,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   wire [P-1:0] sum, carry;
   DitDahA1FpCompress #(P, N*N) reduce(terms, sum, carry);
   reg [P-1:0] sumQ, carryQ;
-  always @(posedge clock) if (enable) {sumQ, carryQ} <= {sum, carry};
+  always @(posedge clock) if (takeSum) {sumQ, carryQ} <= {sum, carry};
   wire [P-1:0] productSum;
   DitDahA1FpAdd #(P) addProduct(sumQ, carryQ, 1'b0, productSum);
 
@@ -259,7 +277,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
     reg signed [EW-1:0] prodExpR, addExpR;
     reg [S-1:0] addSigR;
     reg pZeroR, cZeroR, pSignR, cSignR;
-    always @(posedge clock) if (enable) begin
+    always @(posedge clock) if (takeProduct) begin
       prodExpR <= prodExpW;
       addExpR  <= addExpW;
       addSigR  <= addSigW;
@@ -277,7 +295,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   reg [S-1:0] alignedC;
   reg dominantC, primarySign, subtract;
   reg signed [EW-1:0] baseExp;
-  always @(posedge clock) if (enable) begin
+  always @(posedge clock) if (takeSum) begin
     distance <= gap >= W ? D'(W) : gap[D-1:0];
     baseExp <= useC ? addExp : prodExp;
     {alignedC, dominantC, primarySign, subtract} <= {addSig, useC, useC ? cSign : pSign, pSign ^ cSign};
@@ -289,7 +307,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   wire [W-1:0] shifted = smallMag >> distance;
   wire [W-1:0] lostMask = ~({W{1'b1}} << distance);
   reg [W-1:0] largeQ, smallQ;
-  always @(posedge clock) if (enable) {largeQ, smallQ} <= {largeMag, shifted[W-1:1], shifted[0] || (|(smallMag & lostMask))};
+  always @(posedge clock) if (takeAlign) {largeQ, smallQ} <= {largeMag, shifted[W-1:1], shifted[0] || (|(smallMag & lostMask))};
   wire sub;
   DitDahA1FpDelay #(1,1) alignSub(clock, enable, subtract, sub);
   wire [W-1:0] combined;
@@ -308,7 +326,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
     assign magnitude[lo +: NB] = complement ? ~digit : localAbs;
   end
   reg [W-1:0] absMag;
-  always @(posedge clock) if (enable) absMag <= magnitude;
+  always @(posedge clock) if (takeMagnitude) absMag <= magnitude;
   wire [D-1:0] leading;
   DitDahA1FpClz #(W) clz(absMag, leading);
   wire [W-1:0] normalized = absMag << leading;
@@ -316,7 +334,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   reg signed [EW-1:0] exponent;
   wire signed [EW-1:0] commonExp;
   DitDahA1FpDelay #(EW,2) alignExp(clock, enable, baseExp, commonExp);
-  always @(posedge clock) if (enable) begin
+  always @(posedge clock) if (takeNormalize) begin
     sig <= {normalized[W-1 -: S+1], |normalized[W-S-2:0]};
     exponent <= commonExp + 3 - EW'(leading);
   end
@@ -324,7 +342,7 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
   wire primary;
   DitDahA1FpDelay #(1,1) alignSign(clock, enable, primarySign, primary);
   reg sumSign;
-  always @(posedge clock) if (enable) sumSign <= primary ^ combined[W-1];
+  always @(posedge clock) if (takeMagnitude) sumSign <= primary ^ combined[W-1];
   wire infSign = infAB ? signAB : signC;
   wire zeroSign = signAB == signC ? signAB : roundingMode == 2;
   wire inf, nanQ, invalidQ, specialSign, cancelSign;
@@ -334,20 +352,17 @@ module DitDahA1VectorFmaPipe #(parameter E = 11, parameter S = 53)(
     {inf, nanQ, invalidQ, specialSign, cancelSign, mode});
   reg infOut, nanOut, invalidOut, zeroOut, signOut;
   reg [2:0] roundMode;
-  always @(posedge clock) if (enable) begin
+  always @(posedge clock) if (takeNormalize) begin
     {infOut, nanOut, invalidOut, zeroOut, roundMode} <= {inf, nanQ, invalidQ, absMag == 0, mode};
     signOut <= inf ? specialSign : absMag == 0 ? cancelSign : sumSign;
   end
   wire [S-1:0] discard;
   for (genvar j = 0; j < S; j = j+1)
     assign discard[j] = exponent < $signed(EW'((1<<(E-1))+2-j));
-  localparam ROUND_STG = 1;
-  DitDahA1FpRound #(E, S, E+3, ROUND_STG) roundResult(clock, enable, invalidOut, nanOut, infOut, zeroOut, signOut,
+  DitDahA1FpRound #(E, S, E+3, ROUND_STG) roundResult(clock, takeRound, invalidOut, nanOut, infOut, zeroOut, signOut,
     exponent, discard, sig, roundMode, result, flags);
 
   // Widening issues adjacent elements, so keep their valid bits independent.
-  localparam STG = (MERGE_MUL ? 4 : 5) + ROUND_STG;
-  reg [STG-1:0] valid;
   always @(posedge clock) if (reset) valid <= 0; else if (enable) valid <= {valid[STG-2:0], inValid};
   assign outValid = valid[STG-1];
 endmodule
@@ -1521,7 +1536,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
 
   reg [3:0]  st;
   reg [3:0] cvtValid;
-  always @(posedge clock) cvtValid <= reset || flush ? 0 : {cvtValid[2:0], st == ST_ENCODE};
+  always @(posedge clock) cvtValid <= reset || flush ? 0 : {cvtValid[2:0], st == ST_ENCODE && isCvtOp};
   reg        respValidReg;
   reg        flushedDiv;
   reg [3:0]  curTag;
@@ -1572,7 +1587,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
     {streamTag, streamMask, streamMaskHi, streamActive, streamSew});
 
   always @(posedge clock) begin
-    if (accept) begin
+    if (accept && !streamRequest) begin
       curTag <= req_bits_tag;
       cmdOp <= req_bits_op;
       cmdSew <= req_bits_sew;
@@ -1639,7 +1654,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
   DitDahA1VectorCvt #(ZVFHMIN, ZVFH, ZVFBFMIN) cvtUnit(
     clock, cmdOp, cmdSew, cmdFrm,
     cmdWidening, cmdNarrowing,
-    cmdVs2, cmdVs2Hi, curElemActive, curByteMask,
+    isCvtOp ? cmdVs2 : 64'b0, isCvtOp ? cmdVs2Hi : 64'b0, curElemActive, curByteMask,
     cvtResLo, cvtResHi, cvtFlags
   );
 
@@ -1660,7 +1675,14 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
                         (cmdSew == 2'd2) ? merge32 : merge64;
 
   // FP16 / BF16 / FP32 / FP64 Recoding & Widening Pre-Conversion
-  wire useReqEnc = (st == ST_IDLE);
+  wire useReqEnc = streamAccept;
+  wire encodeHeld = advance && st == ST_ENCODE && (isFmaOp || isDivOp);
+  wire [1:0] encSew = useReqEnc ? req_bits_sew : cmdSew;
+  wire enc16 = (streamAccept || encodeHeld) && encSew == 2'd1;
+  wire enc32 = ((streamAccept || encodeHeld) && encSew == 2'd2) ||
+               (encodeHeld && cmdWidening && cmdSew == 2'd1);
+  wire enc64 = ((streamAccept || encodeHeld) && encSew == 2'd3) ||
+               (encodeHeld && cmdWidening && cmdSew == 2'd2);
   wire [63:0] encVs1Src = useReqEnc ? req_bits_vs1 : cmdVs1;
   wire [63:0] encVs2Src = useReqEnc ? req_bits_vs2 : cmdVs2;
   wire [63:0] encVdSrc  = useReqEnc ? req_bits_vd  : cmdVd;
@@ -1677,9 +1699,9 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
     if (ZVFH != 0) begin : gen_enc16
       fNToRecFN #(5, 11) encOne16(ONE16, oneRec16);
       for (i = 0; i < 4; i = i + 1) begin : e16
-        DitDahA1FpEncode #(5, 11) eVs1(clock, advance, encVs1Src[16*i +: 16], vs1Rec16[i]);
-        DitDahA1FpEncode #(5, 11) eVs2(clock, advance, encVs2Src[16*i +: 16], vs2Rec16[i]);
-        DitDahA1FpEncode #(5, 11) eVd (clock, advance, encVdSrc [16*i +: 16], vdRec16[i]);
+        DitDahA1FpEncode #(5, 11) eVs1(clock, enc16, encVs1Src[16*i +: 16], vs1Rec16[i]);
+        DitDahA1FpEncode #(5, 11) eVs2(clock, enc16, encVs2Src[16*i +: 16], vs2Rec16[i]);
+        DitDahA1FpEncode #(5, 11) eVd (clock, enc16, encVdSrc [16*i +: 16], vdRec16[i]);
         recFNToRecFN #(5, 11, 8, 24) wVs1(1'b1, vs1Rec16[i], cmdFrm, vs1Widen32[i], vs1Widen32Fl[i]);
         recFNToRecFN #(5, 11, 8, 24) wVs2(1'b1, vs2Rec16[i], cmdFrm, vs2Widen32[i], vs2Widen32Fl[i]);
       end
@@ -1698,8 +1720,8 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
   generate
     if (ZVFBFWMA != 0) begin : gen_enc_bf16
       for (i = 0; i < 4; i = i + 1) begin : ebf
-        DitDahA1Bf16ToRec32 eBf1(clock, advance, encVs1Src[16*i +: 16], vs1BfRec32[i]);
-        DitDahA1Bf16ToRec32 eBf2(clock, advance, encVs2Src[16*i +: 16], vs2BfRec32[i]);
+        DitDahA1Bf16ToRec32 eBf1(clock, enc16, encVs1Src[16*i +: 16], vs1BfRec32[i]);
+        DitDahA1Bf16ToRec32 eBf2(clock, enc16, encVs2Src[16*i +: 16], vs2BfRec32[i]);
       end
     end else begin : gen_no_enc_bf16
       for (i = 0; i < 4; i = i + 1) begin : ebfz
@@ -1723,13 +1745,13 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
 
   generate
     for (i = 0; i < 2; i = i + 1) begin : gen_enc32
-      DitDahA1FpEncode #(8, 24) eVs1(clock, advance, encVs1Src[32*i +: 32], vs1Rec32[i]);
-      DitDahA1FpEncode #(8, 24) eVs2(clock, advance, encVs2Src[32*i +: 32], vs2Rec32[i]);
-      DitDahA1FpEncode #(8, 24) eVd(clock, advance, encVdSrc [32*i +: 32], vdRec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs1(clock, enc32, encVs1Src[32*i +: 32], vs1Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs2(clock, enc32, encVs2Src[32*i +: 32], vs2Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVd(clock, enc32, encVdSrc [32*i +: 32], vdRec32[i]);
       recFNToRecFN #(8, 24, 11, 53) wVs1(1'b1, vs1Rec32[i], cmdFrm, vs1Widen64[i], vs1WidenFl[i]);
       recFNToRecFN #(8, 24, 11, 53) wVs2(1'b1, vs2Rec32[i], cmdFrm, vs2Widen64[i], vs2WidenFl[i]);
       if (ZVFH != 0 || ZVFBFWMA != 0) begin : gen_enc32_hi
-        DitDahA1FpEncode #(8, 24) eVs2H(clock, advance, cmdVs2Hi[32*i +: 32], vs2HiRec32[i]);
+        DitDahA1FpEncode #(8, 24) eVs2H(clock, enc32, cmdVs2Hi[32*i +: 32], vs2HiRec32[i]);
       end else begin : gen_no_enc32_hi
         assign vs2HiRec32[i] = 33'b0;
       end
@@ -1739,10 +1761,10 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
   // FP64 Recoding (uniform 7-cycle stream with 3x3 6-bit-chunk encoder)
   wire [64:0] vs1Rec64, vs2Rec64, vs2HiRec64, vdRec64, oneRec64;
   fNToRecFN #(11, 53) encOne64  (ONE64,          oneRec64);
-  DitDahA1FpEncode #(11, 53) encVs1_64(clock, advance, encVs1Src, vs1Rec64);
-  DitDahA1FpEncode #(11, 53) encVs2_64(clock, advance, encVs2Src, vs2Rec64);
-  DitDahA1FpEncode #(11, 53) encVs2H_64(clock, advance, cmdVs2Hi, vs2HiRec64);
-  DitDahA1FpEncode #(11, 53) encVd_64(clock, advance, encVdSrc,   vdRec64);
+  DitDahA1FpEncode #(11, 53) encVs1_64(clock, enc64, encVs1Src, vs1Rec64);
+  DitDahA1FpEncode #(11, 53) encVs2_64(clock, enc64, encVs2Src, vs2Rec64);
+  DitDahA1FpEncode #(11, 53) encVs2H_64(clock, enc64, cmdVs2Hi, vs2HiRec64);
+  DitDahA1FpEncode #(11, 53) encVd_64(clock, enc64, encVdSrc,   vdRec64);
 
   // Helper: map VectorFpOp to mulAddRecFN 2-bit op
   function automatic [1:0] decodeFmaOp(input [5:0] op);
@@ -1760,7 +1782,7 @@ module DitDahA1VectorFpu #(parameter ZVFHMIN = 1, parameter ZVFH = 0, parameter 
   reg [2:0] encodedFrm;
   reg encodedWide;
   reg [1:0] encodedSew;
-  always @(posedge clock) if (advance) begin
+  always @(posedge clock) if (streamAccept || encodeHeld) begin
     {encodedOp, encodedFrm, encodedWide, encodedSew} <= useReqEnc ?
       {req_bits_op, req_bits_frm, req_bits_widening, req_bits_sew} :
       {cmdOp, cmdFrm, cmdWidening, cmdSew};
@@ -2373,6 +2395,9 @@ module DitDahA1VectorFmaOnly #(
   wire advance = !streamOut || resp_ready;
   assign req_ready = advance;
   wire accept = req_valid && req_ready && !flush;
+  wire enc16 = accept && req_bits_sew == 2'd1;
+  wire enc32 = accept && req_bits_sew == 2'd2;
+  wire enc64 = accept && req_bits_sew == 2'd3;
   always @(posedge clock) begin
     if (reset || flush) streamValid <= 0;
     else if (advance) streamValid <= {streamValid[5:0], accept};
@@ -2392,9 +2417,9 @@ module DitDahA1VectorFmaOnly #(
     if (ZVFH != 0) begin : gen_enc16
       fNToRecFN #(5, 11) encOne16(ONE16, oneRec16);
       for (i = 0; i < 4; i = i + 1) begin : e16
-        DitDahA1FpEncode #(5, 11) eVs1(clock, advance, req_bits_vs1[16*i +: 16], vs1Rec16[i]);
-        DitDahA1FpEncode #(5, 11) eVs2(clock, advance, req_bits_vs2[16*i +: 16], vs2Rec16[i]);
-        DitDahA1FpEncode #(5, 11) eVd (clock, advance, req_bits_vd [16*i +: 16], vdRec16[i]);
+        DitDahA1FpEncode #(5, 11) eVs1(clock, enc16, req_bits_vs1[16*i +: 16], vs1Rec16[i]);
+        DitDahA1FpEncode #(5, 11) eVs2(clock, enc16, req_bits_vs2[16*i +: 16], vs2Rec16[i]);
+        DitDahA1FpEncode #(5, 11) eVd (clock, enc16, req_bits_vd [16*i +: 16], vdRec16[i]);
       end
     end else begin : gen_no_enc16
       assign oneRec16 = 17'b0;
@@ -2408,17 +2433,17 @@ module DitDahA1VectorFmaOnly #(
   fNToRecFN #(8, 24) encOne32(ONE32, oneRec32);
   generate
     for (i = 0; i < 2; i = i + 1) begin : gen_enc32
-      DitDahA1FpEncode #(8, 24) eVs1(clock, advance, req_bits_vs1[32*i +: 32], vs1Rec32[i]);
-      DitDahA1FpEncode #(8, 24) eVs2(clock, advance, req_bits_vs2[32*i +: 32], vs2Rec32[i]);
-      DitDahA1FpEncode #(8, 24) eVd(clock, advance, req_bits_vd [32*i +: 32], vdRec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs1(clock, enc32, req_bits_vs1[32*i +: 32], vs1Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVs2(clock, enc32, req_bits_vs2[32*i +: 32], vs2Rec32[i]);
+      DitDahA1FpEncode #(8, 24) eVd(clock, enc32, req_bits_vd [32*i +: 32], vdRec32[i]);
     end
   endgenerate
 
   wire [64:0] vs1Rec64, vs2Rec64, vdRec64, oneRec64;
   fNToRecFN #(11, 53) encOne64(ONE64, oneRec64);
-  DitDahA1FpEncode #(11, 53) encVs1_64(clock, advance, req_bits_vs1, vs1Rec64);
-  DitDahA1FpEncode #(11, 53) encVs2_64(clock, advance, req_bits_vs2, vs2Rec64);
-  DitDahA1FpEncode #(11, 53) encVd_64(clock, advance, req_bits_vd,  vdRec64);
+  DitDahA1FpEncode #(11, 53) encVs1_64(clock, enc64, req_bits_vs1, vs1Rec64);
+  DitDahA1FpEncode #(11, 53) encVs2_64(clock, enc64, req_bits_vs2, vs2Rec64);
+  DitDahA1FpEncode #(11, 53) encVd_64(clock, enc64, req_bits_vd,  vdRec64);
 
   function automatic [1:0] decodeFmaOp(input [5:0] op);
     begin
@@ -2434,7 +2459,7 @@ module DitDahA1VectorFmaOnly #(
   reg [5:0] encodedOp;
   reg [2:0] encodedFrm;
   reg [1:0] encodedSew;
-  always @(posedge clock) if (advance) begin
+  always @(posedge clock) if (accept) begin
     {encodedOp, encodedFrm, encodedSew} <= {req_bits_op, req_bits_frm, req_bits_sew};
   end
   wire [1:0] fmaOpCode = decodeFmaOp(encodedOp);

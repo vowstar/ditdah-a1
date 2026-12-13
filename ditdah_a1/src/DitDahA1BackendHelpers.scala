@@ -460,12 +460,12 @@ object DitDahA1BackendHelpers:
         traceTrap(lane) := packet.instruction.fault
         traceCause(lane) := packet.instruction.cause
         traceTval(lane) := packet.instruction.tval
-      if parameter.enableInterrupts then
+      if parameter.enableInterrupts || parameter.enableSmrnmi then
         when(takeInterrupt) {
           tracePc(0) := resumePc.get
           traceInstruction(0) := 0.U(32)
           traceFetchTag(0) := 0.U(8)
-          traceNextPc(0) := csr.io.trapVector
+          traceNextPc(0) := io.redirectPc
           traceRd(0) := 0.U(5)
           traceRdWrite(0) := false.B
           traceValue(0) := 0.U(64)
@@ -499,7 +499,7 @@ object DitDahA1BackendHelpers:
           traceFpWrite(lane) := fpw
           traceFpValue(lane) := fpw.?(packet.value, 0.U(64))
           traceFpFlags(lane) := packet.fpFlags.getOrElse(0.U(5))
-        if parameter.enableInterrupts then
+        if parameter.enableInterrupts || parameter.enableSmrnmi then
           when(takeInterrupt) {
             traceFpWrite(0) := false.B
             traceFpValue(0) := 0.U(64)

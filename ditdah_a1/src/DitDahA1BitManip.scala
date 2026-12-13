@@ -26,6 +26,7 @@ object DitDahA1BitManip:
     (for w <- Seq(false, true); (name, function) <- Seq("rol" -> 1, "ror" -> 5) yield register(name + (if w then "w" else ""), if w then 0x3b else 0x33, function, 0x30)) ++
     Seq(shift("rori", 0x13, 5, 0x18), register("roriw", 0x1b, 5, 0x30), unary("orc.b", 0x13, 5, 0x287), unary("rev8", 0x13, 5, 0x6b8))
   val zbc = Seq(register("clmul", 0x33, 1, 5), register("clmulr", 0x33, 2, 5), register("clmulh", 0x33, 3, 5))
+  private val zcbAliases = Map("sext.b" -> 0x9c65, "zext.h" -> 0x9c69, "sext.h" -> 0x9c6d, "add.uw" -> 0x9c71)
   val zbs = for immediate <- Seq(false, true); (name, upper, function) <- Seq(("bclr", 0x24, 1), ("bext", 0x24, 5), ("binv", 0x34, 1), ("bset", 0x14, 1)) yield
     if immediate then shift(name + "i", 0x13, function, upper / 2) else register(name, 0x33, function, upper)
   def encodings(p: DitDahA1Parameter) =
@@ -34,10 +35,8 @@ object DitDahA1BitManip:
     (if p.enableZicond then Seq(register("czero.eqz", 0x33, 5, 7), register("czero.nez", 0x33, 7, 7)) else Seq.empty)
 
   def result(p: DitDahA1Parameter, in: Referable[IssuedPacket], default: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
-    val value = Wire(UInt(64))
-    value := default
-    val raw = in.decoded.instruction.instruction
-    val instruction = if p.enableC then (in.decoded.instruction.length === 2.U(3)).?(DitDahA1Compressed(raw, p), raw.asBits) else raw.asBits
+    val instruction = in.decoded.instruction.instruction.asBits
+    val compressed = p.enableC.B & (in.decoded.instruction.length === 2.U(3))
     val a = in.operand1.asBits
     val b = in.operand2.asBits
     def extend(x: Referable[Bits], sign: Boolean = false)(using Block) =
@@ -45,15 +44,27 @@ object DitDahA1BitManip:
     val immediate = (instruction.bits(6, 0) === 0x13.B(7)) | (instruction.bits(6, 0) === 0x1b.B(7))
     val amount = immediate.?(instruction.bits(25, 20), b.bits(5, 0)).asUInt
     val narrow = extend(a.bits(31, 0))
-    val counts = if p.enableZbb then (for width <- Seq(32, 64) yield
-      val leading = Wire(UInt(7)); leading := width.U(7)
-      val trailing = Wire(UInt(7)); trailing := width.U(7)
-      for i <- 0 until width do when(a.bit(i)) { leading := (width - i - 1).U(7) }
-      for i <- (0 until width).reverse do when(a.bit(i)) { trailing := i.U(7) }
-      def sum(xs: Seq[Referable[UInt]]): Referable[UInt] =
-        if xs.size == 1 then xs.head else sum(xs.take(xs.size / 2)) + sum(xs.drop(xs.size / 2))
-      val population = sum((0 until width).map(i => a.bit(i).?(1.U(7), 0.U(7))))
-      width -> Seq(leading, trailing, population)).toMap else Map.empty[Int, Seq[Referable[UInt]]]
+    val counts = if p.enableZbb then
+      case class Counts(zero: Referable[Bool], leading: Referable[Bits], trailing: Referable[Bits], pop: Referable[Bits])
+      def combine(lo: Counts, hi: Counts): Counts =
+        val sum = (0.B(1) ## lo.pop).asUInt + (0.B(1) ## hi.pop).asUInt
+        Counts(lo.zero & hi.zero,
+          hi.zero.asBits ## hi.zero.?(lo.leading, hi.leading),
+          lo.zero.asBits ## lo.zero.?(hi.trailing, lo.trailing),
+          sum.asBits.bits(lo.pop.width, 0))
+      def pairs(xs: Seq[Counts]) = xs.grouped(2).map(g => combine(g(0), g(1))).toSeq
+      val bitPairs = (0 until 32).map { i =>
+        val lo = a.bit(2 * i)
+        val hi = a.bit(2 * i + 1)
+        Counts(!lo & !hi, (!hi).asBits, (!lo).asBits, (lo & hi).asBits ## (lo ^ hi).asBits)
+      }
+      val bytes = pairs(pairs(bitPairs))
+      val words = pairs(pairs(bytes))
+      def results(c: Counts) =
+        def zeros(n: Referable[Bits]) = (c.zero.asBits ## c.zero.?(0.B(n.width), n)).asUInt
+        Seq(zeros(c.leading), zeros(c.trailing), c.pop.asUInt)
+      Map(32 -> results(words.head), 64 -> results(combine(words.head, words.last)))
+    else Map.empty[Int, Seq[Referable[UInt]]]
     val clmulProd = Option.when(p.enableZbc) {
       def xorTree(xs: Seq[Referable[Bits]]): Referable[Bits] =
         var cur = xs
@@ -66,9 +77,14 @@ object DitDahA1BitManip:
         xorTree((lo to hi).map(i => (a.bit(i) & b.bit(k - i)).asBits))
       }.reverse.reduce(_ ## _)
     }
-    for (name, mask, encoding) <- encodings(p) do
-      when(((in.decoded.operation === DitDahA1Isa.AluImmediate.U(5)) | (in.decoded.operation === DitDahA1Isa.AluRegister.U(5))) &
-        ((instruction & BigInt(mask).B(32)) === BigInt(encoding).B(32))) {
+    val alu = (in.decoded.operation === DitDahA1Isa.AluImmediate.U(5)) | (in.decoded.operation === DitDahA1Isa.AluRegister.U(5))
+    val choices =
+      for (name, mask, encoding) <- encodings(p) yield
+        val full = (instruction & BigInt(mask).B(32)) === BigInt(encoding).B(32)
+        val compact = if !p.enableZcb then false.B else zcbAliases.get(name).map { op =>
+          (instruction.bits(15, 0) & 0xfc7f.B(16)) === op.B(16)
+        }.getOrElse(false.B)
+        val hit = compressed.?(compact, full)
         val result: Referable[UInt] = name match
           case "clmul" => clmulProd.get.bits(63, 0).asUInt
           case "clmulr" => clmulProd.get.bits(126, 63).asUInt
@@ -102,6 +118,13 @@ object DitDahA1BitManip:
           case n =>
             val bit = (1.U(64) << amount).asBits.bits(63, 0)
             if n.startsWith("bclr") then (a & ~bit).asUInt else if n.startsWith("binv") then (a ^ bit).asUInt else if n.startsWith("bset") then (a | bit).asUInt else ((a.asUInt >> amount).asBits & 1.B(64)).asUInt
-        value := result
-      }
-    value
+        (hit, hit.?(result, 0.U(64)).asBits)
+    def select(xs: Seq[(Referable[Bool], Referable[Bits])]): (Referable[Bool], Referable[Bits]) =
+      if xs.size == 1 then xs.head
+      else
+        val (left, right) = xs.splitAt(xs.size / 2)
+        val (lh, ld) = select(left)
+        val (rh, rd) = select(right)
+        (lh | rh, ld | rd)
+    val (matched, data) = select(choices)
+    (alu & matched).?(data.asUInt, default)

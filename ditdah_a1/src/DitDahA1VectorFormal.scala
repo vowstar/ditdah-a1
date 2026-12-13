@@ -145,6 +145,21 @@ object DitDahA1VectorFormal:
         "vec_cover_store_snoop_pri"
       )
 
+  def vectorTopFastUnit(
+    parameter: DitDahA1Parameter,
+    valid: Referable[Bool],
+    entry: Referable[VectorDecEntry]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA1Formal.safety(parameter):
+      val nf = entry.disp.instruction.asBits.bits(31, 29).asUInt
+      DitDahA1Formal.assertActive(
+        !(valid & (entry.isFastUnitLoad | entry.isFastUnitStore)) | ((nf === 0.U(3)) & (entry.lsuNf === 0.U(3))),
+        "vtop_fast_unit_requires_nf_zero"
+      )
+
   def vectorTopDecodeLegality(
     parameter: DitDahA1Parameter,
     d1Valid: Referable[Bool],
@@ -261,11 +276,25 @@ object DitDahA1VectorFormal:
           isDiv.?((sew === 1.U(2)).?(13.U(6), (sew === 2.U(2)).?(19.U(6), 34.U(6))),
             isEstOrCmp.?(4.U(6), 3.U(6)))))
 
+      val start = accept & !isStream & legalNonStream
+      val retire = io.resp.valid & io.resp.ready
+      val due = trackActive & !io.flush & (trackCnt === trackTarget)
+      DitDahA1Formal.assertActive(!trackActive | !accept | retire, "vfp_nonstream_single_outstanding")
+      DitDahA1Formal.assertActive(!due | io.resp.valid, "vfp_nonstream_target_valid")
+      val resp = io.resp.bits
+      val payload = resp.tag.asBits ## resp.result.asBits ## resp.resultHi.asBits ##
+        resp.maskResult.asBits ## resp.byteMask.asBits ## resp.byteMaskHi.asBits ## resp.fflags.asBits
+      val stalled = RegInit(false.B)
+      val held = Reg(Bits(payload.width))
+      stalled := due & io.resp.valid & !io.resp.ready
+      when(due & io.resp.valid & !io.resp.ready) { held := payload }
+      DitDahA1Formal.assertActive(!stalled | io.flush | (io.resp.valid & (payload === held)), "vfp_nonstream_resp_stable")
+
       when(io.flush) {
         trackActive := false.B
         trackCnt := 0.U(6)
       }.otherwise {
-        when(accept & !isStream & legalNonStream) {
+        when(start & (!trackActive | retire)) {
           trackActive := true.B
           trackCnt := 1.U(6)
           trackTarget := nonStreamTarget
@@ -291,14 +320,17 @@ object DitDahA1VectorFormal:
     DitDahA1Formal.cover(parameter):
       val accept = io.req.valid & io.req.ready & !io.flush
       val op = io.req.bits.op
-      DitDahA1Formal.coverActive(accept & (op === VectorFpOp.CvtBf16W.U(6)), "vfp_cover_bf16_widen_cvt")
-      DitDahA1Formal.coverActive(accept & (op === VectorFpOp.CvtBf16N.U(6)), "vfp_cover_bf16_narrow_cvt")
-      DitDahA1Formal.coverActive(accept & (op === VectorFpOp.WmaccBf16.U(6)), "vfp_cover_bf16_wmacc")
+      if parameter.enableZvfbfmin then
+        DitDahA1Formal.coverActive(accept & (op === VectorFpOp.CvtBf16W.U(6)), "vfp_cover_bf16_widen_cvt")
+        DitDahA1Formal.coverActive(accept & (op === VectorFpOp.CvtBf16N.U(6)), "vfp_cover_bf16_narrow_cvt")
+      if parameter.enableZvfbfwma then
+        DitDahA1Formal.coverActive(accept & (op === VectorFpOp.WmaccBf16.U(6)), "vfp_cover_bf16_wmacc")
       DitDahA1Formal.coverActive(accept & (io.req.bits.sew === 1.U(2)), "vfp_cover_fp16_req")
 
   def vectorLsu(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1VectorLsuIO],
+    fast512Burst: Boolean,
     fastRespBypass: Referable[Bool],
     vrfDrainCnt: Referable[UInt],
     inWideVrfWr: Referable[Bool],
@@ -324,10 +356,27 @@ object DitDahA1VectorFormal:
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
     DitDahA1Formal.safety(parameter):
-      DitDahA1Formal.assertActive(
-        !fastRespBypass | (io.wideMem.response.valid & io.wideMem.response.ready),
-        "vlsu_fast_bypass_requires_wide_resp_fire"
-      )
+      if fast512Burst then
+        DitDahA1Formal.assertActive(
+          !fastRespBypass | (io.wideMem.response.valid & io.wideMem.response.ready),
+          "vlsu_fast_bypass_requires_wide_resp_fire"
+        )
+        val prevFlushWStreamLast = RegInit(false.B)
+        prevFlushWStreamLast := io.flush & wStreamLastFire
+        DitDahA1Formal.assertActive(
+          !prevFlushWStreamLast | inWideMemResp,
+          "vlsu_flush_wstream_last_advances_resp"
+        )
+        DitDahA1Formal.assertActive(
+          !(inGatherIdxRd & groupReadActive),
+          "vlsu_no_stale_group_read_in_gather"
+        )
+        val prevFlush = RegInit(false.B)
+        prevFlush := io.flush
+        DitDahA1Formal.assertActive(
+          !prevFlush | (!anyFastTlbValid & !splitDraining),
+          "vlsu_flush_clears_fast_tlb_and_split"
+        )
       DitDahA1Formal.assertActive(
         !io.req.ready | (vrfDrainCnt === 0.U(2)),
         "vlsu_req_ready_requires_vrf_drained"
@@ -342,22 +391,6 @@ object DitDahA1VectorFormal:
         !(prevWideVrfWr & !reqIsStore & inResp) | respSetVsDirty,
         "vec_gather_last_beat_sets_vs_dirty"
       )
-      val prevFlushWStreamLast = RegInit(false.B)
-      prevFlushWStreamLast := io.flush & wStreamLastFire
-      DitDahA1Formal.assertActive(
-        !prevFlushWStreamLast | inWideMemResp,
-        "vlsu_flush_wstream_last_advances_resp"
-      )
-      DitDahA1Formal.assertActive(
-        !(inGatherIdxRd & groupReadActive),
-        "vlsu_no_stale_group_read_in_gather"
-      )
-      val prevFlush = RegInit(false.B)
-      prevFlush := io.flush
-      DitDahA1Formal.assertActive(
-        !prevFlush | (!anyFastTlbValid & !splitDraining),
-        "vlsu_flush_clears_fast_tlb_and_split"
-      )
       if parameter.enableTranslation then
         val prevVtlbFlush = RegInit(false.B)
         prevVtlbFlush := vtlbFlush
@@ -365,21 +398,24 @@ object DitDahA1VectorFormal:
           !prevVtlbFlush | (!anyVtlbValid & !anyFastTlbValid & !vtlbRefillOk & !anyFastSplitValid),
           "vlsu_vtlb_flush_clears_all"
         )
-        DitDahA1Formal.assertActive(
-          !(vtlbFlush & fastLaunchGo),
-          "vlsu_vtlb_flush_suppresses_fast_launch"
-        )
+        if fast512Burst then
+          DitDahA1Formal.assertActive(
+            !(vtlbFlush & fastLaunchGo),
+            "vlsu_vtlb_flush_suppresses_fast_launch"
+          )
         DitDahA1Formal.assertActive(!vtlbRoStoreHit, "vlsu_vtlb_no_ro_store_hit")
         DitDahA1Formal.assertActive(!vtlbCrossPrivHit, "vlsu_vtlb_no_cross_priv_hit")
 
     DitDahA1Formal.cover(parameter):
-      DitDahA1Formal.coverActive(fastRespBypass, "vlsu_cover_fast_resp_bypass")
-      val prevWideVrfWrCov = RegInit(false.B)
-      prevWideVrfWrCov := inWideVrfWr & !io.flush
-      DitDahA1Formal.coverActive(
-        prevWideVrfWrCov & !reqIsStore & inResp & respSetVsDirty,
-        "vec_cover_wide_wr_to_resp_dirty"
-      )
+      if fast512Burst then
+        DitDahA1Formal.coverActive(fastRespBypass, "vlsu_cover_fast_resp_bypass")
+      if parameter.hasNativeVectorMemory then
+        val prevWideVrfWrCov = RegInit(false.B)
+        prevWideVrfWrCov := inWideVrfWr & !io.flush
+        DitDahA1Formal.coverActive(
+          prevWideVrfWrCov & !reqIsStore & inResp & respSetVsDirty,
+          "vec_cover_wide_wr_to_resp_dirty"
+        )
       if parameter.enableTranslation then
         val prevVtlbFlushCov = RegInit(false.B)
         prevVtlbFlushCov := vtlbFlush
