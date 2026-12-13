@@ -226,6 +226,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       axi.ar.bits.cache := 0.U(4)
       axi.ar.bits.prot := 0.U(3)
       axi.ar.bits.qos := 0.U(4)
+      axi.ar.bits.region.foreach(_ := 0.U(4))
       axi.r.ready := sbState === 2.U(3)
       axi.aw.valid := (sbState === 3.U(3)) & !sbAwDone
       axi.aw.bits.addr := sbAddr.asBits.bits(parameter.physicalAddressBits - 1, 0).asUInt
@@ -237,6 +238,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       axi.aw.bits.cache := 0.U(4)
       axi.aw.bits.prot := 0.U(3)
       axi.aw.bits.qos := 0.U(4)
+      axi.aw.bits.region.foreach(_ := 0.U(4))
       axi.w.valid := (sbState === 3.U(3)) & !sbWDone
       axi.w.bits.data := (sbData << sbShift).asBits.bits(63, 0).asUInt
       axi.w.bits.strb := (sbStrbBase << sbAddr.asBits.bits(2, 0).asUInt).asBits.bits(7, 0).asUInt

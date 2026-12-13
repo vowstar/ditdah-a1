@@ -997,11 +997,11 @@ int main(int argc, char** argv) {{
     if (!f) {{ fprintf(stderr, "Cannot open binary\\n"); return 1; }}
     f.read(reinterpret_cast<char*>(mem.data()), mem.size());
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     dut->axi_ar_ready = 1; dut->axi_aw_ready = 1; dut->axi_w_ready = 1;
     dut->axi_r_valid = 0; dut->axi_b_valid = 0;
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::deque<ReadTxn> rd_q;
     bool wr_active = false, b_pend = false, wr_lock = false, wr_excl_ok = false, b_excl_ok = false;
@@ -1011,7 +1011,7 @@ int main(int argc, char** argv) {{
     int max_rd_inflight = 0;
 
     for (uint64_t cyc = 0; cyc < 500000; cyc++) {{
-        dut->timeTick = ((cyc & 7) == 0) ? 1 : 0;
+        dut->timeTick_tick = ((cyc & 7) == 0) ? 1 : 0;
         dut->axi_ar_ready = (rd_q.size() < 8) ? 1 : 0;
         dut->axi_aw_ready = (!wr_active && !b_pend) ? 1 : 0;
         dut->axi_w_ready = wr_active ? 1 : 0;
@@ -1034,7 +1034,7 @@ int main(int argc, char** argv) {{
         dut->axi_b_bits_id = b_id;
         dut->axi_b_bits_resp = b_excl_ok ? 1 : 0;
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         bool ar_fire = dut->axi_ar_valid && dut->axi_ar_ready;
         uint64_t ar_addr = dut->axi_ar_bits_addr;
         uint32_t ar_id = dut->axi_ar_bits_id, ar_len = dut->axi_ar_bits_len;
@@ -1051,7 +1051,7 @@ int main(int argc, char** argv) {{
         for (int w = 0; w < 8; w++) w_words[w] = dut->axi_w_bits_data[w];
         bool b_fire = dut->axi_b_valid && dut->axi_b_ready;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
 
         for (auto& t : rd_q) if (t.delay > 0) t.delay--;
         if (ar_fire) {{

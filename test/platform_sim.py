@@ -110,8 +110,8 @@ def stage_core_platform(work: Path) -> Path:
 
     # Firmware resides at runtime resetVector 0x1000 (compile-time resetVector is 0x0).
     # Mailbox at 0x10000000:
-    #   write 0x1 -> ask TB to assert supervisorExternal_0 = 1
-    #   write 0x2 -> ask TB to drop supervisorExternal_0 = 0
+    #   write 0x1 -> ask TB to assert seip_lines = 1
+    #   write 0x2 -> ask TB to drop seip_lines = 0
     #   write 0x3 -> firmware about to enter WFI (TB verifies hartSleep_0 == 1 then wakes via SEIP)
     #   write 0xCAFE0000 -> PASS; 0xBAD00000 | code -> FAIL
     asm = r"""
@@ -227,22 +227,20 @@ int main(int argc, char** argv) {
     if (n == 0) { fprintf(stderr, "Empty bin\n"); return 2; }
 
     VDitDahA1 dut;
-    dut.reset = 1;
-    dut.clock = 0;
-    dut.timeTick = 0;
-    dut.interrupts_0_software = 0;
-    dut.interrupts_0_timer = 0;
-    dut.interrupts_0_external = 0;
-    dut.supervisorExternal_0 = 0;
+    dut.reset_reset = 1;
+    dut.clock_clock = 0;
+    dut.timeTick_tick = 0;
+    dut.meip_lines = 0;
+    dut.seip_lines = 0;
     dut.resetVector_0 = 0x1000ULL;
 
     auto tick = [&]() {
-        dut.clock = 0; dut.eval();
-        dut.clock = 1; dut.eval();
+        dut.clock_clock = 0; dut.eval();
+        dut.clock_clock = 1; dut.eval();
     };
 
     for (int i = 0; i < 6; i++) tick();
-    dut.reset = 0;
+    dut.reset_reset = 0;
 
     bool rd_act = false; uint64_t rd_addr = 0; int rd_beats = 0, rd_id = 0;
     bool wr_act = false; uint64_t wr_addr = 0; int wr_id = 0; bool b_pend = false;
@@ -256,16 +254,16 @@ int main(int argc, char** argv) {
     // Generate 5 slow async timeTick pulses (each held high 4 cycles, low 4 cycles)
     for (int cyc = 0; cyc < 40000; cyc++) {
         if (cyc >= 20 && cyc < 100) {
-            dut.timeTick = (((cyc - 20) / 4) % 2 == 0) ? 1 : 0;
+            dut.timeTick_tick = (((cyc - 20) / 4) % 2 == 0) ? 1 : 0;
         } else {
-            dut.timeTick = 0;
+            dut.timeTick_tick = 0;
         }
 
         if (wfi_armed && dut.hartSleep_0) {
             saw_sleep = true;
             wfi_sleep_delay++;
             if (wfi_sleep_delay >= 4) {
-                dut.supervisorExternal_0 = 1;
+                dut.seip_lines = 1;
                 wfi_armed = false;
             }
         }
@@ -287,7 +285,7 @@ int main(int argc, char** argv) {
         dut.axi_b_bits_resp = 0;
         dut.axi_b_bits_id = wr_id;
 
-        dut.clock = 0; dut.eval();
+        dut.clock_clock = 0; dut.eval();
         bool ar_fire = dut.axi_ar_valid && dut.axi_ar_ready;
         uint64_t ar_a = dut.axi_ar_bits_addr;
         int ar_l = dut.axi_ar_bits_len;
@@ -302,7 +300,7 @@ int main(int argc, char** argv) {
         bool w_last = dut.axi_w_bits_last;
         bool b_fire = dut.axi_b_valid && dut.axi_b_ready;
 
-        dut.clock = 1; dut.eval();
+        dut.clock_clock = 1; dut.eval();
 
         if (r_fire) {
             if (rd_beats == 0) rd_act = false;
@@ -319,8 +317,8 @@ int main(int argc, char** argv) {
             if (wr_addr == 0x10000000ULL) {
                 uint32_t cmd = (uint32_t)(w_d & 0xffffffffULL);
                 last_cmd = cmd;
-                if (cmd == 1) dut.supervisorExternal_0 = 1;
-                else if (cmd == 2) dut.supervisorExternal_0 = 0;
+                if (cmd == 1) dut.seip_lines = 1;
+                else if (cmd == 2) dut.seip_lines = 0;
                 else if (cmd == 3) { wfi_armed = true; wfi_sleep_delay = 0; }
                 else if (cmd == 0xCAFE0000U || (cmd & 0xFFF00000U) == 0xBAD00000U) result = cmd;
             } else if (wr_addr < mem.size()) {

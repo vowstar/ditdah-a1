@@ -643,8 +643,8 @@ int main() {{
         }}
     }};
 
-    dut->reset = 1;
-    dut->timeTick = 0;
+    dut->reset_reset = 1;
+    dut->timeTick_tick = 0;
     dut->axi_ar_ready = 1; dut->axi_aw_ready = 1; dut->axi_w_ready = 1;
     dut->axi_r_valid = 0; dut->axi_b_valid = 0;
     dut->mmioAxi_ar_ready = 1; dut->mmioAxi_aw_ready = 1; dut->mmioAxi_w_ready = 1;
@@ -653,13 +653,13 @@ int main() {{
     dut->dmaAxi_r_ready = 1; dut->dmaAxi_b_ready = 1;
 
     for (int i = 0; i < 8; i++) {{
-        dut->clock = 0; dut->eval();
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 0; dut->eval();
+        dut->clock_clock = 1; dut->eval();
     }}
-    dut->reset = 0;
+    dut->reset_reset = 0;
 
     for (uint64_t cyc = 0; cyc < 200000; cyc++) {{
-        dut->timeTick = ((cyc & 31) == 0) ? 1 : 0;
+        dut->timeTick_tick = ((cyc & 31) == 0) ? 1 : 0;
 
         // Drive DRAM AXI4 slave (multi-slot AR + multi-slot AW with OOO B responses!)
         dut->axi_ar_ready = (mem_rds.size() < 8) ? 1 : 0;
@@ -717,8 +717,8 @@ int main() {{
         // Drive DMA master: issue ALL commands in current batch back-to-back to saturate multi-outstanding slots!
         dut->dmaAxi_ar_valid = 0; dut->dmaAxi_aw_valid = 0; dut->dmaAxi_w_valid = 0;
         dut->dmaAxi_r_ready = 1; dut->dmaAxi_b_ready = 1;
-        dut->dmaAxi_ar_bits_lock = 0; dut->dmaAxi_ar_bits_prot = 0; dut->dmaAxi_ar_bits_cache = 0;
-        dut->dmaAxi_aw_bits_lock = 0; dut->dmaAxi_aw_bits_prot = 0; dut->dmaAxi_aw_bits_cache = 0;
+        dut->dmaAxi_ar_bits_lock = 0; dut->dmaAxi_ar_bits_prot = 0; dut->dmaAxi_ar_bits_cache = 0; dut->dmaAxi_ar_bits_region = 0;
+        dut->dmaAxi_aw_bits_lock = 0; dut->dmaAxi_aw_bits_prot = 0; dut->dmaAxi_aw_bits_cache = 0; dut->dmaAxi_aw_bits_region = 0;
         for (int w = 0; w < 8; w++) dut->dmaAxi_w_bits_data[w] = 0;
         dut->dmaAxi_w_bits_strb = 0; dut->dmaAxi_w_bits_last = 0;
 
@@ -762,7 +762,7 @@ int main() {{
             dut->dmaAxi_w_bits_last = (c.w_sent + 1 == c.w_data.size()) ? 1 : 0;
         }}
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
 
         // Sample handshakes before posedge
         bool ar_f = dut->axi_ar_valid && dut->axi_ar_ready;
@@ -796,7 +796,7 @@ int main() {{
         bool db_f = dut->dmaAxi_b_valid && dut->dmaAxi_b_ready;
         uint32_t db_id = dut->dmaAxi_b_bits_id, db_resp = dut->dmaAxi_b_bits_resp;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
 
         // Update DRAM slave
         for (auto &r : mem_rds) if (r.delay > 0) r.delay--;
@@ -1162,15 +1162,15 @@ int main() {{
     uint64_t ar_count = 0;
     uint64_t device_ar_count = 0;
 
-    dut->reset = 1;
-    dut->timeTick = 0;
+    dut->reset_reset = 1;
+    dut->timeTick_tick = 0;
     dut->axi_ar_ready = 1; dut->axi_aw_ready = 1; dut->axi_w_ready = 1;
     dut->axi_r_valid = 0; dut->axi_b_valid = 0;
-    for (int i = 0; i < 8; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 8; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     for (uint64_t cyc = 0; cyc < 200000; cyc++) {{
-        dut->timeTick = ((cyc & 31) == 0) ? 1 : 0;
+        dut->timeTick_tick = ((cyc & 31) == 0) ? 1 : 0;
         dut->axi_ar_ready = (rds.size() < 8) ? 1 : 0;
         dut->axi_aw_ready = !wr_act && !b_pend;
         dut->axi_w_ready = wr_act;
@@ -1198,7 +1198,7 @@ int main() {{
         dut->axi_b_bits_id = b_id;
         dut->axi_b_bits_resp = 0;
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
 
         bool ar_f = dut->axi_ar_valid && dut->axi_ar_ready;
         uint64_t ar_a = dut->axi_ar_bits_addr; uint32_t ar_i = dut->axi_ar_bits_id; uint32_t ar_l = dut->axi_ar_bits_len;
@@ -1210,7 +1210,7 @@ int main() {{
         bool w_la = dut->axi_w_bits_last;
         bool b_f = dut->axi_b_valid && dut->axi_b_ready;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
 
         for (auto &r : rds) if (r.delay > 0) r.delay--;
         if (ar_f) {{

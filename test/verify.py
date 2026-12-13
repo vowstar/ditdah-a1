@@ -524,7 +524,7 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
     (directory / 'retire_bindings.svh').write_text('\n'.join(retirement) + '\n')
     if top == 'core_tb':
         if external_time:
-            ports.append('.timeValue(counter_time),')
+            ports.append('.timeValue_value(counter_time),')
         bindings.append(axi_cache_attributes(parameters))
         devices = ' || '.join(f"(request.address >= 64'd{int(region['base'])} && request.address < 64'd{int(region['base']) + int(region['size'])})"
                              for region in parameters['memoryRegions'] if region['device']) or "1'b0"
@@ -552,12 +552,15 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
                         bindings.append(f'assign {channel}s[{index}].{field} = {physical}_{channel}_bits_{field};')
                 bindings.append(f'assign requests[{index}].pbmt = ' + (f'{physical}_request_bits_pbmt;' if parameters.get('enableSvpbmt') else "2'b0;"))
             if interrupts:
-                ports += [f'.interrupts_{hart}_{name}(irq_by_hart[{hart}][{index}]),'
-                          for index, name in enumerate(('software', 'timer', 'external'))]
                 bindings += [f'assign effective_irq[{hart}][{index}] = {core}.interrupts_{name};'
                              for index, name in enumerate(('software', 'timer', 'external'))]
+        if interrupts:
+            ports.append('.meip_lines({' + ', '.join(f'irq_by_hart[{h}][2]' for h in reversed(range(harts))) + '}),')
+            if local_base is None:
+                ports.append('.msip_lines({' + ', '.join(f'irq_by_hart[{h}][0]' for h in reversed(range(harts))) + '}),')
+                ports.append('.mtip_lines({' + ', '.join(f'irq_by_hart[{h}][1]' for h in reversed(range(harts))) + '}),')
         if local_base is not None:
-            ports.append('.timeTick(local_tick),')
+            ports.append('.timeTick_tick(local_tick),')
             instances = re.findall(r'\bDitDahA1LocalInterrupts\s+(\w+)\s*\(', (rtl / 'DitDahA1MemoryFabric.sv').read_text())
             assert len(instances) == 1, 'Missing local interrupt instance'
             device = f'dut.fabric.{instances[0]}'
@@ -2539,7 +2542,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 expected_levels, wake_mask = 0, 0
                 next_sstc = MASK + 1
                 for hart, model in enumerate(models):
-                    levels = (device.levels(hart) if device is not None else 0) | ((external >> (3 * hart)) & 7)
+                    levels = (device.levels(hart) | ((external >> (3 * hart)) & 4)) if device is not None else ((external >> (3 * hart)) & 7)
                     expected_levels |= levels << (3 * hart)
                     model.set_interrupts(levels)
                     wake[hart] = bool(model.csrs[0x304] & model.read_csr(0x344))

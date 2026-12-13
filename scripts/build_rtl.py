@@ -17,7 +17,7 @@ from artifact_cache import artifact, cache_key, copy_file, digest, measure, tool
 
 def source_hashes():
     paths = sorted(Path("ditdah_a1/src").rglob("*.scala")) + sorted(p for p in Path("rtl").rglob("*") if p.is_file()) + [
-        Path(name) for name in ("flake.nix", "flake.lock", "nix/stable-toolchain.nix", "scripts/build_rtl.py", "scripts/artifact_cache.py")]
+        Path(name) for name in ("flake.nix", "flake.lock", "scripts/build_rtl.py", "scripts/artifact_cache.py")]
     return {str(path): digest(path) for path in paths}
 
 

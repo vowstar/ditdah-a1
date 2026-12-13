@@ -1463,16 +1463,16 @@ int main(int argc, char** argv) {
   }
   VDitDahA1 dut;
   auto step = [&]() {
-    dut.clock = 0; dut.eval();
-    dut.clock = 1; dut.eval();
+    dut.clock_clock = 0; dut.eval();
+    dut.clock_clock = 1; dut.eval();
   };
 
-  dut.reset = 1;
+  dut.reset_reset = 1;
   dut.axi_aw_ready = 1; dut.axi_w_ready = 1; dut.axi_ar_ready = 1;
   dut.axi_b_valid = 0; dut.axi_b_bits_resp = 0; dut.axi_b_bits_id = 0;
   dut.axi_r_valid = 0; dut.axi_r_bits_resp = 0; dut.axi_r_bits_id = 0; dut.axi_r_bits_last = 0;
   for (int i = 0; i < 4; ++i) step();
-  dut.reset = 0;
+  dut.reset_reset = 0;
 
   bool r_active = false, w_addr_done = false, w_data_done = false, b_pend = false;
   uint64_t r_addr = 0, w_addr = 0;
@@ -1503,7 +1503,7 @@ int main(int argc, char** argv) {
         dut.axi_r_bits_data[w] = word;
       }
     }
-    dut.clock = 0; dut.eval();
+    dut.clock_clock = 0; dut.eval();
     bool ar_fire = dut.axi_ar_valid && dut.axi_ar_ready;
     bool r_fire = dut.axi_r_valid && dut.axi_r_ready;
     bool aw_fire = dut.axi_aw_valid && dut.axi_aw_ready;
@@ -1519,7 +1519,7 @@ int main(int argc, char** argv) {
     for (int w = 0; w < 4; ++w) w_data[w] = dut.axi_w_bits_data[w];
     bool w_last = dut.axi_w_bits_last;
 
-    dut.clock = 1; dut.eval();
+    dut.clock_clock = 1; dut.eval();
     ++cycles;
 
     if (r_fire) {

@@ -418,6 +418,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     io.axi.ar.bits.cache := arIsLine.?(14.U(4), arDev.?(0.U(4), 2.U(4)))
     io.axi.ar.bits.prot := (arReq.fetch.asBits ## 0.B(1) ## arReq.privileged.asBits).asUInt
     io.axi.ar.bits.qos := 0.U(4)
+    io.axi.ar.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
     when(arAny) {
       when(io.axi.ar.ready) {
         arLock := false.B
@@ -490,6 +491,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     io.axi.aw.bits.cache := awIsLine.?(6.U(4), awDev.?(0.U(4), 2.U(4)))
     io.axi.aw.bits.prot := (0.B(2) ## awReq.privileged.asBits).asUInt
     io.axi.aw.bits.qos := 0.U(4)
+    io.axi.aw.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 
     // AW-ordered W-channel FIFO (guarantees strict AXI4 AW-to-W beat ordering with zero bubbles!)
     val axiWFifo = Seq.fill(writeSlots)(RegInit(0.U(wrSlotBits)))
@@ -608,6 +610,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.ar.bits.cache := mCache
       mm.ar.bits.prot := (mr.fetch.asBits ## 0.B(1) ## mr.privileged.asBits).asUInt
       mm.ar.bits.qos := 0.U(4)
+      mm.ar.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
       when((ms === 2.U(3)) & mm.ar.ready) { ms := 3.U(3) }
 
       mm.r.ready := ms === 3.U(3)
@@ -627,6 +630,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.aw.bits.cache := mCache
       mm.aw.bits.prot := (0.B(2) ## mr.privileged.asBits).asUInt
       mm.aw.bits.qos := 0.U(4)
+      mm.aw.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 
       mm.w.valid := (ms === 4.U(3)) & !mWDone
       mm.w.bits.data := (md << mShift).asBits.bits(axiBits - 1, 0).asUInt

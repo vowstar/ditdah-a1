@@ -247,11 +247,11 @@ int main(int argc, char** argv) {{
     uint64_t seed = 0x1122334455667788ULL;
     memcpy(&mem[0x20000], &seed, 8);
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     dut->axi_ar_ready = 1; dut->axi_aw_ready = 1; dut->axi_w_ready = 1;
     dut->axi_r_valid = 0; dut->axi_b_valid = 0;
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::deque<RdTxn> rd_q;
     bool wr_act = false, b_pend = false;
@@ -259,7 +259,7 @@ int main(int argc, char** argv) {{
     uint64_t burst_aw = 0, total_aw = 0, ar_set_a = 0;
 
     for (uint64_t cyc = 0; cyc < 50000; cyc++) {{
-        dut->timeTick = ((cyc & 7) == 0);
+        dut->timeTick_tick = ((cyc & 7) == 0);
         dut->axi_ar_ready = (rd_q.size() < 4);
         dut->axi_aw_ready = (!wr_act && !b_pend);
         dut->axi_w_ready = wr_act;
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {{
         dut->axi_b_bits_id = b_id;
         dut->axi_b_bits_resp = 0;
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         bool ar_fire = dut->axi_ar_valid && dut->axi_ar_ready;
         uint64_t ar_a = dut->axi_ar_bits_addr; uint32_t ar_i = dut->axi_ar_bits_id, ar_l = dut->axi_ar_bits_len;
         bool r_fire = dut->axi_r_valid && dut->axi_r_ready;
@@ -293,7 +293,7 @@ int main(int argc, char** argv) {{
         uint32_t w_words[8]; for (int w = 0; w < 8; w++) w_words[w] = dut->axi_w_bits_data[w];
         bool b_fire = dut->axi_b_valid && dut->axi_b_ready;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
 
         for (auto& t : rd_q) if (t.delay > 0) t.delay--;
         if (ar_fire) {{
@@ -535,12 +535,12 @@ int main(int argc, char** argv) {{
     f.read(reinterpret_cast<char*>(mem.data()), mem.size());
     uint64_t mmio_regs[16] = {{0}};
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     dut->axi_ar_ready = 1; dut->axi_aw_ready = 1; dut->axi_w_ready = 1;
     dut->axi_r_valid = 0; dut->axi_b_valid = 0;
     {mmio_init}
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::deque<RdTxn> rd_q;
     bool wr_act = false, b_pend = false;
@@ -552,7 +552,7 @@ int main(int argc, char** argv) {{
     int m_rd_delay = 0, m_wr_delay = 0;
 
     for (uint64_t cyc = 0; cyc < 150000; cyc++) {{
-        dut->timeTick = ((cyc & 7) == 0);
+        dut->timeTick_tick = ((cyc & 7) == 0);
         dut->axi_ar_ready = (rd_q.size() < 4);
         dut->axi_aw_ready = (!wr_act && !b_pend);
         dut->axi_w_ready = wr_act;
@@ -584,7 +584,7 @@ int main(int argc, char** argv) {{
         dut->axi_b_bits_resp = 0;
         {mmio_drive}
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         bool ar_fire = dut->axi_ar_valid && dut->axi_ar_ready;
         uint64_t ar_a = dut->axi_ar_bits_addr; uint32_t ar_i = dut->axi_ar_bits_id, ar_l = dut->axi_ar_bits_len;
         bool r_fire = dut->axi_r_valid && dut->axi_r_ready;
@@ -596,7 +596,7 @@ int main(int argc, char** argv) {{
         bool b_fire = dut->axi_b_valid && dut->axi_b_ready;
         {mmio_sample}
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
 
         for (auto& t : rd_q) if (t.delay > 0) t.delay--;
         if (b_pend && wr_delay > 0) wr_delay--;
@@ -823,11 +823,11 @@ int main(int argc, char** argv) {{
     if (!f) {{ fprintf(stderr, "Missing bin\\n"); return 1; }}
     f.read(reinterpret_cast<char*>(mem.data()), mem.size());
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     dut->axi_ar_ready = 1; dut->axi_aw_ready = 1; dut->axi_w_ready = 1;
     dut->axi_r_valid = 0; dut->axi_b_valid = 0;
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::deque<RdTxn> rd_q;
     bool wr_act = false, b_pend = false;
@@ -836,7 +836,7 @@ int main(int argc, char** argv) {{
     int sleep_drain = 0;
 
     for (uint64_t cyc = 0; cyc < 100000; cyc++) {{
-        dut->timeTick = ((cyc & 7) == 0);
+        dut->timeTick_tick = ((cyc & 7) == 0);
         dut->axi_ar_ready = (rd_q.size() < 4);
         dut->axi_aw_ready = (!wr_act && !b_pend);
         dut->axi_w_ready = wr_act;
@@ -854,7 +854,7 @@ int main(int argc, char** argv) {{
         dut->axi_b_bits_id = b_id;
         dut->axi_b_bits_resp = 0;
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         bool ar_f = dut->axi_ar_valid && dut->axi_ar_ready;
         uint64_t ar_a = dut->axi_ar_bits_addr; uint32_t ar_i = dut->axi_ar_bits_id, ar_l = dut->axi_ar_bits_len;
         bool r_f = dut->axi_r_valid && dut->axi_r_ready;
@@ -865,7 +865,7 @@ int main(int argc, char** argv) {{
         {write_sample}
         bool b_f = dut->axi_b_valid && dut->axi_b_ready;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
 
         if (ar_f) rd_q.push_back({{ar_a, ar_i, ar_l, 0}});
         if (r_f) {{
@@ -1143,10 +1143,10 @@ int main(int argc, char** argv) {{
         }}
     }}
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     {init_c}
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::deque<RdTxn> rd_q[{ports}];
     int r_cool[{ports}] = {{0}};
@@ -1158,11 +1158,11 @@ int main(int argc, char** argv) {{
     uint64_t first_data_ar_cyc = 0, last_data_r_cyc = 0, data_ar_cnt = 0, data_r_beats = 0;
 
     for (uint64_t cyc = 0; cyc < 300000; cyc++) {{
-        dut->timeTick = ((cyc & 7) == 0);
+        dut->timeTick_tick = ((cyc & 7) == 0);
         {drive_c}
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         {sample_c}
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
         {update_c}
 
         if (dut->status_trap) {{ fprintf(stderr, "FAIL: Trap at %llu\\n", (unsigned long long)cyc); return 2; }}
@@ -1351,14 +1351,14 @@ int main(int argc, char** argv) {{
     if (!f) {{ fprintf(stderr, "Missing bin\\n"); return 1; }}
     f.read(reinterpret_cast<char*>(mem.data()), mem.size());
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     {init_c}
     dut->mmioAxi_ar_ready = 1; dut->mmioAxi_aw_ready = 1; dut->mmioAxi_w_ready = 1;
     dut->mmioAxi_r_valid = 0; dut->mmioAxi_b_valid = 0;
     dut->dmaAxi_ar_valid = 0; dut->dmaAxi_aw_valid = 0; dut->dmaAxi_w_valid = 0;
     dut->dmaAxi_r_ready = 1; dut->dmaAxi_b_ready = 1;
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::deque<RdTxn> rd_q[{ports}];
     int r_cool[{ports}] = {{0}};
@@ -1390,7 +1390,7 @@ int main(int argc, char** argv) {{
     bool dma_rd_ok = false, slverr_rd_ok = false, slverr_wr_ok = false;
 
     for (uint64_t cyc = 0; cyc < 250000; cyc++) {{
-        dut->timeTick = ((cyc & 7) == 0);
+        dut->timeTick_tick = ((cyc & 7) == 0);
         {drive_c}
 
         // Drive MMIO responder
@@ -1416,9 +1416,9 @@ int main(int argc, char** argv) {{
         dut->dmaAxi_ar_valid = 0; dut->dmaAxi_aw_valid = 0; dut->dmaAxi_w_valid = 0;
         dut->dmaAxi_r_ready = 1; dut->dmaAxi_b_ready = 1;
         dut->dmaAxi_ar_bits_id = 1; dut->dmaAxi_ar_bits_size = 5; dut->dmaAxi_ar_bits_burst = 1;
-        dut->dmaAxi_ar_bits_lock = 0; dut->dmaAxi_ar_bits_prot = 0; dut->dmaAxi_ar_bits_cache = 0;
+        dut->dmaAxi_ar_bits_lock = 0; dut->dmaAxi_ar_bits_prot = 0; dut->dmaAxi_ar_bits_cache = 0; dut->dmaAxi_ar_bits_region = 0;
         dut->dmaAxi_aw_bits_id = 2; dut->dmaAxi_aw_bits_size = 5; dut->dmaAxi_aw_bits_burst = 1;
-        dut->dmaAxi_aw_bits_lock = 0; dut->dmaAxi_aw_bits_prot = 0; dut->dmaAxi_aw_bits_cache = 0;
+        dut->dmaAxi_aw_bits_lock = 0; dut->dmaAxi_aw_bits_prot = 0; dut->dmaAxi_aw_bits_cache = 0; dut->dmaAxi_aw_bits_region = 0;
         for (int w = 0; w < 8; w++) dut->dmaAxi_w_bits_data[w] = 0;
         dut->dmaAxi_w_bits_strb = 0; dut->dmaAxi_w_bits_last = 1;
 
@@ -1476,7 +1476,7 @@ int main(int argc, char** argv) {{
             dut->dmaAxi_w_bits_strb = 0xFFU;
         }}
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         {sample_c}
         bool mar_f = dut->mmioAxi_ar_valid && dut->mmioAxi_ar_ready;
         uint64_t mar_a = dut->mmioAxi_ar_bits_addr; uint32_t mar_i = dut->mmioAxi_ar_bits_id;
@@ -1496,7 +1496,7 @@ int main(int argc, char** argv) {{
         bool db_f = dut->dmaAxi_b_valid && dut->dmaAxi_b_ready;
         uint32_t db_resp = dut->dmaAxi_b_bits_resp;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
         {update_c}
 
         // Update MMIO

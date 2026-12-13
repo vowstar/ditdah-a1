@@ -933,8 +933,8 @@ def make_axi_sim_cpp(axi_data_bits: int, mailbox_addr: int, max_cycles: int, rea
     beat_bytes = axi_data_bits // 8
     words32 = axi_data_bits // 32
     addr_mask = beat_bytes - 1
-    time_tick_init = "    dut->timeTick = 0;\n" if has_time_tick else ""
-    time_tick_step = "        dut->timeTick = ((cyc & 7) == 0) ? 1 : 0;\n" if has_time_tick else ""
+    time_tick_init = "    dut->timeTick_tick = 0;\n" if has_time_tick else ""
+    time_tick_step = "        dut->timeTick_tick = ((cyc & 7) == 0) ? 1 : 0;\n" if has_time_tick else ""
     strb_expr = (
         f"uint64_t strb = dut->axi_w_bits_strb;"
         if beat_bytes <= 8
@@ -976,17 +976,17 @@ int main(int argc, char** argv) {{
         return v;
     }};
 
-    dut->reset = 1;
+    dut->reset_reset = 1;
 {time_tick_init}    dut->axi_ar_ready = 1;
     dut->axi_aw_ready = 1;
     dut->axi_w_ready = 1;
     dut->axi_r_valid = 0;
     dut->axi_b_valid = 0;
     for (int i = 0; i < 6; i++) {{
-        dut->clock = 0; dut->eval();
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 0; dut->eval();
+        dut->clock_clock = 1; dut->eval();
     }}
-    dut->reset = 0;
+    dut->reset_reset = 0;
 
     std::deque<ReadTxn> rd_q;
     bool wr_active = false;
@@ -1024,7 +1024,7 @@ int main(int argc, char** argv) {{
         dut->axi_b_bits_id = b_id;
         dut->axi_b_bits_resp = b_resp;
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
 
         bool ar_fire = dut->axi_ar_valid && dut->axi_ar_ready;
         bool r_fire = dut->axi_r_valid && dut->axi_r_ready;
@@ -1081,7 +1081,7 @@ int main(int argc, char** argv) {{
         for (auto& t : rd_q) if (t.delay > 0) t.delay--;
         if (b_pend && b_delay > 0) b_delay--;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
         if (dut->status_trap) trap_cnt++;
 
         uint64_t magic = read64(mbox + 56);

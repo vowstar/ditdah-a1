@@ -10059,8 +10059,8 @@ endmodule''', 1)
                 checks[cover_index:cover_index+1] = [('cover-global', before, after)] + [(f'cover-harts-{hart}', before, after) for hart in range(0, manifest['parameters']['hartCount'], 4)]
             original = sources[module + '.sv']
             if read_slots > 1:
-                selected = re.findall(r'addressNext <=[^;]+;', original)[-1]
-                checks.append(('mutation-schedule', selected, 'addressNext <= 0;'))
+                selected = re.findall(r'address(?:Next|Slot) <=[^;]+;', original)[-1]
+                checks.append(('mutation-schedule', selected, selected.split('<=', 1)[0] + '<= 0;'))
             shifted = re.search(r'wire\s+\[[^]]+\]\s+shifted\s*=[^;]+;', original).group()
             offset = re.search(r'request_address\[[^]]+\]', shifted).group()
             checks.append(('mutation-lane', shifted, shifted.replace(offset, "6'h0")))

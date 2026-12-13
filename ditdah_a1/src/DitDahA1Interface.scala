@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 package com.vowstar.ditdah.a1
 
+import com.vowstar.ditdah.protocol.{ClockBundle, IrqLinesBundle, PulseBundle, ResetActiveBundle, ResetBundle, ResetRequestBundle, TimeValueBundle}
 import me.jiuyang.zaozi.*
 import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
@@ -303,19 +304,21 @@ class TriggerCsrPort extends Bundle:
   val csrHit = Flipped(Bool())
   val csrReadData = Flipped(UInt(64))
 class DitDahA1IO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
-  val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
+  val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(new TimeValueBundle))
   val jtag = Option.when(parameter.enableJtag)(Aligned(new JtagPort))
-  val systemReset = Option.when(parameter.enableJtag)(Flipped(Bool()))
+  val systemReset = Option.when(parameter.enableJtag)(Flipped(new ResetRequestBundle))
   // Reset attached AXI peers with the same non-debug reset domain.
-  val systemResetActive = Option.when(parameter.enableJtag)(Aligned(Bool()))
+  val systemResetActive = Option.when(parameter.enableJtag)(Aligned(new ResetActiveBundle))
   val sbaAxi = Option.when(parameter.enableDebugSba)(Aligned(new AxiBundle(AxiParameter(parameter.physicalAddressBits, 64, 1))))
   val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(parameter.hartCount, new HwTracePort)))
-  val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
-  val interrupts = Option.when(parameter.enableInterrupts)(Flipped(Vec(parameter.hartCount, new InterruptBundle)))
-  val supervisorExternal = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(Vec(parameter.hartCount, Bool())))
+  val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(new PulseBundle))
+  val meip = Option.when(parameter.enableInterrupts)(Flipped(new IrqLinesBundle(parameter.hartCount)))
+  val seip = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(new IrqLinesBundle(parameter.hartCount)))
+  val msip = Option.when(parameter.enableInterrupts && parameter.localInterruptBase.isEmpty)(Flipped(new IrqLinesBundle(parameter.hartCount)))
+  val mtip = Option.when(parameter.enableInterrupts && parameter.localInterruptBase.isEmpty)(Flipped(new IrqLinesBundle(parameter.hartCount)))
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(parameter.hartCount, UInt(64))))
-  val clock = Flipped(Clock())
-  val reset = Flipped(Reset())
+  val clock = Flipped(new ClockBundle)
+  val reset = Flipped(new ResetBundle)
   val axi = Option.when(parameter.axiMemPorts == 1)(Aligned(new AxiBundle(parameter.axiParameter)))
   val axiMem = Option.when(parameter.axiMemPorts > 1)(Aligned(Vec(parameter.axiMemPorts, new AxiBundle(parameter.axiParameter))))
   val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))
@@ -326,8 +329,8 @@ class DitDahA1IO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val eccInject = Option.when(parameter.enableCacheEcc)(Flipped(new EccInjectPort))
   val eccReport = Option.when(parameter.enableCacheEcc)(Aligned(new ReriErrorEvent))
   val reriMemory = Option.when(parameter.reriRecords > 0)(Flipped(new MemoryPort(parameter)))
-  val reriCeIrq = Option.when(parameter.reriRecords > 0)(Aligned(Bool()))
-  val reriUeRnmi = Option.when(parameter.reriRecords > 0)(Aligned(Bool()))
+  val reriCeIrq = Option.when(parameter.reriRecords > 0)(Aligned(new IrqLinesBundle(1)))
+  val reriUeRnmi = Option.when(parameter.reriRecords > 0)(Aligned(new IrqLinesBundle(1)))
   val power = Option.when(parameter.enablePowerControl)(Aligned(new QChannelPort))
   val hartReset = Option.when(parameter.enablePerHartReset)(Flipped(Vec(parameter.hartCount, Bool())))
   val dft = Option.when(parameter.enableDft)(Flipped(new DftPort))

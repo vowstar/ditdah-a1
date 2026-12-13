@@ -196,10 +196,7 @@ def compile_smp_sim(
     sim_threads: int = 1,
 ) -> Path:
     build_dir.mkdir(parents=True, exist_ok=True)
-    irq_ties = "\n".join(
-        f"    dut->interrupts_{h}_software = 0; dut->interrupts_{h}_timer = 0; dut->interrupts_{h}_external = 0;"
-        for h in range(harts)
-    )
+    irq_ties = "    dut->meip_lines = 0;"
     cpp_src = f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
 #include <cstdint>
@@ -242,12 +239,12 @@ int main(int argc, char **argv) {{
 
   auto *dut = new VDitDahA1();
   auto set_irqs = [&]() {{
-    dut->timeTick = 0;
+    dut->timeTick_tick = 0;
 {irq_ties}
   }};
 
-  dut->clock = 0;
-  dut->reset = 1;
+  dut->clock_clock = 0;
+  dut->reset_reset = 1;
   set_irqs();
   dut->axi_aw_ready = 1;
   dut->axi_w_ready = 1;
@@ -262,10 +259,10 @@ int main(int argc, char **argv) {{
   dut->axi_r_bits_last = 0;
 
   for (int i = 0; i < 8; ++i) {{
-    dut->clock = 0; dut->eval();
-    dut->clock = 1; dut->eval();
+    dut->clock_clock = 0; dut->eval();
+    dut->clock_clock = 1; dut->eval();
   }}
-  dut->reset = 0;
+  dut->reset_reset = 0;
 
   // AXI4 state (INCR bursts up to 256 beats + AXI4 exclusive monitor for LR/SC/AMO)
   bool aw_active = false;
@@ -339,7 +336,7 @@ int main(int argc, char **argv) {{
       dut->axi_r_bits_last = 0;
     }}
 
-    dut->clock = 0;
+    dut->clock_clock = 0;
     dut->eval();
 
     // Capture handshakes at rising edge
@@ -361,7 +358,7 @@ int main(int argc, char **argv) {{
     bool cur_ar_lock = dut->axi_ar_bits_lock != 0;
     bool r_fire = dut->axi_r_valid && dut->axi_r_ready;
 
-    dut->clock = 1;
+    dut->clock_clock = 1;
     dut->eval();
 
     if (b_fire) b_queue.pop_front();

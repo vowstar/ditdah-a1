@@ -139,9 +139,14 @@ for directory, top in profiles:
     assert not (rtl / "dv").exists() and not (rtl / "formal").exists()
     header = (rtl / (top + ".sv")).read_text().split(");", 1)[0]
     assert "trace" not in header.lower()
-    names = [f'interrupts_{h}_{name}' if top == 'DitDahA1' else f'interrupts_{name}'
-             for h in range(count) for name in ('software', 'timer', 'external')]
-    assert all((name in header) == interrupts for name in names)
+    has_local = manifest['parameters'].get('localInterruptBase') is not None
+    if top == 'DitDahA1':
+        expected_irq = ['meip_lines'] if has_local else ['meip_lines', 'msip_lines', 'mtip_lines']
+        assert all((name in header) == interrupts for name in expected_irq)
+        if has_local:
+            assert 'msip_lines' not in header and 'mtip_lines' not in header
+    else:
+        assert all((f'interrupts_{name}' in header) == interrupts for name in ('software', 'timer', 'external'))
     assert ('hartId' in header) == (top in ('DitDahA1Core', 'DitDahA1Backend'))
     if top == 'DitDahA1':
         assert re.findall(r'\bDitDahA1Core\s+(\w+)\s*\(', (rtl / (top + '.sv')).read_text()) == [f'core_{h}' for h in range(count)]

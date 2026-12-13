@@ -58,6 +58,7 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val privileged = if parameter.enableUserMode then request.privileged else true.B
     channel.prot := (request.fetch.asBits ## 0.B(1) ## privileged.asBits).asUInt
     channel.qos := 0.U(4)
+    channel.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 
   def lineRead(parameter: DitDahA1Parameter, request: Referable[MemoryRequest])
     (using Arena, Context, Block, InstanceContext): Referable[Bool] =

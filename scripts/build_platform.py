@@ -58,18 +58,27 @@ def main():
         if new_direction:
             direction, width = new_direction, new_width or ''
         ports.append((direction, width, name))
-    external = {'clock', 'reset', 'systemReset', 'systemResetActive', 'jtag_tck', 'jtag_trstN',
-                'jtag_tms', 'jtag_tdi', 'jtag_tdo', 'jtag_tdoEnable'}
+    external_map = {
+        'clock_clock': 'clock',
+        'reset_reset': 'reset',
+        'systemReset_req': 'systemReset',
+        'systemResetActive_active': 'systemResetActive',
+    }
+    external = set(external_map) | {'jtag_tck', 'jtag_trstN', 'jtag_tms', 'jtag_tdi', 'jtag_tdo', 'jtag_tdoEnable'}
     text = '// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>\n// SPDX-License-Identifier: MIT\n'
     text += 'module DitDahA1Platform(\n' + ',\n'.join(
-        f'  {direction} wire {width} {name}' for direction, width, name in ports if name in external)
+        f'  {direction} wire {width} {external_map.get(name, name)}' for direction, width, name in ports if name in external)
     text += ',\n  output wire tx\n);\n'
-    text += ''.join(f'  wire {width} {name};\n' for _, width, name in ports if name not in external)
+    text += '  wire timeTick;\n'
+    text += ''.join(f'  wire {width} {name};\n' for _, width, name in ports if name not in external and name != 'timeTick_tick')
     for direction, _, name in ports:
-        if direction == 'input' and name not in external and not name.startswith('axi_') and name != 'timeTick':
-            assert name.startswith('interrupts_'), name
+        if direction == 'input' and name not in external and not name.startswith('axi_') and name != 'timeTick_tick':
+            assert name in ('meip_lines', 'seip_lines', 'msip_lines', 'mtip_lines'), name
             text += f"  assign {name} = '0;\n"
-    text += '  DitDahA1 processor (.*);\n'
+    text += '  DitDahA1 processor (\n'
+    text += '    .clock_clock(clock), .reset_reset(reset),\n'
+    text += '    .systemReset_req(systemReset), .systemResetActive_active(systemResetActive),\n'
+    text += '    .timeTick_tick(timeTick), .*\n  );\n'
     id_width = next(width for _, width, name in ports if name == 'axi_ar_bits_id')
     parameters = dict(ID_BITS=int(id_width[1:].split(':')[0])+1 if id_width else 1, HARTS=config['hartCount'],
                       ENABLE_A=int(config.get('enableA', True)), RAM_BASE=int(ram['base']),

@@ -123,8 +123,8 @@ async def memory_service(dut, memory, debug_base):
     beat = None
     write_reply = None
     cycles = 0
-    clock = dut.clock
-    system_reset_active = dut.systemResetActive
+    clock = dut.clock_clock
+    system_reset_active = dut.systemResetActive_active
     ar_ready_sig = dut.axi_ar_ready
     aw_ready_sig = dut.axi_aw_ready
     w_ready_sig = dut.axi_w_ready
@@ -233,7 +233,7 @@ async def remote_bitbang(dut, listener, allow_fast=True):
     jtag_tdi = dut.jtag_tdi
     jtag_tdo = dut.jtag_tdo
     jtag_trst = dut.jtag_trstN
-    system_reset = dut.systemReset
+    system_reset = dut.systemReset_req
     try:
         while connection is None:
             try:
@@ -478,18 +478,19 @@ async def debug_system(dut):
     config = manifest['parameters']
     harts, base = config['hartCount'], int(config['debugBase'])
     memory = {n: int(v, 16) for n, v in enumerate((root / 'image.hex').read_text().splitlines()[1:])}
-    dut.clock.value = dut.jtag_tck.value = dut.jtag_tdi.value = dut.systemReset.value = 0
-    dut.reset.value = dut.jtag_trstN.value = dut.jtag_tms.value = 1
-    for n in range(harts):
-        for field in ('software', 'timer', 'external'):
-            if config['enableInterrupts']:
-                getattr(dut, f'interrupts_{n}_{field}').value = 0
+    dut.clock_clock.value = dut.jtag_tck.value = dut.jtag_tdi.value = dut.systemReset_req.value = 0
+    dut.reset_reset.value = dut.jtag_trstN.value = dut.jtag_tms.value = 1
+    if config['enableInterrupts']:
+        dut.meip_lines.value = 0
+        if config['localInterruptBase'] is None:
+            dut.msip_lines.value = 0
+            dut.mtip_lines.value = 0
     if config['localInterruptBase'] is not None:
-        dut.timeTick.value = 0
-    cocotb.start_soon(Clock(dut.clock, 10, unit='ns').start())
+        dut.timeTick_tick.value = 0
+    cocotb.start_soon(Clock(dut.clock_clock, 10, unit='ns').start())
     cocotb.start_soon(memory_service(dut, memory, base))
     await Timer(40, unit='ns')
-    dut.reset.value = 0
+    dut.reset_reset.value = 0
     for _ in range(30000):
         if all(memory.get(0x5000+8*n) == 1 for n in range(harts)):
             break
@@ -527,7 +528,7 @@ async def debug_system(dut):
     await jtag.access(2, 4, 0x12345678)
     await jtag.access(2, 0x27, 0x55555555)
     await jtag.access(2, 0x10, 0x80000003)
-    assert int(dut.systemResetActive.value)
+    assert int(dut.systemResetActive_active.value)
     assert await jtag.access(1, 0x11) & 0x3000 == 0x3000
     assert await jtag.access(1, 4) == 0x12345678
     assert await jtag.access(1, 0x27) == 0x55555555

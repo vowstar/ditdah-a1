@@ -4,7 +4,7 @@
   description = "DitDah-A1 scalar application processor development";
 
   inputs = {
-    zaozi.url = "github:xinpian-tech/zaozi";
+    zaozi.url = "github:xinpian-tech/zaozi/6124c26ba317498b5e24c75a956611597a6d568a";
     nixpkgs.follows = "zaozi/nixpkgs";
     flake-utils.follows = "zaozi/flake-utils";
     riscv-dv = {
@@ -20,10 +20,7 @@
   outputs = { self, flake-utils, zaozi, ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs = (import ./nix/stable-toolchain.nix {
-          inherit zaozi system;
-          lock = builtins.fromJSON (builtins.readFile ./flake.lock);
-        }).extend (final: prev: {
+        pkgs = zaozi.legacyPackages.${system}.extend (final: prev: {
           mkMavenRepository = args:
             let
               lock = builtins.fromJSON (builtins.readFile args.lockFile);
@@ -62,12 +59,27 @@
             # Remote version indexes change even when every selected artifact is pinned.
             in prev.mkMavenRepository (pinned // args);
         });
-        jar = "${pkgs.zaozi.zaozi-assembly}/share/java/elaborator.jar";
+        zaoziSyntheke = pkgs.zaozi.zaozi-assembly.overrideAttrs (_: {
+          name = "zaozi-syntheke";
+          src = zaozi;
+          buildPhase = ''
+            mill --no-daemon --offline syntheke.zaoziBackend.assembly + stdlib.jar
+          '';
+          installPhase = ''
+            mkdir -p $out/share/java
+            add-determinism -j $NIX_BUILD_CORES out/syntheke/zaoziBackend/assembly.dest/out.jar out/stdlib/jar.dest/out.jar
+            mv out/syntheke/zaoziBackend/assembly.dest/out.jar $out/share/java/elaborator.jar
+            mv out/stdlib/jar.dest/out.jar $out/share/java/stdlib.jar
+          '';
+        });
+        jar = "${zaoziSyntheke}/share/java/elaborator.jar";
+        stdlibJar = "${zaoziSyntheke}/share/java/stdlib.jar";
         javaLibraryPath = "${pkgs.circt-install}/lib:${pkgs.mlir-install}/lib";
         scalaArgs = pkgs.lib.escapeShellArgs [
           "--server=false"
           "--java-home" "${pkgs.jdk25}"
           "--extra-jars" jar
+          "--extra-jars" stdlibJar
           "--scala-version" "3.8.4"
           "-O=-experimental"
           "--java-opt" "--enable-native-access=ALL-UNNAMED"
@@ -78,6 +90,7 @@
           "--server=false"
           "--java-home" "${pkgs.jdk25}"
           "--extra-jars" jar
+          "--extra-jars" stdlibJar
           "--scala-version" "3.8.4"
           "-O=-experimental"
         ];
@@ -135,6 +148,11 @@
           exec ${runScala} \
             --main-class "com.vowstar.ditdah.a1.''${DITDAH_A1_GENERATOR:-DitDahA1Module}" \
             "$DITDAH_A1_SOURCE" -- "$@"
+        '';
+        synthekeFpga = pkgs.writeShellScriptBin "syntheke-ditdah-a1-fpga" ''
+          exec ${runScala} \
+            --main-class com.vowstar.ditdah.a1.DitDahA1SynthekeFpgaMain \
+            ditdah_a1/src -- "$@"
         '';
         build = pkgs.writeShellScriptBin "build-ditdah-a1" ''
           set -euo pipefail
@@ -199,7 +217,7 @@
         };
         devShells.default = pkgs.mkShell {
           buildInputs = [
-            configure elaborate build pkgs.scala-cli pkgs.circt-install pkgs.mlir-install
+            configure elaborate synthekeFpga build pkgs.scala-cli pkgs.circt-install pkgs.mlir-install
             pkgs.jextract pkgs.verilator pkgs.iverilog yosysWithSlang sbyWithSlang pkgs.z3 pkgs.bitwuzla
             pkgs.pkgsCross.riscv64-embedded.buildPackages.gdb
             (pkgs.python313.withPackages (ps: [ ps.pytest ps.click ps.pyelftools ps.cocotb ]))

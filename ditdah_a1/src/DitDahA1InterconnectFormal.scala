@@ -14,9 +14,11 @@ object DitDahA1InterconnectFormal:
   private[a1] def packAxiAddress(parameter: AxiParameter, a: Referable[AxiAddress])(using
     Arena, Context, Block, InstanceContext, sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): (Referable[Bits], Int) =
-    val bits = a.id.asBits ## a.addr.asBits ## a.len.asBits ## a.size.asBits ##
+    val base = a.id.asBits ## a.addr.asBits ## a.len.asBits ## a.size.asBits ##
       a.burst.asBits ## a.lock.asBits ## a.cache.asBits ## a.prot.asBits ## a.qos.asBits
-    (bits, parameter.idBits + parameter.addressBits + 25)
+    a.region match
+      case Some(reg) => (base ## reg.asBits, parameter.idBits + parameter.addressBits + 25 + parameter.regionBits)
+      case None      => (base, parameter.idBits + parameter.addressBits + 25)
 
   private def packCoherentReq(link: CoherentLinkParameter, r: Referable[CoherentReq])(using
     Arena, Context, Block, InstanceContext, sourcecode.File, sourcecode.Line, sourcecode.Name.Machine

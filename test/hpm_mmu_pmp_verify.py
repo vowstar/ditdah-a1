@@ -360,12 +360,12 @@ int main(int argc, char** argv) {
     }
 
     auto* dut = new VDitDahA1;
-    dut->clock = 0;
-    dut->reset = 1;
-    dut->timeValue = 0;
-    dut->interrupts_0_software = 0;
-    dut->interrupts_0_timer = 0;
-    dut->interrupts_0_external = 0;
+    dut->clock_clock = 0;
+    dut->reset_reset = 1;
+    dut->timeValue_value = 0;
+    dut->meip_lines = 0;
+    dut->msip_lines = 0;
+    dut->mtip_lines = 0;
     dut->axi_ar_ready = 0;
     dut->axi_aw_ready = 0;
     dut->axi_w_ready = 0;
@@ -378,14 +378,14 @@ int main(int argc, char** argv) {
     dut->axi_b_bits_id = 0;
 
     auto tick = [&]() {
-        dut->clock = 0;
+        dut->clock_clock = 0;
         dut->eval();
-        dut->clock = 1;
+        dut->clock_clock = 1;
         dut->eval();
     };
 
     for (int i = 0; i < 8; ++i) tick();
-    dut->reset = 0;
+    dut->reset_reset = 0;
 
     ReadTxn rtx;
     WriteTxn wtx;
@@ -446,7 +446,7 @@ int main(int argc, char** argv) {
     };
 
     for (cycles = 0; cycles < max_cycles && !finished; ++cycles) {
-        dut->timeValue = cycles;
+        dut->timeValue_value = cycles;
         dut->axi_ar_ready = (!rtx.active) ? 1 : 0;
         dut->axi_aw_ready = (!wtx.aw_got && !wtx.b_valid) ? 1 : 0;
         dut->axi_w_ready  = (wtx.aw_got && !wtx.b_valid) ? 1 : 0;
@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
         dut->axi_b_bits_id = wtx.b_id;
         dut->axi_b_bits_resp = wtx.b_lock ? 1 : 0;
 
-        dut->clock = 0;
+        dut->clock_clock = 0;
         dut->eval();
 
         bool ar_fire = dut->axi_ar_valid && dut->axi_ar_ready;
@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
         uint64_t w_strb = dut->axi_w_bits_strb;
         bool w_last = dut->axi_w_bits_last;
 
-        dut->clock = 1;
+        dut->clock_clock = 1;
         dut->eval();
 
         if (r_fire) {

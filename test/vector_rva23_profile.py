@@ -199,7 +199,12 @@ def generate_rva23_diff_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any
     width = cfg["issueWidth"]
     axi_bits = cfg["axiDataBits"]
     axi_strb = axi_bits // 8
-    m_id = re.search(r"output\s+(?:\[(\d+):0\]\s+)?axi_aw_bits_id", top_sv)
+    header = top_sv.split(");", 1)[0]
+    m_id = next(
+        (m for m in re.finditer(r"\b(?:input|output)\s*(?:\[(\d+):0\])?([\s\S]*?)(?=\binput\b|\boutput\b|$)", header)
+         if re.search(r"\baxi_aw_bits_id\b", m.group(2))),
+        None,
+    )
     id_hi = int(m_id.group(1)) if (m_id and m_id.group(1)) else 0
     id_decl = f"[{id_hi}:0] " if id_hi > 0 else ""
     be = "dut.core_0.backend"
@@ -350,18 +355,25 @@ def generate_rva23_diff_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any
             f"  assign tr_vrf_awdata_{l} = {lane_sel('vecVrfAuxWriteData', l, 64)};",
         ]
 
-    time_conn = "    .timeTick(timeTick),\n" if has_time_tick else ""
+    time_conn = "    .timeTick_tick(timeTick),\n" if has_time_tick else ""
+    irq_conn = (
+        "    .meip_lines(interrupts_0_external),\n"
+        if has_time_tick
+        else (
+            "    .meip_lines(interrupts_0_external),\n"
+            + "    .msip_lines(interrupts_0_software),\n"
+            + "    .mtip_lines(interrupts_0_timer),\n"
+        )
+    )
     sv = (
         "module DitDahA1Rva23DiffTop (\n"
         + ",\n".join(ports)
         + "\n);\n"
         + "  DitDahA1 dut (\n"
         + time_conn
-        + "    .clock(clock),\n"
-        + "    .reset(reset),\n"
-        + "    .interrupts_0_software(interrupts_0_software),\n"
-        + "    .interrupts_0_timer(interrupts_0_timer),\n"
-        + "    .interrupts_0_external(interrupts_0_external),\n"
+        + "    .clock_clock(clock),\n"
+        + "    .reset_reset(reset),\n"
+        + irq_conn
         + "    .axi_ar_valid(axi_ar_valid),\n"
         + "    .axi_ar_ready(axi_ar_ready),\n"
         + "    .axi_ar_bits_addr(axi_ar_bits_addr),\n"
@@ -370,6 +382,7 @@ def generate_rva23_diff_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any
         + "    .axi_ar_bits_burst(axi_ar_bits_burst),\n"
         + "    .axi_ar_bits_id(axi_ar_bits_id),\n"
         + "    .axi_ar_bits_lock(axi_ar_bits_lock),\n"
+        + "    .axi_ar_bits_region(),\n"
         + "    .axi_r_valid(axi_r_valid),\n"
         + "    .axi_r_ready(axi_r_ready),\n"
         + "    .axi_r_bits_data(axi_r_bits_data),\n"
@@ -384,6 +397,7 @@ def generate_rva23_diff_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any
         + "    .axi_aw_bits_burst(axi_aw_bits_burst),\n"
         + "    .axi_aw_bits_id(axi_aw_bits_id),\n"
         + "    .axi_aw_bits_lock(axi_aw_bits_lock),\n"
+        + "    .axi_aw_bits_region(),\n"
         + "    .axi_w_valid(axi_w_valid),\n"
         + "    .axi_w_ready(axi_w_ready),\n"
         + "    .axi_w_bits_data(axi_w_bits_data),\n"
@@ -875,10 +889,7 @@ def compile_2h_smp_sim(rtl_dir: Path, build_dir: Path, harts: int = 2, build_job
 
 
 def write_smp_harness(cpp_path, harts):
-    irq_ties = "\n".join(
-        f"    dut->interrupts_{h}_software = 0; dut->interrupts_{h}_timer = 0; dut->interrupts_{h}_external = 0;"
-        for h in range(harts)
-    )
+    irq_ties = "    dut->meip_lines = 0;"
     cpp_src = f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
 #include <cstdint>
@@ -920,12 +931,12 @@ int main(int argc, char **argv) {{
 
   auto *dut = new VDitDahA1();
   auto set_irqs = [&](int tick) {{
-    dut->timeTick = tick;
+    dut->timeTick_tick = tick;
 {irq_ties}
   }};
 
-  dut->clock = 0;
-  dut->reset = 1;
+  dut->clock_clock = 0;
+  dut->reset_reset = 1;
   set_irqs(0);
   dut->axi_aw_ready = 1;
   dut->axi_w_ready = 1;
@@ -939,10 +950,10 @@ int main(int argc, char **argv) {{
   dut->axi_r_bits_id = 0;
   dut->axi_r_bits_last = 0;
   for (int i = 0; i < 8; ++i) {{
-    dut->clock = 0; dut->eval();
-    dut->clock = 1; dut->eval();
+    dut->clock_clock = 0; dut->eval();
+    dut->clock_clock = 1; dut->eval();
   }}
-  dut->reset = 0;
+  dut->reset_reset = 0;
 
   bool aw_active = false;
   uint64_t aw_addr = 0;
@@ -1006,7 +1017,7 @@ int main(int argc, char **argv) {{
     }} else {{
       dut->axi_r_bits_data = 0; dut->axi_r_bits_resp = 0; dut->axi_r_bits_id = 0; dut->axi_r_bits_last = 0;
     }}
-    dut->clock = 0; dut->eval();
+    dut->clock_clock = 0; dut->eval();
     bool aw_fire = dut->axi_aw_valid && dut->axi_aw_ready;
     uint64_t cur_aw_addr = dut->axi_aw_bits_addr;
     uint32_t cur_aw_size = dut->axi_aw_bits_size;
@@ -1025,7 +1036,7 @@ int main(int argc, char **argv) {{
     bool cur_ar_lock = dut->axi_ar_bits_lock != 0;
     bool r_fire = dut->axi_r_valid && dut->axi_r_ready;
 
-    dut->clock = 1; dut->eval();
+    dut->clock_clock = 1; dut->eval();
     if (b_fire) b_queue.pop_front();
     if (r_fire) r_queue.pop_front();
     if (aw_fire) {{

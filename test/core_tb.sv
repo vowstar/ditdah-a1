@@ -95,7 +95,7 @@ module core_tb;
   logic [7:0] arlen, awlen;
   logic [2:0] arsize, awsize, arprot, awprot;
   logic [1:0] arburst, awburst, rresp = 0, bresp = 0;
-  logic [3:0] arcache, awcache, arqos, awqos;
+  logic [3:0] arcache, awcache, arqos, awqos, arregion, awregion;
   logic [DW-1:0] rdata = 0, wdata;
   logic [DW/8-1:0] wstrb;
   logic status_trap, status_busy, status_sleep;
@@ -103,17 +103,17 @@ module core_tb;
   wire local_tick = cycles % `TIME_TICK_CYCLES == 0;
 `endif
   DitDahA1 dut (
-    .clock(clock), .reset(reset),
+    .clock_clock(clock), .reset_reset(reset),
     .axi_ar_valid(arvalid), .axi_ar_ready(arready), .axi_ar_bits_addr(araddr),
     .axi_ar_bits_id(arid), .axi_ar_bits_len(arlen), .axi_ar_bits_size(arsize),
     .axi_ar_bits_burst(arburst), .axi_ar_bits_lock(arlock), .axi_ar_bits_cache(arcache),
-    .axi_ar_bits_prot(arprot), .axi_ar_bits_qos(arqos),
+    .axi_ar_bits_prot(arprot), .axi_ar_bits_qos(arqos), .axi_ar_bits_region(arregion),
     .axi_r_valid(rvalid), .axi_r_ready(rready), .axi_r_bits_data(rdata),
     .axi_r_bits_resp(rresp), .axi_r_bits_id(read_id), .axi_r_bits_last(rlast),
     .axi_aw_valid(awvalid), .axi_aw_ready(awready), .axi_aw_bits_addr(awaddr),
     .axi_aw_bits_id(awid), .axi_aw_bits_len(awlen), .axi_aw_bits_size(awsize),
     .axi_aw_bits_burst(awburst), .axi_aw_bits_lock(awlock), .axi_aw_bits_cache(awcache),
-    .axi_aw_bits_prot(awprot), .axi_aw_bits_qos(awqos),
+    .axi_aw_bits_prot(awprot), .axi_aw_bits_qos(awqos), .axi_aw_bits_region(awregion),
     .axi_w_valid(wvalid), .axi_w_ready(wready), .axi_w_bits_data(wdata),
     .axi_w_bits_strb(wstrb), .axi_w_bits_last(wlast),
     .axi_b_valid(bvalid), .axi_b_ready(bready), .axi_b_bits_resp(bresp), .axi_b_bits_id(write_id),

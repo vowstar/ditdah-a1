@@ -67,6 +67,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val bufCache = RegInit(0.U(4))
     val bufProt = RegInit(0.U(3))
     val bufQos = RegInit(0.U(4))
+    val bufRegion = Option.when(parameter.axiParameter.regionBits > 0)(RegInit(0.U(parameter.axiParameter.regionBits)))
     val bufData = Seq.fill(8)(RegInit(0.U(64)))
     val bufStrb = Seq.fill(8)(RegInit(0.U(8)))
     val idleCnt = RegInit(0.U(5))
@@ -87,7 +88,8 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val awInBase = awIn.addr.asBits.bits(parameter.physicalAddressBits - 1, 6).asUInt
     val inCombinable = (awIn.len === 0.U(8)) & (awIn.burst === 1.U(2)) & !awIn.lock &
       awIn.cache.asBits.bit(0) & awIn.cache.asBits.bit(1) & (awIn.size <= 3.U(3))
-    val inSameLine = bufValid & (awInBase === bufBase) & (awIn.prot === bufProt) & (awIn.cache === bufCache)
+    val regionMatch = bufRegion.zip(awIn.region).map { case (br, ar) => ar === br }.getOrElse(true.B)
+    val inSameLine = bufValid & (awInBase === bufBase) & (awIn.prot === bufProt) & (awIn.cache === bufCache) & regionMatch
     val canCombineIn = inCombinable & (!bufValid | (inSameLine & !mergeLimit))
     val allFull = bufStrb.map(_ === 255.U(8)).reduce(_ & _)
 
@@ -150,6 +152,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       down.aw.bits.cache := bufCache
       down.aw.bits.prot := bufProt
       down.aw.bits.qos := bufQos
+      for (dr <- down.aw.bits.region; br <- bufRegion) do dr := br
     }
 
     val flushBeatData = Wire(UInt(axiBits))
@@ -230,6 +233,7 @@ object DitDahA1WriteCombiner extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         bufCache := awIn.cache
         bufProt := awIn.prot
         bufQos := awIn.qos
+        for (br <- bufRegion; ar <- awIn.region) do br := ar
         for s <- 0 until 8 do { bufData(s) := 0.U(64); bufStrb(s) := 0.U(8) }
       }
       when(up.w.valid) {

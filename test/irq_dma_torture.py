@@ -495,11 +495,10 @@ fail_trap:
         if (b_f_{p}) b_pend[{p}] = false;
 """)
 
-    irq_drive = "\n".join(
-        f"        dut->interrupts_{h}_external = ext_irq[{h}];\n"
-        f"        dut->interrupts_{h}_software = 0;\n"
-        f"        dut->interrupts_{h}_timer = 0;"
-        for h in range(harts)
+    irq_drive = (
+        "        dut->meip_lines = "
+        + " | ".join(f"(ext_irq[{h}] ? (1u << {h}) : 0u)" for h in range(harts))
+        + ";"
     )
 
     cpp = f"""
@@ -521,7 +520,7 @@ int main(int argc, char** argv) {{
     if (!f) {{ fprintf(stderr, "Missing bin\\n"); return 1; }}
     f.read(reinterpret_cast<char*>(mem.data()), mem.size());
 
-    dut->reset = 1; dut->timeTick = 0;
+    dut->reset_reset = 1; dut->timeTick_tick = 0;
     {chr(10).join(init_lines)}
     dut->mmioAxi_ar_ready = 1; dut->mmioAxi_aw_ready = 1; dut->mmioAxi_w_ready = 1;
     dut->mmioAxi_r_valid = 0; dut->mmioAxi_b_valid = 0;
@@ -529,8 +528,8 @@ int main(int argc, char** argv) {{
     dut->dmaAxi_r_ready = 1; dut->dmaAxi_b_ready = 1;
     bool ext_irq[{harts}] = {{false}};
     {irq_drive}
-    for (int i = 0; i < 6; i++) {{ dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval(); }}
-    dut->reset = 0;
+    for (int i = 0; i < 6; i++) {{ dut->clock_clock = 0; dut->eval(); dut->clock_clock = 1; dut->eval(); }}
+    dut->reset_reset = 0;
 
     std::vector<RdTxn> rd_q[{ports}];
     int r_sel[{ports}] = {{-1}}, r_active_idx[{ports}];
@@ -567,7 +566,7 @@ int main(int argc, char** argv) {{
     for (uint64_t cyc = 0; cyc < 200000; cyc++) {{
         // 16-bit Galois LFSR for deterministic backpressure & OOO jitter
         lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u);
-        dut->timeTick = ((cyc & 3) == 0);
+        dut->timeTick_tick = ((cyc & 3) == 0);
 
         // Start IRQ + DMA storm once CPU reaches cmd==1, stop on cmd==2
         if (cpu_cmd == 1 && tb_state == 0) tb_state = 1;
@@ -613,9 +612,9 @@ int main(int argc, char** argv) {{
         dut->dmaAxi_r_ready = ((lfsr >> 12) & 3u) != 0u;
         dut->dmaAxi_b_ready = ((lfsr >> 14) & 3u) != 0u;
         dut->dmaAxi_ar_bits_id = dma_exp_id; dut->dmaAxi_ar_bits_size = 5; dut->dmaAxi_ar_bits_burst = 1;
-        dut->dmaAxi_ar_bits_lock = 0; dut->dmaAxi_ar_bits_prot = 0; dut->dmaAxi_ar_bits_cache = 0;
+        dut->dmaAxi_ar_bits_lock = 0; dut->dmaAxi_ar_bits_prot = 0; dut->dmaAxi_ar_bits_cache = 0; dut->dmaAxi_ar_bits_region = 0;
         dut->dmaAxi_aw_bits_id = dma_exp_id; dut->dmaAxi_aw_bits_size = 5; dut->dmaAxi_aw_bits_burst = 1;
-        dut->dmaAxi_aw_bits_lock = 0; dut->dmaAxi_aw_bits_prot = 0; dut->dmaAxi_aw_bits_cache = 0;
+        dut->dmaAxi_aw_bits_lock = 0; dut->dmaAxi_aw_bits_prot = 0; dut->dmaAxi_aw_bits_cache = 0; dut->dmaAxi_aw_bits_region = 0;
         for (int w = 0; w < 8; w++) dut->dmaAxi_w_bits_data[w] = 0;
         dut->dmaAxi_w_bits_strb = 0; dut->dmaAxi_w_bits_last = 1;
 
@@ -637,7 +636,7 @@ int main(int argc, char** argv) {{
             dut->dmaAxi_w_bits_strb = 0x00FF0000u;
         }}
 
-        dut->clock = 0; dut->eval();
+        dut->clock_clock = 0; dut->eval();
         {chr(10).join(sample_lines)}
         bool mar_f = dut->mmioAxi_ar_valid && dut->mmioAxi_ar_ready;
         uint64_t mar_a = dut->mmioAxi_ar_bits_addr; uint32_t mar_i = dut->mmioAxi_ar_bits_id;
@@ -658,7 +657,7 @@ int main(int argc, char** argv) {{
         bool db_f = dut->dmaAxi_b_valid && dut->dmaAxi_b_ready;
         uint32_t db_id = dut->dmaAxi_b_bits_id, db_resp = dut->dmaAxi_b_bits_resp;
 
-        dut->clock = 1; dut->eval();
+        dut->clock_clock = 1; dut->eval();
         {chr(10).join(update_lines)}
 
         // Update MMIO

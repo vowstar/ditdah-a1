@@ -12,37 +12,57 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 /** Dual-engine formal SVA helpers emitted into the top-level Formal layer. */
 object DitDahA1Formal:
-  def safety(parameter: DitDahA1Parameter)(
+  def safetyEnabled(enabled: Boolean)(
     body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
   )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
-    if parameter.enableFormalLayers then
+    if enabled then
       layer("Formal"):
         layer("Safety"):
           body
 
-  def assume(parameter: DitDahA1Parameter)(
+  def assumeEnabled(enabled: Boolean)(
     body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
   )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
-    if parameter.enableFormalLayers then
+    if enabled then
       layer("Formal"):
         layer("Assume"):
           body
 
-  def liveness(parameter: DitDahA1Parameter)(
+  def livenessEnabled(enabled: Boolean)(
     body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
   )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
-    if parameter.enableFormalLayers then
+    if enabled then
       layer("Formal"):
         layer("Liveness"):
           body
 
-  def cover(parameter: DitDahA1Parameter)(
+  def coverEnabled(enabled: Boolean)(
     body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
   )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
-    if parameter.enableFormalLayers then
+    if enabled then
       layer("Formal"):
         layer("Cover"):
           body
+
+  def safety(parameter: DitDahA1Parameter)(
+    body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
+  )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
+    safetyEnabled(parameter.enableFormalLayers)(body)
+
+  def assume(parameter: DitDahA1Parameter)(
+    body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
+  )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
+    assumeEnabled(parameter.enableFormalLayers)(body)
+
+  def liveness(parameter: DitDahA1Parameter)(
+    body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
+  )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
+    livenessEnabled(parameter.enableFormalLayers)(body)
+
+  def cover(parameter: DitDahA1Parameter)(
+    body: (Arena, Context, Block, LayerTree, Seq[LayerTree], sourcecode.File, sourcecode.Line) ?=> Unit
+  )(using Arena, Context, Block, Seq[LayerTree], sourcecode.File, sourcecode.Line): Unit =
+    coverEnabled(parameter.enableFormalLayers)(body)
 
   def assertActive(pred: Referable[Bool], label: String)(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope,
