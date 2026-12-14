@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+# SymbiYosys (yosys-slang) proof and cover specification for DitDahA1ChiSnfAxiBridge.
+# Run via formal/chi_rni_snf/chi_rni_snf_sby.py which stages elaborated RTL and DV Formal Layers.
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 28
+vcd off
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+prove: read_slang --top DitDahA1ChiSnfAxiBridge --single-unit -I . DitDahA1ChiSnfAxiBridge.sv DitDahA1ChiSnfAxiBridge_Formal.sv layers-DitDahA1ChiSnfAxiBridge-Formal-Assume.sv layers-DitDahA1ChiSnfAxiBridge-Formal-Safety.sv chi_snf_bind.sv
+cover: read_slang --top DitDahA1ChiSnfAxiBridge --single-unit -I . DitDahA1ChiSnfAxiBridge.sv DitDahA1ChiSnfAxiBridge_Formal.sv layers-DitDahA1ChiSnfAxiBridge-Formal-Assume.sv layers-DitDahA1ChiSnfAxiBridge-Formal-Cover.sv chi_snf_bind.sv
+prep -top DitDahA1ChiSnfAxiBridge
+prove: chformal -cover -remove
+
+[files]
+DitDahA1ChiSnfAxiBridge.sv
+DitDahA1ChiSnfAxiBridge_Formal.sv
+layers-DitDahA1ChiSnfAxiBridge-Formal.sv
+layers-DitDahA1ChiSnfAxiBridge-Formal-Assume.sv
+layers-DitDahA1ChiSnfAxiBridge-Formal-Safety.sv
+layers-DitDahA1ChiSnfAxiBridge-Formal-Cover.sv
+DitDahA1ChiSnfAxiBridge_Formal_Assume.sv
+DitDahA1ChiSnfAxiBridge_Formal_Safety.sv
+DitDahA1ChiSnfAxiBridge_Formal_Cover.sv
+chi_snf_bind.sv
