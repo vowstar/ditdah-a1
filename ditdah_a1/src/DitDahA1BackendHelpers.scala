@@ -286,7 +286,7 @@ object DitDahA1BackendHelpers:
       val pipeClearForEnqueue = !redirect & !lateRedirect & !robFull & !qSerial &
         !resultValid & !memoryValid & !extraValid &
         !(commitValid & !commitSafeScalar & !commitIsDirectVset & (!commitPacket.vector.get | commitPacket.instruction.fault)) &
-        (!interruptEligible | robEmpty) &
+        !interruptEligible &
         (!stepping | robEmpty) & (!debugging | robEmpty)
       v.io.dispatch.valid := issuedValid & isVector & !isVsetDirect & pipeClearForEnqueue & !vecFull & !fl
       v.io.dispatch.bits.tag := vecTagNext

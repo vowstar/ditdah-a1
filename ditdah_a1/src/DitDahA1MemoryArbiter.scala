@@ -95,6 +95,7 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     data.request.ready := !translating & down.request.ready
     translation.request.ready := translating & down.request.ready
     when(down.request.valid & !down.request.ready) { held := true.B; owner := selected }
+    when(!down.request.valid) { held := false.B }
     when(down.request.valid & down.request.ready) { held := false.B; next := (~selected.asBits).asUInt }
     val translated = down.response.bits.tag === 2.U(8)
     data.response.valid := down.response.valid & !translated

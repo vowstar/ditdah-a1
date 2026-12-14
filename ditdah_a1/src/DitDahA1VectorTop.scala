@@ -2523,6 +2523,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           (qNotEmpty & !lsuBeatBusy, qAddr0, qNotFull)
         else (lsuReader.req.valid, lsuReader.req.bits.addr, !sbAuxReqValid & auxR.req.ready)
         val permReader = perm.io.vrfRead(l)
+        val permAuxPending = RegInit(false.B)
         val cancelledRead = Wire(Bool()); cancelledRead := false.B
         val (permReadValid, permReadAddr, permReadReady, permPopOpt, permEffBusyOpt) = if pipelineAux then
           val pQCnt = RegInit(0.U(2))
@@ -2534,10 +2535,10 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           val pBeatBusy = (state === SBeatStream.U(6)) & permIsIntRedActive & pEffBusy
           val pPop = isPermSt & !isLsuAuxRd & permIsIntRedActive & pQNotEmpty & permAuxRdFree & !sbAuxReqValid & !pBeatBusy & auxR.req.ready
           val pPush = isPermSt & !isLsuAuxRd & permIsIntRedActive & permReader.req.valid & pQNotFull
-          // Return one discarded response per queued request after cancellation.
-          cancelledRead := !isPermSt & pQNotEmpty
+          // Return one discarded response per queued request after cancellation without colliding with an in-flight VRF read.
+          cancelledRead := !isPermSt & pQNotEmpty & !(permAuxPending & auxR.resp.valid)
           when(!isPermSt) {
-            when(pQNotEmpty & permReader.resp.ready) {
+            when(cancelledRead & permReader.resp.ready) {
               pQCnt := (pQCnt - 1.U(2)).asBits.bits(1, 0).asUInt
             }
           }
@@ -2571,16 +2572,21 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           isLsuAuxRd.?(lsuReadAddr,
             isPermSt.?(permReadAddr,
               isIntRdSt.?(intAuxHiAddr, fpAuxAddr))))
-        auxR.resp.ready := (io.flush & !storeBeatsDue) | sbAuxOwnsResp.?(sbAuxRespReady,
+        auxR.resp.ready := (io.flush & !storeBeatsDue) | (!isPermSt & permAuxPending) | sbAuxOwnsResp.?(sbAuxRespReady,
           isLsuAuxRd.?(lsu.io.vrfRead(l).resp.ready,
             isPermSt.?(perm.io.vrfRead(l).resp.ready,
               (state === SIdle.U(6)) | isIntRdSt | isIntRdWaitSt | (isFpAuxRdResp & fpLaneHit))))
+
+        val permAuxSent = !io.flush & !sbAuxReqValid & !isLsuAuxRd & isPermSt & permReadValid & auxR.req.ready
+        val permAuxDrained = permAuxPending & auxR.resp.valid & auxR.resp.ready
+        when(permAuxSent) { permAuxPending := true.B }
+        when(permAuxDrained & !permAuxSent) { permAuxPending := false.B }
 
         lsuReader.req.ready := isLsuAuxRd & lsuReadReady
         lsu.io.vrfRead(l).resp.valid := isLsuAuxRd & !sbAuxOwnsResp & auxR.resp.valid
         lsu.io.vrfRead(l).resp.bits.data := auxR.resp.bits.data
         permReader.req.ready := isPermSt & !isLsuAuxRd & permReadReady
-        permReader.resp.valid := cancelledRead | (isPermSt & !isLsuAuxRd & !sbAuxOwnsResp & auxR.resp.valid)
+        permReader.resp.valid := cancelledRead | (permAuxPending & auxR.resp.valid)
         perm.io.vrfRead(l).resp.bits.data := auxR.resp.bits.data
         if l == 0 then
           val permDirectFire = (if pipelineAux then !permIsIntRedActive else true.B) &
@@ -2974,8 +2980,9 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       loadStreamAddrsFrom(decQOnlyHead.disp.instruction)
     }
     perm.io.vrfRead2.foreach { pr2 =>
-      val canUseR1Resp = (permR2Pending | (state === SIdle.U(6)) | ((state === SBeatStream.U(6)) & streamR1Free)) & permActive
-      val canUseR1Req = canUseR1Resp & !io.flush & !streamStartFromIdle & !streamChainFire
+      val r1Open = ((state === SIdle.U(6)) | ((state === SBeatStream.U(6)) & streamR1Free)) & permActive
+      val canUseR1Resp = permR2Pending | r1Open
+      val canUseR1Req = r1Open & !io.flush & !streamStartFromIdle & !streamChainFire
       DitDahA1VectorFormal.vectorTopR1DecPop(parameter, canUseR1Req, decPopQ)
       for l <- 0 until lanes do
         val vrfR1 = vrf.io.lanes(l).read(1)
@@ -2990,11 +2997,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       val pr2ReqFire = pr2(0).req.valid & pr2(0).req.ready
       val pr2RespFire = pr2(0).resp.valid & pr2(0).resp.ready
       val r2Cnt = permR2Cnt.get
-      when(io.flush) {
-        r2Cnt := 0.U(2)
-      }.otherwise {
-        r2Cnt := ((r2Cnt + pr2ReqFire.?(1.U(2), 0.U(2))) - pr2RespFire.?(1.U(2), 0.U(2))).asBits.bits(1, 0).asUInt
-      }
+      r2Cnt := ((r2Cnt + pr2ReqFire.?(1.U(2), 0.U(2))) - pr2RespFire.?(1.U(2), 0.U(2))).asBits.bits(1, 0).asUInt
     }
     initCommitWire(streamCommit, streamCommitTag, streamCommitVd)
     DitDahA1VectorFormal.vectorTopCtrl(
