@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+# SymbiYosys (yosys-slang) proof and cover specification for DitDahA1ChiLinkFsm.
+# Run via formal/chi_link/chi_link_sby.py which stages elaborated RTL and DV Formal Layers.
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 24
+vcd off
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+prove: read_slang --top DitDahA1ChiLinkFsm -I . DitDahA1ChiLinkFsm.sv layers-DitDahA1ChiLinkFsm-Formal-Assume.sv layers-DitDahA1ChiLinkFsm-Formal-Safety.sv chi_link_fsm_bind.sv
+cover: read_slang --top DitDahA1ChiLinkFsm -I . DitDahA1ChiLinkFsm.sv layers-DitDahA1ChiLinkFsm-Formal-Assume.sv layers-DitDahA1ChiLinkFsm-Formal-Cover.sv chi_link_fsm_bind.sv
+prep -top DitDahA1ChiLinkFsm
+prove: chformal -cover -remove
+
+[files]
+DitDahA1ChiLinkFsm.sv
+layers-DitDahA1ChiLinkFsm-Formal.sv
+layers-DitDahA1ChiLinkFsm-Formal-Assume.sv
+layers-DitDahA1ChiLinkFsm-Formal-Safety.sv
+layers-DitDahA1ChiLinkFsm-Formal-Cover.sv
+DitDahA1ChiLinkFsm_Formal_Assume.sv
+DitDahA1ChiLinkFsm_Formal_Safety.sv
+DitDahA1ChiLinkFsm_Formal_Cover.sv
+chi_link_fsm_bind.sv
