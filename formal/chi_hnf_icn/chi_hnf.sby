@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+# SymbiYosys (yosys-slang) proof and cover specification for DitDahA1ChiHnf.
+# Run via formal/chi_hnf_icn/chi_hnf_icn_sby.py which stages elaborated RTL and DV Formal Layers.
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 24
+vcd off
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+prove: read_slang --single-unit --top DitDahA1ChiHnf -I . DitDahA1ChiHnf.sv DitDahA1ChiLinkFsm.sv DitDahA1ChiHnf_Formal.sv layers-DitDahA1ChiHnf-Formal-Assume.sv layers-DitDahA1ChiHnf-Formal-Safety.sv ditdah_formal_sync_reset.sv
+cover: read_slang --single-unit --top DitDahA1ChiHnf -I . DitDahA1ChiHnf.sv DitDahA1ChiLinkFsm.sv DitDahA1ChiHnf_Formal.sv layers-DitDahA1ChiHnf-Formal-Assume.sv layers-DitDahA1ChiHnf-Formal-Cover.sv ditdah_formal_sync_reset.sv
+prep -top DitDahA1ChiHnf
+prove: chformal -cover -remove
+
+[files]
+DitDahA1ChiHnf.sv
+DitDahA1ChiLinkFsm.sv
+DitDahA1ChiHnf_Formal.sv
+layers-DitDahA1ChiHnf-Formal.sv
+layers-DitDahA1ChiHnf-Formal-Assume.sv
+layers-DitDahA1ChiHnf-Formal-Safety.sv
+layers-DitDahA1ChiHnf-Formal-Cover.sv
+DitDahA1ChiHnf_Formal_Assume.sv
+DitDahA1ChiHnf_Formal_Safety.sv
+DitDahA1ChiHnf_Formal_Cover.sv
+ditdah_formal_sync_reset.sv
