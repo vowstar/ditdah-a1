@@ -1585,6 +1585,755 @@ endmodule
     }
 
 
+def build_vstart_megapage_preempt_asm(enable_async_mtie: bool = False) -> str:
+    """Sv39 RVV LMUL=8 (VLEN=256, vl=256) cross-4KiB/2MiB-split page-fault, vstart, SFENCE.VMA, sret & timer preemption."""
+    mtie_setup = "    li t0, (1 << 7)\n    csrs mie, t0" if enable_async_mtie else "    # Async MTIE disabled in deterministic Spike/Sail diff run"
+    return (r"""
+.section .text.init
+.globl _start
+_start:
+    # M-mode trap handler and stack (0x80009800)
+    la t0, m_trap_handler
+    csrw mtvec, t0
+    li t0, 0x80009800
+    csrw mscratch, t0
+    li t0, 0x80009f00
+    sd zero, 0(t0)
+
+    # Enable VS=Initial, FS=Initial and verify VLENB == 32 (VLEN=256)
+    li t0, (1 << 9) | (1 << 13)
+    csrs mstatus, t0
+    csrr t0, vlenb
+    li t1, 32
+    bne t0, t1, m_fail
+
+    # Initialize valid vtype before enabling async MTIE
+    li t0, 256
+    vsetvli t1, t0, e8, m8, ta, ma
+    bne t1, t0, m_fail
+
+    # Delegate Load/Store Page Faults (13, 15) and STIP (5) to S-mode
+    li t0, (1 << 13) | (1 << 15)
+    csrw medeleg, t0
+    li t0, (1 << 5)
+    csrw mideleg, t0
+
+    # Open PMP0 across all memory
+    li t0, -1
+    csrw pmpaddr0, t0
+    li t0, 0x1F
+    csrw pmpcfg0, t0
+
+    # Zero Sv39 page tables at 0x80010000 (L2), 0x80011000 (L1), 0x80012000 (L0_A), 0x80013000 (L0_B)
+    li t0, 0x80010000
+    li t1, 0x80014000
+1:
+    sd zero, 0(t0)
+    addi t0, t0, 8
+    blt t0, t1, 1b
+
+    # L2[2] -> L1 (0x80011000)
+    li t0, 0x80010000 + (2 * 8)
+    li t1, ((0x80011000 >> 12) << 10) | 0x01
+    sd t1, 0(t0)
+
+    # L1[0] -> L0_A (0x80012000)
+    li t0, 0x80011000
+    li t1, ((0x80012000 >> 12) << 10) | 0x01
+    sd t1, 0(t0)
+
+    # L1[1] -> 2 MiB megapage leaf PTE: VA 0x80200000..0x803FFFFF -> PA 0x80000000..0x801FFFFF (RWXAD)
+    li t0, 0x80011000 + (1 * 8)
+    li t1, ((0x80000000 >> 12) << 10) | 0xCF
+    sd t1, 0(t0)
+
+    # Map L0_A pages 0..19 (0x80000000..0x80013FFF) RWXAD, leaving page 5 (0x80005000) UNMAPPED (V=0)
+    li t2, 0
+    li t3, 20
+    li t4, 0x80012000
+2:
+    li t5, 5
+    beq t2, t5, 3f
+    li t5, 0x80000
+    add t5, t5, t2
+    slli t5, t5, 10
+    ori t5, t5, 0xCF
+    sd t5, 0(t4)
+3:
+    addi t4, t4, 8
+    addi t2, t2, 1
+    blt t2, t3, 2b
+
+    # Seed golden 256-byte pattern at 0x80006000: pat[i] = ((i ^ 0x5A) & 0x7F) | 0x40 (range 0x40..0xBF)
+    li t0, 0x80006000
+    li t1, 0
+    li t2, 256
+4:
+    xori t3, t1, 0x5A
+    andi t3, t3, 0x7F
+    ori t3, t3, 0x40
+    add t4, t0, t1
+    sb t3, 0(t4)
+    addi t1, t1, 1
+    blt t1, t2, 4b
+
+    # Poison physical page 4 tail (0x80004FE0..0x80004FFF) and page 5 head (0x80005000..0x8000510F) with 0xFF
+    li t0, 0x80004FE0
+    li t1, 0x80005110
+    li t2, 0xFF
+5:
+    sb t2, 0(t0)
+    addi t0, t0, 1
+    blt t0, t1, 5b
+
+    # Zero S-mode telemetry block at 0x80008C00
+    li t0, 0x80008C00
+    li t1, 0x80008C80
+6:
+    sd zero, 0(t0)
+    addi t0, t0, 8
+    blt t0, t1, 6b
+
+    # Enable Sv39 translation
+    li t0, (8 << 60) | (0x80010000 >> 12)
+    csrw satp, t0
+    sfence.vma
+
+    # Configure S-mode trap handler and stack
+    la t0, s_trap_handler
+    csrw stvec, t0
+    li t0, 0x80008800
+    csrw sscratch, t0
+
+    # Async MTIE setup (enabled in wide hardware preemption run)
+__MTIE_SETUP__
+
+    # Drop to S-mode
+    csrr t0, mstatus
+    li t1, ~(3 << 11)
+    and t0, t0, t1
+    li t1, (1 << 11)
+    or t0, t0, t1
+    csrw mstatus, t0
+    la t0, smode_main
+    csrw mepc, t0
+    mret
+
+smode_main:
+    li s9, 0x80008C00
+
+    # Load golden 256-byte pattern into v8..v15 (LMUL=8, e8, vl=256)
+    li t0, 256
+    vsetvli t1, t0, e8, m8, ta, ma
+    bne t1, t0, s_fail
+    li a1, 0x80006000
+    vle8.v v8, (a1)
+
+    # ------------------------------------------------------------------
+    # Case A: Unaligned vse8.v (LMUL=8, vl=256) at 0x80004FF0 straddling
+    # 4 KiB page boundary (page 5 V=0) -> Store Page Fault at vstart=16
+    # (240 bytes remaining), trap maps page 5 + SFENCE.VMA + sret resume
+    # ------------------------------------------------------------------
+    li t0, 0x80012000 + (5 * 8)
+    sd t0, 48(s9)
+    li t0, ((0x80005000 >> 12) << 10) | 0xCF
+    sd t0, 56(s9)
+    sd zero, 64(s9)
+    sd zero, 24(s9)
+
+    li a0, 0x80004FF0
+    vse8.v v8, (a0)
+
+    # Verify exact Store Page Fault telemetry and vstart cleared
+    ld t0, 0(s9);  li t1, 15;         bne t0, t1, s_fail
+    ld t0, 8(s9);  li t1, 0x80005000; bne t0, t1, s_fail
+    ld t0, 16(s9); li t1, 16;         bne t0, t1, s_fail
+    ld t0, 24(s9); li t1, 1;          bne t0, t1, s_fail
+    csrr t0, vstart; bnez t0, s_fail
+
+    # Verify guard bytes before (0x80004FE0..0x80004FEF) and after (0x800050F0..0x800050FF) remain 0xFF
+    li a2, 0x80004FE0; li a3, 16;  li a4, 0xFF; call verify_const
+    li a2, 0x800050F0; li a3, 16;  li a4, 0xFF; call verify_const
+    # Verify ALL 256 stored bytes (0x80004FF0..0x800050EF) match golden pattern at 0x80006000
+    li a2, 0x80004FF0; li a3, 0x80006000; li a4, 256; call verify_eq
+
+    # ------------------------------------------------------------------
+    # Case B: Odd-unaligned vle8.v (LMUL=8, vl=256) at 0x80004FF3 with
+    # page 5 unmapped (V=0) -> Load Page Fault at vstart=13 (243 bytes)
+    # ------------------------------------------------------------------
+    li t0, 0x80012000 + (5 * 8)
+    sd zero, 0(t0)
+    sfence.vma
+
+    li t0, 256
+    vsetvli t1, t0, e8, m8, ta, ma
+    vmv.v.i v16, -1
+
+    li t0, 0x80012000 + (5 * 8)
+    sd t0, 48(s9)
+    li t0, ((0x80005000 >> 12) << 10) | 0xCF
+    sd t0, 56(s9)
+    sd zero, 64(s9)
+    sd zero, 24(s9)
+
+    li a0, 0x80004FF3
+    vle8.v v16, (a0)
+
+    ld t0, 0(s9);  li t1, 13;         bne t0, t1, s_fail
+    ld t0, 8(s9);  li t1, 0x80005000; bne t0, t1, s_fail
+    ld t0, 16(s9); li t1, 13;         bne t0, t1, s_fail
+    ld t0, 24(s9); li t1, 1;          bne t0, t1, s_fail
+    csrr t0, vstart; bnez t0, s_fail
+
+    li a5, 0x80006200
+    vse8.v v16, (a5)
+    # First 253 bytes equal golden[3..255], last 3 bytes equal 0xFF guard from 0x800050F0..0x800050F2
+    li a2, 0x80006200; li a3, 0x80006003; li a4, 253; call verify_eq
+    li a2, 0x800062FD; li a3, 3;          li a4, 0xFF; call verify_const
+
+    # ------------------------------------------------------------------
+    # Case C: 2 MiB megapage warm-up -> split to 4 KiB pages (W=0 on new
+    # upper PA 0x80007000) + SFENCE.VMA + vse8.v (LMUL=8, vstart=16) +
+    # STIP timer preemption on sret resume
+    # ------------------------------------------------------------------
+    # Warm up DTLB/STLB/VTLB via 2 MiB megapage L1[1] at VA 0x80204FF0
+    li a0, 0x80204FF0
+    vle8.v v24, (a0)
+    vse8.v v24, (a0)
+
+    # Mark old megapage upper PA 0x80005000..0x8000510F with 0xCC sentinel
+    li a2, 0x80005000; li a3, 0x110; li a4, 0xCC; call fill_const
+    # Poison lower PA tail 0x80004FE0..0x80004FFF and NEW upper PA 0x80007000..0x8000710F with 0xFF
+    li a2, 0x80004FE0; li a3, 0x20;  li a4, 0xFF; call fill_const
+    li a2, 0x80007000; li a3, 0x110; li a4, 0xFF; call fill_const
+
+    # Build L0_B (0x80013000): page 4 -> PA 0x80004000 (RW), page 5 -> PA 0x80007000 (RO, W=0)
+    li t0, 0x80013000 + (4 * 8)
+    li t1, ((0x80004000 >> 12) << 10) | 0xC7
+    sd t1, 0(t0)
+    li t0, 0x80013000 + (5 * 8)
+    li t1, ((0x80007000 >> 12) << 10) | 0xC3
+    sd t1, 0(t0)
+
+    # Replace 2 MiB megapage L1[1] with pointer to L0_B and flush TLBs
+    li t0, 0x80011000 + (1 * 8)
+    li t1, ((0x80013000 >> 12) << 10) | 0x01
+    sd t1, 0(t0)
+    sfence.vma
+
+    # Configure S-mode trap handler to upgrade L0_B[5] -> RW and arm STIP before sret
+    li t0, 0x80013000 + (5 * 8)
+    sd t0, 48(s9)
+    li t0, ((0x80007000 >> 12) << 10) | 0xC7
+    sd t0, 56(s9)
+    li t0, 1
+    sd t0, 64(s9)
+    sd zero, 24(s9)
+    sd zero, 32(s9)
+    sd zero, 40(s9)
+
+    li t0, 256
+    vsetvli t1, t0, e8, m8, ta, ma
+    li a0, 0x80204FF0
+    vse8.v v8, (a0)
+
+    # Verify Store Page Fault (vstart=16) AND STIP preemption right on resumed vse8.v (stip_vstart=16)
+    ld t0, 0(s9);  li t1, 15;         bne t0, t1, s_fail
+    ld t0, 8(s9);  li t1, 0x80205000; bne t0, t1, s_fail
+    ld t0, 16(s9); li t1, 16;         bne t0, t1, s_fail
+    ld t0, 24(s9); li t1, 1;          bne t0, t1, s_fail
+    ld t0, 32(s9); li t1, 1;          bne t0, t1, s_fail
+    ld t0, 40(s9); li t1, 16;         bne t0, t1, s_fail
+    csrr t0, vstart; bnez t0, s_fail
+
+    # Verify lower 16 bytes on PA 0x80004FF0, upper 240 bytes on NEW PA 0x80007000, guards, and untouched old PA 0x80005000
+    li a2, 0x80004FE0; li a3, 16;          li a4, 0xFF; call verify_const
+    li a2, 0x80004FF0; li a3, 0x80006000;  li a4, 16;   call verify_eq
+    li a2, 0x80007000; li a3, 0x80006010;  li a4, 240;  call verify_eq
+    li a2, 0x800070F0; li a3, 16;          li a4, 0xFF; call verify_const
+    li a2, 0x80005000; li a3, 0x110;       li a4, 0xCC; call verify_const
+
+    # ------------------------------------------------------------------
+    # Case D: Post-split vle8.v (LMUL=8, vl=256) at VA 0x80204FF0 with
+    # L0_B[5] V=0 -> Load Page Fault (vstart=16) + STIP preemption + sret
+    # ------------------------------------------------------------------
+    li t0, 0x80013000 + (5 * 8)
+    sd zero, 0(t0)
+    sfence.vma
+
+    li t0, 256
+    vsetvli t1, t0, e8, m8, ta, ma
+    vmv.v.i v24, -1
+
+    li t0, 0x80013000 + (5 * 8)
+    sd t0, 48(s9)
+    li t0, ((0x80007000 >> 12) << 10) | 0xC7
+    sd t0, 56(s9)
+    li t0, 1
+    sd t0, 64(s9)
+    sd zero, 24(s9)
+    sd zero, 32(s9)
+    sd zero, 40(s9)
+
+    li a0, 0x80204FF0
+    vle8.v v24, (a0)
+
+    ld t0, 0(s9);  li t1, 13;         bne t0, t1, s_fail
+    ld t0, 8(s9);  li t1, 0x80205000; bne t0, t1, s_fail
+    ld t0, 16(s9); li t1, 16;         bne t0, t1, s_fail
+    ld t0, 24(s9); li t1, 1;          bne t0, t1, s_fail
+    ld t0, 32(s9); li t1, 1;          bne t0, t1, s_fail
+    ld t0, 40(s9); li t1, 16;         bne t0, t1, s_fail
+    csrr t0, vstart; bnez t0, s_fail
+
+    li a5, 0x80006400
+    vse8.v v24, (a5)
+    li a2, 0x80006400; li a3, 0x80006000; li a4, 256; call verify_eq
+
+    # All checks passed -> exit via M-mode ecall a7=99
+    li a7, 99
+    ecall
+
+s_fail:
+    li a7, 98
+    ecall
+
+# Helper: fill [a2 .. a2+a3) with byte a4
+fill_const:
+    li t0, 0
+1:
+    add t1, a2, t0
+    sb a4, 0(t1)
+    addi t0, t0, 1
+    blt t0, a3, 1b
+    ret
+
+# Helper: verify [a2 .. a2+a3) all equal byte a4
+verify_const:
+    li t0, 0
+1:
+    add t1, a2, t0
+    lbu t2, 0(t1)
+    bne t2, a4, s_fail
+    addi t0, t0, 1
+    blt t0, a3, 1b
+    ret
+
+# Helper: verify [a2 .. a2+a4) == [a3 .. a3+a4)
+verify_eq:
+    li t0, 0
+1:
+    add t1, a2, t0
+    add t2, a3, t0
+    lbu t3, 0(t1)
+    lbu t4, 0(t2)
+    bne t3, t4, s_fail
+    addi t0, t0, 1
+    blt t0, a4, 1b
+    ret
+
+.align 4
+s_trap_handler:
+    csrrw sp, sscratch, sp
+    sd t0, 0(sp)
+    sd t1, 8(sp)
+    sd t2, 16(sp)
+    sd t3, 24(sp)
+    sd t4, 32(sp)
+    sd t5, 40(sp)
+    sd t6, 48(sp)
+    sd a7, 56(sp)
+
+    csrr t1, scause
+    li t6, 0x80008C00
+    li t0, 15
+    beq t1, t0, s_handle_pf
+    li t0, 13
+    beq t1, t0, s_handle_pf
+    li t0, (1 << 63) | 5
+    beq t1, t0, s_handle_stip
+    j s_fail
+
+s_handle_pf:
+    csrr t2, stval
+    csrr t3, vstart
+    sd t1, 0(t6)
+    sd t2, 8(t6)
+    sd t3, 16(t6)
+    ld t4, 24(t6)
+    addi t4, t4, 1
+    sd t4, 24(t6)
+
+    # Save vector CSRs and all 32 vector registers, then clobber v0..v31 with 0xFF
+    sd t3, 64(sp)
+    csrr t0, vcsr;  sd t0, 72(sp)
+    csrr t0, vl;    sd t0, 80(sp)
+    csrr t0, vtype; sd t0, 88(sp)
+    csrw vstart, zero
+
+    li t0, 0x80008000
+    csrr t1, vlenb
+    slli t1, t1, 3
+    vs8r.v v0, (t0);  add t0, t0, t1
+    vs8r.v v8, (t0);  add t0, t0, t1
+    vs8r.v v16, (t0); add t0, t0, t1
+    vs8r.v v24, (t0)
+
+    vsetvli zero, zero, e8, m8, ta, ma
+    vmv.v.i v0, -1
+    vmv.v.i v8, -1
+    vmv.v.i v16, -1
+    vmv.v.i v24, -1
+
+    # Map/upgrade target PTE and execute SFENCE.VMA
+    ld t2, 48(t6)
+    ld t3, 56(t6)
+    sd t3, 0(t2)
+    sfence.vma
+
+    # Optionally arm delegated STIP before sret to preempt right on resumed instruction
+    ld t4, 64(t6)
+    beqz t4, 1f
+    sd zero, 64(t6)
+    li a7, 1
+    ecall
+    li t0, (1 << 5)
+    csrs sie, t0
+    csrs sstatus, t0
+1:
+    # Restore all 32 vector registers and exact vector CSRs including non-zero vstart
+    li t0, 0x80008000
+    csrr t1, vlenb
+    slli t1, t1, 3
+    vl8r.v v0, (t0);  add t0, t0, t1
+    vl8r.v v8, (t0);  add t0, t0, t1
+    vl8r.v v16, (t0); add t0, t0, t1
+    vl8r.v v24, (t0)
+
+    ld t2, 80(sp)
+    ld t3, 88(sp)
+    vsetvl zero, t2, t3
+    ld t0, 72(sp)
+    csrw vcsr, t0
+    ld t0, 64(sp)
+    csrw vstart, t0
+
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    ld t2, 16(sp)
+    ld t3, 24(sp)
+    ld t4, 32(sp)
+    ld t5, 40(sp)
+    ld t6, 48(sp)
+    ld a7, 56(sp)
+    csrrw sp, sscratch, sp
+    sret
+
+s_handle_stip:
+    csrr t3, vstart
+    sd t3, 40(t6)
+    ld t4, 32(t6)
+    addi t4, t4, 1
+    sd t4, 32(t6)
+
+    # Clear STIP via M-mode ecall
+    li a7, 2
+    ecall
+
+    # Save/clobber-with-0xFF/restore v0..v31 and non-zero vstart + SFENCE.VMA
+    sd t3, 64(sp)
+    csrr t0, vcsr;  sd t0, 72(sp)
+    csrr t0, vl;    sd t0, 80(sp)
+    csrr t0, vtype; sd t0, 88(sp)
+    csrw vstart, zero
+
+    li t0, 0x80008000
+    csrr t1, vlenb
+    slli t1, t1, 3
+    vs8r.v v0, (t0);  add t0, t0, t1
+    vs8r.v v8, (t0);  add t0, t0, t1
+    vs8r.v v16, (t0); add t0, t0, t1
+    vs8r.v v24, (t0)
+
+    vsetvli zero, zero, e8, m8, ta, ma
+    vmv.v.i v0, -1
+    vmv.v.i v8, -1
+    vmv.v.i v16, -1
+    vmv.v.i v24, -1
+    sfence.vma
+
+    li t0, 0x80008000
+    csrr t1, vlenb
+    slli t1, t1, 3
+    vl8r.v v0, (t0);  add t0, t0, t1
+    vl8r.v v8, (t0);  add t0, t0, t1
+    vl8r.v v16, (t0); add t0, t0, t1
+    vl8r.v v24, (t0)
+
+    ld t2, 80(sp)
+    ld t3, 88(sp)
+    vsetvl zero, t2, t3
+    ld t0, 72(sp)
+    csrw vcsr, t0
+    ld t0, 64(sp)
+    csrw vstart, t0
+
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    ld t2, 16(sp)
+    ld t3, 24(sp)
+    ld t4, 32(sp)
+    ld t5, 40(sp)
+    ld t6, 48(sp)
+    ld a7, 56(sp)
+    csrrw sp, sscratch, sp
+    sret
+
+.align 4
+m_trap_handler:
+    csrrw sp, mscratch, sp
+    sd t0, 0(sp)
+    sd t1, 8(sp)
+    sd t2, 16(sp)
+    sd t3, 24(sp)
+    sd t4, 32(sp)
+    sd t5, 40(sp)
+
+    csrr t0, mcause
+    li t1, 9
+    beq t0, t1, m_handle_ecall
+    li t1, (1 << 63) | 7
+    beq t0, t1, m_handle_mtip
+    j m_fail
+
+m_handle_ecall:
+    li t1, 99
+    beq a7, t1, m_pass
+    li t1, 98
+    beq a7, t1, m_fail
+    li t1, 1
+    beq a7, t1, 1f
+    li t1, 2
+    beq a7, t1, 2f
+    j m_fail
+1:
+    li t0, (1 << 5)
+    csrs mip, t0
+    j 3f
+2:
+    li t0, (1 << 5)
+    csrc mip, t0
+3:
+    csrr t0, mepc
+    addi t0, t0, 4
+    csrw mepc, t0
+    j m_ret
+
+m_handle_mtip:
+    # Acknowledge external timer IRQ and count async preemptions
+    li t0, 0x10000000
+    sd zero, 0(t0)
+    li t0, 0x80009f00
+    ld t1, 0(t0)
+    addi t1, t1, 1
+    sd t1, 0(t0)
+
+    # Save/clobber-with-0xFF/restore v0..v31 and exact vstart in isolated M-mode buffer 0x80009000
+    csrr t0, vstart; sd t0, 48(sp)
+    csrr t0, vcsr;   sd t0, 56(sp)
+    csrr t0, vl;     sd t0, 64(sp)
+    csrr t0, vtype;  sd t0, 72(sp)
+    csrw vstart, zero
+
+    li t0, 0x80009000
+    csrr t1, vlenb
+    slli t1, t1, 3
+    vs8r.v v0, (t0);  add t0, t0, t1
+    vs8r.v v8, (t0);  add t0, t0, t1
+    vs8r.v v16, (t0); add t0, t0, t1
+    vs8r.v v24, (t0)
+
+    vsetvli zero, zero, e8, m8, ta, ma
+    vmv.v.i v0, -1
+    vmv.v.i v8, -1
+    vmv.v.i v16, -1
+    vmv.v.i v24, -1
+
+    li t0, 0x80009000
+    csrr t1, vlenb
+    slli t1, t1, 3
+    vl8r.v v0, (t0);  add t0, t0, t1
+    vl8r.v v8, (t0);  add t0, t0, t1
+    vl8r.v v16, (t0); add t0, t0, t1
+    vl8r.v v24, (t0)
+
+    ld t2, 64(sp)
+    ld t3, 72(sp)
+    vsetvl zero, t2, t3
+    ld t0, 56(sp)
+    csrw vcsr, t0
+    ld t0, 48(sp)
+    csrw vstart, t0
+
+m_ret:
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    ld t2, 16(sp)
+    ld t3, 24(sp)
+    ld t4, 32(sp)
+    ld t5, 40(sp)
+    csrrw sp, mscratch, sp
+    mret
+
+m_pass:
+    la t0, tohost
+    li t1, 1
+    sd t1, 0(t0)
+1:  j 1b
+
+m_fail:
+    la t0, tohost
+    li t1, 3
+    sd t1, 0(t0)
+2:  j 2b
+""").replace("__MTIE_SETUP__", mtie_setup)
+
+
+def run_vstart_megapage_regression(
+    rtl_root: Path,
+    base_config: Path,
+    out_dir: Path,
+    build_jobs: int = 4,
+    run_sail: bool = True,
+) -> dict[str, Any]:
+    """Verify RVV LMUL=8 (VLEN=256) cross-4KiB/2MiB-split page faults, vstart, SFENCE.VMA, sret & timer preemption."""
+    t_start = monotonic()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = json.loads(base_config.read_text())
+    base = base.get("parameters", base)
+
+    def _build_profile(tag: str, axi_bits: int, mem_bits: int) -> tuple[Path, float]:
+        rdir = rtl_root / f"rtl_{tag}"
+        if (rdir / "filelist.f").is_file():
+            return rdir, 0.0
+        t0 = monotonic()
+        cfg = copy.deepcopy(base)
+        cfg.update(
+            hartCount=1,
+            axiDataBits=axi_bits,
+            pmpEntries=16,
+            localInterruptBase=None,
+            enableUserMode=True,
+            enableSupervisorMode=True,
+            enableInterrupts=True,
+            virtualAddressBits=39,
+            iTlbEntries=4,
+            dTlbEntries=4,
+            l2TlbEntries=16,
+            floatingPointBits=64,
+            enableVector=True,
+            vectorVlen=256,
+            vectorDlen=256,
+            vectorMemBits=mem_bits,
+            vectorQueueEntries=8,
+            enableZvfhmin=True,
+            enableZvbb=True,
+            iCacheBytes=8192,
+            dCacheBytes=8192,
+            dCacheWriteback=False,
+            l2CacheBytes=0,
+        )
+        cfg_path = rtl_root / f"cfg_{tag}.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+        vd.run_cmd(
+            ["build-ditdah-a1", "--trace", "--config", str(cfg_path), "--output", str(rdir)],
+            timeout=300,
+        )
+        return rdir, round(monotonic() - t0, 3)
+
+    rtl_diff, rtl_diff_s = _build_profile("256_256_sv39_diff", 64, 64)
+    rtl_wide, rtl_wide_s = _build_profile("256_256_sv39_wide", 256, 256)
+
+    t0 = monotonic()
+    sim_diff, _ = _compile_diff_sim(rtl_diff, out_dir / "sim_diff", build_jobs)
+    comp_diff_s = round(monotonic() - t0, 3)
+    t0 = monotonic()
+    sim_wide, _ = _compile_diff_sim(rtl_wide, out_dir / "sim_wide", build_jobs)
+    comp_wide_s = round(monotonic() - t0, 3)
+
+    asm_diff = build_vstart_megapage_preempt_asm(enable_async_mtie=False)
+    elf_path, bin_path = vd.assemble_elf(asm_diff, out_dir / "elf_diff", name="rvv_vstart_megapage_diff")
+    asm_wide = build_vstart_megapage_preempt_asm(enable_async_mtie=True)
+    _, bin_wide = vd.assemble_elf(asm_wide, out_dir / "elf_wide", name="rvv_vstart_megapage_wide")
+
+    # Run A: exact Spike differential trace (+ optional Sail) with DTLB/STLB/VTLB + L1 caches + delegated STIP
+    t0 = monotonic()
+    dut_diff = vd.run_dut_trace(sim_diff, bin_path, out_dir / "diff_dut.jsonl", max_cycles=500000)
+    sim_diff_s = round(monotonic() - t0, 3)
+    t0 = monotonic()
+    ref_events = vd.run_spike_trace(elf_path, 256, out_dir / "diff_spike.log")
+    spike_s = round(monotonic() - t0, 3)
+    stats = vd.compare_traces(dut_diff, ref_events, 256)
+
+    pf_causes = [e["cause"] for e in dut_diff if e["trap"] and e["cause"] in (13, 15)]
+    pf_vstarts = [e["vstart"] for e in dut_diff if e["trap"] and e["cause"] in (13, 15)]
+    stip_traps = [e for e in dut_diff if e["trap"] and e["cause"] == ((1 << 63) | 5)]
+    assert pf_causes == [15, 13, 15, 13], f"Unexpected page-fault causes: {pf_causes}"
+    assert pf_vstarts == [16, 13, 16, 16], f"Unexpected page-fault vstart values: {pf_vstarts}"
+    assert len(stip_traps) == 2 and all(e["vstart"] == 16 for e in stip_traps), (
+        f"Expected 2 STIP preemptions at vstart=16, got {[(e['cause'], e['vstart']) for e in stip_traps]}"
+    )
+
+    sail_s = 0.0
+    if run_sail:
+        t0 = monotonic()
+        vd.run_sail_check(elf_path, 256, out_dir / "sail", expected_final_vrf=stats["final_vrf"])
+        sail_s = round(monotonic() - t0, 3)
+
+    # Run B: 256-bit native wide vector burst + shiftedWindow + async hardware MTIP preemption every 1217 cycles
+    t0 = monotonic()
+    dut_wide = vd.run_dut_trace(
+        sim_wide, bin_wide, out_dir / "wide_preempt_dut.jsonl", max_cycles=800000, timer_period=1217,
+    )
+    sim_wide_s = round(monotonic() - t0, 3)
+    mtip_traps = [e for e in dut_wide if e["trap"] and e["cause"] == ((1 << 63) | 7)]
+    wide_pf_vstarts = [e["vstart"] for e in dut_wide if e["trap"] and e["cause"] in (13, 15)]
+    wide_stip_traps = [e for e in dut_wide if e["trap"] and e["cause"] == ((1 << 63) | 5)]
+    assert len(mtip_traps) >= 10, f"Expected >=10 async MTIP preemptions, got {len(mtip_traps)}"
+    assert wide_pf_vstarts == [16, 13, 16, 16], f"Unexpected wide page-fault vstart values: {wide_pf_vstarts}"
+    assert len(wide_stip_traps) == 2 and all(e["vstart"] == 16 for e in wide_stip_traps)
+
+    sec = round(monotonic() - t_start, 3)
+    print(
+        f"[VSTART+MEGAPAGE PASS] VLEN=256 LMUL=8: diff_commits={stats['commits']} "
+        f"vec_mem_txns={stats['vec_mem_txns']} pf_vstarts={pf_vstarts} "
+        f"stip={len(stip_traps)} wide_async_mtip={len(mtip_traps)} ({sec:.2f}s)"
+    )
+    return {
+        "passed": True,
+        "commits": stats["commits"],
+        "vreg_updates": stats["vreg_updates"],
+        "vec_mem_txns": stats["vec_mem_txns"],
+        "pf_causes": pf_causes,
+        "pf_vstarts": pf_vstarts,
+        "stip_preemptions": len(stip_traps),
+        "wide_commits": len(dut_wide),
+        "wide_async_mtip_preemptions": len(mtip_traps),
+        "seconds": sec,
+        "timing": {
+            "rtl_diff": rtl_diff_s,
+            "rtl_wide": rtl_wide_s,
+            "compile_diff": comp_diff_s,
+            "compile_wide": comp_wide_s,
+            "sim_diff": sim_diff_s,
+            "spike": spike_s,
+            "sail": sail_s,
+            "sim_wide": sim_wide_s,
+        },
+    }
+
+
 def _run_lsu_case(
     prof_name: str,
     vlen: int,
@@ -1660,11 +2409,23 @@ def main() -> None:
     parser.add_argument("--skip-sail", action="store_true")
     parser.add_argument("--skip-2048", action="store_true")
     parser.add_argument("--skip-wide", action="store_true")
+    parser.add_argument("--only-vstart-megapage", action="store_true")
     parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
 
     workers = _resolve_jobs(args.jobs)
     build_jobs = min(4, workers)
+
+    if args.only_vstart_megapage:
+        rtl_root = args.rtl_root or (args.output / "rtl")
+        rtl_root.mkdir(parents=True, exist_ok=True)
+        res = run_vstart_megapage_regression(
+            rtl_root, args.base_config, args.output / "vstart_megapage", build_jobs, not args.skip_sail,
+        )
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "summary.json").write_text(json.dumps({"vstart_megapage": res}, indent=2) + "\n")
+        print("VSTART_MEGAPAGE_REGRESSION_PASS")
+        return
 
     # 1. Verify exact 58 base / 310 mnemonic coverage in generated assembly before running
     asm_unit_strided = build_unit_strided_mask_whole_asm()
@@ -1804,6 +2565,9 @@ def main() -> None:
         summary["lint_2048_seconds"] = lint_sec
     if wide_summary is not None:
         summary["wide_equiv"] = wide_summary
+    summary["vstart_megapage"] = run_vstart_megapage_regression(
+        rtl_root, args.base_config, args.output / "vstart_megapage", build_jobs, not args.skip_sail,
+    )
 
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

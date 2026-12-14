@@ -61,6 +61,12 @@ SPIKE_CAUSE_MAP = {
     "trap_load_guest_page_fault": 21,
     "trap_virtual_instruction": 22,
     "trap_store_guest_page_fault": 23,
+    "interrupt_supervisor_software": (1 << 63) | 1,
+    "interrupt_machine_software": (1 << 63) | 3,
+    "interrupt_supervisor_timer": (1 << 63) | 5,
+    "interrupt_machine_timer": (1 << 63) | 7,
+    "interrupt_supervisor_external": (1 << 63) | 9,
+    "interrupt_machine_external": (1 << 63) | 11,
 }
 
 LINKER_LD = """
@@ -628,6 +634,7 @@ def generate_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any]:
         "lanes": lanes,
         "words_shift": max(0, int(math.log2(vlen // cfg["vectorDlen"]))),
         "issue_width": width,
+        "axi_bits": axi_bits,
     }
 
 
@@ -637,6 +644,80 @@ def generate_cpp_harness(meta: dict[str, Any], out_cpp: Path) -> None:
     lanes = meta["lanes"]
     words_shift = meta["words_shift"]
     width = meta["issue_width"]
+    axi_bits = meta.get("axi_bits", 64)
+    axi_bytes = axi_bits // 8
+    axi_words = axi_bits // 32
+    wide_axi = axi_bits > 64
+    r_init = (
+        "\n".join(f"    dut.axi_r_bits_data[{w}] = 0;" for w in range(axi_words))
+        if wide_axi else "    dut.axi_r_bits_data = 0;"
+    )
+    r_drive = (
+        f"""            uint64_t beat_addr = (rd_addr & ~{axi_bytes - 1}ULL) + uint64_t(rd_beat) * {axi_bytes}ULL;
+            uint32_t words[{axi_words}] = {{0}};
+            if (beat_addr >= RAM_BASE && beat_addr + {axi_bytes}ULL <= RAM_BASE + RAM_SIZE) {{
+                std::memcpy(words, &mem[beat_addr - RAM_BASE], {axi_bytes});
+            }}
+            for (int w = 0; w < {axi_words}; w++) dut.axi_r_bits_data[w] = words[w];"""
+        if wide_axi else
+        """            uint64_t beat_addr = (rd_addr & ~7ULL) + uint64_t(rd_beat) * 8ULL;
+            uint64_t val = 0;
+            if (beat_addr >= RAM_BASE && beat_addr + 8 <= RAM_BASE + RAM_SIZE) {
+                std::memcpy(&val, &mem[beat_addr - RAM_BASE], 8);
+            }
+            dut.axi_r_bits_data = val;"""
+    )
+    w_decl = f"    uint32_t wr_words[{axi_words}] = {{0}};" if wide_axi else "    uint64_t wr_data = 0;"
+    w_sample = (
+        f"        uint32_t new_w_words[{axi_words}];\n"
+        f"        for (int w = 0; w < {axi_words}; w++) new_w_words[w] = dut.axi_w_bits_data[w];\n"
+        f"        uint64_t new_w_strb = dut.axi_w_bits_strb;\n"
+        f"        bool new_w_last = dut.axi_w_bits_last;"
+        if wide_axi else
+        "        uint64_t new_w_data = dut.axi_w_bits_data;\n"
+        "        uint64_t new_w_strb = dut.axi_w_bits_strb;\n"
+        "        bool new_w_last = dut.axi_w_bits_last;"
+    )
+    w_capture = (
+        f"        if (w_fire) {{ w_got = true; std::memcpy(wr_words, new_w_words, sizeof(wr_words)); wr_strb = new_w_strb; wr_last = new_w_last; }}"
+        if wide_axi else
+        "        if (w_fire) { w_got = true; wr_data = new_w_data; wr_strb = new_w_strb; wr_last = new_w_last; }"
+    )
+    w_apply = (
+        f"""            uint64_t base = (wr_addr & ~{axi_bytes - 1}ULL) + uint64_t(wr_beat) * {axi_bytes}ULL;
+            if (base == 0x10000000ULL) {{
+                timer_irq = false;
+            }} else if (base >= RAM_BASE && base + {axi_bytes}ULL <= RAM_BASE + RAM_SIZE) {{
+                for (int b = 0; b < {axi_bytes}; b++) {{
+                    if ((wr_strb >> b) & 1ULL) {{
+                        mem[base + b - RAM_BASE] = static_cast<uint8_t>((wr_words[b / 4] >> (8 * (b % 4))) & 0xffu);
+                    }}
+                }}
+                if (base <= TOHOST_ADDR && TOHOST_ADDR + 8 <= base + {axi_bytes}ULL) {{
+                    uint64_t th = 0;
+                    std::memcpy(&th, &mem[TOHOST_ADDR - RAM_BASE], 8);
+                    if (th != 0) {{
+                        tohost_val = th;
+                        tohost_written = true;
+                    }}
+                }}
+            }}"""
+        if wide_axi else
+        """            uint64_t base = (wr_addr & ~7ULL) + uint64_t(wr_beat) * 8ULL;
+            if (base == 0x10000000ULL) {
+                timer_irq = false;
+            } else if (base >= RAM_BASE && base + 8 <= RAM_BASE + RAM_SIZE) {
+                for (int b = 0; b < 8; b++) {
+                    if ((wr_strb >> b) & 1ULL) {
+                        mem[base + b - RAM_BASE] = static_cast<uint8_t>((wr_data >> (8 * b)) & 0xffu);
+                    }
+                }
+                if (base == TOHOST_ADDR && wr_data != 0) {
+                    tohost_val = wr_data;
+                    tohost_written = true;
+                }
+            }"""
+    )
 
     lane_snoop_lines = []
     for l in range(lanes):
@@ -726,6 +807,7 @@ int main(int argc, char** argv) {{
         f.read(reinterpret_cast<char*>(mem.data()), RAM_SIZE);
     }}
     uint64_t max_cycles = std::strtoull(argv[2], nullptr, 0);
+    uint64_t timer_period = (argc >= 5) ? std::strtoull(argv[4], nullptr, 0) : 0ULL;
     std::FILE* tf = std::fopen(argv[3], "w");
     if (!tf) {{ std::perror("open trace"); return 2; }}
 
@@ -737,7 +819,7 @@ int main(int argc, char** argv) {{
     dut.interrupts_0_external = 0;
     dut.axi_ar_ready = 1;
     dut.axi_r_valid = 0;
-    dut.axi_r_bits_data = 0;
+{r_init}
     dut.axi_r_bits_resp = 0;
     dut.axi_r_bits_id = 0;
     dut.axi_r_bits_last = 1;
@@ -776,23 +858,28 @@ int main(int argc, char** argv) {{
     bool rd_pending = false;
     uint64_t rd_addr = 0;
     uint32_t rd_id = 0, rd_len = 0, rd_beat = 0;
-    bool aw_got = false, w_got = false, b_pending = false;
-    uint64_t wr_addr = 0, wr_data = 0;
-    uint32_t wr_id = 0, wr_strb = 0, b_id = 0;
+    bool aw_got = false, w_got = false, wr_last = true, b_pending = false;
+    uint64_t wr_addr = 0, wr_strb = 0;
+{w_decl}
+    uint32_t wr_id = 0, wr_beat = 0, b_id = 0;
+    uint64_t timer_cnt = 0;
+    bool timer_irq = false;
     uint64_t tohost_val = 0;
     bool tohost_written = false;
     int drain_after_tohost = -1;
 
     for (uint64_t cyc = 0; cyc < max_cycles; cyc++) {{
+        if (timer_period > 0 && !timer_irq) {{
+            if (++timer_cnt >= timer_period) {{
+                timer_irq = true;
+                timer_cnt = 0;
+            }}
+        }}
+        dut.interrupts_0_timer = timer_irq ? 1 : 0;
         dut.axi_ar_ready = !rd_pending;
         dut.axi_r_valid = rd_pending;
         if (rd_pending) {{
-            uint64_t beat_addr = (rd_addr & ~7ULL) + uint64_t(rd_beat) * 8ULL;
-            uint64_t val = 0;
-            if (beat_addr >= RAM_BASE && beat_addr + 8 <= RAM_BASE + RAM_SIZE) {{
-                std::memcpy(&val, &mem[beat_addr - RAM_BASE], 8);
-            }}
-            dut.axi_r_bits_data = val;
+{r_drive}
             dut.axi_r_bits_resp = 0;
             dut.axi_r_bits_id = rd_id;
             dut.axi_r_bits_last = (rd_beat == rd_len);
@@ -816,8 +903,7 @@ int main(int argc, char** argv) {{
         uint32_t new_ar_len = dut.axi_ar_bits_len;
         uint64_t new_aw_addr = dut.axi_aw_bits_addr;
         uint32_t new_aw_id = dut.axi_aw_bits_id;
-        uint64_t new_w_data = dut.axi_w_bits_data;
-        uint32_t new_w_strb = dut.axi_w_bits_strb;
+{w_sample}
 
         if (dut.tr_dmem_fire) {{
             pending_mem.push_back(MemTxn{{
@@ -950,25 +1036,18 @@ int main(int argc, char** argv) {{
             rd_beat = 0;
         }}
         if (b_fire) b_pending = false;
-        if (aw_fire) {{ aw_got = true; wr_addr = new_aw_addr; wr_id = new_aw_id; }}
-        if (w_fire) {{ w_got = true; wr_data = new_w_data; wr_strb = new_w_strb; }}
+        if (aw_fire) {{ aw_got = true; wr_addr = new_aw_addr; wr_id = new_aw_id; wr_beat = 0; }}
+{w_capture}
         if (aw_got && w_got) {{
-            uint64_t base = wr_addr & ~7ULL;
-            if (base >= RAM_BASE && base + 8 <= RAM_BASE + RAM_SIZE) {{
-                for (int b = 0; b < 8; b++) {{
-                    if (wr_strb & (1u << b)) {{
-                        mem[base + b - RAM_BASE] = static_cast<uint8_t>((wr_data >> (8 * b)) & 0xffu);
-                    }}
-                }}
-                if (base == TOHOST_ADDR && wr_data != 0) {{
-                    tohost_val = wr_data;
-                    tohost_written = true;
-                }}
-            }}
-            aw_got = false;
+{w_apply}
             w_got = false;
-            b_pending = true;
-            b_id = wr_id;
+            if (wr_last) {{
+                aw_got = false;
+                b_pending = true;
+                b_id = wr_id;
+            }} else {{
+                wr_beat++;
+            }}
         }}
         if (drain_after_tohost >= 0) {{
             break;
@@ -1029,8 +1108,17 @@ def compile_dut_sim(
     return binary, meta
 
 
-def run_dut_trace(sim_bin: Path, bin_path: Path, trace_path: Path, max_cycles: int = 300000) -> list[dict[str, Any]]:
-    res = run_cmd([str(sim_bin), str(bin_path), str(max_cycles), str(trace_path)], timeout=180)
+def run_dut_trace(
+    sim_bin: Path,
+    bin_path: Path,
+    trace_path: Path,
+    max_cycles: int = 300000,
+    timer_period: int = 0,
+) -> list[dict[str, Any]]:
+    cmd = [str(sim_bin), str(bin_path), str(max_cycles), str(trace_path)]
+    if timer_period > 0:
+        cmd.append(str(timer_period))
+    res = run_cmd(cmd, timeout=180)
     assert "TOHOST=1 WRITTEN=1" in res.stdout, f"DUT did not pass tohost: {res.stdout}"
     records = [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
     return records
@@ -1060,7 +1148,11 @@ def parse_spike_log(log_path: Path, vlen: int) -> list[dict[str, Any]]:
     commit_re = re.compile(
         r"^core\s+\d+:\s+(\d+)\s+0x([0-9a-fA-F]+)\s+\(0x([0-9a-fA-F]+)\)(.*)$"
     )
-    exc_re = re.compile(r"^core\s+\d+:\s+exception\s+(\w+),\s+epc\s+0x([0-9a-fA-F]+)")
+    exc_re = re.compile(r"^core\s+\d+:\s+exception\s+(interrupt #\d+|\w+),\s+epc\s+0x([0-9a-fA-F]+)")
+    def _parse_spike_cause(tok: str) -> int:
+        if tok.startswith("interrupt #"):
+            return (1 << 63) | int(tok.split("#", 1)[1])
+        return SPIKE_CAUSE_MAP[tok]
     tval_re = re.compile(r"^core\s+\d+:\s+tval\s+0x([0-9a-fA-F]+)")
 
     events: list[dict[str, Any]] = []
@@ -1168,7 +1260,7 @@ def parse_spike_log(log_path: Path, vlen: int) -> list[dict[str, Any]]:
                 em = exc_re.match(lines[i])
                 if em and int(em.group(2), 16) == pc:
                     rec["trap"] = True
-                    rec["cause"] = SPIKE_CAUSE_MAP[em.group(1)]
+                    rec["cause"] = _parse_spike_cause(em.group(1))
                     i += 1
                     if i < len(lines):
                         tm = tval_re.match(lines[i])
@@ -1184,7 +1276,7 @@ def parse_spike_log(log_path: Path, vlen: int) -> list[dict[str, Any]]:
 
         em = exc_re.match(line)
         if em:
-            cause = SPIKE_CAUSE_MAP[em.group(1)]
+            cause = _parse_spike_cause(em.group(1))
             epc = int(em.group(2), 16)
             tval = 0
             i += 1
