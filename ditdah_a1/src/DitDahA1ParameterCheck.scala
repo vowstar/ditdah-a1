@@ -565,4 +565,34 @@ object DitDahA1ParameterCheck:
     rtl.copy(enableC = true, enableSmrnmi = true, rnmiVector = 2).validateCore()
     rejects { rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
       clusterInterconnect = true, enableSmrnmi = true).validateRtl() }
+    // CHI-E interconnect configuration contracts
+    assert(!baseline.chiInterconnect && baseline.chiTopology == "Crossbar" &&
+      baseline.chiPipelineStages == 1 && baseline.chiLCreditDepth == 4)
+    for topo <- Seq("Crossbar", "Ring"); stages <- 0 to 4; harts <- Seq(1, 4, 8, 16) do
+      val chiCfg = rtl.copy(
+        hartCount = harts, dCacheBytes = 8192, dCacheWriteback = true,
+        clusterInterconnect = true, chiInterconnect = true,
+        chiTopology = topo, chiPipelineStages = stages, chiLCreditDepth = 2 * stages + 2,
+        coherentDataBits = 256, axiDataBits = 64, axiMemPorts = 1, enableCoherentDmaPort = true
+      )
+      chiCfg.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(chiCfg)) == chiCfg)
+      val impl = DitDahA1Config.document(chiCfg)("implementation")
+      assert(impl("chiInterconnect").bool && impl("chiTopology").str == topo &&
+        impl("chiPipelineStages").num == stages && impl("chiLCreditDepth").num == 2 * stages + 2)
+    rejects { rtl.copy(chiTopology = "Mesh"); () }
+    rejects { rtl.copy(chiPipelineStages = -1); () }
+    rejects { rtl.copy(chiPipelineStages = 5); () }
+    rejects { rtl.copy(chiLCreditDepth = 1); () }
+    rejects { rtl.copy(chiLCreditDepth = 16); () }
+    rejects { rtl.copy(chiPipelineStages = 2, chiLCreditDepth = 5); () }
+    rejects { rtl.copy(chiInterconnect = true).validateRtl() }
+    rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
+      chiInterconnect = true, coherentDataBits = 128).validateRtl() }
+    rejects { rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
+      chiInterconnect = true, axiMemPorts = 2).validateRtl() }
+    rejects { rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
+      chiInterconnect = true, l3CacheBytes = 524288).validateRtl() }
+    rejects { debugFull.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
+      chiInterconnect = true, coherentDataBits = 256).validateRtl() }
     println("Configuration contracts passed")

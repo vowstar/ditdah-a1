@@ -435,6 +435,28 @@ object DitDahA1SynthekeFpga:
       stressIrqCount = 4
     )
 
+  def withChiInterconnect(
+    cfg: DitDahA1SynthekeFpgaConfig,
+    topology: String = "Crossbar",
+    pipelineStages: Int = 1,
+    lCreditDepth: Int = 4
+  ): DitDahA1SynthekeFpgaConfig =
+    val effCred = math.max(lCreditDepth, 2 * pipelineStages + 2)
+    val cpu = cfg.cpu.copy(
+      clusterInterconnect = true,
+      chiInterconnect = true,
+      chiTopology = topology,
+      chiPipelineStages = pipelineStages,
+      chiLCreditDepth = effCred,
+      coherentDataBits = 256,
+      dCacheWriteback = true,
+      axiMemPorts = 1,
+      l3CacheBytes = 0,
+      enableJtag = false
+    )
+    cpu.validateRtl()
+    cfg.copy(cpu = cpu)
+
   def vu13p4hStressConfig(
     clockHz: Long = 40000000L,
     baudRate: Int = 115200,
@@ -849,6 +871,10 @@ object DitDahA1SynthekeFpga:
       "defaultDivisor" -> ujson.Num(uartEdge.defaultDivisor.getOrElse(0)),
       "hasCoherentDma" -> ujson.Bool(resolved.ports.dma.nonEmpty),
       "hasStressGen"   -> ujson.Bool(cfg.enableStressGen),
+      "chiInterconnect" -> ujson.Bool(cfg.cpu.chiInterconnect),
+      "chiTopology"    -> ujson.Str(if cfg.cpu.chiInterconnect then cfg.cpu.chiTopology else ""),
+      "chiPipelineStages" -> ujson.Num(if cfg.cpu.chiInterconnect then cfg.cpu.chiPipelineStages else 0),
+      "chiLCreditDepth" -> ujson.Num(if cfg.cpu.chiInterconnect then cfg.cpu.chiLCreditDepth else 0),
       "axi" -> ujson.Obj(
         "addressBits" -> ujson.Num(memEdge.addressBits),
         "dataBits"    -> ujson.Num(memEdge.dataBits),
@@ -873,6 +899,7 @@ object DitDahA1SynthekeFpgaMain:
   private def usage(): Nothing =
     throw IllegalArgumentException(
       "Usage: syntheke-ditdah-a1-fpga [--profile 1h-sim|1h-stress-sim|2h-stress-sim|4h-rvv-vu13p|4h-rvv-stress-vu13p|4h-vu13p|16h-vu13p] [--config cpu.json] " +
+        "[--chi] [--chi-topology Crossbar|Ring] [--chi-stages 0..4] [--chi-lcredit 2..15] " +
         "[--clock-hz HZ] [--baud 115200] [--ram-bytes N] [--mode negotiate|elaborate] [--formal-layers] " +
         "[--negative-test axi-width-mismatch|address-overlap|clock-domain-mismatch|baud-clock-mismatch|axi-burst-mismatch|irq-trigger-mismatch|stress-address-overlap|stress-dma-width-mismatch] " +
         "[--output dir]"
@@ -881,6 +908,10 @@ object DitDahA1SynthekeFpgaMain:
   def main(args: Array[String]): Unit =
     var profile = "1h-sim"
     var configPath = Option.empty[Path]
+    var enableChi = false
+    var chiTopology = "Crossbar"
+    var chiStages = 1
+    var chiLCreditOpt = Option.empty[Int]
     var clockHzOpt = Option.empty[Long]
     var baudRate = 115200
     var ramBytesOpt = Option.empty[BigInt]
@@ -896,6 +927,14 @@ object DitDahA1SynthekeFpgaMain:
           profile = args(i + 1); i += 2
         case "--config" if i + 1 < args.length =>
           configPath = Some(Path.of(args(i + 1))); i += 2
+        case "--chi" =>
+          enableChi = true; i += 1
+        case "--chi-topology" if i + 1 < args.length =>
+          chiTopology = args(i + 1); i += 2
+        case "--chi-stages" if i + 1 < args.length =>
+          chiStages = args(i + 1).toInt; i += 2
+        case "--chi-lcredit" if i + 1 < args.length =>
+          chiLCreditOpt = Some(args(i + 1).toInt); i += 2
         case "--clock-hz" if i + 1 < args.length =>
           clockHzOpt = Some(args(i + 1).toLong); i += 2
         case "--baud" if i + 1 < args.length =>
@@ -944,9 +983,18 @@ object DitDahA1SynthekeFpgaMain:
           case other =>
             throw IllegalArgumentException(s"Unknown profile: $other")
 
-    val cfgBase = if formalLayers then
-      baseCfg.copy(enableFormalLayers = true, cpu = baseCfg.cpu.copy(enableFormalLayers = true))
+    val cfgChi = if enableChi then
+      DitDahA1SynthekeFpga.withChiInterconnect(
+        baseCfg,
+        topology = chiTopology,
+        pipelineStages = chiStages,
+        lCreditDepth = chiLCreditOpt.getOrElse(math.max(4, 2 * chiStages + 2))
+      )
     else baseCfg
+
+    val cfgBase = if formalLayers then
+      cfgChi.copy(enableFormalLayers = true, cpu = cfgChi.cpu.copy(enableFormalLayers = true))
+    else cfgChi
 
     val cfg = negativeTest match
       case None => cfgBase

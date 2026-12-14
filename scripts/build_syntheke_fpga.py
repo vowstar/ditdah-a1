@@ -50,6 +50,10 @@ def build_syntheke_fpga(
     baud: int = 115_200,
     ram_bytes: int | None = None,
     formal_layers: bool = False,
+    chi: bool = False,
+    chi_topology: str | None = None,
+    chi_stages: int | None = None,
+    chi_lcredit: int | None = None,
 ) -> Path:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -72,6 +76,14 @@ def build_syntheke_fpga(
         cmd += ["--ram-bytes", str(ram_bytes)]
     if formal_layers:
         cmd += ["--formal-layers"]
+    if chi:
+        cmd += ["--chi"]
+    if chi_topology is not None:
+        cmd += ["--chi-topology", chi_topology]
+    if chi_stages is not None:
+        cmd += ["--chi-stages", str(chi_stages)]
+    if chi_lcredit is not None:
+        cmd += ["--chi-lcredit", str(chi_lcredit)]
 
     subprocess.run(cmd, check=True)
 
@@ -164,6 +176,10 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=115_200)
     parser.add_argument("--ram-bytes", type=lambda x: int(x, 0), default=None)
     parser.add_argument("--formal-layers", action="store_true")
+    parser.add_argument("--chi", action="store_true")
+    parser.add_argument("--chi-topology", choices=["Crossbar", "Ring"], default=None)
+    parser.add_argument("--chi-stages", type=int, default=None)
+    parser.add_argument("--chi-lcredit", type=int, default=None)
     parser.add_argument("--output", type=Path, default=Path("result/syntheke-fpga"))
     args = parser.parse_args()
 
@@ -175,6 +191,10 @@ def main() -> int:
         baud=args.baud,
         ram_bytes=args.ram_bytes,
         formal_layers=args.formal_layers,
+        chi=args.chi,
+        chi_topology=args.chi_topology,
+        chi_stages=args.chi_stages,
+        chi_lcredit=args.chi_lcredit,
     )
     print(f"Built Syntheke FPGA+UART RTL -> {sv_dir}")
     return 0

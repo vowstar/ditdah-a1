@@ -13,7 +13,9 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
   def architecture(parameter: DitDahA1Parameter) =
     parameter.validateRtl()
     val io = summon[Interface[DitDahA1IO]]
-    if parameter.clusterInterconnect && parameter.clusterCount == 1 then
+    if parameter.clusterInterconnect && parameter.chiInterconnect then
+      architectureChiFabric(parameter, io)
+    else if parameter.clusterInterconnect && parameter.clusterCount == 1 then
       architectureSingleCluster(parameter, io)
     else if parameter.clusterInterconnect && parameter.clusterCount >= 2 then
       architectureClusterRing(parameter, io)
@@ -117,6 +119,74 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       mm.b.bits.id := 0.U(parameter.axiIdBits)
       mm.b.bits.resp := 0.U(2)
     }
+
+  private def architectureChiFabric(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
+    (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val fabric = DitDahA1ChiClusterFabric.instantiate(parameter)
+    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then (io.reset.reset, false.B) else
+      val dtm = DitDahA1JtagDtm.instantiate(parameter)
+      val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
+      val dm = DitDahA1DebugModule.instantiate(parameter)
+      val pins = io.jtag.get
+      dtm.io.tck := pins.tck
+      dtm.io.reset := io.reset.reset
+      dtm.io.trstN := pins.trstN
+      dtm.io.tms := pins.tms
+      dtm.io.tdi := pins.tdi
+      pins.tdo := dtm.io.tdo
+      pins.tdoEnable := dtm.io.tdoEnable
+      dmiBridge.io.clock := io.clock.clock
+      dmiBridge.io.tck := pins.tck
+      dmiBridge.io.reset := io.reset.reset
+      dmiBridge.io.upstream :<>= dtm.io.dmi
+      dm.io.clock := io.clock.clock
+      dm.io.reset := DebugReset.release(io.clock.clock, io.reset.reset)
+      dm.io.dmi :<>= dmiBridge.io.downstream
+      dm.io.memory :<>= fabric.io.debugMemory.get
+      dm.io.memoryHart := fabric.io.debugHart.get
+      dm.io.sba.foreach(io.sbaAxi.get :<>= _)
+      val requestedReset = Wire(new DebugReset.Signal)
+      requestedReset.value := (io.reset.reset.asBool | io.systemReset.get.req | dm.io.ndmreset).asReset
+      val reset = DebugReset.release(io.clock.clock, requestedReset.value)
+      dm.io.hartsReset := reset.asBool
+      io.systemResetActive.get.active := reset.asBool
+      for h <- 0 until parameter.hartCount do
+        dm.io.hartsResetVec(h) := reset.asBool | fabric.io.hartResetActive.map(_(h)).getOrElse(false.B)
+        fabric.io.debug.get(h).haltReq := dm.io.harts(h).haltReq
+        fabric.io.debug.get(h).entryPc := dm.io.harts(h).entryPc
+        fabric.io.debug.get(h).exceptionPc := dm.io.harts(h).exceptionPc
+        dm.io.harts(h).mode := fabric.io.debug.get(h).mode
+        dm.io.harts(h).haltedByReq := fabric.io.debug.get(h).haltedByReq
+      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _)
+      (reset, haltWake)
+    fabric.io.clock := io.clock.clock
+    fabric.io.reset := processorReset
+    io.axi.get :<>= fabric.io.axi
+    io.mmioAxi.foreach(_ :<>= fabric.io.mmioAxi.get)
+    io.dmaAxi.foreach(fabric.io.dmaAxi.get :<>= _)
+    fabric.io.timeTick.foreach(_ := io.timeTick.get.tick)
+    fabric.io.timeValue.foreach(_ := io.timeValue.get.value)
+    fabric.io.meip.foreach(_ := io.meip.get.lines)
+    fabric.io.msip.foreach(_ := io.msip.get.lines)
+    fabric.io.mtip.foreach(_ := io.mtip.get.lines)
+    fabric.io.seip.foreach(_ := io.seip.get.lines)
+    fabric.io.resetVector.foreach(_ :<= io.resetVector.get)
+    fabric.io.hartReset.foreach(_ :<= io.hartReset.get)
+    fabric.io.dft.foreach(_ :<= io.dft.get)
+    val (_, reriUeRnmi) = connectRasAndPower(
+      parameter, io, processorReset, fabric.io.status.sleep, fabric.io.fabricIdle, jtagHaltWake | fabric.io.localWake
+    )
+    if parameter.enableSmrnmi then
+      for h <- 0 until parameter.hartCount do
+        fabric.io.rnmi.get(h) :<= io.rnmi.get(h)
+        if h == 0 then
+          reriUeRnmi.foreach { ue =>
+            fabric.io.rnmi.get(0).pending := io.rnmi.get(0).pending | ue
+            fabric.io.rnmi.get(0).cause := io.rnmi.get(0).pending.?(io.rnmi.get(0).cause, 1.U(63))
+          }
+    io.hartSleep.foreach(_ :<= fabric.io.hartSleep.get)
+    io.hwTrace.foreach(_ :<>= fabric.io.hwTrace.get)
+    io.status :<= fabric.io.status
 
   private def architectureClusterRing(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =

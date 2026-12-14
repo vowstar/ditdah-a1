@@ -27,6 +27,10 @@ case class DitDahA1Parameter(
   l2CacheBytes: Int = 262144,
   l3CacheBytes: Int = 0,
   clusterInterconnect: Boolean = false,
+  chiInterconnect: Boolean = false,
+  chiTopology: String = "Crossbar",
+  chiPipelineStages: Int = 1,
+  chiLCreditDepth: Int = 4,
   coherentDataBits: Int = 256,
   axiDataBits: Int = 128,
   enableSplitMmioAxi: Boolean = false,
@@ -139,6 +143,10 @@ case class DitDahA1Parameter(
   require(l2CacheBytes == 0 || (powerOfTwo(l2CacheBytes) && l2CacheBytes >= 131072 && l2CacheBytes <= 8388608), "l2CacheBytes must be zero or a power of two between 131072 and 8388608")
   require(l3CacheBytes == 0 || (powerOfTwo(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 4194304), "l3CacheBytes must be zero or a power of two between 524288 and 4194304")
   require(Set(128, 256).contains(coherentDataBits), "coherentDataBits must be 128 or 256")
+  require(chiTopology == "Crossbar" || chiTopology == "Ring", "chiTopology must be Crossbar or Ring")
+  require(chiPipelineStages >= 0 && chiPipelineStages <= 4, "chiPipelineStages must be between 0 and 4")
+  require(chiLCreditDepth >= 2 && chiLCreditDepth <= 15, "chiLCreditDepth must be between 2 and 15")
+  require(chiLCreditDepth >= 2 * chiPipelineStages + 2, "chiLCreditDepth must be at least 2 * chiPipelineStages + 2")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
   require(Set(1, 2, 4).contains(axiMemPorts), "axiMemPorts must be 1, 2, or 4")
   require(Set(1, 2, 4).contains(axiWriteSlots), "axiWriteSlots must be 1, 2, or 4")
@@ -264,7 +272,14 @@ case class DitDahA1Parameter(
         "Per-hart RNMI, per-hart reset, and cluster DFT require single-cluster or legacy topology")
       require(dmaMaxOutstanding == 1 || enableCoherentDmaPort,
         "Multi-outstanding DMA requires enableCoherentDmaPort")
+      if chiInterconnect then
+        require(coherentDataBits == 256, "CHI interconnect requires coherentDataBits == 256")
+        require(dCacheBytes != 0 && dCacheWriteback, "CHI interconnect requires a writeback data cache")
+        require(axiMemPorts == 1, "CHI interconnect requires axiMemPorts == 1")
+        require(l3CacheBytes == 0, "CHI interconnect does not support an HN-F L3 cache")
+        require(!enableJtag, "CHI interconnect does not support JTAG debug memory sideband")
     else
+      require(!chiInterconnect, "CHI interconnect requires clusterInterconnect")
       require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
       require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
       require(axiMemPorts == 1, "Multiple AXI memory ports require clusterInterconnect")
@@ -389,6 +404,10 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "l2CacheBytes" -> writeJs(p.l2CacheBytes),
       "l3CacheBytes" -> writeJs(p.l3CacheBytes),
       "clusterInterconnect" -> writeJs(p.clusterInterconnect),
+      "chiInterconnect" -> writeJs(p.chiInterconnect),
+      "chiTopology" -> writeJs(p.chiTopology),
+      "chiPipelineStages" -> writeJs(p.chiPipelineStages),
+      "chiLCreditDepth" -> writeJs(p.chiLCreditDepth),
       "coherentDataBits" -> writeJs(p.coherentDataBits),
       "axiDataBits" -> writeJs(p.axiDataBits),
       "enableSplitMmioAxi" -> writeJs(p.enableSplitMmioAxi),
@@ -498,6 +517,10 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         l2CacheBytes = get("l2CacheBytes", d.l2CacheBytes),
         l3CacheBytes = get("l3CacheBytes", d.l3CacheBytes),
         clusterInterconnect = get("clusterInterconnect", d.clusterInterconnect),
+        chiInterconnect = get("chiInterconnect", d.chiInterconnect),
+        chiTopology = get("chiTopology", d.chiTopology),
+        chiPipelineStages = get("chiPipelineStages", d.chiPipelineStages),
+        chiLCreditDepth = get("chiLCreditDepth", d.chiLCreditDepth),
         coherentDataBits = get("coherentDataBits", d.coherentDataBits),
         axiDataBits = get("axiDataBits", d.axiDataBits),
         enableSplitMmioAxi = get("enableSplitMmioAxi", d.enableSplitMmioAxi),
