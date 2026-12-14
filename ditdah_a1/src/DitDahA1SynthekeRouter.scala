@@ -19,13 +19,14 @@ case class DitDahA1AxiRouterParameter(
     AddressRange("bootrom", BigInt("00010000", 16), BigInt("00010000", 16)),
     AddressRange("ram", BigInt("80000000", 16), BigInt("02800000", 16))
   ),
+  stressRegion: Option[AddressRange] = None,
   enableFormalLayers: Boolean = false
 ) extends Parameter derives ReadWriter:
   require(addressBits >= 32 && addressBits <= 56)
   require(Set(64, 128, 256, 512).contains(dataBits))
   require(idBits >= 1)
   private val addrSpaceLimit = BigInt(1) << addressBits
-  private val allRegions = Vector(uartRegion, plicRegion) ++ memRegions
+  private val allRegions = Vector(uartRegion, plicRegion) ++ stressRegion.toVector ++ memRegions
   for r <- allRegions do
     require(r.size > 0 && r.base >= 0 && r.end <= addrSpaceLimit, s"invalid router region $r for $addressBits-bit address")
   for i <- allRegions.indices; j <- (i + 1) until allRegions.size do
@@ -45,6 +46,7 @@ class DitDahA1AxiRouterIO(parameter: DitDahA1AxiRouterParameter) extends HWBundl
   val mem = Aligned(new AxiBundle(parameter.axiParameter))
   val uart = Aligned(new AxiBundle(parameter.axiParameter))
   val plic = Aligned(new AxiBundle(parameter.axiParameter))
+  val stress = Option.when(parameter.stressRegion.nonEmpty)(Aligned(new AxiBundle(parameter.axiParameter)))
 
 @generator
 object DitDahA1AxiRouter
@@ -60,16 +62,23 @@ object DitDahA1AxiRouter
     val idW = parameter.idBits
     val dataW = parameter.dataBits
 
-    // Targets: 0=MEM, 1=UART, 2=PLIC, 3=ERROR
+    val slaves = Seq(io.mem, io.uart, io.plic) ++ io.stress.toSeq
+    val targetW = 3
+    val errTarget = slaves.size.U(targetW)
+
+    // Targets: 0=MEM, 1=UART, 2=PLIC, [3=STRESS], errTarget=ERROR
     def inRange(addr: Referable[UInt], r: AddressRange)(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
       (addr >= r.base.U(addrW)) & (addr <= (r.end - 1).U(addrW))
 
     def decodeTarget(addr: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Wire[UInt] =
-      val t = Wire(UInt(2)); t := 3.U(2)
+      val t = Wire(UInt(targetW)); t := errTarget
       val hitMem = parameter.memRegions.foldLeft[Referable[Bool]](false.B)((acc, r) => acc | inRange(addr, r))
-      when(hitMem) { t := 0.U(2) }
-      when(inRange(addr, parameter.uartRegion)) { t := 1.U(2) }
-      when(inRange(addr, parameter.plicRegion)) { t := 2.U(2) }
+      when(hitMem) { t := 0.U(targetW) }
+      when(inRange(addr, parameter.uartRegion)) { t := 1.U(targetW) }
+      when(inRange(addr, parameter.plicRegion)) { t := 2.U(targetW) }
+      parameter.stressRegion.foreach { sr =>
+        when(inRange(addr, sr)) { t := 3.U(targetW) }
+      }
       t
 
     def subW(a: Referable[UInt], b: Referable[UInt], w: Int)(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[UInt] =
@@ -77,25 +86,23 @@ object DitDahA1AxiRouter
 
     // Write channel FSM: 0=IDLE, 1=ADDR, 2=DATA, 3=RESP
     val wState = RegInit(0.U(2))
-    val wTarget = RegInit(3.U(2))
+    val wTarget = RegInit(errTarget)
     val wAddr = Reg(new AxiAddress(parameter.axiParameter))
 
     // Read channel FSM: 0=IDLE, 1=ADDR, 2=DATA
     val rState = RegInit(0.U(2))
-    val rTarget = RegInit(3.U(2))
+    val rTarget = RegInit(errTarget)
     val rAddr = Reg(new AxiAddress(parameter.axiParameter))
     val rErrRem = RegInit(0.U(8))
-
-    val slaves = Seq(io.mem, io.uart, io.plic)
 
     // Write path routing
     io.cpu.aw.ready := wState === 0.U(2)
     for (s, idx) <- slaves.zipWithIndex do
-      s.aw.valid := (wState === 1.U(2)) & (wTarget === idx.U(2))
+      s.aw.valid := (wState === 1.U(2)) & (wTarget === idx.U(targetW))
       s.aw.bits :<= wAddr
-      s.w.valid := (wState === 2.U(2)) & (wTarget === idx.U(2)) & io.cpu.w.valid
+      s.w.valid := (wState === 2.U(2)) & (wTarget === idx.U(targetW)) & io.cpu.w.valid
       s.w.bits :<= io.cpu.w.bits
-      s.b.ready := (wState === 3.U(2)) & (wTarget === idx.U(2)) & io.cpu.b.ready
+      s.b.ready := (wState === 3.U(2)) & (wTarget === idx.U(targetW)) & io.cpu.b.ready
 
     val selAwReady = Wire(Bool()); selAwReady := true.B
     val selWReady = Wire(Bool()); selWReady := true.B
@@ -103,7 +110,7 @@ object DitDahA1AxiRouter
     val selBId = Wire(UInt(idW)); selBId := wAddr.id
     val selBResp = Wire(UInt(2)); selBResp := 3.U(2) // DECERR for unmapped
     for (s, idx) <- slaves.zipWithIndex do
-      when(wTarget === idx.U(2)) {
+      when(wTarget === idx.U(targetW)) {
         selAwReady := s.aw.ready
         selWReady := s.w.ready
         selBValid := s.b.valid
@@ -136,9 +143,9 @@ object DitDahA1AxiRouter
     // Read path routing
     io.cpu.ar.ready := rState === 0.U(2)
     for (s, idx) <- slaves.zipWithIndex do
-      s.ar.valid := (rState === 1.U(2)) & (rTarget === idx.U(2))
+      s.ar.valid := (rState === 1.U(2)) & (rTarget === idx.U(targetW))
       s.ar.bits :<= rAddr
-      s.r.ready := (rState === 2.U(2)) & (rTarget === idx.U(2)) & io.cpu.r.ready
+      s.r.ready := (rState === 2.U(2)) & (rTarget === idx.U(targetW)) & io.cpu.r.ready
 
     val selArReady = Wire(Bool()); selArReady := true.B
     val selRValid = Wire(Bool()); selRValid := true.B
@@ -147,7 +154,7 @@ object DitDahA1AxiRouter
     val selRResp = Wire(UInt(2)); selRResp := 3.U(2) // DECERR for unmapped
     val selRLast = Wire(Bool()); selRLast := rErrRem === 0.U(8)
     for (s, idx) <- slaves.zipWithIndex do
-      when(rTarget === idx.U(2)) {
+      when(rTarget === idx.U(targetW)) {
         selArReady := s.ar.ready
         selRValid := s.r.valid
         selRData := s.r.bits.data
@@ -196,9 +203,12 @@ object DitDahA1AxiRouter
 
     DitDahA1Formal.safetyEnabled(parameter.enableFormalLayers):
       // One-hot slave channel selection (never select two slaves simultaneously)
-      DitDahA1Formal.assertActive(!(io.mem.aw.valid & io.uart.aw.valid) & !(io.mem.aw.valid & io.plic.aw.valid) & !(io.uart.aw.valid & io.plic.aw.valid), "router_aw_onehot")
-      DitDahA1Formal.assertActive(!(io.mem.ar.valid & io.uart.ar.valid) & !(io.mem.ar.valid & io.plic.ar.valid) & !(io.uart.ar.valid & io.plic.ar.valid), "router_ar_onehot")
-      DitDahA1Formal.assertActive(!(io.mem.w.valid & io.uart.w.valid) & !(io.mem.w.valid & io.plic.w.valid) & !(io.uart.w.valid & io.plic.w.valid), "router_w_onehot")
+      val awOh = (for i <- slaves.indices; j <- (i + 1) until slaves.size yield !(slaves(i).aw.valid & slaves(j).aw.valid)).reduce(_ & _)
+      val arOh = (for i <- slaves.indices; j <- (i + 1) until slaves.size yield !(slaves(i).ar.valid & slaves(j).ar.valid)).reduce(_ & _)
+      val wOh = (for i <- slaves.indices; j <- (i + 1) until slaves.size yield !(slaves(i).w.valid & slaves(j).w.valid)).reduce(_ & _)
+      DitDahA1Formal.assertActive(awOh, "router_aw_onehot")
+      DitDahA1Formal.assertActive(arOh, "router_ar_onehot")
+      DitDahA1Formal.assertActive(wOh, "router_w_onehot")
 
       // Address decode correctness for routed AW/AR requests
       val memAwHit = parameter.memRegions.foldLeft[Referable[Bool]](false.B)((acc, r) => acc | inRange(io.mem.aw.bits.addr, r))
@@ -209,10 +219,13 @@ object DitDahA1AxiRouter
       DitDahA1Formal.assertActive(!io.mem.ar.valid | memArHit, "router_mem_ar_in_range")
       DitDahA1Formal.assertActive(!io.uart.ar.valid | inRange(io.uart.ar.bits.addr, parameter.uartRegion), "router_uart_ar_in_range")
       DitDahA1Formal.assertActive(!io.plic.ar.valid | inRange(io.plic.ar.bits.addr, parameter.plicRegion), "router_plic_ar_in_range")
+      for sr <- parameter.stressRegion; sp <- io.stress do
+        DitDahA1Formal.assertActive(!sp.aw.valid | inRange(sp.aw.bits.addr, sr), "router_stress_aw_in_range")
+        DitDahA1Formal.assertActive(!sp.ar.valid | inRange(sp.ar.bits.addr, sr), "router_stress_ar_in_range")
 
       // Unmapped targets return DECERR (2'b11) with matching transaction ID
-      DitDahA1Formal.assertActive(!(io.cpu.b.valid & (wTarget === 3.U(2))) | ((io.cpu.b.bits.resp === 3.U(2)) & (io.cpu.b.bits.id === wAddr.id)), "router_unmapped_write_decerr")
-      DitDahA1Formal.assertActive(!(io.cpu.r.valid & (rTarget === 3.U(2))) | ((io.cpu.r.bits.resp === 3.U(2)) & (io.cpu.r.bits.id === rAddr.id)), "router_unmapped_read_decerr")
+      DitDahA1Formal.assertActive(!(io.cpu.b.valid & (wTarget === errTarget)) | ((io.cpu.b.bits.resp === 3.U(2)) & (io.cpu.b.bits.id === wAddr.id)), "router_unmapped_write_decerr")
+      DitDahA1Formal.assertActive(!(io.cpu.r.valid & (rTarget === errTarget)) | ((io.cpu.r.bits.resp === 3.U(2)) & (io.cpu.r.bits.id === rAddr.id)), "router_unmapped_read_decerr")
       DitDahA1Formal.assertActive(rState =/= 3.U(2), "router_rstate_legal")
 
       // Downstream & upstream AXI4 channel stability under backpressure
@@ -229,9 +242,9 @@ object DitDahA1AxiRouter
       DitDahA1Formal.assertDecoupledStable(io.cpu.r.valid, io.cpu.r.ready, cpuRBits, idW + dataW + 3, "router_cpu_r_stable")
 
     DitDahA1Formal.coverEnabled(parameter.enableFormalLayers):
-      for t <- 0 until 4 do
-        DitDahA1Formal.coverActive(io.cpu.b.valid & io.cpu.b.ready & (wTarget === t.U(2)), s"router_cover_write_target_$t")
-        DitDahA1Formal.coverActive(io.cpu.r.valid & io.cpu.r.ready & io.cpu.r.bits.last & (rTarget === t.U(2)), s"router_cover_read_target_$t")
+      for t <- 0 to slaves.size do
+        DitDahA1Formal.coverActive(io.cpu.b.valid & io.cpu.b.ready & (wTarget === t.U(targetW)), s"router_cover_write_target_$t")
+        DitDahA1Formal.coverActive(io.cpu.r.valid & io.cpu.r.ready & io.cpu.r.bits.last & (rTarget === t.U(targetW)), s"router_cover_read_target_$t")
 
     DitDahA1Formal.livenessEnabled(parameter.enableFormalLayers):
       DitDahA1Formal.assertEventually(io.cpu.aw.valid & io.cpu.aw.ready, io.cpu.b.valid, "router_live_write_response")

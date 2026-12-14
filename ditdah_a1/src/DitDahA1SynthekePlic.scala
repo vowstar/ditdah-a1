@@ -18,6 +18,7 @@ case class DitDahA1SynthekePlicParameter(
   plicBase: BigInt = BigInt("0c000000", 16),
   plicSources: Int = 16,
   plicPriorityBits: Int = 3,
+  stressIrqCount: Int = 0,
   enableFormalLayers: Boolean = false
 ) extends Parameter:
   require(addressBits >= 32 && addressBits <= 56)
@@ -26,6 +27,7 @@ case class DitDahA1SynthekePlicParameter(
   require(hartCount >= 1 && hartCount <= 16)
   require(plicSources >= 1 && plicSources <= 1023)
   require(plicPriorityBits >= 1 && plicPriorityBits <= 8)
+  require(stressIrqCount >= 0 && (1 + stressIrqCount) <= plicSources)
   require(
     plicBase >= 0 && plicBase < (BigInt(1) << addressBits) && (plicBase & 3) == 0,
     f"plicBase 0x$plicBase%x must be 4-byte aligned and within $addressBits-bit address space"
@@ -53,6 +55,7 @@ object DitDahA1SynthekePlicParameter:
       "plicBase" -> ujson.Str(f"0x${p.plicBase}%x"),
       "plicSources" -> ujson.Num(p.plicSources),
       "plicPriorityBits" -> ujson.Num(p.plicPriorityBits),
+      "stressIrqCount" -> ujson.Num(p.stressIrqCount),
       "enableFormalLayers" -> ujson.Bool(p.enableFormalLayers)
     ),
     v =>
@@ -68,6 +71,7 @@ object DitDahA1SynthekePlicParameter:
         plicBase = base,
         plicSources = o("plicSources").num.toInt,
         plicPriorityBits = o("plicPriorityBits").num.toInt,
+        stressIrqCount = o.get("stressIrqCount").map(_.num.toInt).getOrElse(0),
         enableFormalLayers = o.get("enableFormalLayers").exists(_.bool)
       )
   )
@@ -83,6 +87,7 @@ class DitDahA1SynthekePlicIO(parameter: DitDahA1SynthekePlicParameter) extends H
   val reset = Flipped(new ResetBundle)
   val axi = Flipped(new AxiBundle(parameter.axiParameter))
   val uartIrq = Flipped(new IrqLinesBundle(1))
+  val stressIrq = Option.when(parameter.stressIrqCount > 0)(Flipped(new IrqLinesBundle(parameter.stressIrqCount)))
   val meip = Aligned(new IrqLinesBundle(parameter.hartCount))
   val seip = Option.when(parameter.enableSupervisorExternalInterrupt)(Aligned(new IrqLinesBundle(parameter.hartCount)))
 
@@ -100,8 +105,12 @@ object DitDahA1SynthekePlic
     plic.io.clock := io.clock.clock
     plic.io.reset := io.reset.reset
 
-    val srcBits = if parameter.plicSources == 1 then io.uartIrq.lines.asBits
-      else (0.B(parameter.plicSources - 1) ## io.uartIrq.lines.asBits)
+    val usedSources = 1 + parameter.stressIrqCount
+    val lowBits: Referable[Bits] = io.stressIrq match
+      case Some(sIrq) => sIrq.lines.asBits ## io.uartIrq.lines.asBits
+      case None       => io.uartIrq.lines.asBits
+    val srcBits = if parameter.plicSources == usedSources then lowBits
+      else (0.B(parameter.plicSources - usedSources) ## lowBits)
     plic.io.sourceIrq := srcBits.asUInt
     plic.io.edgeTriggered := 0.U(parameter.plicSources)
 

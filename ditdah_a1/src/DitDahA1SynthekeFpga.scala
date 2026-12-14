@@ -51,6 +51,10 @@ final case class DitDahA1SynthekeFpgaConfig(
     AddressRange("bootrom", BigInt("00010000", 16), BigInt("00010000", 16)),
     AddressRange("ram", BigInt("80000000", 16), BigInt("00100000", 16))
   ),
+  enableStressGen: Boolean = false,
+  stressRegion: AddressRange = AddressRange("stress", BigInt("10010000", 16), BigInt("1000", 16)),
+  stressIrqCount: Int = 4,
+  stressDmaDataBits: Option[Int] = None,
   memBoundaryDataBits: Option[Int] = None,
   memBoundaryMaxBurstLen: Int = 256,
   uartSeparateClockHz: Option[Long] = None,
@@ -76,9 +80,11 @@ object DitDahA1SynthekeFpga:
   val defaultPlicSize: BigInt    = BigInt("04000000", 16)
   val defaultUartBase: BigInt    = BigInt("10000000", 16)
   val defaultUartSize: BigInt    = BigInt("00001000", 16)
+  val defaultStressBase: BigInt  = BigInt("10010000", 16)
+  val defaultStressSize: BigInt  = BigInt("00001000", 16)
   val defaultRamBase: BigInt     = BigInt("80000000", 16)
 
-  def standardMemoryRegions(ramBytes: BigInt): Seq[MemoryRegion] = Seq(
+  def standardMemoryRegions(ramBytes: BigInt, enableStressGen: Boolean = false): Seq[MemoryRegion] = Seq(
     MemoryRegion(
       base = defaultBootRomBase,
       size = defaultBootRomSize,
@@ -118,7 +124,19 @@ object DitDahA1SynthekeFpga:
       device = true,
       atomic = false,
       dataCacheable = false
-    ),
+    )
+  ) ++ Option.when(enableStressGen)(
+    MemoryRegion(
+      base = defaultStressBase,
+      size = defaultStressSize,
+      readable = true,
+      writable = true,
+      executable = false,
+      device = true,
+      atomic = false,
+      dataCacheable = false
+    )
+  ) ++ Seq(
     MemoryRegion(
       base = defaultRamBase,
       size = ramBytes,
@@ -360,6 +378,81 @@ object DitDahA1SynthekeFpga:
       )
     )
 
+  def simStressConfig(
+    hartCount: Int = 1,
+    clockHz: Long = 40000000L,
+    baudRate: Int = 115200,
+    ramBytes: BigInt = BigInt("00100000", 16)
+  ): DitDahA1SynthekeFpgaConfig =
+    val cpu = DitDahA1Parameter.uncached.copy(
+      resetVector = defaultRamBase,
+      hartCount = hartCount,
+      fabricReadSlots = Some(math.max(2, hartCount * 2)),
+      physicalAddressBits = 34,
+      virtualAddressBits = 39,
+      tlbEntries = 2,
+      iTlbEntries = 2,
+      dTlbEntries = 2,
+      asidBits = 4,
+      iCacheBytes = 8192,
+      dCacheBytes = 8192,
+      dCacheRefillBytes = 64,
+      dCacheWriteback = true,
+      l2CacheBytes = 131072,
+      clusterInterconnect = true,
+      coherentDataBits = 128,
+      axiDataBits = 64,
+      enableAxiWriteCombine = false,
+      axiMemPorts = 1,
+      axiWriteSlots = 1,
+      enableCoherentDmaPort = true,
+      dmaMaxOutstanding = 4,
+      enableBurstRefill = true,
+      pmpEntries = 16,
+      issueWidth = 1,
+      enableM = true,
+      enableA = true,
+      enableC = true,
+      enableCounters = true,
+      enableInterrupts = true,
+      enableUserMode = true,
+      enableSupervisorMode = true,
+      enableSupervisorExternalInterrupt = true,
+      enableAclintSswi = hartCount > 1,
+      localInterruptBase = Some(defaultClintBase),
+      memoryRegions = standardMemoryRegions(ramBytes, enableStressGen = true)
+    )
+    cpu.validateRtl()
+    DitDahA1SynthekeFpgaConfig(
+      cpu = cpu,
+      clockHz = clockHz,
+      baudRate = baudRate,
+      memRegions = Vector(
+        AddressRange("bootrom", defaultBootRomBase, defaultBootRomSize),
+        AddressRange("ram", defaultRamBase, ramBytes)
+      ),
+      enableStressGen = true,
+      stressIrqCount = 4
+    )
+
+  def vu13p4hStressConfig(
+    clockHz: Long = 40000000L,
+    baudRate: Int = 115200,
+    ramBytes: BigInt = BigInt("02800000", 16)
+  ): DitDahA1SynthekeFpgaConfig =
+    val base = vu13p4hConfig(clockHz, baudRate, ramBytes)
+    val cpu = base.cpu.copy(
+      enableCoherentDmaPort = true,
+      dmaMaxOutstanding = 2,
+      memoryRegions = standardMemoryRegions(ramBytes, enableStressGen = true)
+    )
+    cpu.validateRtl()
+    base.copy(
+      cpu = cpu,
+      enableStressGen = true,
+      stressIrqCount = 4
+    )
+
   private val clkDistDef: GeneratorDefinition[DitDahA1SynthekeClkDistParameter]   = zaozi(DitDahA1SynthekeClkDist)
   private val rstDistDef: GeneratorDefinition[DitDahA1SynthekeRstDistParameter]   = zaozi(DitDahA1SynthekeRstDist)
   private val timebaseDef: GeneratorDefinition[DitDahA1TimebaseDividerParameter]  = zaozi(DitDahA1TimebaseDivider)
@@ -367,6 +460,7 @@ object DitDahA1SynthekeFpga:
   private val routerDef: GeneratorDefinition[DitDahA1AxiRouterParameter]          = zaozi(DitDahA1AxiRouter)
   private val uartDef: GeneratorDefinition[DitDahA1Uart16550Parameter]            = zaozi(DitDahA1Uart16550)
   private val plicDef: GeneratorDefinition[DitDahA1SynthekePlicParameter]         = zaozi(DitDahA1SynthekePlic)
+  private val stressGenDef: GeneratorDefinition[DitDahA1StressGenParameter]       = zaozi(DitDahA1StressGen)
 
   def build(cfg: DitDahA1SynthekeFpgaConfig): Wrapper[DitDahA1SynthekeFpgaPorts] =
     wrapper(cfg.moduleName) {
@@ -384,9 +478,12 @@ object DitDahA1SynthekeFpga:
         idBits = cfg.cpu.axiIdBits
       )
       val memAxiShape = axiShape.copy(dataBits = cfg.memBoundaryDataBits.getOrElse(axiShape.dataBits))
+      val stressDmaShape = axiShape.copy(dataBits = cfg.stressDmaDataBits.getOrElse(axiShape.dataBits))
       val hartCount = cfg.cpu.hartCount
       val hasSeip = cfg.cpu.enableSupervisorExternalInterrupt
       val hasDma = cfg.cpu.enableCoherentDmaPort
+      val hasStress = cfg.enableStressGen
+      require(!hasStress || hasDma, "Syntheke StressGen requires cpu.enableCoherentDmaPort")
       val cpuBurstLen = math.max(1, 512 / cfg.cpu.axiDataBits)
       val cpuExclusive = cfg.cpu.enableA && !cfg.cpu.clusterInterconnect
 
@@ -397,11 +494,12 @@ object DitDahA1SynthekeFpga:
         val uart = outward(ClockProtocol).derive(in)(_ => Right(Endpoint((), uartClk)))
         val plic = outward(ClockProtocol).derive(in)(Right(_))
         val timebase = outward(ClockProtocol).derive(in)(Right(_))
+        val stress = Option.when(hasStress)(outward(ClockProtocol).derive(in)(Right(_)))
         parameters { edge =>
           edge(in).frequencyHz.toRight("clock distributor requires bound clock frequency")
-            .map(DitDahA1SynthekeClkDistParameter(_))
+            .map(hz => DitDahA1SynthekeClkDistParameter(hz, enableStress = hasStress))
         }
-        (in = in, cpu = cpu, router = router, uart = uart, plic = plic, timebase = timebase)
+        (in = in, cpu = cpu, router = router, uart = uart, plic = plic, timebase = timebase, stress = stress)
       }
 
       val rstDist = generator(rstDistDef) {
@@ -411,11 +509,12 @@ object DitDahA1SynthekeFpga:
         val uart = outward(ResetProtocol).derive(in)(_ => Right(Endpoint(rstShape, uartRst)))
         val plic = outward(ResetProtocol).derive(in)(Right(_))
         val timebase = outward(ResetProtocol).derive(in)(Right(_))
+        val stress = Option.when(hasStress)(outward(ResetProtocol).derive(in)(Right(_)))
         parameters { edge =>
           val r = edge(in)
-          Right(DitDahA1SynthekeRstDistParameter(r.activeHigh, r.synchronous))
+          Right(DitDahA1SynthekeRstDistParameter(r.activeHigh, r.synchronous, enableStress = hasStress))
         }
-        (in = in, cpu = cpu, router = router, uart = uart, plic = plic, timebase = timebase)
+        (in = in, cpu = cpu, router = router, uart = uart, plic = plic, timebase = timebase, stress = stress)
       }
 
       val timebase = generator(timebaseDef) {
@@ -459,7 +558,7 @@ object DitDahA1SynthekeFpga:
           inward(Axi4Protocol).fixed(
             Endpoint(
               axiShape,
-              Axi4Protocol.SlaveFacts(sysClk, sysRst, cfg.memRegions, maxBurstLen = cpuBurstLen, supportsExclusive = false)
+              Axi4Protocol.SlaveFacts(sysClk, sysRst, cfg.memRegions, maxBurstLen = 256, supportsExclusive = false)
             )
           )
         )
@@ -501,24 +600,34 @@ object DitDahA1SynthekeFpga:
         val mem = outward(Axi4Protocol)
         val uart = outward(Axi4Protocol)
         val plic = outward(Axi4Protocol)
+        val stress = Option.when(hasStress)(outward(Axi4Protocol))
 
         val memPort = mem.derive(cpu)(Axi4Protocol.forwardMaster)
-        // Device regions (UART/PLIC) have PMA atomic=false, so exclusive transfers target RAM only.
+        // Device regions (UART/PLIC/StressGen) have PMA atomic=false, so exclusive transfers target RAM only.
         val uartPort = uart.derive(cpu)(m => Right(m.map(identity, _.copy(supportsExclusive = false))))
         val plicPort = plic.derive(cpu)(m => Right(m.map(identity, _.copy(supportsExclusive = false))))
-        val cpuPort = cpu.derive((memPort, uartPort, plicPort)) { case (m, u, p) =>
-          val clintRegions = cfg.cpu.localInterruptBase.map(b => AddressRange("clint", b, defaultClintSize)).toVector
-          Axi4Protocol.mergeSlaveFacts(axiShape, sysClk, sysRst, Seq(m, u, p), clintRegions)
-        }
+        val stressPort = stress.map(_.derive(cpu)(m => Right(m.map(identity, _.copy(supportsExclusive = false)))))
+        val clintRegions = cfg.cpu.localInterruptBase.map(b => AddressRange("clint", b, defaultClintSize)).toVector
+        val cpuPort = stressPort match
+          case Some(sp) =>
+            cpu.derive((memPort, uartPort, plicPort, sp)) { case (m, u, p, s) =>
+              Axi4Protocol.mergeSlaveFacts(axiShape, sysClk, sysRst, Seq(m, u, p, s), clintRegions)
+            }
+          case None =>
+            cpu.derive((memPort, uartPort, plicPort)) { case (m, u, p) =>
+              Axi4Protocol.mergeSlaveFacts(axiShape, sysClk, sysRst, Seq(m, u, p), clintRegions)
+            }
         parameters { edge =>
           val c = edge(cpuPort)
           val uRegs = edge(uartPort).regions
           val pRegs = edge(plicPort).regions
           val mRegs = edge(memPort).regions
+          val sRegsOpt = stressPort.map(sp => edge(sp).regions)
           for
             _ <- Either.cond(uRegs.size == 1, (), s"router expects exactly 1 UART region, got ${uRegs.size}")
             _ <- Either.cond(pRegs.size == 1, (), s"router expects exactly 1 PLIC region, got ${pRegs.size}")
             _ <- Either.cond(mRegs.nonEmpty, (), "router expects at least 1 memory region")
+            _ <- Either.cond(sRegsOpt.forall(_.size == 1), (), "router expects exactly 1 StressGen region when enabled")
           yield DitDahA1AxiRouterParameter(
             addressBits = c.addressBits,
             dataBits = c.dataBits,
@@ -526,10 +635,11 @@ object DitDahA1SynthekeFpga:
             uartRegion = uRegs.head,
             plicRegion = pRegs.head,
             memRegions = mRegs,
+            stressRegion = sRegsOpt.map(_.head),
             enableFormalLayers = cfg.enableFormalLayers
           )
         }
-        (clock = clock, reset = reset, cpu = cpuPort, mem = memPort, uart = uartPort, plic = plicPort)
+        (clock = clock, reset = reset, cpu = cpuPort, mem = memPort, uart = uartPort, plic = plicPort, stress = stressPort)
       }
 
       val uart = generator(uartDef) {
@@ -579,6 +689,11 @@ object DitDahA1SynthekeFpga:
         val uartIrq = inward(InterruptProtocol).fixed(
           Endpoint(1, InterruptProtocol.SinkFacts(sysClk, sysRst, Set(IrqTrigger.LevelHigh)))
         )
+        val stressIrq = Option.when(hasStress && cfg.stressIrqCount > 0)(
+          inward(InterruptProtocol).fixed(
+            Endpoint(cfg.stressIrqCount, InterruptProtocol.SinkFacts(sysClk, sysRst, Set(IrqTrigger.LevelHigh)))
+          )
+        )
         val meip = outward(InterruptProtocol).derive((clock, reset)) { case (c, r) =>
           (c.facts, r.facts) match
             case (Some(cf), Some(rf)) =>
@@ -606,10 +721,52 @@ object DitDahA1SynthekeFpga:
             plicBase = a.regions.head.base,
             plicSources = cfg.cpu.plicSources,
             plicPriorityBits = cfg.cpu.plicPriorityBits,
+            stressIrqCount = if hasStress then cfg.stressIrqCount else 0,
             enableFormalLayers = cfg.enableFormalLayers
           )
         }
-        (clock = clock, reset = reset, axi = axi, uartIrq = uartIrq, meip = meip, seip = seip)
+        (clock = clock, reset = reset, axi = axi, uartIrq = uartIrq, stressIrq = stressIrq, meip = meip, seip = seip)
+      }
+
+      val stressGen = Option.when(hasStress) {
+        generator(stressGenDef) {
+          val clock = inward(ClockProtocol).fixed(Endpoint((), sysClk))
+          val reset = inward(ResetProtocol).fixed(Endpoint(rstShape, sysRst))
+          val ctrl = inward(Axi4Protocol).fixed(
+            Endpoint(axiShape, Axi4Protocol.SlaveFacts(sysClk, sysRst, Vector(cfg.stressRegion), maxBurstLen = 256))
+          )
+          val dma = outward(Axi4Protocol).derive((clock, reset)) { case (c, r) =>
+            (c.facts, r.facts) match
+              case (Some(cf), Some(rf)) =>
+                Right(Endpoint(stressDmaShape, Axi4Protocol.MasterFacts(cf, rf, maxBurstLen = 16, supportsExclusive = false)))
+              case _ => Left("StressGen DMA master requires bound clock and reset domain facts")
+          }
+          val irq = outward(InterruptProtocol).derive((clock, reset)) { case (c, r) =>
+            (c.facts, r.facts) match
+              case (Some(cf), Some(rf)) =>
+                Right(Endpoint(cfg.stressIrqCount, InterruptProtocol.SourceFacts(cf, rf, trigger = IrqTrigger.LevelHigh)))
+              case _ => Left("StressGen IRQ source requires bound clock and reset domain facts")
+          }
+          parameters { edge =>
+            val c = edge(ctrl)
+            val d = edge(dma)
+            val q = edge(irq)
+            for
+              _ <- Either.cond(c.regions.size == 1, (), s"StressGen expects exactly 1 MMIO region, got ${c.regions.size}")
+              _ <- Either.cond(c.addressBits == d.addressBits, (), s"StressGen address width mismatch: ${c.addressBits} vs ${d.addressBits}")
+            yield DitDahA1StressGenParameter(
+              addressBits = c.addressBits,
+              ctrlDataBits = c.dataBits,
+              ctrlIdBits = c.idBits,
+              dmaDataBits = d.dataBits,
+              dmaIdBits = d.idBits,
+              numIrqs = q.lines,
+              maxOutstanding = math.max(1, cfg.cpu.dmaMaxOutstanding),
+              enableFormalLayers = cfg.enableFormalLayers
+            )
+          }
+          (clock = clock, reset = reset, ctrl = ctrl, dma = dma, irq = irq)
+        }
       }
 
       // Wire standard clocks and resets separately through their distributors
@@ -633,10 +790,19 @@ object DitDahA1SynthekeFpga:
       uart.axi <-- router.uart
       plic.axi <-- router.plic
 
-      // Wire standard trigger-aware interrupts: UART -> PLIC -> CPU
+      // Wire standard trigger-aware interrupts: UART (+ optional StressGen) -> PLIC -> CPU
       plic.uartIrq <-- uart.irq
       cpu.meip <-- plic.meip
       for sIn <- cpu.seip; sOut <- plic.seip do sIn <-- sOut
+
+      // Wire optional FPGA-synthesizable coherent DMA + IRQ stress generator
+      stressGen.foreach { sg =>
+        sg.clock <-- clkDist.stress.get
+        sg.reset <-- rstDist.stress.get
+        sg.ctrl <-- router.stress.get
+        cpu.dmaAxi.get <-- sg.dma
+        plic.stressIrq.foreach(_ <-- sg.irq)
+      }
 
       // Expose top-level FPGA SoC boundaries
       val clockBoundary = clkDist.in.boundary(Endpoint((), sysClk))(using name = "clock")
@@ -653,11 +819,12 @@ object DitDahA1SynthekeFpga:
           )
         )
       )(using name = "mem")
-      val dmaBoundaries = cpu.dmaAxi.map { dmaPort =>
-        dmaPort.boundary(
-          Endpoint(axiShape, Axi4Protocol.MasterFacts(sysClk, sysRst, maxBurstLen = cpuBurstLen))
-        )(using name = "dma")
-      }.toVector
+      val dmaBoundaries = if hasStress then Vector.empty else
+        cpu.dmaAxi.map { dmaPort =>
+          dmaPort.boundary(
+            Endpoint(axiShape, Axi4Protocol.MasterFacts(sysClk, sysRst, maxBurstLen = cpuBurstLen))
+          )(using name = "dma")
+        }.toVector
       val uartBoundary = uart.serial.boundary(
         Endpoint(
           UartProtocol.Shape(8, UartParity.None, 1, flowControl = false),
@@ -681,6 +848,7 @@ object DitDahA1SynthekeFpga:
       "baudRate"       -> ujson.Num(uartEdge.baudRate),
       "defaultDivisor" -> ujson.Num(uartEdge.defaultDivisor.getOrElse(0)),
       "hasCoherentDma" -> ujson.Bool(resolved.ports.dma.nonEmpty),
+      "hasStressGen"   -> ujson.Bool(cfg.enableStressGen),
       "axi" -> ujson.Obj(
         "addressBits" -> ujson.Num(memEdge.addressBits),
         "dataBits"    -> ujson.Num(memEdge.dataBits),
@@ -690,6 +858,7 @@ object DitDahA1SynthekeFpga:
       ),
       "memoryMap" -> writeJs(
         cfg.memRegions ++ Vector(cfg.plicRegion, cfg.uartRegion) ++
+          Option.when(cfg.enableStressGen)(cfg.stressRegion).toVector ++
           cfg.cpu.localInterruptBase.map(b => AddressRange("clint", b, defaultClintSize)).toVector
       ),
       "topology"     -> writeJs(resolved.spec),
@@ -703,9 +872,9 @@ object DitDahA1SynthekeFpga:
 object DitDahA1SynthekeFpgaMain:
   private def usage(): Nothing =
     throw IllegalArgumentException(
-      "Usage: syntheke-ditdah-a1-fpga [--profile 1h-sim|4h-rvv-vu13p|4h-vu13p|16h-vu13p] [--config cpu.json] " +
+      "Usage: syntheke-ditdah-a1-fpga [--profile 1h-sim|1h-stress-sim|2h-stress-sim|4h-rvv-vu13p|4h-rvv-stress-vu13p|4h-vu13p|16h-vu13p] [--config cpu.json] " +
         "[--clock-hz HZ] [--baud 115200] [--ram-bytes N] [--mode negotiate|elaborate] [--formal-layers] " +
-        "[--negative-test axi-width-mismatch|address-overlap|clock-domain-mismatch|baud-clock-mismatch|axi-burst-mismatch|irq-trigger-mismatch] " +
+        "[--negative-test axi-width-mismatch|address-overlap|clock-domain-mismatch|baud-clock-mismatch|axi-burst-mismatch|irq-trigger-mismatch|stress-address-overlap|stress-dma-width-mismatch] " +
         "[--output dir]"
     )
 
@@ -762,8 +931,14 @@ object DitDahA1SynthekeFpgaMain:
         profile match
           case "1h-sim" =>
             DitDahA1SynthekeFpga.sim1hConfig(clockHzOpt.getOrElse(40000000L), baudRate, ramBytesOpt.getOrElse(BigInt("00100000", 16)))
+          case "1h-stress-sim" =>
+            DitDahA1SynthekeFpga.simStressConfig(1, clockHzOpt.getOrElse(40000000L), baudRate, ramBytesOpt.getOrElse(BigInt("00100000", 16)))
+          case "2h-stress-sim" =>
+            DitDahA1SynthekeFpga.simStressConfig(2, clockHzOpt.getOrElse(40000000L), baudRate, ramBytesOpt.getOrElse(BigInt("00100000", 16)))
           case "4h-rvv-vu13p" | "4h-vu13p" =>
             DitDahA1SynthekeFpga.vu13p4hConfig(clockHzOpt.getOrElse(40000000L), baudRate, ramBytesOpt.getOrElse(BigInt("02800000", 16)))
+          case "4h-rvv-stress-vu13p" =>
+            DitDahA1SynthekeFpga.vu13p4hStressConfig(clockHzOpt.getOrElse(40000000L), baudRate, ramBytesOpt.getOrElse(BigInt("02800000", 16)))
           case "16h-vu13p" =>
             DitDahA1SynthekeFpga.vu13p16hConfig(clockHzOpt.getOrElse(50000000L), baudRate, ramBytesOpt.getOrElse(BigInt("02800000", 16)))
           case other =>
@@ -787,6 +962,10 @@ object DitDahA1SynthekeFpgaMain:
         cfgBase.copy(memBoundaryMaxBurstLen = 1)
       case Some("irq-trigger-mismatch") =>
         cfgBase.copy(uartIrqTrigger = IrqTrigger.EdgeRising)
+      case Some("stress-address-overlap") =>
+        cfgBase.copy(stressRegion = AddressRange("stress", BigInt("10000000", 16), BigInt("1000", 16)))
+      case Some("stress-dma-width-mismatch") =>
+        cfgBase.copy(stressDmaDataBits = Some(if cfgBase.cpu.axiDataBits == 64 then 128 else 64))
       case Some(other) =>
         throw IllegalArgumentException(s"Unknown negative test: $other")
 

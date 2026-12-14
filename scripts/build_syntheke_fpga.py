@@ -154,7 +154,11 @@ def build_syntheke_fpga(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Elaborate and lower DitDah-A1 Syntheke FPGA+UART SoC.")
-    parser.add_argument("--profile", choices=["1h-sim", "4h-rvv-vu13p", "4h-vu13p", "16h-vu13p"], default="1h-sim")
+    parser.add_argument(
+        "--profile",
+        choices=["1h-sim", "1h-stress-sim", "2h-stress-sim", "4h-rvv-vu13p", "4h-rvv-stress-vu13p", "4h-vu13p", "16h-vu13p"],
+        default="1h-sim",
+    )
     parser.add_argument("--config", type=Path)
     parser.add_argument("--clock-hz", type=int, default=None)
     parser.add_argument("--baud", type=int, default=115_200)

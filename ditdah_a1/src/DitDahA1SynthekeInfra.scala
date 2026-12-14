@@ -9,7 +9,10 @@ import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 import upickle.default.ReadWriter
 
-case class DitDahA1SynthekeClkDistParameter(frequencyHz: Long = 40000000L) extends Parameter derives ReadWriter:
+case class DitDahA1SynthekeClkDistParameter(
+  frequencyHz: Long = 40000000L,
+  enableStress: Boolean = false
+) extends Parameter derives ReadWriter:
   require(frequencyHz > 0L)
 
 class DitDahA1SynthekeClkDistLayers(parameter: DitDahA1SynthekeClkDistParameter) extends LayerInterface(parameter):
@@ -25,6 +28,7 @@ class DitDahA1SynthekeClkDistIO(parameter: DitDahA1SynthekeClkDistParameter) ext
   val uart = Aligned(new ClockBundle)
   val plic = Aligned(new ClockBundle)
   val timebase = Aligned(new ClockBundle)
+  val stress = Option.when(parameter.enableStress)(Aligned(new ClockBundle))
 
 @generator
 object DitDahA1SynthekeClkDist
@@ -43,9 +47,13 @@ object DitDahA1SynthekeClkDist
     io.uart :<= io.in
     io.plic :<= io.in
     io.timebase :<= io.in
+    io.stress.foreach(_ :<= io.in)
 
-case class DitDahA1SynthekeRstDistParameter(activeHigh: Boolean = true, synchronous: Boolean = true)
-    extends Parameter derives ReadWriter
+case class DitDahA1SynthekeRstDistParameter(
+  activeHigh: Boolean = true,
+  synchronous: Boolean = true,
+  enableStress: Boolean = false
+) extends Parameter derives ReadWriter
 
 class DitDahA1SynthekeRstDistLayers(parameter: DitDahA1SynthekeRstDistParameter) extends LayerInterface(parameter):
   def layers = Seq.empty
@@ -60,6 +68,7 @@ class DitDahA1SynthekeRstDistIO(parameter: DitDahA1SynthekeRstDistParameter) ext
   val uart = Aligned(new ResetBundle)
   val plic = Aligned(new ResetBundle)
   val timebase = Aligned(new ResetBundle)
+  val stress = Option.when(parameter.enableStress)(Aligned(new ResetBundle))
 
 @generator
 object DitDahA1SynthekeRstDist
@@ -78,6 +87,7 @@ object DitDahA1SynthekeRstDist
     io.uart :<= io.in
     io.plic :<= io.in
     io.timebase :<= io.in
+    io.stress.foreach(_ :<= io.in)
 
 case class DitDahA1TimebaseDividerParameter(
   clockHz: Long = 40000000L,
