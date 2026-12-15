@@ -11,7 +11,7 @@ import me.jiuyang.zaozi.valuetpe.*
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 import upickle.default.ReadWriter
 
-/** Configuration contract for the AMBA 5 CHI Issue E SN-F to AXI4 Memory Bridge. */
+/** Configuration contract for the AMBA 5 CHI Issue E SN-F to AXI4/AXI5 Memory Bridge. */
 case class DitDahA1ChiSnfAxiBridgeParameter(
   chi: ChiEParameter = ChiEParameter(),
   axiAddressBits: Int = 48,
@@ -21,6 +21,10 @@ case class DitDahA1ChiSnfAxiBridgeParameter(
   slots: Int = 4,
   nodeId: Int = 16,
   enableEarlyWriteAck: Boolean = false,
+  enableAxi5: Boolean = false,
+  enableAxi5Atomic: Boolean = false,
+  enableAxi5Wakeup: Boolean = false,
+  enableAxi5Poison: Boolean = false,
   enableFormalLayers: Boolean = false
 ) extends Parameter derives ReadWriter:
   chi.validate()
@@ -31,12 +35,31 @@ case class DitDahA1ChiSnfAxiBridgeParameter(
   require(slots >= 2 && slots <= 8, s"SN-F slots must be in [2, 8], got $slots")
   require((1 << axiIdBits) >= slots, s"axiIdBits ($axiIdBits) must accommodate slots ($slots)")
   require(nodeId >= 0 && nodeId < (1 << chi.nodeIdBits), s"SN-F nodeId $nodeId out of range")
+  require(
+    enableAxi5 || (!enableAxi5Atomic && !enableAxi5Wakeup && !enableAxi5Poison),
+    "AXI5 sub-features require enableAxi5 = true"
+  )
+
+  def axi5Atomic: Boolean = enableAxi5 && enableAxi5Atomic
+  def axi5Wakeup: Boolean = enableAxi5 && enableAxi5Wakeup
+  def axi5Poison: Boolean = enableAxi5 && enableAxi5Poison
+  def axiPoisonBits: Int  = (axiDataBits + 63) / 64
 
   def axiParameter: AxiParameter = AxiParameter(
     addressBits = axiAddressBits,
     dataBits = axiDataBits,
     idBits = axiIdBits,
     regionBits = axiRegionBits
+  )
+
+  def axi5Parameter: Axi5Parameter = Axi5Parameter(
+    addressBits = axiAddressBits,
+    dataBits = axiDataBits,
+    idBits = axiIdBits,
+    regionBits = axiRegionBits,
+    atomicTransactions = axi5Atomic,
+    wakeup = axi5Wakeup,
+    poison = axi5Poison
   )
 
   def formalEnabled: Boolean = enableFormalLayers || chi.enableFormalLayers
@@ -52,17 +75,19 @@ class DitDahA1ChiSnfAxiBridgeIO(parameter: DitDahA1ChiSnfAxiBridgeParameter) ext
   val reset    = Flipped(new ResetBundle)
   val txEnable = Flipped(Bool())
   val chi      = Flipped(new ChiELinkPort(parameter.chi, hasSnp = false))
-  val axi      = Aligned(new AxiBundle(parameter.axiParameter))
+  val axi      = Option.when(!parameter.enableAxi5)(Aligned(new AxiBundle(parameter.axiParameter)))
+  val axi5     = Option.when(parameter.enableAxi5)(Aligned(new Axi5Bundle(parameter.axi5Parameter)))
   val idle     = Aligned(Bool())
 
-/** Multi-slot AMBA 5 CHI Issue E SN-F to AXI4 Master memory bridge (ICN_SNF).
+/** Multi-slot AMBA 5 CHI Issue E SN-F to AXI4 / AXI5-L1 Master memory bridge (ICN_SNF).
   *
   * Supports 2..8 concurrent non-blocking memory slots with same-64B-line hazard
   * serialization, True DMT (CompData/DataSepResp sent directly to ReturnNID/ReturnTxnID
   * when ReturnNID != SrcID, or back to SrcID/TxnID for non-DMT), ReadNoSnpSep -> DataSepResp,
   * silent PrefetchTgt drop, ReadReceipt on ordered ReadNoSnp, split DBIDResp+Comp (and
   * optional CompDBIDResp when EWA allowed), aligned contiguous partial strobe splitting,
-  * AXI SLVERR/DECERR to CHI NDERR mapping, and race-free CHI link activation/deactivation.
+  * AXI SLVERR/DECERR to CHI NDERR mapping, optional AXI5 L1 (AWATOP atomics, AWAKEUP with
+  * >=1-cycle pre-wake lead, WPOISON/RPOISON with ErrDERR propagation), and race-free CHI link FSM.
   */
 @generator
 object DitDahA1ChiSnfAxiBridge
@@ -121,15 +146,16 @@ object DitDahA1ChiSnfAxiBridge
     given ResetScope = ResetScope.syncActiveHigh(io.reset.reset)
 
     val p = parameter.chi
-    val axi = io.axi
     val nSlots = parameter.slots
     val slotBits = math.max(1, 32 - Integer.numberOfLeadingZeros(nSlots - 1))
     val axiBits = parameter.axiDataBits
     val axiBytes = axiBits / 8
     val axiWords = axiBits / 64
+    val axiPoisonBits = parameter.axiPoisonBits
     val axiSizeLog = Integer.numberOfTrailingZeros(axiBytes)
     val axiLineBeats = 64 / axiBytes
     val axiBeatBits = math.max(1, Integer.numberOfTrailingZeros(axiLineBeats))
+    val atomicMaxRBeats = math.max(1, 16 / axiBytes)
     val chiDataBits = p.dataBits
     val chiDataBytes = chiDataBits / 8
     val chiWordsPerBeat = chiDataBits / 64
@@ -141,28 +167,43 @@ object DitDahA1ChiSnfAxiBridge
     val maxRxCred = p.lCreditDepth.U(5)
     val maxTxCred = 15.U(5)
 
+    // Unified AXI4 / AXI5 wire handles so datapath stays single-source and zero-overhead
+    val axiArReady: Referable[Bool] = io.axi.map(_.ar.ready).getOrElse(io.axi5.get.ar.ready)
+    val axiAwReady: Referable[Bool] = io.axi.map(_.aw.ready).getOrElse(io.axi5.get.aw.ready)
+    val axiWReady: Referable[Bool]  = io.axi.map(_.w.ready).getOrElse(io.axi5.get.w.ready)
+    val axiRValid: Referable[Bool]  = io.axi.map(_.r.valid).getOrElse(io.axi5.get.r.valid)
+    val axiRId: Referable[UInt]     = io.axi.map(_.r.bits.id).getOrElse(io.axi5.get.r.bits.id)
+    val axiRData: Referable[UInt]   = io.axi.map(_.r.bits.data).getOrElse(io.axi5.get.r.bits.data)
+    val axiRResp: Referable[UInt]   = io.axi.map(_.r.bits.resp).getOrElse(io.axi5.get.r.bits.resp)
+    val axiRLast: Referable[Bool]   = io.axi.map(_.r.bits.last).getOrElse(io.axi5.get.r.bits.last)
+    val axiRPoison: Referable[UInt] =
+      if parameter.axi5Poison then io.axi5.get.r.bits.poison.get else 0.U(axiPoisonBits)
+    val axiBValid: Referable[Bool]  = io.axi.map(_.b.valid).getOrElse(io.axi5.get.b.valid)
+    val axiBId: Referable[UInt]     = io.axi.map(_.b.bits.id).getOrElse(io.axi5.get.b.bits.id)
+    val axiBResp: Referable[UInt]   = io.axi.map(_.b.bits.resp).getOrElse(io.axi5.get.b.bits.resp)
+
     val sStop = ChiELinkState.Stop.U(2)
     val sAct  = ChiELinkState.Activate.U(2)
     val sRun  = ChiELinkState.Run.U(2)
     val sDeac = ChiELinkState.Deactivate.U(2)
 
     // Unified per-slot states
-    val stIdle       = 0.U(4)
-    val stRdSendAr   = 1.U(4)
-    val stRdWaitR    = 2.U(4)
-    val stRdSendDat  = 3.U(4)
-    val stRdWaitRr   = 4.U(4)
-    val stWrSendDbid = 5.U(4)
-    val stWrWaitDat  = 6.U(4)
-    val stWrAxiPrep  = 7.U(4)
-    val stWrAxiSend  = 8.U(4)
-    val stWrWaitB    = 9.U(4)
-    val stWrSendComp = 10.U(4)
+    val stIdle         = 0.U(4)
+    val stRdSendAr     = 1.U(4)
+    val stRdWaitR      = 2.U(4)
+    val stRdSendDat    = 3.U(4)
+    val stRdWaitRr     = 4.U(4)
+    val stWrSendDbid   = 5.U(4)
+    val stWrWaitDat    = 6.U(4)
+    val stWrAxiPrep    = 7.U(4)
+    val stWrAxiSend    = 8.U(4)
+    val stWrWaitB      = 9.U(4)
+    val stWrSendComp   = 10.U(4)
+    val stAtomicWaitBR = 11.U(4)
 
-    // Note on Flipped(ChiELinkPort) channel directions for SN-F (ICN_SNF):
+    // Flipped(ChiELinkPort) channel directions for SN-F (ICN_SNF):
     //   RX from ICN: chi.txReq (RX REQ), chi.txDat (RX DAT), chi.txLinkActiveReq, chi.txSActive
     //   TX to   ICN: chi.rxRsp (TX RSP), chi.rxDat (TX DAT), chi.rxLinkActiveReq, chi.rxSActive
-    //   Unused on ICN_SNF: chi.txRsp (no incoming RSP to SN-F -> lcrdv tied low)
     io.chi.txRsp.lcrdv := false.B
 
     def mapAxiAddr(chiAddr: Referable[UInt])(using Block): Referable[UInt] =
@@ -185,7 +226,7 @@ object DitDahA1ChiSnfAxiBridge
     def alignToSize(addr: Referable[UInt], sz: Referable[UInt])(using Block): Referable[UInt] =
       val aligned = Wire(UInt(p.addrBits))
       aligned := addr
-      for s <- 1 to axiSizeLog do
+      for s <- 1 to math.max(axiSizeLog, 4) do
         when(sz === s.U(3)) {
           aligned := (addr.asBits.bits(p.addrBits - 1, s) ## 0.B(s)).asUInt
         }
@@ -229,6 +270,12 @@ object DitDahA1ChiSnfAxiBridge
     val sIsWr            = Seq.fill(nSlots)(RegInit(false.B))
     val sIsWrFull        = Seq.fill(nSlots)(RegInit(false.B))
     val sIsReadSep       = Seq.fill(nSlots)(RegInit(false.B))
+    val sIsAtomic        = Seq.fill(nSlots)(RegInit(false.B))
+    val sAtomicHasR      = Seq.fill(nSlots)(RegInit(false.B))
+    val sAwAtop          = Seq.fill(nSlots)(RegInit(0.U(6)))
+    val sAtomicAwSize    = Seq.fill(nSlots)(RegInit(0.U(3)))
+    val sAtomicAwLen     = Seq.fill(nSlots)(RegInit(0.U(8)))
+    val sAtomicAwBurst   = Seq.fill(nSlots)(RegInit(1.U(2)))
     val sAddr            = Seq.fill(nSlots)(RegInit(0.U(p.addrBits)))
     val sSize            = Seq.fill(nSlots)(RegInit(6.U(3)))
     val sSrcId           = Seq.fill(nSlots)(RegInit(0.U(p.nodeIdBits)))
@@ -245,7 +292,11 @@ object DitDahA1ChiSnfAxiBridge
     val sEarlyComp       = Seq.fill(nSlots)(RegInit(false.B))
     val sDbidSent        = Seq.fill(nSlots)(RegInit(false.B))
     val sAxiBDone        = Seq.fill(nSlots)(RegInit(false.B))
+    val sAxiRDone        = Seq.fill(nSlots)(RegInit(false.B))
+    val sAxiRBeat        = Seq.fill(nSlots)(RegInit(0.U(2)))
     val sErr             = Seq.fill(nSlots)(RegInit(false.B))
+    val sPoisonErr       = Seq.fill(nSlots)(RegInit(false.B))
+    val sPoisonBuf       = Seq.fill(nSlots)(RegInit(0.B(8)))
     val sWrBeatMask      = Seq.fill(nSlots)(RegInit(0.B(chiLineBeats)))
     val sChiBeat         = Seq.fill(nSlots)(RegInit(0.U(chiBeatBits)))
     val sAxiBeat         = Seq.fill(nSlots)(RegInit(0.U(4)))
@@ -258,6 +309,28 @@ object DitDahA1ChiSnfAxiBridge
     val sWDone           = Seq.fill(nSlots)(RegInit(false.B))
     val sLineBuf         = Seq.fill(nSlots)(Seq.fill(8)(RegInit(0.U(64))))
     val sBeBuf           = Seq.fill(nSlots)(Seq.fill(8)(RegInit(0.U(8))))
+    // Separate buffer for atomic R beats arriving after AW handshake before WLAST finishes
+    val sAtomicRTemp     = Option.when(parameter.axi5Atomic)(
+      Seq.fill(nSlots)(Seq.fill(atomicMaxRBeats)(RegInit(0.U(axiBits))))
+    )
+    val sAtomicRTempMask = Option.when(parameter.axi5Atomic)(
+      Seq.fill(nSlots)(RegInit(0.B(atomicMaxRBeats)))
+    )
+
+    // -------------------------------------------------------------------------
+    // AXI5 AWAKEUP Sideband Controller (registered >=1-cycle pre-wake lead)
+    // -------------------------------------------------------------------------
+    val wCnt             = RegInit(0.U(4))
+    val awakeupReg       = RegInit(false.B)
+    val awakeupPrevReg   = RegInit(false.B)
+    val axiWantWake      =
+      (0 until nSlots).map(s => (sState(s) === stRdSendAr) | (sState(s) === stWrAxiPrep) | (sState(s) === stWrAxiSend)).reduce(_ | _) |
+      (wCnt =/= 0.U(4))
+    if parameter.axi5Wakeup then
+      awakeupReg     := axiWantWake
+      awakeupPrevReg := awakeupReg
+      io.axi5.get.awakeup.get := awakeupReg
+    val wakeupReady: Referable[Bool] = if parameter.axi5Wakeup then (awakeupReg & awakeupPrevReg) else true.B
 
     // -------------------------------------------------------------------------
     // AMBA 5 CHI-E Link Layer FSM (Race-Free Coordinated TX/RX per CHI-E Sec 13.6.3)
@@ -284,7 +357,8 @@ object DitDahA1ChiSnfAxiBridge
     val hasPending    = anySlotActive | (rxReqCnt =/= 0.U(5))
     val allTxCredZero = (txRspCredReg === 0.U(5)) & (txDatCredReg === 0.U(5))
     val anyTxFlitV    = txRspFlitVReg | txDatFlitVReg
-    io.idle := !hasPending & !anyTxFlitV
+    val wakeIdle      = if parameter.axi5Wakeup then !awakeupReg else true.B
+    io.idle := !hasPending & !anyTxFlitV & wakeIdle
 
     val txRspIssueNormal = Wire(Bool())
     val txDatIssueNormal = Wire(Bool())
@@ -327,7 +401,6 @@ object DitDahA1ChiSnfAxiBridge
     io.chi.rxSActive       := txSActReg
 
     // RX Link FSM (ICN -> SN-F: chi.txLinkActiveReq / chi.txLinkActiveAck)
-    // Silently drop ReqLCrdReturn (0x00) and fire-and-forget PrefetchTgt (0x3a) without allocating a slot
     val rxReqUnpacked   = ChiEFlitCodec.unpackReq(p, io.chi.txReq.flit)
     val rxReqCanConsume = io.chi.txReq.flitV & (rxReqCredOutReg =/= 0.U(5))
     val rxReqIsDrop     = (rxReqUnpacked.opcode === ChiEReqOp.ReqLCrdReturn.U(7)) |
@@ -476,12 +549,64 @@ object DitDahA1ChiSnfAxiBridge
       val isWrFull = allocOp === ChiEReqOp.WriteNoSnpFull.U(7)
       val isWrPtl  = allocOp === ChiEReqOp.WriteNoSnpPtl.U(7)
       val isWr     = isWrFull | isWrPtl
+      val isAtSt   = if parameter.axi5Atomic then
+        (allocOp >= ChiEReqOp.AtomicStoreAdd.U(7)) & (allocOp <= ChiEReqOp.AtomicStoreUMin.U(7)) & (allocSize <= 3.U(3))
+      else false.B
+      val isAtLd   = if parameter.axi5Atomic then
+        (allocOp >= ChiEReqOp.AtomicLoadAdd.U(7)) & (allocOp <= ChiEReqOp.AtomicLoadUMin.U(7)) & (allocSize <= 3.U(3))
+      else false.B
+      val isAtSwp  = if parameter.axi5Atomic then
+        (allocOp === ChiEReqOp.AtomicSwap.U(7)) & (allocSize <= 3.U(3))
+      else false.B
+      val isAtCmp  = if parameter.axi5Atomic then
+        (allocOp === ChiEReqOp.AtomicCompare.U(7)) & (allocSize >= 1.U(3)) & (allocSize <= 5.U(3))
+      else false.B
+      val isAtomic = isAtSt | isAtLd | isAtSwp | isAtCmp
+      val atHasR   = isAtLd | isAtSwp | isAtCmp
+      val atAtop: Referable[UInt] =
+        isAtSt.?(
+          (2.B(3) ## allocOp.asBits.bits(2, 0)).asUInt,
+          isAtLd.?(
+            (4.B(3) ## allocOp.asBits.bits(2, 0)).asUInt,
+            isAtSwp.?(Axi5Atop.Swap.U(6), isAtCmp.?(Axi5Atop.Compare.U(6), 0.U(6)))
+          )
+        )
+
+      // Compute exact ARM IHI 0022H.c / L AWBURST/AWSIZE/AWLEN for AtomicCompare & St/Ld/Swap:
+      // - Single-beat (allocSize <= axiSizeLog): AWLEN=0, AWSIZE=allocSize, AWBURST=cmpUpper ? WRAP : INCR
+      // - Multi-beat  (allocSize >  axiSizeLog): full-bus AWSIZE=axiSizeLog, AWLEN=(1<<(allocSize-axiSizeLog))-1
+      val cmpUpper = Wire(Bool())
+      cmpUpper := false.B
+      for sz <- 1 to 5 do
+        when(allocSize === sz.U(3)) { cmpUpper := allocAddr.asBits.bit(sz - 1) }
+      val cmpSingle = allocSize <= axiSizeLog.U(3)
+      val cmpMultiLen = Wire(UInt(8))
+      cmpMultiLen := 0.U(8)
+      for sz <- (axiSizeLog + 1) to 5 do
+        when(allocSize === sz.U(3)) { cmpMultiLen := ((1 << (sz - axiSizeLog)) - 1).U(8) }
+
+      val cmpAwSize  = cmpSingle.?(allocSize, axiSizeLog.U(3))
+      val cmpAwLen   = cmpSingle.?(0.U(8), cmpMultiLen)
+      val cmpAwBurst = cmpUpper.?(2.U(2), 1.U(2))
+
+      val atAwSize   = isAtCmp.?(cmpAwSize, allocSize)
+      val atAwLen    = isAtCmp.?(cmpAwLen, 0.U(8))
+      val atAwBurst  = isAtCmp.?(cmpAwBurst, 1.U(2))
+      val atRStart   = if axiLineBeats == 1 then 0.U(4) else
+        (0.B(4 - axiBeatBits) ## allocAddr.asBits.bits(5, axiSizeLog)).asUInt
+
       val earlyOk  = parameter.enableEarlyWriteAck.B & allocMemAt.asBits.bit(0)
       for s <- 0 until nSlots do
         when(freeSlot === s.U(slotBits)) {
-          sIsWr(s)            := isWr
+          sIsWr(s)            := isWr | isAtomic
           sIsWrFull(s)        := isWrFull
           sIsReadSep(s)       := isRdSep
+          sIsAtomic(s)        := isAtomic
+          sAtomicHasR(s)      := atHasR
+          sAwAtop(s)          := atAtop
+          sAtomicAwSize(s)    := atAwSize
+          sAtomicAwLen(s)     := atAwLen
+          sAtomicAwBurst(s)   := atAwBurst
           sAddr(s)            := allocAddr
           sSize(s)            := allocSize
           sSrcId(s)           := allocSrcId
@@ -495,14 +620,18 @@ object DitDahA1ChiSnfAxiBridge
           sNeedReadReceipt(s) := isRd & (allocOrder =/= ChiEOrder.NoOrder.U(2))
           sBeat0Ready(s)      := false.B
           sBeat0Sent(s)       := false.B
-          sEarlyComp(s)       := isWr & earlyOk
+          sEarlyComp(s)       := isWr & !isAtomic & earlyOk
           sDbidSent(s)        := false.B
           sAxiBDone(s)        := false.B
-          sErr(s)             := !(isRd | isWr)
+          sAxiRDone(s)        := false.B
+          sAxiRBeat(s)        := 0.U(2)
+          sErr(s)             := !(isRd | isWr | isAtomic)
+          sPoisonErr(s)       := false.B
+          sPoisonBuf(s)       := 0.B(8)
           sWrBeatMask(s)      := 0.B(chiLineBeats)
           sChiBeat(s)         := 0.U(chiBeatBits)
           sAxiBeat(s)         := 0.U(4)
-          sAxiStartSlice(s)   := 0.U(4)
+          sAxiStartSlice(s)   := atHasR.?(atRStart, 0.U(4))
           sWrCursor(s)        := 0.U(4)
           sRunStart(s)        := 0.U(4)
           sRunEnd(s)          := 0.U(4)
@@ -510,7 +639,8 @@ object DitDahA1ChiSnfAxiBridge
           sAwDone(s)          := false.B
           sWDone(s)           := false.B
           for k <- 0 until 8 do { sLineBuf(s)(k) := 0.U(64); sBeBuf(s)(k) := 0.U(8) }
-          sState(s) := isRd.?(stRdSendAr, isWr.?(stWrSendDbid, stWrSendComp))
+          sAtomicRTempMask.foreach(_(s) := 0.B(atomicMaxRBeats))
+          sState(s) := isRd.?(stRdSendAr, (isWr | isAtomic).?(stWrSendDbid, stWrSendComp))
         }
     }
 
@@ -520,6 +650,7 @@ object DitDahA1ChiSnfAxiBridge
     val rxDatUnpacked = ChiEFlitCodec.unpackDat(p, io.chi.txDat.flit)
     val rxDatIsWr     = rxDatCanConsume & (rxDatUnpacked.opcode === ChiEDatOp.NonCopyBackWrData.U(4))
     val rxDatIsCancel = rxDatCanConsume & (rxDatUnpacked.opcode === ChiEDatOp.WriteDataCancel.U(4))
+    val rxDatPoison   = rxDatUnpacked.respErr === ChiEResp.ErrDERR.U(2)
 
     val wrDatNextMask = (0 until nSlots).map { s =>
       val incomingMask = (0 until chiLineBeats).reverse.map(b =>
@@ -530,7 +661,11 @@ object DitDahA1ChiSnfAxiBridge
       val isSingleChi = sSize(s) <= chiSizeLog.U(3)
       val singleBit = (0 until chiLineBeats).reverse.map(b =>
         (dataIdForAddr(sAddr(s), chiDataBits) === dataIdForBeat(b, chiDataBits).U(2)).asBits).reduce(_ ## _)
-      isSingleChi.?(singleBit, ((1 << chiLineBeats) - 1).B(chiLineBeats))
+      val isHalf128 = if chiDataBits == 128 then (sSize(s) === 5.U(3)) else false.B
+      val halfMask128 = if chiDataBits == 128 then
+        sAddr(s).asBits.bit(5).?(0xc.B(4), 0x3.B(4))
+      else ((1 << chiLineBeats) - 1).B(chiLineBeats)
+      isSingleChi.?(singleBit, isHalf128.?(halfMask128, ((1 << chiLineBeats) - 1).B(chiLineBeats)))
     }
     val wrDatComplete = (0 until nSlots).map { s =>
       (wrDatNextMask(s) & wrDatExpectedMask(s)) === wrDatExpectedMask(s)
@@ -545,6 +680,9 @@ object DitDahA1ChiSnfAxiBridge
               for w <- 0 until chiWordsPerBeat do
                 sLineBuf(s)(b * chiWordsPerBeat + w) := rxDatUnpacked.data.asBits.bits(w * 64 + 63, w * 64).asUInt
                 sBeBuf(s)(b * chiWordsPerBeat + w)   := rxDatUnpacked.be.asBits.bits(w * 8 + 7, w * 8).asUInt
+              if parameter.axi5Poison then
+                val beatWordMask = (((1 << chiWordsPerBeat) - 1) << (b * chiWordsPerBeat)).B(8)
+                sPoisonBuf(s) := rxDatPoison.?(sPoisonBuf(s) | beatWordMask, sPoisonBuf(s) & ~beatWordMask)
             }
         }
         sWrBeatMask(s) := wrDatNextMask(s)
@@ -552,19 +690,30 @@ object DitDahA1ChiSnfAxiBridge
         when(wrDatComplete(s)) {
           when(rxDatIsCancel) {
             sAxiBDone(s) := true.B
-            sState(s)    := sEarlyComp(s).?(stIdle, stWrSendComp)
+            sAxiRDone(s) := true.B
+            sState(s)    := sAtomicHasR(s).?(stRdSendDat, sEarlyComp(s).?(stIdle, stWrSendComp))
           }.otherwise {
-            when(sIsWrFull(s) & (sSize(s) === 6.U(3))) {
+            when(sIsAtomic(s)) {
               sRunStart(s)      := 0.U(4)
-              sRunEnd(s)        := (axiLineBeats - 1).U(4)
+              sRunEnd(s)        := sAtomicAwLen(s).asBits.bits(3, 0).asUInt
               sAxiBeat(s)       := 0.U(4)
-              sSingleBeatAxi(s) := false.B
+              sSingleBeatAxi(s) := sAtomicAwLen(s) === 0.U(8)
               sAwDone(s)        := false.B
               sWDone(s)         := false.B
               sState(s)         := stWrAxiSend
             }.otherwise {
-              sWrCursor(s) := 0.U(4)
-              sState(s)    := stWrAxiPrep
+              when(sIsWrFull(s) & (sSize(s) === 6.U(3))) {
+                sRunStart(s)      := 0.U(4)
+                sRunEnd(s)        := (axiLineBeats - 1).U(4)
+                sAxiBeat(s)       := 0.U(4)
+                sSingleBeatAxi(s) := false.B
+                sAwDone(s)        := false.B
+                sWDone(s)         := false.B
+                sState(s)         := stWrAxiSend
+              }.otherwise {
+                sWrCursor(s) := 0.U(4)
+                sState(s)    := stWrAxiPrep
+              }
             }
           }
         }
@@ -623,7 +772,7 @@ object DitDahA1ChiSnfAxiBridge
       }
 
     // -------------------------------------------------------------------------
-    // AXI4 AR Channel (multi-slot non-blocking concurrent reads, stall-locked)
+    // AXI AR Channel (multi-slot non-blocking concurrent reads, stall-locked)
     // -------------------------------------------------------------------------
     val arLock      = RegInit(false.B)
     val arLockSlot  = RegInit(0.U(slotBits))
@@ -631,7 +780,7 @@ object DitDahA1ChiSnfAxiBridge
     val arCands     = (0 until nSlots).map(s => sState(s) === stRdSendAr)
     val arLockValid = (0 until nSlots).map(s => (arLockSlot === s.U(slotBits)) & arCands(s)).reduce(_ | _)
     val arSlot      = arLock.?(arLockSlot, DitDahA1MemoryArbiter.select(arCands, arRr))
-    val arValid     = arLock.?(arLockValid, arCands.reduce(_ | _))
+    val arValid     = wakeupReady & arLock.?(arLockValid, arCands.reduce(_ | _))
 
     val arAddrChi = Wire(UInt(p.addrBits)); arAddrChi := sAddr(0)
     val arSizeChi = Wire(UInt(3)); arSizeChi := sSize(0)
@@ -666,20 +815,45 @@ object DitDahA1ChiSnfAxiBridge
       val alignedSlice = (0.B(4 - axiBeatBits) ## arAlignedChi.asBits.bits(5, axiSizeLog)).asUInt
       arIsSingle.?(rawSlice, alignedSlice)
 
-    axi.ar.valid      := arValid
-    axi.ar.bits.addr  := mapAxiAddr(arIsSingle.?(arAddrChi, arAlignedChi))
-    axi.ar.bits.id    := (if parameter.axiIdBits > slotBits then (0.B(parameter.axiIdBits - slotBits) ## arSlot.asBits).asUInt else arSlot.asBits.bits(parameter.axiIdBits - 1, 0).asUInt)
-    axi.ar.bits.len   := arIsSingle.?(0.U(8), arBurstLen)
-    axi.ar.bits.size  := arIsSingle.?(arSizeChi, axiSizeLog.U(3))
-    axi.ar.bits.burst := 1.U(2)
-    axi.ar.bits.lock  := false.B
-    axi.ar.bits.cache := mapMemAttrToAxiCache(arMemAttr)
-    axi.ar.bits.prot  := (0.B(1) ## arNs.asBits ## 0.B(1)).asUInt
-    axi.ar.bits.qos   := arQos
-    axi.ar.bits.region.foreach(_ := 0.U(parameter.axiRegionBits))
+    val arAddrOut  = mapAxiAddr(arIsSingle.?(arAddrChi, arAlignedChi))
+    val arIdOut    =
+      if parameter.axiIdBits > slotBits then (0.B(parameter.axiIdBits - slotBits) ## arSlot.asBits).asUInt
+      else arSlot.asBits.bits(parameter.axiIdBits - 1, 0).asUInt
+    val arLenOut   = arIsSingle.?(0.U(8), arBurstLen)
+    val arSizeOut  = arIsSingle.?(arSizeChi, axiSizeLog.U(3))
+    val arBurstOut = 1.U(2)
+    val arCacheOut = mapMemAttrToAxiCache(arMemAttr)
+    val arProtOut  = (0.B(1) ## arNs.asBits ## 0.B(1)).asUInt
+
+    io.axi.foreach { a =>
+      a.ar.valid      := arValid
+      a.ar.bits.addr  := arAddrOut
+      a.ar.bits.id    := arIdOut
+      a.ar.bits.len   := arLenOut
+      a.ar.bits.size  := arSizeOut
+      a.ar.bits.burst := arBurstOut
+      a.ar.bits.lock  := false.B
+      a.ar.bits.cache := arCacheOut
+      a.ar.bits.prot  := arProtOut
+      a.ar.bits.qos   := arQos
+      a.ar.bits.region.foreach(_ := 0.U(parameter.axiRegionBits))
+    }
+    io.axi5.foreach { a5 =>
+      a5.ar.valid      := arValid
+      a5.ar.bits.addr  := arAddrOut
+      a5.ar.bits.id    := arIdOut
+      a5.ar.bits.len   := arLenOut
+      a5.ar.bits.size  := arSizeOut
+      a5.ar.bits.burst := arBurstOut
+      a5.ar.bits.lock  := false.B
+      a5.ar.bits.cache := arCacheOut
+      a5.ar.bits.prot  := arProtOut
+      a5.ar.bits.qos   := arQos
+      a5.ar.bits.region.foreach(_ := 0.U(parameter.axiRegionBits))
+    }
 
     when(arValid) {
-      when(axi.ar.ready) {
+      when(axiArReady) {
         arLock := false.B
         arRr   := incMod(slotBits, arSlot, nSlots)
         for s <- 0 until nSlots do
@@ -695,27 +869,34 @@ object DitDahA1ChiSnfAxiBridge
     }
 
     // -------------------------------------------------------------------------
-    // AXI4 R Channel (always-ready Class-2 sink, demuxed by RID)
+    // AXI R Channel (always-ready Class-2 sink, demuxed by RID; handles reads + atomic R)
     // -------------------------------------------------------------------------
     val earlyBeat0FireVec = Seq.fill(nSlots)(Wire(Bool()))
     for s <- 0 until nSlots do earlyBeat0FireVec(s) := false.B
 
-    axi.r.ready := true.B
-    when(axi.r.valid) {
+    io.axi.foreach(_.r.ready := true.B)
+    io.axi5.foreach(_.r.ready := true.B)
+
+    val rBeatPoison = if parameter.axi5Poison then (axiRPoison =/= 0.U(axiPoisonBits)) else false.B
+
+    when(axiRValid) {
       for s <- 0 until nSlots do
-        when((sState(s) === stRdWaitR) & (axi.r.bits.id === s.U(parameter.axiIdBits))) {
+        val ridMatch = axiRId === s.U(parameter.axiIdBits)
+        // Normal read R beat
+        when((sState(s) === stRdWaitR) & ridMatch) {
           val targetSlice = addW(4, sAxiStartSlice(s), sAxiBeat(s))
           for b <- 0 until axiLineBeats do
             when(targetSlice === b.U(4)) {
               for w <- 0 until axiWords do
-                sLineBuf(s)(b * axiWords + w) := axi.r.bits.data.asBits.bits(w * 64 + 63, w * 64).asUInt
+                sLineBuf(s)(b * axiWords + w) := axiRData.asBits.bits(w * 64 + 63, w * 64).asUInt
             }
-          sErr(s) := sErr(s) | axi.r.bits.resp.asBits.bit(1)
+          sErr(s)       := sErr(s) | axiRResp.asBits.bit(1)
+          sPoisonErr(s) := sPoisonErr(s) | rBeatPoison
           if axiBits == 64 && chiDataBits == 256 then
-            when(!axi.r.bits.last & (sSize(s) === 6.U(3)) & (targetSlice === 3.U(4))) {
+            when(!axiRLast & (sSize(s) === 6.U(3)) & (targetSlice === 3.U(4))) {
               sBeat0Ready(s) := true.B
             }
-          when(axi.r.bits.last) {
+          when(axiRLast) {
             val beat0Done = sBeat0Sent(s) | earlyBeat0FireVec(s)
             sAxiBeat(s)    := 0.U(4)
             sBeat0Ready(s) := false.B
@@ -725,27 +906,67 @@ object DitDahA1ChiSnfAxiBridge
             sAxiBeat(s) := addW(4, sAxiBeat(s), 1.U(4))
           }
         }
+        // Atomic R beat arriving early (after AW handshake while W is still streaming)
+        if parameter.axi5Atomic then
+          when((sState(s) === stWrAxiSend) & sAtomicHasR(s) & sAwDone(s) & !sAxiRDone(s) & ridMatch) {
+            for rb <- 0 until atomicMaxRBeats do
+              when(sAxiRBeat(s) === rb.U(2)) {
+                sAtomicRTemp.get(s)(rb) := axiRData
+                sAtomicRTempMask.get(s) := sAtomicRTempMask.get(s) | (1 << rb).B(atomicMaxRBeats)
+              }
+            sErr(s)       := sErr(s) | axiRResp.asBits.bit(1)
+            sPoisonErr(s) := sPoisonErr(s) | rBeatPoison
+            when(axiRLast) {
+              sAxiRDone(s) := true.B
+            }.otherwise {
+              sAxiRBeat(s) := addW(2, sAxiRBeat(s), 1.U(2))
+            }
+          }
+          // Atomic R beat arriving in stAtomicWaitBR (W already completed; sErr merged with B below)
+          when((sState(s) === stAtomicWaitBR) & !sAxiRDone(s) & ridMatch) {
+            val targetSlice = addW(4, sAxiStartSlice(s), (0.B(2) ## sAxiRBeat(s).asBits).asUInt)
+            for b <- 0 until axiLineBeats do
+              when(targetSlice === b.U(4)) {
+                for w <- 0 until axiWords do
+                  sLineBuf(s)(b * axiWords + w) := axiRData.asBits.bits(w * 64 + 63, w * 64).asUInt
+              }
+            sPoisonErr(s) := sPoisonErr(s) | rBeatPoison
+            when(axiRLast) {
+              sAxiRDone(s) := true.B
+            }.otherwise {
+              sAxiRBeat(s) := addW(2, sAxiRBeat(s), 1.U(2))
+            }
+          }
     }
 
     // -------------------------------------------------------------------------
-    // AXI4 AW / W Channels (multi-slot non-blocking writes + strict AW->W FIFO)
+    // AXI AW / W Channels (multi-slot non-blocking writes + atomics + strict AW->W FIFO)
     // -------------------------------------------------------------------------
     val awLock      = RegInit(false.B)
     val awLockSlot  = RegInit(0.U(slotBits))
     val awRr        = RegInit(0.U(slotBits))
-    val awCands     = (0 until nSlots).map(s => (sState(s) === stWrAxiSend) & !sAwDone(s))
+    // Drain prior W beats before issuing an atomic AW to avoid overlapping atomic/non-atomic W bursts
+    val awCands     = (0 until nSlots).map { s =>
+      val atomicDrainOk = if parameter.axi5Atomic then (!sIsAtomic(s) | (wCnt === 0.U(4))) else true.B
+      (sState(s) === stWrAxiSend) & !sAwDone(s) & atomicDrainOk
+    }
     val awLockValid = (0 until nSlots).map(s => (awLockSlot === s.U(slotBits)) & awCands(s)).reduce(_ | _)
     val awSlot      = awLock.?(awLockSlot, DitDahA1MemoryArbiter.select(awCands, awRr))
-    val awValid     = awLock.?(awLockValid, awCands.reduce(_ | _))
+    val awValid     = wakeupReady & awLock.?(awLockValid, awCands.reduce(_ | _))
 
-    val awAddrChi  = Wire(UInt(p.addrBits)); awAddrChi := sAddr(0)
-    val awSizeChi  = Wire(UInt(3)); awSizeChi := sSize(0)
-    val awMemAttr  = Wire(UInt(4)); awMemAttr := sMemAttr(0)
-    val awNs       = Wire(Bool()); awNs := sNs(0)
-    val awQos      = Wire(UInt(4)); awQos := sQos(0)
-    val awSingle   = Wire(Bool()); awSingle := sSingleBeatAxi(0)
-    val awRunStart = Wire(UInt(4)); awRunStart := sRunStart(0)
-    val awRunEnd   = Wire(UInt(4)); awRunEnd := sRunEnd(0)
+    val awAddrChi   = Wire(UInt(p.addrBits)); awAddrChi := sAddr(0)
+    val awSizeChi   = Wire(UInt(3)); awSizeChi := sSize(0)
+    val awMemAttr   = Wire(UInt(4)); awMemAttr := sMemAttr(0)
+    val awNs        = Wire(Bool()); awNs := sNs(0)
+    val awQos       = Wire(UInt(4)); awQos := sQos(0)
+    val awSingle    = Wire(Bool()); awSingle := sSingleBeatAxi(0)
+    val awRunStart  = Wire(UInt(4)); awRunStart := sRunStart(0)
+    val awRunEnd    = Wire(UInt(4)); awRunEnd := sRunEnd(0)
+    val awIsAtomic  = Wire(Bool()); awIsAtomic := sIsAtomic(0)
+    val awAtopVal   = Wire(UInt(6)); awAtopVal := sAwAtop(0)
+    val awAtSize    = Wire(UInt(3)); awAtSize := sAtomicAwSize(0)
+    val awAtLen     = Wire(UInt(8)); awAtLen := sAtomicAwLen(0)
+    val awAtBurst   = Wire(UInt(2)); awAtBurst := sAtomicAwBurst(0)
     for s <- 1 until nSlots do
       when(awSlot === s.U(slotBits)) {
         awAddrChi  := sAddr(s)
@@ -756,43 +977,81 @@ object DitDahA1ChiSnfAxiBridge
         awSingle   := sSingleBeatAxi(s)
         awRunStart := sRunStart(s)
         awRunEnd   := sRunEnd(s)
+        awIsAtomic := sIsAtomic(s)
+        awAtopVal  := sAwAtop(s)
+        awAtSize   := sAtomicAwSize(s)
+        awAtLen    := sAtomicAwLen(s)
+        awAtBurst  := sAtomicAwBurst(s)
       }
 
-    // Align single-beat AWADDR down to 2^awSizeChi container so WSTRB never has active lanes below AWADDR
     val awSingleAlignedChi = alignToSize(awAddrChi, awSizeChi)
+    val awIsCmp            = awAtopVal === Axi5Atop.Compare.U(6)
+    val awCmpHalfSize      = subW(3, awSizeChi, 1.U(3))
+    val awAtomicAlignedChi = alignToSize(awAddrChi, awIsCmp.?(awCmpHalfSize, awAtSize))
     val awRunAddrChi = if axiLineBeats == 1 then
       (awAddrChi.asBits.bits(p.addrBits - 1, 6) ## 0.B(6)).asUInt
     else
       (awAddrChi.asBits.bits(p.addrBits - 1, 6) ## awRunStart.asBits.bits(axiBeatBits - 1, 0) ## 0.B(axiSizeLog)).asUInt
     val awRunLen = (0.B(4) ## subW(4, awRunEnd, awRunStart).asBits).asUInt
 
-    axi.aw.valid      := awValid
-    axi.aw.bits.addr  := mapAxiAddr(awSingle.?(awSingleAlignedChi, awRunAddrChi))
-    axi.aw.bits.id    := (if parameter.axiIdBits > slotBits then (0.B(parameter.axiIdBits - slotBits) ## awSlot.asBits).asUInt else awSlot.asBits.bits(parameter.axiIdBits - 1, 0).asUInt)
-    axi.aw.bits.len   := awSingle.?(0.U(8), awRunLen)
-    axi.aw.bits.size  := awSingle.?(awSizeChi, axiSizeLog.U(3))
-    axi.aw.bits.burst := 1.U(2)
-    axi.aw.bits.lock  := false.B
-    axi.aw.bits.cache := mapMemAttrToAxiCache(awMemAttr)
-    axi.aw.bits.prot  := (0.B(1) ## awNs.asBits ## 0.B(1)).asUInt
-    axi.aw.bits.qos   := awQos
-    axi.aw.bits.region.foreach(_ := 0.U(parameter.axiRegionBits))
+    val awAddrOut  = mapAxiAddr(awIsAtomic.?(awAtomicAlignedChi, awSingle.?(awSingleAlignedChi, awRunAddrChi)))
+    val awIdOut    =
+      if parameter.axiIdBits > slotBits then (0.B(parameter.axiIdBits - slotBits) ## awSlot.asBits).asUInt
+      else awSlot.asBits.bits(parameter.axiIdBits - 1, 0).asUInt
+    val awLenOut   = awIsAtomic.?(awAtLen, awSingle.?(0.U(8), awRunLen))
+    val awSizeOut  = awIsAtomic.?(awAtSize, awSingle.?(awSizeChi, axiSizeLog.U(3)))
+    val awBurstOut = awIsAtomic.?(awAtBurst, 1.U(2))
+    val rawAwCache = mapMemAttrToAxiCache(awMemAttr)
+    // AXI5 forbids Device Bufferable (4'b0001) on atomic transactions; clamp to Device Non-Bufferable (4'b0000)
+    val awCacheOut = (awIsAtomic & (rawAwCache === 1.U(4))).?(0.U(4), rawAwCache)
+    val awProtOut  = (0.B(1) ## awNs.asBits ## 0.B(1)).asUInt
+
+    io.axi.foreach { a =>
+      a.aw.valid      := awValid
+      a.aw.bits.addr  := awAddrOut
+      a.aw.bits.id    := awIdOut
+      a.aw.bits.len   := awLenOut
+      a.aw.bits.size  := awSizeOut
+      a.aw.bits.burst := awBurstOut
+      a.aw.bits.lock  := false.B
+      a.aw.bits.cache := awCacheOut
+      a.aw.bits.prot  := awProtOut
+      a.aw.bits.qos   := awQos
+      a.aw.bits.region.foreach(_ := 0.U(parameter.axiRegionBits))
+    }
+    io.axi5.foreach { a5 =>
+      a5.aw.valid      := awValid
+      a5.aw.bits.addr  := awAddrOut
+      a5.aw.bits.id    := awIdOut
+      a5.aw.bits.len   := awLenOut
+      a5.aw.bits.size  := awSizeOut
+      a5.aw.bits.burst := awBurstOut
+      a5.aw.bits.lock  := false.B
+      a5.aw.bits.cache := awCacheOut
+      a5.aw.bits.prot  := awProtOut
+      a5.aw.bits.qos   := awQos
+      a5.aw.bits.region.foreach(_ := 0.U(parameter.axiRegionBits))
+      a5.aw.bits.atop.foreach(_ := awAtopVal)
+    }
 
     // Strict AW-ordered W FIFO: AW pushes slot, W streams beats in exact AW order
     val wFifo = Seq.fill(nSlots)(RegInit(0.U(slotBits)))
     val wHead = RegInit(0.U(slotBits))
     val wTail = RegInit(0.U(slotBits))
-    val wCnt  = RegInit(0.U(4))
 
     val wCurSlot = Wire(UInt(slotBits)); wCurSlot := wFifo(0)
     for i <- 1 until nSlots do when(wHead === i.U(slotBits)) { wCurSlot := wFifo(i) }
     val wValid = wCnt =/= 0.U(4)
 
-    val wCurBeat   = Wire(UInt(4)); wCurBeat := sAxiBeat(0)
-    val wCurRunEnd = Wire(UInt(4)); wCurRunEnd := sRunEnd(0)
-    val wCurSingle = Wire(Bool()); wCurSingle := sSingleBeatAxi(0)
-    val wCurAddr   = Wire(UInt(p.addrBits)); wCurAddr := sAddr(0)
-    val wCurSize   = Wire(UInt(3)); wCurSize := sSize(0)
+    val wCurBeat      = Wire(UInt(4)); wCurBeat := sAxiBeat(0)
+    val wCurRunEnd    = Wire(UInt(4)); wCurRunEnd := sRunEnd(0)
+    val wCurSingle    = Wire(Bool()); wCurSingle := sSingleBeatAxi(0)
+    val wCurIsAtomic  = Wire(Bool()); wCurIsAtomic := sIsAtomic(0)
+    val wCurAtSize    = Wire(UInt(3)); wCurAtSize := sAtomicAwSize(0)
+    val wCurAtBurst   = Wire(UInt(2)); wCurAtBurst := sAtomicAwBurst(0)
+    val wCurAddr      = Wire(UInt(p.addrBits)); wCurAddr := sAddr(0)
+    val wCurSize      = Wire(UInt(3)); wCurSize := sSize(0)
+    val wCurPoisonBuf = Wire(Bits(8)); wCurPoisonBuf := sPoisonBuf(0)
     val wCurLine = Seq.tabulate(8) { k =>
       val wd = Wire(UInt(64)); wd := sLineBuf(0)(k)
       for s <- 1 until nSlots do when(wCurSlot === s.U(slotBits)) { wd := sLineBuf(s)(k) }
@@ -805,36 +1064,81 @@ object DitDahA1ChiSnfAxiBridge
     }
     for s <- 1 until nSlots do
       when(wCurSlot === s.U(slotBits)) {
-        wCurBeat   := sAxiBeat(s)
-        wCurRunEnd := sRunEnd(s)
-        wCurSingle := sSingleBeatAxi(s)
-        wCurAddr   := sAddr(s)
-        wCurSize   := sSize(s)
+        wCurBeat      := sAxiBeat(s)
+        wCurRunEnd    := sRunEnd(s)
+        wCurSingle    := sSingleBeatAxi(s)
+        wCurIsAtomic  := sIsAtomic(s)
+        wCurAtSize    := sAtomicAwSize(s)
+        wCurAtBurst   := sAtomicAwBurst(s)
+        wCurAddr      := sAddr(s)
+        wCurSize      := sSize(s)
+        wCurPoisonBuf := sPoisonBuf(s)
       }
+
+    // Compute beat byte offset & AXI slice for atomic INCR/WRAP vs normal write beats.
+    // Single-beat atomics (including single-beat AtomicCompare WRAP) use the full aligned container on Beat 0.
+    val wCurBeat6 = 0.B(2) ## wCurBeat.asBits
+    val wAtStepOff = Wire(UInt(6))
+    wAtStepOff := wCurBeat6.asUInt
+    for sz <- 1 to axiSizeLog do
+      when(wCurAtSize === sz.U(3)) {
+        val shifted = if sz >= 6 then 0.B(6) else (wCurBeat6.bits(5 - sz, 0) ## 0.B(sz))
+        wAtStepOff := shifted.asUInt
+      }
+    val wAtBaseOff = wCurSingle.?(
+      alignToSize(wCurAddr, wCurAtSize).asBits.bits(5, 0).asUInt,
+      alignToSize(wCurAddr, subW(3, wCurSize, 1.U(3))).asBits.bits(5, 0).asUInt
+    )
+    val wAtRawOff  = addW(6, wAtBaseOff, wAtStepOff)
+    val wAtWrapOff = Wire(UInt(6))
+    wAtWrapOff := wAtRawOff
+    for sz <- 1 to 5 do
+      when(!wCurSingle & (wCurAtBurst === 2.U(2)) & (wCurSize === sz.U(3))) {
+        val hi = wAtBaseOff.asBits.bits(5, sz)
+        val lo = wAtRawOff.asBits.bits(sz - 1, 0)
+        wAtWrapOff := (hi ## lo).asUInt
+      }
+    val wAtSlice = if axiLineBeats == 1 then 0.U(4) else
+      (0.B(4 - axiBeatBits) ## wAtWrapOff.asBits.bits(5, axiSizeLog)).asUInt
+    val wEffSlice = wCurIsAtomic.?(wAtSlice, wCurBeat)
 
     val wBeatData    = Wire(UInt(axiBits))
     val wBeatRawStrb = Wire(UInt(axiBytes))
+    val wBeatPoison  = Wire(UInt(axiPoisonBits))
     wBeatData    := (0 until axiWords).reverse.map(w => wCurLine(w).asBits).reduce(_ ## _).asUInt
     wBeatRawStrb := (0 until axiWords).reverse.map(w => wCurBe(w).asBits).reduce(_ ## _).asUInt
+    wBeatPoison  := wCurPoisonBuf.bits(axiPoisonBits - 1, 0).asUInt
     for b <- 1 until axiLineBeats do
-      when(wCurBeat === b.U(4)) {
+      when(wEffSlice === b.U(4)) {
         wBeatData    := (0 until axiWords).reverse.map(w => wCurLine(b * axiWords + w).asBits).reduce(_ ## _).asUInt
         wBeatRawStrb := (0 until axiWords).reverse.map(w => wCurBe(b * axiWords + w).asBits).reduce(_ ## _).asUInt
+        wBeatPoison  := wCurPoisonBuf.bits(b * axiWords + axiPoisonBits - 1, b * axiWords).asUInt
       }
-    val wSingleMask = singleBeatStrbMask(wCurAddr, wCurSize)
-    val wBeatStrb   = wCurSingle.?((wBeatRawStrb.asBits & wSingleMask.asBits).asUInt, wBeatRawStrb)
+    val wSingleMask     = singleBeatStrbMask(wCurAddr, wCurSize)
+    val wAtomicExactStrb = singleBeatStrbMask((0.B(p.addrBits - 6) ## wAtWrapOff.asBits).asUInt, wCurAtSize)
+    val wBeatStrb       = wCurIsAtomic.?(wAtomicExactStrb, wCurSingle.?((wBeatRawStrb.asBits & wSingleMask.asBits).asUInt, wBeatRawStrb))
+    val wBeatLast       = wCurBeat === wCurRunEnd
 
-    axi.w.valid     := wValid
-    axi.w.bits.data := wBeatData
-    axi.w.bits.strb := wBeatStrb
-    axi.w.bits.last := wCurBeat === wCurRunEnd
+    io.axi.foreach { a =>
+      a.w.valid     := wValid
+      a.w.bits.data := wBeatData
+      a.w.bits.strb := wBeatStrb
+      a.w.bits.last := wBeatLast
+    }
+    io.axi5.foreach { a5 =>
+      a5.w.valid     := wValid
+      a5.w.bits.data := wBeatData
+      a5.w.bits.strb := wBeatStrb
+      a5.w.bits.last := wBeatLast
+      a5.w.bits.poison.foreach(_ := wBeatPoison)
+    }
 
-    val awFire    = awValid & axi.aw.ready
-    val wFire     = wValid & axi.w.ready
-    val wLastFire = wFire & axi.w.bits.last
+    val awFire    = awValid & axiAwReady
+    val wFire     = wValid & axiWReady
+    val wLastFire = wFire & wBeatLast
 
     when(awValid) {
-      when(axi.aw.ready) {
+      when(axiAwReady) {
         awLock := false.B
         awRr   := incMod(slotBits, awSlot, nSlots)
       }.otherwise {
@@ -859,22 +1163,46 @@ object DitDahA1ChiSnfAxiBridge
       val wLastHitS = wLastFire & (wCurSlot === s.U(slotBits))
       when(awHitS) { sAwDone(s) := true.B }
       when(wHitS) {
-        when(axi.w.bits.last) { sWDone(s) := true.B }
+        when(wBeatLast) { sWDone(s) := true.B }
           .otherwise { sAxiBeat(s) := addW(4, sAxiBeat(s), 1.U(4)) }
       }
       when((sState(s) === stWrAxiSend) & (sAwDone(s) | awHitS) & (sWDone(s) | wLastHitS)) {
-        sState(s) := stWrWaitB
+        if parameter.axi5Atomic then
+          when(sAtomicHasR(s)) {
+            // Copy any R beats that arrived early during stWrAxiSend into sLineBuf now that W is done
+            val rHitNow = axiRValid & !sAxiRDone(s) & sAwDone(s) & (axiRId === s.U(parameter.axiIdBits))
+            for rb <- 0 until atomicMaxRBeats do
+              val fromTemp = sAtomicRTempMask.get(s).bit(rb)
+              val fromLive = rHitNow & (sAxiRBeat(s) === rb.U(2))
+              when(fromTemp | fromLive) {
+                val targetSlice = addW(4, sAxiStartSlice(s), rb.U(4))
+                val beatData = fromLive.?(axiRData, sAtomicRTemp.get(s)(rb))
+                for b <- 0 until axiLineBeats do
+                  when(targetSlice === b.U(4)) {
+                    for w <- 0 until axiWords do
+                      sLineBuf(s)(b * axiWords + w) := beatData.asBits.bits(w * 64 + 63, w * 64).asUInt
+                  }
+              }
+            sState(s) := stAtomicWaitBR
+          }.otherwise {
+            sState(s) := stWrWaitB
+          }
+        else
+          sState(s) := stWrWaitB
       }
 
     // -------------------------------------------------------------------------
-    // AXI4 B Channel (always-ready Class-2 sink, demuxed by BID)
+    // AXI B Channel (always-ready Class-2 sink, demuxed by BID; handles writes + atomics)
     // -------------------------------------------------------------------------
-    axi.b.ready := true.B
-    when(axi.b.valid) {
+    io.axi.foreach(_.b.ready := true.B)
+    io.axi5.foreach(_.b.ready := true.B)
+
+    when(axiBValid) {
       for s <- 0 until nSlots do
-        when((sState(s) === stWrWaitB) & (axi.b.bits.id === s.U(parameter.axiIdBits))) {
-          sErr(s) := sErr(s) | axi.b.bits.resp.asBits.bit(1)
-          val moreLinesPossible = !sSingleBeatAxi(s) & (sRunEnd(s) < (axiLineBeats - 1).U(4))
+        val bidMatch = axiBId === s.U(parameter.axiIdBits)
+        when((sState(s) === stWrWaitB) & bidMatch) {
+          sErr(s) := sErr(s) | axiBResp.asBits.bit(1)
+          val moreLinesPossible = !sIsAtomic(s) & !sSingleBeatAxi(s) & (sRunEnd(s) < (axiLineBeats - 1).U(4))
           when(moreLinesPossible) {
             sWrCursor(s) := addW(4, sRunEnd(s), 1.U(4))
             sState(s)    := stWrAxiPrep
@@ -883,7 +1211,27 @@ object DitDahA1ChiSnfAxiBridge
             sState(s)    := sEarlyComp(s).?(stIdle, stWrSendComp)
           }
         }
+        if parameter.axi5Atomic then
+          when((sState(s) === stAtomicWaitBR) & !sAxiBDone(s) & bidMatch) {
+            sAxiBDone(s) := true.B
+          }
     }
+
+    // Merge R and B errors in one assignment and complete stAtomicWaitBR once both B and R (last) finish
+    if parameter.axi5Atomic then
+      for s <- 0 until nSlots do
+        val rHitNow     = axiRValid & !sAxiRDone(s) & (axiRId === s.U(parameter.axiIdBits))
+        val bHitNow     = axiBValid & !sAxiBDone(s) & (axiBId === s.U(parameter.axiIdBits))
+        val rLastHitNow = rHitNow & axiRLast
+        val rErrHit     = rHitNow & axiRResp.asBits.bit(1)
+        val bErrHit     = bHitNow & axiBResp.asBits.bit(1)
+        when((sState(s) === stAtomicWaitBR) & (rHitNow | bHitNow)) {
+          sErr(s) := sErr(s) | rErrHit | bErrHit
+        }
+        when((sState(s) === stAtomicWaitBR) & (sAxiBDone(s) | bHitNow) & (sAxiRDone(s) | rLastHitNow)) {
+          sChiBeat(s) := 0.U(chiBeatBits)
+          sState(s)   := stRdSendDat
+        }
 
     // -------------------------------------------------------------------------
     // CHI-E TX RSP (chi.rxRsp: ReadReceipt, DBIDResp / CompDBIDResp, Comp)
@@ -987,19 +1335,20 @@ object DitDahA1ChiSnfAxiBridge
     val datSlot      = datLock.?(datLockSlot, DitDahA1MemoryArbiter.select(datCands, datRr))
     txDatIssueNormal := (txStateReg === sRun) & io.chi.rxLinkActiveAck & datAny & (txDatCredReg =/= 0.U(5))
 
-    val dCurIsEarly  = Wire(Bool()); dCurIsEarly := (sState(0) === stRdWaitR)
-    val dCurBeat     = Wire(UInt(chiBeatBits)); dCurBeat := sChiBeat(0)
-    val dCurAddr     = Wire(UInt(p.addrBits)); dCurAddr := sAddr(0)
-    val dCurSize     = Wire(UInt(3)); dCurSize := sSize(0)
-    val dCurIsRdSep  = Wire(Bool()); dCurIsRdSep := sIsReadSep(0)
-    val dCurSrcId    = Wire(UInt(p.nodeIdBits)); dCurSrcId := sSrcId(0)
-    val dCurTxnId    = Wire(UInt(p.txnIdBits)); dCurTxnId := sTxnId(0)
-    val dCurRetNid   = Wire(UInt(p.nodeIdBits)); dCurRetNid := sReturnNid(0)
-    val dCurRetTxnId = Wire(UInt(p.txnIdBits)); dCurRetTxnId := sReturnTxnId(0)
-    val dCurMemAttr  = Wire(UInt(4)); dCurMemAttr := sMemAttr(0)
-    val dCurErr      = Wire(Bool()); dCurErr := sErr(0)
-    val dCurQos      = Wire(UInt(4)); dCurQos := sQos(0)
-    val dCurTraceTag = Wire(Bool()); dCurTraceTag := sTraceTag(0)
+    val dCurIsEarly   = Wire(Bool()); dCurIsEarly := (sState(0) === stRdWaitR)
+    val dCurBeat      = Wire(UInt(chiBeatBits)); dCurBeat := sChiBeat(0)
+    val dCurAddr      = Wire(UInt(p.addrBits)); dCurAddr := sAddr(0)
+    val dCurSize      = Wire(UInt(3)); dCurSize := sSize(0)
+    val dCurIsRdSep   = Wire(Bool()); dCurIsRdSep := sIsReadSep(0)
+    val dCurIsAtomic  = Wire(Bool()); dCurIsAtomic := sIsAtomic(0)
+    val dCurSrcId     = Wire(UInt(p.nodeIdBits)); dCurSrcId := sSrcId(0)
+    val dCurTxnId     = Wire(UInt(p.txnIdBits)); dCurTxnId := sTxnId(0)
+    val dCurRetNid    = Wire(UInt(p.nodeIdBits)); dCurRetNid := sReturnNid(0)
+    val dCurRetTxnId  = Wire(UInt(p.txnIdBits)); dCurRetTxnId := sReturnTxnId(0)
+    val dCurErr       = Wire(Bool()); dCurErr := sErr(0)
+    val dCurPoisonErr = Wire(Bool()); dCurPoisonErr := sPoisonErr(0)
+    val dCurQos       = Wire(UInt(4)); dCurQos := sQos(0)
+    val dCurTraceTag  = Wire(Bool()); dCurTraceTag := sTraceTag(0)
     val dCurLine = Seq.tabulate(8) { k =>
       val wd = Wire(UInt(64)); wd := sLineBuf(0)(k)
       for s <- 1 until nSlots do when(datSlot === s.U(slotBits)) { wd := sLineBuf(s)(k) }
@@ -1007,22 +1356,23 @@ object DitDahA1ChiSnfAxiBridge
     }
     for s <- 1 until nSlots do
       when(datSlot === s.U(slotBits)) {
-        dCurIsEarly  := sState(s) === stRdWaitR
-        dCurBeat     := sChiBeat(s)
-        dCurAddr     := sAddr(s)
-        dCurSize     := sSize(s)
-        dCurIsRdSep  := sIsReadSep(s)
-        dCurSrcId    := sSrcId(s)
-        dCurTxnId    := sTxnId(s)
-        dCurRetNid   := sReturnNid(s)
-        dCurRetTxnId := sReturnTxnId(s)
-        dCurMemAttr  := sMemAttr(s)
-        dCurErr      := sErr(s)
-        dCurQos      := sQos(s)
-        dCurTraceTag := sTraceTag(s)
+        dCurIsEarly   := sState(s) === stRdWaitR
+        dCurBeat      := sChiBeat(s)
+        dCurAddr      := sAddr(s)
+        dCurSize      := sSize(s)
+        dCurIsRdSep   := sIsReadSep(s)
+        dCurIsAtomic  := sIsAtomic(s)
+        dCurSrcId     := sSrcId(s)
+        dCurTxnId     := sTxnId(s)
+        dCurRetNid    := sReturnNid(s)
+        dCurRetTxnId  := sReturnTxnId(s)
+        dCurErr       := sErr(s)
+        dCurPoisonErr := sPoisonErr(s)
+        dCurQos       := sQos(s)
+        dCurTraceTag  := sTraceTag(s)
       }
 
-    val dIsSingleChi = dCurSize <= chiSizeLog.U(3)
+    val dIsSingleChi = dCurIsAtomic | (dCurSize <= chiSizeLog.U(3))
     val dEffBeat     = dCurIsEarly.?(0.U(chiBeatBits), dIsSingleChi.?(beatIndexFromAddr(dCurAddr, chiDataBits, chiBeatBits), dCurBeat))
     val dIsLastBeat  = !dCurIsEarly & (dIsSingleChi | (dCurBeat === (chiLineBeats - 1).U(chiBeatBits)))
     val dDataId      = Wire(UInt(2))
@@ -1035,9 +1385,10 @@ object DitDahA1ChiSnfAxiBridge
         dPayload := (0 until chiWordsPerBeat).reverse.map(w => dCurLine(b * chiWordsPerBeat + w).asBits).reduce(_ ## _).asUInt
       }
 
-    // Per ARM IHI 0050E.b §4.7.1: ALL DMT CompData responses carry CompUC; non-DMT ReadNoSnp and DataSepResp carry CompI.
-    val dIsDmt       = p.enableDmt.B & (dCurRetNid =/= dCurSrcId)
-    val dRespIsCompI = dCurIsRdSep | !dIsDmt
+    val dIsDmt       = p.enableDmt.B & !dCurIsAtomic & (dCurRetNid =/= dCurSrcId)
+    val dRespIsCompI = dCurIsRdSep | dCurIsAtomic | !dIsDmt
+    // Prioritize non-data error (NDERR) over data poison error (DERR)
+    val dRespErr     = dCurErr.?(ChiEResp.ErrNDERR.U(2), dCurPoisonErr.?(ChiEResp.ErrDERR.U(2), ChiEResp.ErrOK.U(2)))
     val datFlit = Wire(new ChiEDatFlit(p))
     datFlit.qos        := dCurQos
     datFlit.tgtId      := dIsDmt.?(dCurRetNid, dCurSrcId)
@@ -1045,7 +1396,7 @@ object DitDahA1ChiSnfAxiBridge
     datFlit.txnId      := dIsDmt.?(dCurRetTxnId, dCurTxnId)
     datFlit.homeNid    := dCurSrcId
     datFlit.opcode     := dCurIsRdSep.?(ChiEDatOp.DataSepResp.U(4), ChiEDatOp.CompData.U(4))
-    datFlit.respErr    := dCurErr.?(ChiEResp.ErrNDERR.U(2), ChiEResp.ErrOK.U(2))
+    datFlit.respErr    := dRespErr
     datFlit.resp       := dRespIsCompI.?(ChiEResp.CompI.U(3), ChiEResp.CompUC.U(3))
     datFlit.dataSource := 0.U(4)
     datFlit.cBusy      := 0.U(3)
@@ -1133,22 +1484,36 @@ object DitDahA1ChiSnfAxiBridge
         // Ghost conservation counter for accepted CHI requests vs completed slots
         val gInFlightTxns = RegInit(0.U(5))
 
-        // Latched expectations for registered TX DAT (DMT/Non-DMT & ReadNoSnpSep) & TX RSP
-        val gDatIssuedNormal = RegInit(false.B)
-        val gDatExpIsDmt     = RegInit(false.B)
-        val gDatExpIsRdSep   = RegInit(false.B)
-        val gDatExpTgt       = RegInit(0.U(p.nodeIdBits))
-        val gDatExpTxn       = RegInit(0.U(p.txnIdBits))
-        val gDatExpHome      = RegInit(0.U(p.nodeIdBits))
-        val gDatExpDbid      = RegInit(0.U(p.txnIdBits))
-        val gDatExpDataId    = RegInit(0.U(2))
+        // Ghost trackers for AXI5 AWAKEUP and active ID sets
+        val gPrevAwakeup   = RegInit(false.B)
+        val gPrevArPending = RegInit(false.B)
+        val gPrevAwPending = RegInit(false.B)
+        val gPrevWPending  = RegInit(false.B)
+        val gActiveArIds     = RegInit(0.B(nSlots))
+        val gActiveAwIds     = RegInit(0.B(nSlots))
+        val gActiveAtomicIds = RegInit(0.B(nSlots))
 
-        val gRspIssuedNormal = RegInit(false.B)
-        val gRspWasRr        = RegInit(false.B)
-        val gRspWasComp      = RegInit(false.B)
-        val gRspCompHadAxiB  = RegInit(false.B)
-        val gRspWasDbid      = RegInit(false.B)
-        val gRspExpDbid      = RegInit(0.U(p.txnIdBits))
+        // Latched expectations for registered TX DAT (DMT/Non-DMT, ReadNoSnpSep, Atomics, Poison) & TX RSP
+        val gDatIssuedNormal  = RegInit(false.B)
+        val gDatExpIsDmt      = RegInit(false.B)
+        val gDatExpIsRdSep    = RegInit(false.B)
+        val gDatExpIsAtomic   = RegInit(false.B)
+        val gDatExpErr        = RegInit(false.B)
+        val gDatExpPoisonErr  = RegInit(false.B)
+        val gDatExpAtomicBR   = RegInit(false.B)
+        val gAtomicSawErr     = Seq.fill(nSlots)(RegInit(false.B))
+        val gDatExpTgt        = RegInit(0.U(p.nodeIdBits))
+        val gDatExpTxn        = RegInit(0.U(p.txnIdBits))
+        val gDatExpHome       = RegInit(0.U(p.nodeIdBits))
+        val gDatExpDbid       = RegInit(0.U(p.txnIdBits))
+        val gDatExpDataId     = RegInit(0.U(2))
+
+        val gRspIssuedNormal  = RegInit(false.B)
+        val gRspWasRr         = RegInit(false.B)
+        val gRspWasComp       = RegInit(false.B)
+        val gRspCompHadAxiB   = RegInit(false.B)
+        val gRspWasDbid       = RegInit(false.B)
+        val gRspExpDbid       = RegInit(0.U(p.txnIdBits))
         val gCancelIncomplete = RegInit(0.B(nSlots))
 
         gPrevTxAck   := io.chi.rxLinkActiveAck
@@ -1162,6 +1527,34 @@ object DitDahA1ChiSnfAxiBridge
         gPrevRspPend := io.chi.rxRsp.flitPend
         gPrevDatPend := io.chi.rxDat.flitPend
 
+        gPrevAwakeup   := awakeupReg
+        gPrevArPending := arValid & !axiArReady
+        gPrevAwPending := awValid & !axiAwReady
+        gPrevWPending  := wValid & !axiWReady
+
+        // Update ghost active AXI ID masks (strictly mirroring AXI5 manager-side ID rules)
+        val nextActiveAr = (0 until nSlots).reverse.map { s =>
+          val setAr = arValid & axiArReady & (arSlot === s.U(slotBits))
+          val clrAr = axiRValid & axiRLast & (sState(s) === stRdWaitR) & (axiRId === s.U(parameter.axiIdBits))
+          ((gActiveArIds.bit(s) | setAr) & !clrAr).asBits
+        }.reduce(_ ## _)
+        val nextActiveAw = (0 until nSlots).reverse.map { s =>
+          val setAw = awValid & axiAwReady & !awIsAtomic & (awSlot === s.U(slotBits))
+          val clrAw = axiBValid & (sState(s) === stWrWaitB) & !sIsAtomic(s) & (axiBId === s.U(parameter.axiIdBits))
+          ((gActiveAwIds.bit(s) | setAw) & !clrAw).asBits
+        }.reduce(_ ## _)
+        val nextActiveAtomic = (0 until nSlots).reverse.map { s =>
+          val setAt = awValid & axiAwReady & awIsAtomic & (awSlot === s.U(slotBits))
+          val clrAtSt = axiBValid & (sState(s) === stWrWaitB) & sIsAtomic(s) & !sAtomicHasR(s) & (axiBId === s.U(parameter.axiIdBits))
+          val bNow = axiBValid & !sAxiBDone(s) & (axiBId === s.U(parameter.axiIdBits))
+          val rLastNow = axiRValid & axiRLast & !sAxiRDone(s) & (axiRId === s.U(parameter.axiIdBits))
+          val clrAtBR = (sState(s) === stAtomicWaitBR) & (sAxiBDone(s) | bNow) & (sAxiRDone(s) | rLastNow)
+          ((gActiveAtomicIds.bit(s) | setAt) & !(clrAtSt | clrAtBR)).asBits
+        }.reduce(_ ## _)
+        gActiveArIds     := nextActiveAr
+        gActiveAwIds     := nextActiveAw
+        gActiveAtomicIds := nextActiveAtomic
+
         gTxRspPeerCred := subW(5, addW(5, gTxRspPeerCred, io.chi.rxRsp.lcrdv.?(1.U(5), 0.U(5))), io.chi.rxRsp.flitV.?(1.U(5), 0.U(5)))
         gTxDatPeerCred := subW(5, addW(5, gTxDatPeerCred, io.chi.rxDat.lcrdv.?(1.U(5), 0.U(5))), io.chi.rxDat.flitV.?(1.U(5), 0.U(5)))
 
@@ -1171,7 +1564,7 @@ object DitDahA1ChiSnfAxiBridge
           val rdDoneOnRr  = txRspIssueNormal & (rspSlot === s.U(slotBits)) & sNeedReadReceipt(s) & (sState(s) === stRdWaitRr)
           val wrDoneOnComp = txRspIssueNormal & (rspSlot === s.U(slotBits)) & !sNeedReadReceipt(s) & (sState(s) === stWrSendComp)
           val wrDoneEarlyCancel = (sState(s) === stWrWaitDat) & rxDatIsCancel & (rxDatUnpacked.txnId === s.U(p.txnIdBits)) &
-            wrDatComplete(s) & sEarlyComp(s)
+            wrDatComplete(s) & !sAtomicHasR(s) & sEarlyComp(s)
           val wrDoneEarlyPrep = (sState(s) === stWrAxiPrep) & sEarlyComp(s) & {
             val isSingleAxi = sSize(s) <= axiSizeLog.U(3)
             val addrSlice = if axiLineBeats == 1 then 0.U(4) else
@@ -1190,17 +1583,37 @@ object DitDahA1ChiSnfAxiBridge
             }.reduce(_ | _)
             !anyElig
           }
-          val wrDoneEarlyB = axi.b.valid & (sState(s) === stWrWaitB) & (axi.b.bits.id === s.U(parameter.axiIdBits)) &
-            sEarlyComp(s) & !(!sSingleBeatAxi(s) & (sRunEnd(s) < (axiLineBeats - 1).U(4)))
+          val wrDoneEarlyB = axiBValid & (sState(s) === stWrWaitB) & (axiBId === s.U(parameter.axiIdBits)) &
+            sEarlyComp(s) & !(!sIsAtomic(s) & !sSingleBeatAxi(s) & (sRunEnd(s) < (axiLineBeats - 1).U(4)))
           val doneS = rdDoneOnDat | rdDoneOnRr | wrDoneOnComp | wrDoneEarlyCancel | wrDoneEarlyPrep | wrDoneEarlyB
           addW(5, acc, doneS.?(1.U(5), 0.U(5)))
         }
         gInFlightTxns := subW(5, addW(5, gInFlightTxns, rxReqAccepted.?(1.U(5), 0.U(5))), slotCompletes)
 
+        for s <- 0 until nSlots do
+          val allocS = slotAllocFire & (freeSlot === s.U(slotBits))
+          val rErrEarly = axiRValid & (sState(s) === stWrAxiSend) & sAtomicHasR(s) & sAwDone(s) &
+            !sAxiRDone(s) & (axiRId === s.U(parameter.axiIdBits)) & axiRResp.asBits.bit(1)
+          val rErrWait = axiRValid & (sState(s) === stAtomicWaitBR) & !sAxiRDone(s) &
+            (axiRId === s.U(parameter.axiIdBits)) & axiRResp.asBits.bit(1)
+          val bErrWait = axiBValid & (sState(s) === stAtomicWaitBR) & !sAxiBDone(s) &
+            (axiBId === s.U(parameter.axiIdBits)) & axiBResp.asBits.bit(1)
+          when(allocS) {
+            gAtomicSawErr(s) := false.B
+          }.otherwise {
+            when(rErrEarly | rErrWait | bErrWait) { gAtomicSawErr(s) := true.B }
+          }
+
         gDatIssuedNormal := txDatIssueNormal
         when(txDatIssueNormal) {
           gDatExpIsDmt     := dIsDmt
           gDatExpIsRdSep   := dCurIsRdSep
+          gDatExpIsAtomic  := dCurIsAtomic
+          gDatExpErr       := dCurErr
+          gDatExpPoisonErr := dCurPoisonErr
+          gDatExpAtomicBR  := (0 until nSlots).map(s =>
+            (datSlot === s.U(slotBits)) & (!sIsAtomic(s) | (sAxiBDone(s) & sAxiRDone(s)))
+          ).reduce(_ | _)
           gDatExpTgt       := dIsDmt.?(dCurRetNid, dCurSrcId)
           gDatExpTxn       := dIsDmt.?(dCurRetTxnId, dCurTxnId)
           gDatExpHome      := dCurSrcId
@@ -1247,19 +1660,38 @@ object DitDahA1ChiSnfAxiBridge
           DitDahA1Formal.assumeActive(!io.chi.txReq.flitV | ((rxReqCredOutReg =/= 0.U(5)) & rxActiveSt), "snf_assume_rx_req_credit")
           DitDahA1Formal.assumeActive(!io.chi.txDat.flitV | ((rxDatCredOutReg =/= 0.U(5)) & rxActiveSt), "snf_assume_rx_dat_credit")
 
-          val legalInReqOp =
-            (rxReqUnpacked.opcode === ChiEReqOp.ReqLCrdReturn.U(7)) |
-            (rxReqUnpacked.opcode === ChiEReqOp.PrefetchTgt.U(7)) |
-            (rxReqUnpacked.opcode === ChiEReqOp.ReadNoSnp.U(7)) |
-            (rxReqUnpacked.opcode === ChiEReqOp.ReadNoSnpSep.U(7)) |
-            (rxReqUnpacked.opcode === ChiEReqOp.WriteNoSnpFull.U(7)) |
-            (rxReqUnpacked.opcode === ChiEReqOp.WriteNoSnpPtl.U(7))
+          val inOp   = rxReqUnpacked.opcode
+          val inSize = rxReqUnpacked.size
+          val inAddr = rxReqUnpacked.addr
+          val inBaseLegal =
+            (inOp === ChiEReqOp.ReqLCrdReturn.U(7)) |
+            (inOp === ChiEReqOp.PrefetchTgt.U(7)) |
+            (inOp === ChiEReqOp.ReadNoSnp.U(7)) |
+            (inOp === ChiEReqOp.ReadNoSnpSep.U(7)) |
+            (inOp === ChiEReqOp.WriteNoSnpFull.U(7)) |
+            (inOp === ChiEReqOp.WriteNoSnpPtl.U(7))
+          val inAtMemAttrOk = !(rxReqUnpacked.memAttr.asBits.bit(1) & rxReqUnpacked.memAttr.asBits.bit(0))
+          val inAtStLdSw =
+            ((inOp >= ChiEReqOp.AtomicStoreAdd.U(7)) & (inOp <= ChiEReqOp.AtomicSwap.U(7))) &
+            inAtMemAttrOk &
+            (inSize <= 3.U(3)) &
+            (!(inSize === 1.U(3)) | !inAddr.asBits.bit(0)) &
+            (!(inSize === 2.U(3)) | (inAddr.asBits.bits(1, 0) === 0.B(2))) &
+            (!(inSize === 3.U(3)) | (inAddr.asBits.bits(2, 0) === 0.B(3)))
+          val inAtCmp =
+            (inOp === ChiEReqOp.AtomicCompare.U(7)) &
+            inAtMemAttrOk &
+            (inSize >= 1.U(3)) & (inSize <= 5.U(3)) &
+            (!(inSize === 2.U(3)) | !inAddr.asBits.bit(0)) &
+            (!(inSize === 3.U(3)) | (inAddr.asBits.bits(1, 0) === 0.B(2))) &
+            (!(inSize === 4.U(3)) | (inAddr.asBits.bits(2, 0) === 0.B(3))) &
+            (!(inSize === 5.U(3)) | (inAddr.asBits.bits(3, 0) === 0.B(4)))
+          val legalInReqOp = if parameter.axi5Atomic then (inBaseLegal | inAtStLdSw | inAtCmp) else inBaseLegal
           DitDahA1Formal.assumeActive(
-            !io.chi.txReq.flitV | (legalInReqOp & (rxReqIsDrop | (rxReqUnpacked.size <= 6.U(3)))),
+            !io.chi.txReq.flitV | (legalInReqOp & (rxReqIsDrop | (inSize <= 6.U(3)))),
             "snf_assume_rx_req_legal"
           )
 
-          // Incoming NonCopyBackWrData only targets an active WR_WAIT_DAT slot that received DBIDResp
           val legalInDatOp =
             (rxDatUnpacked.opcode === ChiEDatOp.DataLCrdReturn.U(4)) |
             (rxDatUnpacked.opcode === ChiEDatOp.NonCopyBackWrData.U(4)) |
@@ -1333,13 +1765,13 @@ object DitDahA1ChiSnfAxiBridge
             "snf_tx_credits_zero_in_stop"
           )
 
-          // 4. PrefetchTgt silently dropped (never pushed into FIFO or allocated)
+          // 4. PrefetchTgt silently dropped
           DitDahA1Formal.assertActive(
             !(rxReqCanConsume & (rxReqUnpacked.opcode === ChiEReqOp.PrefetchTgt.U(7))) | !rxReqPush,
             "chi_snf_prefetchtgt_no_resp"
           )
 
-          // 5. True DMT vs Non-DMT TxnID/TgtID routing & ReadNoSnpSep -> DataSepResp
+          // 5. True DMT vs Non-DMT TxnID/TgtID routing, ReadNoSnpSep -> DataSepResp, RPOISON -> ErrDERR
           val outDat = ChiEFlitCodec.unpackDat(p, io.chi.rxDat.flit)
           val validDataId = if chiDataBits == 256 then
             (outDat.dataId === 0.U(2)) | (outDat.dataId === 2.U(2))
@@ -1364,10 +1796,24 @@ object DitDahA1ChiSnfAxiBridge
               (gDatExpIsRdSep.?(
                 (outDat.opcode === ChiEDatOp.DataSepResp.U(4)) & (outDat.resp === ChiEResp.CompI.U(3)),
                 (outDat.opcode === ChiEDatOp.CompData.U(4)) &
-                  (outDat.resp === gDatExpIsDmt.?(ChiEResp.CompUC.U(3), ChiEResp.CompI.U(3)))
+                  (outDat.resp === (gDatExpIsDmt & !gDatExpIsAtomic).?(ChiEResp.CompUC.U(3), ChiEResp.CompI.U(3)))
               )),
             "chi_snf_dmt_compdata_uc_nondmt_compi"
           )
+          if parameter.axi5Atomic then
+            DitDahA1Formal.assertActive(
+              !(io.chi.rxDat.flitV & gDatIssuedNormal & gDatExpIsAtomic) | gDatExpAtomicBR,
+              "snf_axi5_atomic_compdata_after_b_and_r"
+            )
+          DitDahA1Formal.assertActive(
+            !(io.chi.rxDat.flitV & gDatIssuedNormal & gDatExpErr) | (outDat.respErr === ChiEResp.ErrNDERR.U(2)),
+            "snf_err_propagates_nderr"
+          )
+          if parameter.axi5Poison then
+            DitDahA1Formal.assertActive(
+              !(io.chi.rxDat.flitV & gDatIssuedNormal & !gDatExpErr & gDatExpPoisonErr) | (outDat.respErr === ChiEResp.ErrDERR.U(2)),
+              "snf_axi5_rpoison_propagates_derr"
+            )
           DitDahA1Formal.assertActive(
             !(io.chi.rxDat.flitV & !gDatIssuedNormal) | (outDat.opcode === ChiEDatOp.DataLCrdReturn.U(4)),
             "snf_dat_deac_lcrd_return_only"
@@ -1408,29 +1854,121 @@ object DitDahA1ChiSnfAxiBridge
             "snf_rsp_deac_lcrd_return_only"
           )
 
-          // 7. AXI4 master channel stability & WSTRB container alignment
-          val arPack = axi.ar.bits.id.asBits ## axi.ar.bits.addr.asBits ## axi.ar.bits.len.asBits ##
-            axi.ar.bits.size.asBits ## axi.ar.bits.burst.asBits ## axi.ar.bits.cache.asBits ##
-            axi.ar.bits.prot.asBits ## axi.ar.bits.qos.asBits
+          // 7. AXI4 / AXI5 L1 master channel stability, WSTRB alignment, AWATOP, AWAKEUP, POISON
+          val arPack = arIdOut.asBits ## arAddrOut.asBits ## arLenOut.asBits ##
+            arSizeOut.asBits ## arBurstOut.asBits ## arCacheOut.asBits ##
+            arProtOut.asBits ## arQos.asBits
           val arW = parameter.axiIdBits + parameter.axiAddressBits + 8 + 3 + 2 + 4 + 3 + 4
-          DitDahA1Formal.assertDecoupledStable(axi.ar.valid, axi.ar.ready, arPack, arW, "snf_axi_ar_stable")
+          DitDahA1Formal.assertDecoupledStable(arValid, axiArReady, arPack, arW, "snf_axi_ar_stable")
 
-          val awPack = axi.aw.bits.id.asBits ## axi.aw.bits.addr.asBits ## axi.aw.bits.len.asBits ##
-            axi.aw.bits.size.asBits ## axi.aw.bits.burst.asBits ## axi.aw.bits.cache.asBits ##
-            axi.aw.bits.prot.asBits ## axi.aw.bits.qos.asBits
-          DitDahA1Formal.assertDecoupledStable(axi.aw.valid, axi.aw.ready, awPack, arW, "snf_axi_aw_stable")
+          val awPack = awIdOut.asBits ## awAddrOut.asBits ## awLenOut.asBits ##
+            awSizeOut.asBits ## awBurstOut.asBits ## awCacheOut.asBits ##
+            awProtOut.asBits ## awQos.asBits ## awAtopVal.asBits
+          DitDahA1Formal.assertDecoupledStable(awValid, axiAwReady, awPack, arW + 6, "snf_axi_aw_stable")
 
-          val wPack = axi.w.bits.data.asBits ## axi.w.bits.strb.asBits ## axi.w.bits.last.asBits
-          DitDahA1Formal.assertDecoupledStable(axi.w.valid, axi.w.ready, wPack, axiBits + axiBytes + 1, "snf_axi_w_stable")
+          val wPack = wBeatData.asBits ## wBeatStrb.asBits ## wBeatLast.asBits ## wBeatPoison.asBits
+          DitDahA1Formal.assertDecoupledStable(wValid, axiWReady, wPack, axiBits + axiBytes + 1 + axiPoisonBits, "snf_axi_w_stable")
 
-          val awAddrAligned = (1 to axiSizeLog).map { sz =>
-            !(axi.aw.bits.size === sz.U(3)) | (axi.aw.bits.addr.asBits.bits(sz - 1, 0) === 0.B(sz))
+          val awAddrSizeAligned = (1 to axiSizeLog).map { sz =>
+            !(awSizeOut === sz.U(3)) | (awAddrOut.asBits.bits(sz - 1, 0) === 0.B(sz))
           }.reduce(_ & _)
-          val wStrbInContainer = !wCurSingle | ((axi.w.bits.strb.asBits & ~wSingleMask.asBits) === 0.B(axiBytes))
+          val awCmpHalfAligned = (2 to 5).map { sz =>
+            !(awSizeChi === sz.U(3)) | (awAddrOut.asBits.bits(sz - 2, 0) === 0.B(sz - 1))
+          }.reduce(_ & _)
+          val awAddrAligned = awIsCmp.?(awCmpHalfAligned, awAddrSizeAligned)
+          val wStrbInContainer = !wCurSingle | wCurIsAtomic | ((wBeatStrb.asBits & ~wSingleMask.asBits) === 0.B(axiBytes))
           DitDahA1Formal.assertActive(
-            (!axi.aw.valid | awAddrAligned) & (!axi.w.valid | wStrbInContainer),
+            (!awValid | awAddrAligned) & (!wValid | wStrbInContainer),
             "chi_snf_axi_wstrb_aligned"
           )
+
+          // AXI5 L1 AWATOP rules (ARM IHI 0022H.c / Issue L sec. E1.1.3 & E1.3.1)
+          if parameter.axi5Atomic then
+            val atopIsZero   = awAtopVal === 0.U(6)
+            val atopIsStore  = (awAtopVal >= 0x10.U(6)) & (awAtopVal <= 0x1f.U(6))
+            val atopIsLoad   = (awAtopVal >= 0x20.U(6)) & (awAtopVal <= 0x2f.U(6))
+            val atopIsSwap   = awAtopVal === Axi5Atop.Swap.U(6)
+            val atopIsCmp    = awAtopVal === Axi5Atop.Compare.U(6)
+            val atopLegal    = atopIsZero | atopIsStore | atopIsLoad | atopIsSwap | atopIsCmp
+            val atopStLdSw   = atopIsStore | atopIsLoad | atopIsSwap
+
+            DitDahA1Formal.assertActive(!awValid | atopLegal, "snf_axi5_atomic_awatop_legal")
+            DitDahA1Formal.assertActive(!awValid | (atopIsZero === !awIsAtomic), "snf_axi5_atomic_flag_consistent")
+            DitDahA1Formal.assertActive(!awValid | atopIsZero | !io.axi5.get.aw.bits.lock, "snf_axi5_atomic_awlock_normal")
+            DitDahA1Formal.assertActive(!awValid | atopIsZero | (awCacheOut =/= 1.U(4)), "snf_axi5_atomic_awcache_legal")
+            DitDahA1Formal.assertActive(!awValid | atopIsZero | (wCnt === 0.U(4)), "snf_axi5_atomic_aw_wcnt_drained")
+
+            // Atomic AWID disjoint from all active ARID/AWID/Atomic AWIDs, and non-atomic IDs disjoint from active Atomic AWIDs
+            val awIdInAr     = (0 until nSlots).map(s => (awSlot === s.U(slotBits)) & gActiveArIds.bit(s)).reduce(_ | _)
+            val awIdInAw     = (0 until nSlots).map(s => (awSlot === s.U(slotBits)) & gActiveAwIds.bit(s)).reduce(_ | _)
+            val awIdInAtomic = (0 until nSlots).map(s => (awSlot === s.U(slotBits)) & gActiveAtomicIds.bit(s)).reduce(_ | _)
+            val arIdInAtomic = (0 until nSlots).map(s => (arSlot === s.U(slotBits)) & gActiveAtomicIds.bit(s)).reduce(_ | _)
+            val sameCycleArAwId = arValid & awValid & (arIdOut === awIdOut)
+            DitDahA1Formal.assertActive(
+              !(awValid & !atopIsZero) | (!awIdInAr & !awIdInAw & !awIdInAtomic & !sameCycleArAwId),
+              "snf_axi5_atomic_awid_unique"
+            )
+            DitDahA1Formal.assertActive(!(awValid & atopIsZero) | !awIdInAtomic, "snf_axi5_awid_non_atomic")
+            DitDahA1Formal.assertActive(!arValid | !arIdInAtomic, "snf_axi5_arid_non_atomic")
+
+            // 1. Multi-beat atomics (AWLEN > 0) MUST use full data-bus width (AWSIZE == axiSizeLog)
+            DitDahA1Formal.assertActive(
+              !(awValid & !atopIsZero & (awLenOut =/= 0.U(8))) | (awSizeOut === axiSizeLog.U(3)),
+              "snf_axi5_atomic_multibeat_fullwidth"
+            )
+
+            // AtomicStore/Load/Swap: 1 beat (len=0), size<=3, INCR, addr aligned to 2^size
+            DitDahA1Formal.assertActive(
+              !(awValid & atopStLdSw) | ((awLenOut === 0.U(8)) & (awSizeOut <= 3.U(3)) & (awBurstOut === 1.U(2)) & awAddrSizeAligned),
+              "snf_axi5_atomic_stldsw_rules"
+            )
+
+            // 2. Single-beat AtomicCompare (sSize <= axiSizeLog) uses AWLEN == 0 & AWSIZE == sSize
+            DitDahA1Formal.assertActive(
+              !(awValid & atopIsCmp & (awSizeChi <= axiSizeLog.U(3))) |
+                ((awLenOut === 0.U(8)) & (awSizeOut === awSizeChi)),
+              "snf_axi5_atomic_cmp_narrow_singlebeat"
+            )
+
+            // 3. AtomicCompare half-size alignment and exact lower->INCR / upper->WRAP burst rule
+            val awCmpUpper = Wire(Bool()); awCmpUpper := false.B
+            for sz <- 1 to 5 do
+              when(awSizeChi === sz.U(3)) { awCmpUpper := awAddrOut.asBits.bit(sz - 1) }
+            val awCmpMultiLen = Wire(UInt(8)); awCmpMultiLen := 0.U(8)
+            for sz <- (axiSizeLog + 1) to 5 do
+              when(awSizeChi === sz.U(3)) { awCmpMultiLen := ((1 << (sz - axiSizeLog)) - 1).U(8) }
+            val cmpTotalBytesOk = (awSizeChi >= 1.U(3)) & (awSizeChi <= 5.U(3))
+            val cmpLenSizeOk = (awSizeChi <= axiSizeLog.U(3)).?(
+              (awLenOut === 0.U(8)) & (awSizeOut === awSizeChi),
+              (awLenOut === awCmpMultiLen) & (awSizeOut === axiSizeLog.U(3))
+            )
+            val cmpBurstExact = awBurstOut === awCmpUpper.?(2.U(2), 1.U(2))
+            DitDahA1Formal.assertActive(
+              !(awValid & atopIsCmp) | (cmpTotalBytesOk & awCmpHalfAligned & cmpBurstExact & cmpLenSizeOk),
+              "snf_axi5_atomic_cmp_rules"
+            )
+
+            // 4. Exact full-container WSTRB on every atomic W beat (full container on single-beat, all lanes on multi-beat)
+            val expAtomicWStrb = wCurSingle.?(
+              singleBeatStrbMask(alignToSize(wCurAddr, wCurAtSize), wCurAtSize),
+              ((BigInt(1) << axiBytes) - 1).U(axiBytes)
+            )
+            DitDahA1Formal.assertActive(
+              !(wValid & wCurIsAtomic) | ((wBeatStrb === expAtomicWStrb) & (wBeatStrb =/= 0.U(axiBytes))),
+              "snf_axi5_atomic_wstrb_exact"
+            )
+
+          // AXI5 L1 AWAKEUP rules (>=1-cycle pre-wake lead and held high through handshakes)
+          if parameter.axi5Wakeup then
+            val anyAxiValid = arValid | awValid | wValid
+            DitDahA1Formal.assertActive(
+              !anyAxiValid | (awakeupReg & gPrevAwakeup),
+              "snf_axi5_awakeup_rise_prewake"
+            )
+            DitDahA1Formal.assertActive(
+              !((gPrevArPending | gPrevAwPending | gPrevWPending) & gPrevAwakeup) | awakeupReg,
+              "snf_axi5_awakeup_no_fall_during_stall"
+            )
 
           // 8. Zero slot leak / exact request conservation & inductive slot invariants
           val activeSlotCnt = (0 until nSlots).foldLeft[Referable[UInt]](0.U(5))((acc, s) =>
@@ -1439,18 +1977,107 @@ object DitDahA1ChiSnfAxiBridge
             (gInFlightTxns <= (nSlots + fifoDepth).U(5)) & (addW(5, activeSlotCnt, rxReqCnt) === gInFlightTxns),
             "snf_slot_conservation_no_leak"
           )
+          val rxHead5 = (0.B(5 - fifoPtrBits) ## rxReqHead.asBits).asUInt
+          val rxTail5 = (0.B(5 - fifoPtrBits) ## rxReqTail.asBits).asUInt
+          val rxHeadPlusCnt = addW(5, rxHead5, rxReqCnt)
+          val expRxTail5 = (rxHeadPlusCnt >= fifoDepth.U(5)).?(subW(5, rxHeadPlusCnt, fifoDepth.U(5)), rxHeadPlusCnt)
+          DitDahA1Formal.assertActive(
+            (rxHead5 < fifoDepth.U(5)) & (rxTail5 < fifoDepth.U(5)) & (rxTail5 === expRxTail5),
+            "snf_rxfifo_ptrs_consistent"
+          )
+          if parameter.axi5Atomic then
+            for i <- 0 until fifoDepth do
+              val i5 = i.U(5)
+              val dist = (i5 >= rxHead5).?(subW(5, i5, rxHead5), subW(5, addW(5, i5, fifoDepth.U(5)), rxHead5))
+              val inRxFifo = dist < rxReqCnt
+              val fOp = rxFifoOp(i)
+              val fSz = rxFifoSize(i)
+              val fAd = rxFifoAddr(i)
+              val fCmpAligned = !(fOp === ChiEReqOp.AtomicCompare.U(7)) |
+                ((fSz >= 1.U(3)) & (fSz <= 5.U(3)) &
+                  (!(fSz === 2.U(3)) | !fAd.asBits.bit(0)) &
+                  (!(fSz === 3.U(3)) | (fAd.asBits.bits(1, 0) === 0.B(2))) &
+                  (!(fSz === 4.U(3)) | (fAd.asBits.bits(2, 0) === 0.B(3))) &
+                  (!(fSz === 5.U(3)) | (fAd.asBits.bits(3, 0) === 0.B(4))))
+              DitDahA1Formal.assertActive(!inRxFifo | fCmpAligned, s"snf_rxfifo_cmp_aligned_$i")
 
           for s <- 0 until nSlots do
             val isRdSt = (sState(s) === stRdSendAr) | (sState(s) === stRdWaitR) | (sState(s) === stRdSendDat) | (sState(s) === stRdWaitRr)
             val isWrPostDbid = (sState(s) === stWrWaitDat) | (sState(s) === stWrAxiPrep) |
-              (sState(s) === stWrAxiSend) | (sState(s) === stWrWaitB) | (sState(s) === stWrSendComp)
-            DitDahA1Formal.assertActive(sState(s) <= stWrSendComp, s"snf_slot_state_legal_$s")
-            DitDahA1Formal.assertActive(!sNeedReadReceipt(s) | isRdSt, s"snf_rr_only_on_read_$s")
+              (sState(s) === stWrAxiSend) | (sState(s) === stWrWaitB) | (sState(s) === stWrSendComp) | (sState(s) === stAtomicWaitBR)
+            val isAtWait = sState(s) === stAtomicWaitBR
+            DitDahA1Formal.assertActive(sState(s) <= stAtomicWaitBR, s"snf_slot_state_legal_$s")
+            DitDahA1Formal.assertActive(!sNeedReadReceipt(s) | (isRdSt & !sIsAtomic(s)), s"snf_rr_only_on_read_$s")
             DitDahA1Formal.assertActive(!(sState(s) === stRdWaitRr) | sNeedReadReceipt(s), s"snf_rd_wait_rr_flag_$s")
             DitDahA1Formal.assertActive(!isWrPostDbid | (sDbidSent(s) | sErr(s)), s"snf_dbid_before_wr_data_$s")
             DitDahA1Formal.assertActive(!(sState(s) === stWrSendComp) | ((sAxiBDone(s) | sErr(s)) & !sEarlyComp(s)), s"snf_comp_requires_axi_b_$s")
+            DitDahA1Formal.assertActive(!isAtWait | (sIsAtomic(s) & sAtomicHasR(s)), s"snf_atomic_wait_br_flag_$s")
             DitDahA1Formal.assertActive(!(sState(s) === stWrAxiSend) | !sWDone(s), s"snf_axi_send_w_not_done_$s")
             DitDahA1Formal.assertActive(!(sState(s) === stWrAxiSend) | (sAxiBeat(s) <= sRunEnd(s)), s"snf_axi_beat_in_run_$s")
+            // Inductive consistency of ghost active ID masks with slot states
+            DitDahA1Formal.assertActive(gActiveArIds.bit(s) === (sState(s) === stRdWaitR), s"snf_ghost_ar_id_sync_$s")
+            DitDahA1Formal.assertActive(
+              gActiveAwIds.bit(s) === (!sIsAtomic(s) & (((sState(s) === stWrAxiSend) & sAwDone(s)) | (sState(s) === stWrWaitB))),
+              s"snf_ghost_aw_id_sync_$s"
+            )
+            DitDahA1Formal.assertActive(
+              gActiveAtomicIds.bit(s) === (sIsAtomic(s) & (((sState(s) === stWrAxiSend) & sAwDone(s)) | (sState(s) === stWrWaitB) | (sState(s) === stAtomicWaitBR))),
+              s"snf_ghost_atomic_id_sync_$s"
+            )
+            if parameter.axi5Atomic then
+              val atopIsStoreS = (sAwAtop(s) >= 0x10.U(6)) & (sAwAtop(s) <= 0x1f.U(6))
+              val atopIsLoadS  = (sAwAtop(s) >= 0x20.U(6)) & (sAwAtop(s) <= 0x2f.U(6))
+              val atopIsSwapS  = sAwAtop(s) === Axi5Atop.Swap.U(6)
+              val atopIsCmpS   = sAwAtop(s) === Axi5Atop.Compare.U(6)
+              val sCmpHalfAligned = (2 to 5).map { sz =>
+                !(sSize(s) === sz.U(3)) | (sAddr(s).asBits.bits(sz - 2, 0) === 0.B(sz - 1))
+              }.reduce(_ & _)
+              val sCmpUpper = Wire(Bool()); sCmpUpper := false.B
+              for sz <- 1 to 5 do
+                when(sSize(s) === sz.U(3)) { sCmpUpper := sAddr(s).asBits.bit(sz - 1) }
+              val sCmpSingle = sSize(s) <= axiSizeLog.U(3)
+              val sCmpMultiLenExp = Wire(UInt(8)); sCmpMultiLenExp := 0.U(8)
+              for sz <- (axiSizeLog + 1) to 5 do
+                when(sSize(s) === sz.U(3)) { sCmpMultiLenExp := ((1 << (sz - axiSizeLog)) - 1).U(8) }
+              val sAtActive = (sState(s) =/= stIdle) & sIsAtomic(s)
+              val sStLdSwOk = !(atopIsStoreS | atopIsLoadS | atopIsSwapS) |
+                ((sAtomicAwLen(s) === 0.U(8)) & (sAtomicAwSize(s) <= 3.U(3)) & (sAtomicAwBurst(s) === 1.U(2)))
+              val sCmpOk = !atopIsCmpS |
+                ((sSize(s) >= 1.U(3)) & (sSize(s) <= 5.U(3)) & sCmpHalfAligned &
+                  (sAtomicAwBurst(s) === sCmpUpper.?(2.U(2), 1.U(2))) &
+                  sCmpSingle.?(
+                    (sAtomicAwLen(s) === 0.U(8)) & (sAtomicAwSize(s) === sSize(s)),
+                    (sAtomicAwLen(s) === sCmpMultiLenExp) & (sAtomicAwSize(s) === axiSizeLog.U(3))
+                  ))
+              val sSingleSyncOk = !(sState(s) === stWrAxiSend) |
+                ((sSingleBeatAxi(s) === (sAtomicAwLen(s) === 0.U(8))) &
+                  (sRunEnd(s) === sAtomicAwLen(s).asBits.bits(3, 0).asUInt))
+              DitDahA1Formal.assertActive(
+                !sAtActive | ((atopIsStoreS | atopIsLoadS | atopIsSwapS | atopIsCmpS) &
+                  (sAtomicAwSize(s) <= axiSizeLog.U(3)) & sStLdSwOk & sCmpOk & sSingleSyncOk &
+                  (sAtomicHasR(s) === (atopIsLoadS | atopIsSwapS | atopIsCmpS))),
+                s"snf_slot_atomic_inv_$s"
+              )
+              DitDahA1Formal.assertActive(
+                !((sState(s) =/= stIdle) & sIsAtomic(s) & gAtomicSawErr(s)) | sErr(s),
+                s"snf_slot_atomic_err_sticky_$s"
+              )
+              DitDahA1Formal.assertActive(
+                !((sState(s) =/= stIdle) & !sIsAtomic(s)) | ((sAwAtop(s) === 0.U(6)) & !sAtomicHasR(s)),
+                s"snf_slot_nonatomic_inv_$s"
+              )
+              DitDahA1Formal.assertActive(
+                !((sState(s) === stRdSendAr) | (sState(s) === stRdWaitR) | (sState(s) === stWrAxiPrep)) | !sIsAtomic(s),
+                s"snf_slot_non_atomic_states_$s"
+              )
+              DitDahA1Formal.assertActive(
+                !(sState(s) === stWrWaitB) | !sAtomicHasR(s),
+                s"snf_wrwaitb_no_atomic_r_$s"
+              )
+              DitDahA1Formal.assertActive(
+                !((sState(s) === stRdSendDat) & sIsAtomic(s)) | (sAxiBDone(s) & sAxiRDone(s)),
+                s"snf_slot_atomic_senddat_br_$s"
+              )
 
           val pendingWSlots = (0 until nSlots).foldLeft[Referable[UInt]](0.U(4))((acc, s) =>
             addW(4, acc, ((sState(s) === stWrAxiSend) & sAwDone(s) & !sWDone(s)).?(1.U(4), 0.U(4))))
@@ -1480,6 +2107,15 @@ object DitDahA1ChiSnfAxiBridge
           DitDahA1Formal.assertActive(!arLock | arLockValid, "snf_arlock_valid")
           DitDahA1Formal.assertActive(!awLock | awLockValid, "snf_awlock_valid")
           DitDahA1Formal.assertActive(!datLock | datLockValid, "snf_datlock_valid")
+          DitDahA1Formal.assertActive(
+            !datLock | (0 until nSlots).map(s => (datLockSlot === s.U(slotBits)) & (sState(s) === stRdSendDat)).reduce(_ | _),
+            "snf_datlock_in_senddat"
+          )
+          if parameter.axi5Wakeup then
+            DitDahA1Formal.assertActive(gPrevAwakeup === awakeupPrevReg, "snf_ghost_awakeup_sync")
+            DitDahA1Formal.assertActive(!arLock | (awakeupReg & awakeupPrevReg), "snf_arlock_awakeup_inv")
+            DitDahA1Formal.assertActive(!awLock | (awakeupReg & awakeupPrevReg), "snf_awlock_awakeup_inv")
+            DitDahA1Formal.assertActive(!(wCnt =/= 0.U(4)) | (awakeupReg & awakeupPrevReg), "snf_wcnt_awakeup_inv")
 
         layer("Cover"):
           val cSawDmtDat    = RegInit(false.B)
@@ -1490,6 +2126,16 @@ object DitDahA1ChiSnfAxiBridge
           val cSawComp      = RegInit(false.B)
           val cSawRun       = RegInit(false.B)
           val cSawDeac      = RegInit(false.B)
+          val cSawAtStore   = RegInit(false.B)
+          val cSawAtLoad    = RegInit(false.B)
+          val cSawAtSwap    = RegInit(false.B)
+          val cSawAtCmpIncr = RegInit(false.B)
+          val cSawAtCmpWrap = RegInit(false.B)
+          val cSawAtCompDat = RegInit(false.B)
+          val cSawWakeRise  = RegInit(false.B)
+          val cSawWakeFall  = RegInit(false.B)
+          val cSawWPoison   = RegInit(false.B)
+          val cSawRPoison   = RegInit(false.B)
 
           val covDat = ChiEFlitCodec.unpackDat(p, io.chi.rxDat.flit)
           val covRsp = ChiEFlitCodec.unpackRsp(p, io.chi.rxRsp.flit)
@@ -1506,9 +2152,34 @@ object DitDahA1ChiSnfAxiBridge
           when(txStateReg === sRun) { cSawRun := true.B }
           when(cSawRun & (txStateReg === sDeac)) { cSawDeac := true.B }
 
+          if parameter.axi5Atomic then
+            when(awValid & axiAwReady & (awAtopVal >= 0x10.U(6)) & (awAtopVal <= 0x1f.U(6))) { cSawAtStore := true.B }
+            when(awValid & axiAwReady & (awAtopVal >= 0x20.U(6)) & (awAtopVal <= 0x2f.U(6))) { cSawAtLoad := true.B }
+            when(awValid & axiAwReady & (awAtopVal === Axi5Atop.Swap.U(6))) { cSawAtSwap := true.B }
+            when(awValid & axiAwReady & (awAtopVal === Axi5Atop.Compare.U(6)) & (awBurstOut === 1.U(2))) { cSawAtCmpIncr := true.B }
+            when(awValid & axiAwReady & (awAtopVal === Axi5Atop.Compare.U(6)) & (awBurstOut === 2.U(2))) { cSawAtCmpWrap := true.B }
+            when(io.chi.rxDat.flitV & gDatIssuedNormal & gDatExpIsAtomic) { cSawAtCompDat := true.B }
+          if parameter.axi5Wakeup then
+            when(!gPrevAwakeup & awakeupReg) { cSawWakeRise := true.B }
+            when(cSawWakeRise & gPrevAwakeup & !awakeupReg) { cSawWakeFall := true.B }
+          if parameter.axi5Poison then
+            when(wValid & axiWReady & (wBeatPoison =/= 0.U(axiPoisonBits))) { cSawWPoison := true.B }
+            when(io.chi.rxDat.flitV & gDatIssuedNormal & (covDat.respErr === ChiEResp.ErrDERR.U(2))) { cSawRPoison := true.B }
+
           DitDahA1Formal.coverActive(cSawDmtDat, "snf_cover_true_dmt_compdata")
           DitDahA1Formal.coverActive(cSawNonDmtDat, "snf_cover_nondmt_compdata")
           DitDahA1Formal.coverActive(cSawDataSep, "snf_cover_readnosnpsep_datasepresp")
           DitDahA1Formal.coverActive(cSawRr & cSawDmtDat, "snf_cover_ordered_read_receipt_and_dmt")
           DitDahA1Formal.coverActive(cSawDbid & cSawComp, "snf_cover_split_dbid_and_comp")
           DitDahA1Formal.coverActive(cSawDeac & (txStateReg === sStop), "snf_cover_link_lifecycle")
+          if parameter.axi5Atomic then
+            DitDahA1Formal.coverActive(cSawAtStore & cSawComp, "snf_cover_axi5_atomic_store")
+            DitDahA1Formal.coverActive(cSawAtLoad & cSawAtCompDat, "snf_cover_axi5_atomic_load")
+            DitDahA1Formal.coverActive(cSawAtSwap & cSawAtCompDat, "snf_cover_axi5_atomic_swap")
+            DitDahA1Formal.coverActive(cSawAtCmpIncr & cSawAtCompDat, "snf_cover_axi5_atomic_cmp_incr")
+            DitDahA1Formal.coverActive(cSawAtCmpWrap & cSawAtCompDat, "snf_cover_axi5_atomic_cmp_wrap")
+          if parameter.axi5Wakeup then
+            DitDahA1Formal.coverActive(cSawWakeRise & cSawWakeFall, "snf_cover_axi5_awakeup_lifecycle")
+          if parameter.axi5Poison then
+            DitDahA1Formal.coverActive(cSawWPoison, "snf_cover_axi5_wpoison")
+            DitDahA1Formal.coverActive(cSawRPoison, "snf_cover_axi5_rpoison_derr")

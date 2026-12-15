@@ -11,7 +11,8 @@ import me.jiuyang.zaozi.valuetpe.*
 class DitDahA1AxiPlatformBridgeIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val upAxi = Flipped(new AxiBundle(parameter.axiParameter))
+  val upAxi = Option.when(!parameter.externalAxi5)(Flipped(new AxiBundle(parameter.axiParameter)))
+  val upAxi5 = Option.when(parameter.externalAxi5)(Flipped(new Axi5Bundle(parameter.axi5Parameter)))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Aligned(new TimeSyncBundle))
   val timeTickOut = Option.when(parameter.asyncTimeTick)(Aligned(Bool()))
@@ -19,11 +20,12 @@ class DitDahA1AxiPlatformBridgeIO(parameter: DitDahA1Parameter) extends HWBundle
   val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Aligned(Vec(parameter.hartCount, Bool())))
   val debugMemory = Option.when(parameter.enableDebugMemory)(Aligned(new MemoryPort(parameter)))
   val debugHart = Option.when(parameter.enableDebugMemory)(Aligned(UInt(4)))
-  val axi = Aligned(new AxiBundle(parameter.axiParameter))
+  val axi = Option.when(!parameter.externalAxi5)(Aligned(new AxiBundle(parameter.axiParameter)))
+  val axi5 = Option.when(parameter.externalAxi5)(Aligned(new Axi5Bundle(parameter.axi5Parameter)))
   val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))
   val idle = Aligned(Bool())
 
-/** Zero-latency main-RAM AXI4 router on SN-F output with integrated CLINT/ACLINT,
+/** Zero-latency main-RAM AXI4/AXI5-L1 router on SN-F output with integrated CLINT/ACLINT,
   * optional Debug memory window, and optional split MMIO AXI4 port.
   */
 @generator
@@ -36,8 +38,6 @@ object DitDahA1AxiPlatformBridge
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
 
-    val up = io.upAxi
-    val main = io.axi
     val paBits = parameter.physicalAddressBits
     val padPa = 64 - paBits
     val axiBits = parameter.axiDataBits
@@ -45,6 +45,49 @@ object DitDahA1AxiPlatformBridge
     val axiSizeLog = Integer.numberOfTrailingZeros(axiBytes)
     val idBits = parameter.axiIdBits
     val splitMmio = parameter.enableSplitMmioAxi
+    val isAxi5 = parameter.externalAxi5
+    val hasAtop = parameter.effectiveAxi5Atomic
+    val hasWakeup = parameter.effectiveAxi5Wakeup
+    val hasPoison = parameter.effectiveAxi5Poison
+    val poisonBits = parameter.axi5Parameter.poisonBits
+
+    // Unified channel views over AxiBundle / Axi5Bundle
+    val upArValid: Referable[Bool] = io.upAxi.map(_.ar.valid).getOrElse(io.upAxi5.get.ar.valid)
+    val upArBits: Referable[AxiAddress] = io.upAxi.map(_.ar.bits).getOrElse(io.upAxi5.get.ar.bits)
+    val upAwValid: Referable[Bool] = io.upAxi.map(_.aw.valid).getOrElse(io.upAxi5.get.aw.valid)
+    val upAwId: Referable[UInt] = io.upAxi.map(_.aw.bits.id).getOrElse(io.upAxi5.get.aw.bits.id)
+    val upAwAddr: Referable[UInt] = io.upAxi.map(_.aw.bits.addr).getOrElse(io.upAxi5.get.aw.bits.addr)
+    val upAwLen: Referable[UInt] = io.upAxi.map(_.aw.bits.len).getOrElse(io.upAxi5.get.aw.bits.len)
+    val upAwSize: Referable[UInt] = io.upAxi.map(_.aw.bits.size).getOrElse(io.upAxi5.get.aw.bits.size)
+    val upAwBurst: Referable[UInt] = io.upAxi.map(_.aw.bits.burst).getOrElse(io.upAxi5.get.aw.bits.burst)
+    val upAwLock: Referable[Bool] = io.upAxi.map(_.aw.bits.lock).getOrElse(io.upAxi5.get.aw.bits.lock)
+    val upAwCache: Referable[UInt] = io.upAxi.map(_.aw.bits.cache).getOrElse(io.upAxi5.get.aw.bits.cache)
+    val upAwProt: Referable[UInt] = io.upAxi.map(_.aw.bits.prot).getOrElse(io.upAxi5.get.aw.bits.prot)
+    val upAwQos: Referable[UInt] = io.upAxi.map(_.aw.bits.qos).getOrElse(io.upAxi5.get.aw.bits.qos)
+    val upAwAtop: Referable[UInt] = if hasAtop then io.upAxi5.get.aw.bits.atop.get else 0.U(6)
+    val upWValid: Referable[Bool] = io.upAxi.map(_.w.valid).getOrElse(io.upAxi5.get.w.valid)
+    val upWData: Referable[UInt] = io.upAxi.map(_.w.bits.data).getOrElse(io.upAxi5.get.w.bits.data)
+    val upWStrb: Referable[UInt] = io.upAxi.map(_.w.bits.strb).getOrElse(io.upAxi5.get.w.bits.strb)
+    val upWLast: Referable[Bool] = io.upAxi.map(_.w.bits.last).getOrElse(io.upAxi5.get.w.bits.last)
+    val upWPoison: Referable[UInt] = if hasPoison then io.upAxi5.get.w.bits.poison.get else 0.U(poisonBits)
+    val upRReady: Referable[Bool] = io.upAxi.map(_.r.ready).getOrElse(io.upAxi5.get.r.ready)
+    val upBReady: Referable[Bool] = io.upAxi.map(_.b.ready).getOrElse(io.upAxi5.get.b.ready)
+    val upAwakeup: Referable[Bool] = if hasWakeup then io.upAxi5.get.awakeup.get else false.B
+
+    val mainArReady: Referable[Bool] = io.axi.map(_.ar.ready).getOrElse(io.axi5.get.ar.ready)
+    val mainAwReady: Referable[Bool] = io.axi.map(_.aw.ready).getOrElse(io.axi5.get.aw.ready)
+    val mainWReady: Referable[Bool] = io.axi.map(_.w.ready).getOrElse(io.axi5.get.w.ready)
+    val mainRValid: Referable[Bool] = io.axi.map(_.r.valid).getOrElse(io.axi5.get.r.valid)
+    val mainRId: Referable[UInt] = io.axi.map(_.r.bits.id).getOrElse(io.axi5.get.r.bits.id)
+    val mainRData: Referable[UInt] = io.axi.map(_.r.bits.data).getOrElse(io.axi5.get.r.bits.data)
+    val mainRResp: Referable[UInt] = io.axi.map(_.r.bits.resp).getOrElse(io.axi5.get.r.bits.resp)
+    val mainRLast: Referable[Bool] = io.axi.map(_.r.bits.last).getOrElse(io.axi5.get.r.bits.last)
+    val mainRPoison: Referable[UInt] = if hasPoison then io.axi5.get.r.bits.poison.get else 0.U(poisonBits)
+    val mainBValid: Referable[Bool] = io.axi.map(_.b.valid).getOrElse(io.axi5.get.b.valid)
+    val mainBId: Referable[UInt] = io.axi.map(_.b.bits.id).getOrElse(io.axi5.get.b.bits.id)
+    val mainBResp: Referable[UInt] = io.axi.map(_.b.bits.resp).getOrElse(io.axi5.get.b.bits.resp)
+
+    if hasWakeup then io.axi5.get.awakeup.get := upAwakeup
 
     def toPhys64(addr: Referable[UInt]): Referable[UInt] =
       if padPa > 0 then (0.B(padPa) ## addr.asBits).asUInt else addr
@@ -63,14 +106,14 @@ object DitDahA1AxiPlatformBridge
     }
 
     // Target classification (0=Main RAM/BootROM/unified MMIO, 1=Split MMIO, 2=Local CLINT/Debug)
-    val arPhys = toPhys64(up.ar.bits.addr)
+    val arPhys = toPhys64(upArBits.addr)
     val arIsClint = DitDahA1Memory.localInterruptWindow(parameter, arPhys)
     val arIsDebug = DitDahA1Memory.debugWindow(parameter, arPhys, 0.U(3))
     val arIsLocal = arIsClint | arIsDebug
     val arIsMmio = if splitMmio then DitDahA1Memory.physicalDevice(parameter, arPhys) & !arIsLocal else false.B
     val arIsMain = !arIsLocal & !arIsMmio
 
-    val awPhys = toPhys64(up.aw.bits.addr)
+    val awPhys = toPhys64(upAwAddr)
     val awIsClint = DitDahA1Memory.localInterruptWindow(parameter, awPhys)
     val awIsDebug = DitDahA1Memory.debugWindow(parameter, awPhys, 0.U(3))
     val awIsLocal = awIsClint | awIsDebug
@@ -85,11 +128,16 @@ object DitDahA1AxiPlatformBridge
     val mmioWrActive = RegInit(false.B)
     val mmioWrId = RegInit(0.U(idBits))
 
-    // Local CLINT/Debug single-transaction FSM
-    // 0=Idle, 1=WaitW, 2=IssueReq, 3=WaitResp, 4=SendB, 5=SendR
+    // Local CLINT/Debug + atomic-to-MMIO/local SLVERR single-transaction FSM
+    // 0=Idle, 1=WaitW, 2=IssueReq, 3=WaitResp, 4=SendB, 5=SendR, 6=SendErrBR
     val locState = RegInit(0.U(3))
     val locIsWr = RegInit(false.B)
     val locIsClint = RegInit(false.B)
+    val locIsErrAtomic = RegInit(false.B)
+    val locErrExpectsR = RegInit(false.B)
+    val locErrBDone = RegInit(false.B)
+    val locErrRDone = RegInit(false.B)
+    val locErrRBeatsRem = RegInit(0.U(1))
     val locId = RegInit(0.U(idBits))
     val locAddr = RegInit(0.U(64))
     val locSize = RegInit(0.U(3))
@@ -99,33 +147,36 @@ object DitDahA1AxiPlatformBridge
     val locRespData = RegInit(0.U(64))
     val locRespFault = RegInit(false.B)
 
-    val locRdActive = (locState =/= 0.U(3)) & !locIsWr
+    val locRdActive = (locState =/= 0.U(3)) & (!locIsWr | (locIsErrAtomic & locErrExpectsR))
     val locWrActive = (locState =/= 0.U(3)) & locIsWr
 
     // -------------------------------------------------------------------------
-    // AXI4 AR Channel (0-cycle pass-through to main RAM)
+    // AXI AR Channel (0-cycle pass-through to main RAM)
     // -------------------------------------------------------------------------
-    val arMainConflict = (mmioRdActive & (mmioRdId === up.ar.bits.id)) | (locRdActive & (locId === up.ar.bits.id))
-    val arMmioConflict = (mainRdCnt =/= 0.U(5)) | mmioRdActive | (locRdActive & (locId === up.ar.bits.id))
+    val arMainConflict = (mmioRdActive & (mmioRdId === upArBits.id)) | (locRdActive & (locId === upArBits.id))
+    val arMmioConflict = (mainRdCnt =/= 0.U(5)) | mmioRdActive | (locRdActive & (locId === upArBits.id))
     val arLocConflict = (mainRdCnt =/= 0.U(5)) | mmioRdActive | (locState =/= 0.U(3))
 
-    main.ar.valid := up.ar.valid & arIsMain & !arMainConflict
-    main.ar.bits :<= up.ar.bits
+    val mainArValid = upArValid & arIsMain & !arMainConflict
+    io.axi.foreach { m => m.ar.valid := mainArValid; m.ar.bits :<= upArBits }
+    io.axi5.foreach { m => m.ar.valid := mainArValid; m.ar.bits :<= upArBits }
     io.mmioAxi.foreach { mm =>
-      mm.ar.valid := up.ar.valid & arIsMmio & !arMmioConflict
-      mm.ar.bits :<= up.ar.bits
+      mm.ar.valid := upArValid & arIsMmio & !arMmioConflict
+      mm.ar.bits :<= upArBits
     }
     val mmioArReady = io.mmioAxi.map(_.ar.ready).getOrElse(false.B)
     val locArReady = !arLocConflict
-    up.ar.ready := arIsMain.?(main.ar.ready & !arMainConflict,
+    val upArReadyOut = arIsMain.?(mainArReady & !arMainConflict,
       arIsMmio.?(mmioArReady & !arMmioConflict, locArReady))
+    io.upAxi.foreach(_.ar.ready := upArReadyOut)
+    io.upAxi5.foreach(_.ar.ready := upArReadyOut)
 
-    val mainArFire = main.ar.valid & main.ar.ready
+    val mainArFire = mainArValid & mainArReady
     val mmioArFire = io.mmioAxi.map(mm => mm.ar.valid & mm.ar.ready).getOrElse(false.B)
-    val locArFire = up.ar.valid & arIsLocal & locArReady
+    val locArFire = upArValid & arIsLocal & locArReady
 
     // -------------------------------------------------------------------------
-    // AXI4 AW & W Channels (0-cycle pass-through to main RAM, AW->W target FIFO)
+    // AXI AW & W Channels (0-cycle pass-through to main RAM, AW->W target FIFO)
     // -------------------------------------------------------------------------
     val awFifoDepth = 8
     val awFifo = Seq.fill(awFifoDepth)(RegInit(0.U(2)))
@@ -134,26 +185,54 @@ object DitDahA1AxiPlatformBridge
     val awCnt = RegInit(0.U(4))
     val awFifoSpace = awCnt < awFifoDepth.U(4)
 
-    val awMainConflict = (mmioWrActive & (mmioWrId === up.aw.bits.id)) | (locWrActive & (locId === up.aw.bits.id))
-    val awMmioConflict = (mainWrCnt =/= 0.U(5)) | mmioWrActive | (locWrActive & (locId === up.aw.bits.id))
-    val awLocConflict = (mainWrCnt =/= 0.U(5)) | mmioWrActive | (locState =/= 0.U(3)) | locArFire
+    val upAwIsAtomic = if hasAtop then upAwAtop =/= 0.U(6) else false.B
+    val awExpectsR = if hasAtop then upAwAtop.asBits.bit(5) else false.B
+    // Intercept atomics targeting MMIO or local CLINT/Debug: drain W locally and reply SLVERR
+    val awIsErrAtomic = upAwIsAtomic & (awIsMmio | awIsLocal)
+    val awEffMmio = awIsMmio & !upAwIsAtomic
+    val awEffLocal = awIsLocal | awIsErrAtomic
+    val awMainConflict = (mmioWrActive & (mmioWrId === upAwId)) | (locWrActive & (locId === upAwId)) |
+      (awExpectsR & ((mmioRdActive & (mmioRdId === upAwId)) | (locRdActive & (locId === upAwId))))
+    val awMmioConflict = (mainWrCnt =/= 0.U(5)) | mmioWrActive | (locWrActive & (locId === upAwId))
+    val awLocConflict = (mainWrCnt =/= 0.U(5)) | mmioWrActive | (locState =/= 0.U(3)) | locArFire |
+      (awExpectsR & ((mainRdCnt =/= 0.U(5)) | mmioRdActive))
 
-    main.aw.valid := up.aw.valid & awIsMain & awFifoSpace & !awMainConflict
-    main.aw.bits :<= up.aw.bits
+    val mainAwValid = upAwValid & awIsMain & awFifoSpace & !awMainConflict
+    io.axi.foreach { m =>
+      m.aw.valid := mainAwValid
+      m.aw.bits :<= io.upAxi.get.aw.bits
+    }
+    io.axi5.foreach { m =>
+      m.aw.valid := mainAwValid
+      m.aw.bits :<= io.upAxi5.get.aw.bits
+    }
     io.mmioAxi.foreach { mm =>
-      mm.aw.valid := up.aw.valid & awIsMmio & awFifoSpace & !awMmioConflict
-      mm.aw.bits :<= up.aw.bits
+      mm.aw.valid := upAwValid & awEffMmio & awFifoSpace & !awMmioConflict
+      mm.aw.bits.id := upAwId
+      mm.aw.bits.addr := upAwAddr
+      mm.aw.bits.len := upAwLen
+      mm.aw.bits.size := upAwSize
+      mm.aw.bits.burst := upAwBurst
+      mm.aw.bits.lock := upAwLock
+      mm.aw.bits.cache := upAwCache
+      mm.aw.bits.prot := upAwProt
+      mm.aw.bits.qos := upAwQos
+      mm.aw.bits.region.foreach(_ := io.upAxi.map(_.aw.bits.region.get).getOrElse(io.upAxi5.get.aw.bits.region.get))
+      mm.aw.bits.user.foreach(_ := io.upAxi.map(_.aw.bits.user.get).getOrElse(io.upAxi5.get.aw.bits.user.get))
     }
     val mmioAwReady = io.mmioAxi.map(_.aw.ready).getOrElse(false.B)
     val locAwReady = awFifoSpace & !awLocConflict
-    up.aw.ready := awIsMain.?(main.aw.ready & awFifoSpace & !awMainConflict,
-      awIsMmio.?(mmioAwReady & awFifoSpace & !awMmioConflict, locAwReady))
+    val upAwReadyOut = awIsMain.?(mainAwReady & awFifoSpace & !awMainConflict,
+      awEffMmio.?(mmioAwReady & awFifoSpace & !awMmioConflict, locAwReady))
+    io.upAxi.foreach(_.aw.ready := upAwReadyOut)
+    io.upAxi5.foreach(_.aw.ready := upAwReadyOut)
 
-    val mainAwFire = main.aw.valid & main.aw.ready
+    val mainAwFire = mainAwValid & mainAwReady
+    val mainAwRFire = mainAwFire & awExpectsR
     val mmioAwFire = io.mmioAxi.map(mm => mm.aw.valid & mm.aw.ready).getOrElse(false.B)
-    val locAwFire = up.aw.valid & awIsLocal & locAwReady
+    val locAwFire = upAwValid & awEffLocal & locAwReady
     val anyAwFire = mainAwFire | mmioAwFire | locAwFire
-    val awTargetCode = awIsMain.?(0.U(2), awIsMmio.?(1.U(2), 2.U(2)))
+    val awTargetCode = awIsMain.?(0.U(2), awEffMmio.?(1.U(2), 2.U(2)))
 
     val wHeadTarget = Wire(UInt(2)); wHeadTarget := awFifo(0)
     for i <- 1 until awFifoDepth do
@@ -163,18 +242,29 @@ object DitDahA1AxiPlatformBridge
     val wToMmio = wHasTarget & (wHeadTarget === 1.U(2))
     val wToLoc = wHasTarget & (wHeadTarget === 2.U(2))
 
-    main.w.valid := up.w.valid & wToMain
-    main.w.bits :<= up.w.bits
+    io.axi.foreach { m =>
+      m.w.valid := upWValid & wToMain
+      m.w.bits :<= io.upAxi.get.w.bits
+    }
+    io.axi5.foreach { m =>
+      m.w.valid := upWValid & wToMain
+      m.w.bits :<= io.upAxi5.get.w.bits
+    }
     io.mmioAxi.foreach { mm =>
-      mm.w.valid := up.w.valid & wToMmio
-      mm.w.bits :<= up.w.bits
+      mm.w.valid := upWValid & wToMmio
+      mm.w.bits.data := upWData
+      mm.w.bits.strb := upWStrb
+      mm.w.bits.last := upWLast
+      mm.w.bits.user.foreach(_ := io.upAxi.map(_.w.bits.user.get).getOrElse(io.upAxi5.get.w.bits.user.get))
     }
     val mmioWReady = io.mmioAxi.map(_.w.ready).getOrElse(false.B)
     val locWReady = locState === 1.U(3)
-    up.w.ready := wToMain.?(main.w.ready, wToMmio.?(mmioWReady, wToLoc & locWReady))
+    val upWReadyOut = wToMain.?(mainWReady, wToMmio.?(mmioWReady, wToLoc & locWReady))
+    io.upAxi.foreach(_.w.ready := upWReadyOut)
+    io.upAxi5.foreach(_.w.ready := upWReadyOut)
 
-    val wFire = up.w.valid & up.w.ready
-    val wLastFire = wFire & up.w.bits.last
+    val wFire = upWValid & upWReadyOut
+    val wLastFire = wFire & upWLast
 
     when(anyAwFire) {
       for i <- 0 until awFifoDepth do
@@ -193,26 +283,28 @@ object DitDahA1AxiPlatformBridge
     val locLane = locAddr.asBits.bits(axiSizeLog - 1, 0).asUInt
     val locWrData = Wire(UInt(64))
     val locWrMask = Wire(UInt(8))
-    locWrData := up.w.bits.data.asBits.bits(63, 0).asUInt
-    locWrMask := up.w.bits.strb.asBits.bits(7, 0).asUInt
+    locWrData := upWData.asBits.bits(63, 0).asUInt
+    locWrMask := upWStrb.asBits.bits(7, 0).asUInt
     for b <- 1 until axiBytes do
       when(locLane === b.U(axiSizeLog)) {
         val remDataBits = math.min(64, axiBits - b * 8)
         val remMaskBits = math.min(8, axiBytes - b)
-        locWrData := (if remDataBits == 64 then up.w.bits.data.asBits.bits(b * 8 + 63, b * 8)
-                      else 0.B(64 - remDataBits) ## up.w.bits.data.asBits.bits(axiBits - 1, b * 8)).asUInt
-        locWrMask := (if remMaskBits == 8 then up.w.bits.strb.asBits.bits(b + 7, b)
-                      else 0.B(8 - remMaskBits) ## up.w.bits.strb.asBits.bits(axiBytes - 1, b)).asUInt
+        locWrData := (if remDataBits == 64 then upWData.asBits.bits(b * 8 + 63, b * 8)
+                      else 0.B(64 - remDataBits) ## upWData.asBits.bits(axiBits - 1, b * 8)).asUInt
+        locWrMask := (if remMaskBits == 8 then upWStrb.asBits.bits(b + 7, b)
+                      else 0.B(8 - remMaskBits) ## upWStrb.asBits.bits(axiBytes - 1, b)).asUInt
       }
 
     when(locArFire) {
       locState := 2.U(3)
       locIsWr := false.B
       locIsClint := arIsClint
-      locId := up.ar.bits.id
+      locIsErrAtomic := false.B
+      locErrExpectsR := false.B
+      locId := upArBits.id
       locAddr := arPhys
-      locSize := up.ar.bits.size
-      locProt := up.ar.bits.prot
+      locSize := upArBits.size
+      locProt := upArBits.prot
       locData := 0.U(64)
       locMask := 0.U(8)
       locRespFault := false.B
@@ -220,17 +312,28 @@ object DitDahA1AxiPlatformBridge
     when(locAwFire) {
       locState := 1.U(3)
       locIsWr := true.B
-      locIsClint := awIsClint
-      locId := up.aw.bits.id
+      locIsClint := awIsClint & !awIsErrAtomic
+      locIsErrAtomic := awIsErrAtomic
+      locErrExpectsR := awIsErrAtomic & awExpectsR
+      locErrBDone := false.B
+      locErrRDone := false.B
+      locErrRBeatsRem := (awIsErrAtomic & (upAwAtop === Axi5Atop.Compare.U(6)) &
+        (upAwLen === 3.U(8)) & (axiBytes == 8).B).?(1.U(1), 0.U(1))
+      locId := upAwId
       locAddr := awPhys
-      locSize := up.aw.bits.size
-      locProt := up.aw.bits.prot
-      locRespFault := false.B
+      locSize := upAwSize
+      locProt := upAwProt
+      locRespData := 0.U(64)
+      locRespFault := awIsErrAtomic
     }
     when(wFire & wToLoc & (locState === 1.U(3))) {
-      locData := locWrData
-      locMask := locWrMask
-      when(up.w.bits.last) { locState := 2.U(3) }
+      when(!locIsErrAtomic) {
+        locData := locWrData
+        locMask := locWrMask
+      }
+      when(upWLast) {
+        locState := locIsErrAtomic.?(locErrExpectsR.?(6.U(3), 4.U(3)), 2.U(3))
+      }
     }
 
     clint.foreach { li =>
@@ -291,14 +394,14 @@ object DitDahA1AxiPlatformBridge
     }
 
     // -------------------------------------------------------------------------
-    // AXI4 R Channel Arbiter (0-cycle pass-through for main RAM)
+    // AXI R Channel Arbiter (0-cycle pass-through for main RAM)
     // -------------------------------------------------------------------------
     val rLock = RegInit(false.B)
     val rLockSrc = RegInit(0.U(2)) // 0=main, 1=mmio, 2=local
     val mmioRValid = io.mmioAxi.map(_.r.valid).getOrElse(false.B)
-    val locRValid = locState === 5.U(3)
-    val rSrc = rLock.?(rLockSrc, main.r.valid.?(0.U(2), mmioRValid.?(1.U(2), 2.U(2))))
-    val rSelMain = (rSrc === 0.U(2)) & main.r.valid
+    val locRValid = (locState === 5.U(3)) | ((locState === 6.U(3)) & !locErrRDone)
+    val rSrc = rLock.?(rLockSrc, mainRValid.?(0.U(2), mmioRValid.?(1.U(2), 2.U(2))))
+    val rSelMain = (rSrc === 0.U(2)) & mainRValid
     val rSelMmio = (rSrc === 1.U(2)) & mmioRValid
     val rSelLoc = (rSrc === 2.U(2)) & locRValid
     val rAny = rSelMain | rSelMmio | rSelLoc
@@ -314,34 +417,52 @@ object DitDahA1AxiPlatformBridge
       }
     val locRResp = locRespFault.?(2.U(2), 0.U(2))
 
-    up.r.valid := rAny
-    up.r.bits.id := main.r.bits.id
-    up.r.bits.data := main.r.bits.data
-    up.r.bits.resp := main.r.bits.resp
-    up.r.bits.last := main.r.bits.last
-    up.r.bits.user.foreach(_ := main.r.bits.user.get)
+    val upRIdOut = Wire(UInt(idBits)); upRIdOut := mainRId
+    val upRDataOut = Wire(UInt(axiBits)); upRDataOut := mainRData
+    val upRRespOut = Wire(UInt(2)); upRRespOut := mainRResp
+    val upRLastOut = Wire(Bool()); upRLastOut := mainRLast
+    val upRPoisonOut = Wire(UInt(poisonBits)); upRPoisonOut := mainRPoison
     io.mmioAxi.foreach { mm =>
       when(rSelMmio) {
-        up.r.bits.id := mm.r.bits.id
-        up.r.bits.data := mm.r.bits.data
-        up.r.bits.resp := mm.r.bits.resp
-        up.r.bits.last := mm.r.bits.last
-        up.r.bits.user.foreach(_ := mm.r.bits.user.get)
+        upRIdOut := mm.r.bits.id
+        upRDataOut := mm.r.bits.data
+        upRRespOut := mm.r.bits.resp
+        upRLastOut := mm.r.bits.last
+        upRPoisonOut := 0.U(poisonBits)
       }
-      mm.r.ready := rSelMmio & up.r.ready
+      mm.r.ready := rSelMmio & upRReady
     }
     when(rSelLoc) {
-      up.r.bits.id := locId
-      up.r.bits.data := locRData
-      up.r.bits.resp := locRResp
-      up.r.bits.last := true.B
-      up.r.bits.user.foreach(_ := 0.U(parameter.axiParameter.userBits))
+      upRIdOut := locId
+      upRDataOut := locIsErrAtomic.?(0.U(axiBits), locRData)
+      upRRespOut := locRResp
+      upRLastOut := (locState === 6.U(3)).?(locErrRBeatsRem === 0.U(1), true.B)
+      upRPoisonOut := 0.U(poisonBits)
     }
-    main.r.ready := rSelMain & up.r.ready
+
+    io.upAxi.foreach { u =>
+      u.r.valid := rAny
+      u.r.bits.id := upRIdOut
+      u.r.bits.data := upRDataOut
+      u.r.bits.resp := upRRespOut
+      u.r.bits.last := upRLastOut
+      u.r.bits.user.foreach(_ := 0.U(parameter.axiParameter.userBits))
+    }
+    io.upAxi5.foreach { u =>
+      u.r.valid := rAny
+      u.r.bits.id := upRIdOut
+      u.r.bits.data := upRDataOut
+      u.r.bits.resp := upRRespOut
+      u.r.bits.last := upRLastOut
+      u.r.bits.user.foreach(_ := 0.U(parameter.axiParameter.userBits))
+      u.r.bits.poison.foreach(_ := upRPoisonOut)
+    }
+    io.axi.foreach(_.r.ready := rSelMain & upRReady)
+    io.axi5.foreach(_.r.ready := rSelMain & upRReady)
 
     when(rAny) {
-      when(up.r.ready) {
-        when(up.r.bits.last) { rLock := false.B }
+      when(upRReady) {
+        when(upRLastOut) { rLock := false.B }
           .otherwise { rLock := true.B; rLockSrc := rSrc }
       }.otherwise {
         rLock := true.B
@@ -349,65 +470,93 @@ object DitDahA1AxiPlatformBridge
       }
     }
 
-    val mainRLastFire = rSelMain & up.r.ready & main.r.bits.last
-    val mmioRLastFire = io.mmioAxi.map(mm => rSelMmio & up.r.ready & mm.r.bits.last).getOrElse(false.B)
-    val locRFire = rSelLoc & up.r.ready
-    when(locRFire) { locState := 0.U(3) }
+    val mainRLastFire = rSelMain & upRReady & mainRLast
+    val mmioRLastFire = io.mmioAxi.map(mm => rSelMmio & upRReady & mm.r.bits.last).getOrElse(false.B)
+    val locRFire = rSelLoc & upRReady
+    when(locRFire & (locState === 5.U(3))) { locState := 0.U(3) }
 
-    when(mainArFire & !mainRLastFire) { mainRdCnt := (mainRdCnt + 1.U(5)).asBits.bits(4, 0).asUInt }
-    when(!mainArFire & mainRLastFire) { mainRdCnt := (mainRdCnt - 1.U(5)).asBits.bits(4, 0).asUInt }
-    when(mmioArFire) { mmioRdActive := true.B; mmioRdId := up.ar.bits.id }
+    val mainRdAdd = (mainArFire & mainAwRFire).?(2.U(5), (mainArFire | mainAwRFire).?(1.U(5), 0.U(5)))
+    val mainRdSub = mainRLastFire.?(1.U(5), 0.U(5))
+    mainRdCnt := (mainRdCnt + mainRdAdd - mainRdSub).asBits.bits(4, 0).asUInt
+    when(mmioArFire) { mmioRdActive := true.B; mmioRdId := upArBits.id }
     when(mmioRLastFire) { mmioRdActive := false.B }
 
     // -------------------------------------------------------------------------
-    // AXI4 B Channel Arbiter (0-cycle pass-through for main RAM)
+    // AXI B Channel Arbiter (0-cycle pass-through for main RAM)
     // -------------------------------------------------------------------------
     val bLock = RegInit(false.B)
     val bLockSrc = RegInit(0.U(2))
     val mmioBValid = io.mmioAxi.map(_.b.valid).getOrElse(false.B)
-    val locBValid = locState === 4.U(3)
-    val bSrc = bLock.?(bLockSrc, main.b.valid.?(0.U(2), mmioBValid.?(1.U(2), 2.U(2))))
-    val bSelMain = (bSrc === 0.U(2)) & main.b.valid
+    val locBValid = (locState === 4.U(3)) | ((locState === 6.U(3)) & !locErrBDone)
+    val bSrc = bLock.?(bLockSrc, mainBValid.?(0.U(2), mmioBValid.?(1.U(2), 2.U(2))))
+    val bSelMain = (bSrc === 0.U(2)) & mainBValid
     val bSelMmio = (bSrc === 1.U(2)) & mmioBValid
     val bSelLoc = (bSrc === 2.U(2)) & locBValid
     val bAny = bSelMain | bSelMmio | bSelLoc
 
-    up.b.valid := bAny
-    up.b.bits.id := main.b.bits.id
-    up.b.bits.resp := main.b.bits.resp
-    up.b.bits.user.foreach(_ := main.b.bits.user.get)
+    val upBIdOut = Wire(UInt(idBits)); upBIdOut := mainBId
+    val upBRespOut = Wire(UInt(2)); upBRespOut := mainBResp
     io.mmioAxi.foreach { mm =>
       when(bSelMmio) {
-        up.b.bits.id := mm.b.bits.id
-        up.b.bits.resp := mm.b.bits.resp
-        up.b.bits.user.foreach(_ := mm.b.bits.user.get)
+        upBIdOut := mm.b.bits.id
+        upBRespOut := mm.b.bits.resp
       }
-      mm.b.ready := bSelMmio & up.b.ready
+      mm.b.ready := bSelMmio & upBReady
     }
     when(bSelLoc) {
-      up.b.bits.id := locId
-      up.b.bits.resp := locRespFault.?(2.U(2), 0.U(2))
-      up.b.bits.user.foreach(_ := 0.U(parameter.axiParameter.userBits))
+      upBIdOut := locId
+      upBRespOut := locRespFault.?(2.U(2), 0.U(2))
     }
-    main.b.ready := bSelMain & up.b.ready
+
+    io.upAxi.foreach { u =>
+      u.b.valid := bAny
+      u.b.bits.id := upBIdOut
+      u.b.bits.resp := upBRespOut
+      u.b.bits.user.foreach(_ := 0.U(parameter.axiParameter.userBits))
+    }
+    io.upAxi5.foreach { u =>
+      u.b.valid := bAny
+      u.b.bits.id := upBIdOut
+      u.b.bits.resp := upBRespOut
+      u.b.bits.user.foreach(_ := 0.U(parameter.axiParameter.userBits))
+    }
+    io.axi.foreach(_.b.ready := bSelMain & upBReady)
+    io.axi5.foreach(_.b.ready := bSelMain & upBReady)
 
     when(bAny) {
-      when(up.b.ready) { bLock := false.B }
+      when(upBReady) { bLock := false.B }
         .otherwise { bLock := true.B; bLockSrc := bSrc }
     }
 
-    val mainBFire = bSelMain & up.b.ready
-    val mmioBFire = io.mmioAxi.map(_ => bSelMmio & up.b.ready).getOrElse(false.B)
-    val locBFire = bSelLoc & up.b.ready
-    when(locBFire) { locState := 0.U(3) }
+    val mainBFire = bSelMain & upBReady
+    val mmioBFire = io.mmioAxi.map(_ => bSelMmio & upBReady).getOrElse(false.B)
+    val locBFire = bSelLoc & upBReady
+    when(locBFire & (locState === 4.U(3))) {
+      locState := 0.U(3)
+      locIsErrAtomic := false.B
+    }
+    when(locState === 6.U(3)) {
+      val rFinalHit = locRFire & (locErrRBeatsRem === 0.U(1))
+      when(locBFire) { locErrBDone := true.B }
+      when(locRFire) {
+        when(locErrRBeatsRem =/= 0.U(1)) { locErrRBeatsRem := 0.U(1) }
+          .otherwise { locErrRDone := true.B }
+      }
+      when((locErrBDone | locBFire) & (locErrRDone | rFinalHit)) {
+        locState := 0.U(3)
+        locIsErrAtomic := false.B
+      }
+    }
 
     when(mainAwFire & !mainBFire) { mainWrCnt := (mainWrCnt + 1.U(5)).asBits.bits(4, 0).asUInt }
     when(!mainAwFire & mainBFire) { mainWrCnt := (mainWrCnt - 1.U(5)).asBits.bits(4, 0).asUInt }
-    when(mmioAwFire) { mmioWrActive := true.B; mmioWrId := up.aw.bits.id }
+    when(mmioAwFire) { mmioWrActive := true.B; mmioWrId := upAwId }
     when(mmioBFire) { mmioWrActive := false.B }
 
+    val wakeIdle = if hasWakeup then !upAwakeup else true.B
+    val _ = (isAxi5, upWPoison)
     io.idle := (mainRdCnt === 0.U(5)) & (mainWrCnt === 0.U(5)) & !mmioRdActive & !mmioWrActive &
-      (locState === 0.U(3)) & (awCnt === 0.U(4)) & !rLock & !bLock & !up.ar.valid & !up.aw.valid & !up.w.valid
+      (locState === 0.U(3)) & (awCnt === 0.U(4)) & !rLock & !bLock & !upArValid & !upAwValid & !upWValid & wakeIdle
 
 // -----------------------------------------------------------------------------
 // DitDahA1ChiClusterFabric: Full-System AMBA 5 CHI Issue E Multi-Cluster Fabric
@@ -416,9 +565,14 @@ object DitDahA1AxiPlatformBridge
 class DitDahA1ChiClusterFabricIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val axi = Aligned(new AxiBundle(parameter.axiParameter))
+  val axi = Option.when(parameter.hasExternalAxiPort && !parameter.externalAxi5)(Aligned(new AxiBundle(parameter.axiParameter)))
+  val axi5 = Option.when(parameter.hasExternalAxiPort && parameter.externalAxi5)(Aligned(new Axi5Bundle(parameter.axi5Parameter)))
   val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))
   val dmaAxi = Option.when(parameter.enableCoherentDmaPort)(Flipped(new AxiBundle(parameter.axiParameter)))
+  val extChiRnf = Option.when(parameter.isExternalChiRnf)(Aligned(new ChiELinkPort(parameter.externalChiParameter, hasSnp = true)))
+  val extChiPeerRnf = Option.when(parameter.isExternalChiPeer && parameter.externalChiPeerRnf)(Flipped(new ChiELinkPort(parameter.externalChiParameter, hasSnp = true)))
+  val extChiPeerRni = Option.when(parameter.isExternalChiPeer && parameter.externalChiPeerRni)(Flipped(new ChiELinkPort(parameter.externalChiParameter, hasSnp = false)))
+  val extChiSnf = Option.when(parameter.isExternalChiSnf)(Aligned(new ChiELinkPort(parameter.externalChiParameter, hasSnp = false)))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
   val meip = Option.when(parameter.enableInterrupts)(Flipped(UInt(parameter.hartCount)))
@@ -443,12 +597,15 @@ class DitDahA1ChiClusterFabricIO(parameter: DitDahA1Parameter) extends HWBundle(
 /** Full-system AMBA 5 CHI Issue E coherent multi-cluster fabric integrating
   * 1..4 DitDahA1Cluster tiles, RN-F endpoints, optional RN-I coherent DMA bridge,
   * configurable Crossbar/Ring CHI-E ICN, directory HN-F with True DCT & True DMT,
-  * SN-F AXI4 bridge, and zero-latency platform AXI/CLINT/Debug router.
+  * SN-F AXI4/AXI5-L1 bridge, platform AXI/CLINT/Debug router, and 3-mode external
+  * CHI-E export (ExposeRnf, ExposeCoherentPeer, ExposeSnf).
   */
 @generator
 object DitDahA1ChiClusterFabric
     extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA1ChiClusterFabricIO, DitDahA1SystemProbe]:
-  override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1ChiClusterFabric"
+  override def moduleName(parameter: DitDahA1Parameter): String =
+    if parameter.isExternalChiRnf then s"DitDahA1ChiRnfClusterFabric_n${parameter.externalChiNodeId}"
+    else "DitDahA1ChiClusterFabric"
 
   def architecture(parameter: DitDahA1Parameter) =
     require(parameter.clusterInterconnect && parameter.chiInterconnect,
@@ -461,139 +618,41 @@ object DitDahA1ChiClusterFabric
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
 
     val nClusters = parameter.clusterCount
-    val chiAddrBits = math.max(44, math.min(52, math.max(48, parameter.physicalAddressBits)))
-    val chiParam = ChiEParameter(
-      nodeIdBits = 7,
-      txnIdBits = 12,
-      addrBits = chiAddrBits,
-      dataBits = 256,
-      lCreditDepth = parameter.chiLCreditDepth,
-      pipelineStages = parameter.chiPipelineStages,
-      enableDct = true,
-      enableDmt = true,
-      enableFormalLayers = false
-    )
-    val rnfIds = (0 until nClusters).toVector
-    val rniIds = if parameter.enableCoherentDmaPort then Vector(8) else Vector.empty
-    val hnfId = 16
-    val snfId = 32
+    val chiParam = parameter.externalChiParameter
+    val chiAddrBits = chiParam.addrBits
+    val hnfId = parameter.externalChiHnfNodeId
+    val snfId = parameter.externalChiSnfNodeId
     val samBits = math.min(parameter.physicalAddressBits, chiAddrBits)
-
-    // 1. Platform AXI router (CLINT/ACLINT, Debug window, optional Split MMIO, 0-cycle RAM fast path)
-    val platBridge = DitDahA1AxiPlatformBridge.instantiate(parameter)
-    platBridge.io.clock := io.clock
-    platBridge.io.reset := io.reset
-    platBridge.io.timeTick.foreach(_ := io.timeTick.get)
-    io.axi :<>= platBridge.io.axi
-    io.mmioAxi.foreach(_ :<>= platBridge.io.mmioAxi.get)
-    io.debugMemory.foreach(_ :<>= platBridge.io.debugMemory.get)
-    io.debugHart.foreach(_ := platBridge.io.debugHart.get)
-
-    // 2. SN-F to AXI4 Memory Bridge
-    val snfSlots = math.min(8, math.max(2, 1 << parameter.axiIdBits))
-    val snf = DitDahA1ChiSnfAxiBridge.instantiate(
-      DitDahA1ChiSnfAxiBridgeParameter(
-        chi = chiParam,
-        axiAddressBits = parameter.physicalAddressBits,
-        axiDataBits = parameter.axiDataBits,
-        axiIdBits = parameter.axiIdBits,
-        axiRegionBits = parameter.axiParameter.regionBits,
-        slots = snfSlots,
-        nodeId = snfId,
-        enableEarlyWriteAck = false,
-        enableFormalLayers = false
-      )
-    )
-    snf.io.clock.clock := io.clock
-    snf.io.reset.reset := io.reset
-    snf.io.txEnable := true.B
-    platBridge.io.upAxi :<>= snf.io.axi
-
-    // 3. Directory Home Node (HN-F) with True DCT + True DMT + Non-Blocking PoC
-    val hnf = DitDahA1ChiHnf.instantiate(
-      DitDahA1ChiHnfParameter(
-        chi = chiParam,
-        hnfNodeId = hnfId,
-        snfNodeId = snfId,
-        rnfNodeIds = rnfIds,
-        rniNodeIds = rniIds,
-        pocEntries = 8,
-        dirEntries = 2048,
-        dirWays = 4,
-        enableFormalLayers = false,
-        exportIdle = true
-      )
-    )
-    hnf.io.clock.clock := io.clock
-    hnf.io.reset.reset := io.reset
-
-    // 4. Configurable Crossbar / Ring CHI-E Interconnect (ICN)
-    val icn = DitDahA1ChiIcn.instantiate(
-      DitDahA1ChiIcnParameter(
-        chi = chiParam,
-        topology = parameter.chiTopology,
-        rnfNodeIds = rnfIds,
-        rniNodeIds = rniIds,
-        hnfNodeIds = Vector(hnfId),
-        snfNodeIds = Vector(snfId),
-        samRanges = Vector(AddressRange("hnf0", BigInt(0), BigInt(1) << samBits)),
-        samHnfIndex = Vector(0),
-        enableFormalLayers = false,
-        exportIdle = true
-      )
-    )
-    icn.io.clock.clock := io.clock
-    icn.io.reset.reset := io.reset
-    hnf.io.icn :<>= icn.io.hnf0
-    icn.io.hnfSnpTgt0 :<= hnf.io.snpTgt
-    icn.io.hnfMem0 :<>= hnf.io.mem
-    snf.io.chi :<>= icn.io.snf0
-
-    // 5. Optional RN-I IO-Coherent DMA Bridge
-    val rniOpt = Option.when(parameter.enableCoherentDmaPort) {
-      val rni = DitDahA1ChiRniDmaBridge.instantiate(
-        DitDahA1ChiRniDmaBridgeParameter(
-          chi = chiParam,
-          axiAddressBits = parameter.physicalAddressBits,
-          axiDataBits = parameter.axiDataBits,
-          axiIdBits = parameter.axiIdBits,
-          axiRegionBits = parameter.axiParameter.regionBits,
-          maxOutstanding = parameter.dmaMaxOutstanding,
-          srcNodeId = 8,
-          homeNodeId = hnfId,
-          homeNodeCount = 1,
-          memoryRegions = parameter.memoryRegions,
-          enableFormalLayers = false
-        )
-      )
-      rni.io.clock.clock := io.clock
-      rni.io.reset.reset := io.reset
-      rni.io.txEnable := true.B
-      rni.io.dmaAxi :<>= io.dmaAxi.get
-      icn.io.rni0.get :<>= rni.io.chi
-      rni
-    }
-
-    // 6. Active Clusters (1..4) + Dedicated Per-Cluster CHI-E RN-F Endpoints
-    val icnRnfPorts = Seq(icn.io.rnf0) ++ icn.io.rnf1 ++ icn.io.rnf2 ++ icn.io.rnf3
     val lp = parameter.coherentLinkParameter
-    val clTickSrc = platBridge.io.timeTickOut.getOrElse(io.timeTick.getOrElse(false.B))
 
-    val clusterPairs = Seq.tabulate(nClusters) { c =>
+    def wireClusterAndRnf(
+      c: Int,
+      clusterIdVal: Int,
+      rnfNodeIdVal: Int,
+      platBridgeOpt: Option[Instance[DitDahA1AxiPlatformBridgeIO, DitDahA1UnitProbe]]
+    ) =
       val localHarts = math.min(4, parameter.hartCount - c * 4)
       val cParam = parameter.copy(
         hartCount = localHarts,
         axiMemPorts = 1,
         enableCoherentDmaPort = false,
-        enableSplitMmioAxi = false
+        enableSplitMmioAxi = false,
+        externalChiMode = "None",
+        externalChiPeerRnf = false,
+        externalChiPeerRni = false,
+        externalChiNodeId = 0,
+        externalAxi5 = false,
+        axi5Atomic = true,
+        axi5Wakeup = true,
+        axi5Poison = false
       )
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"cluster_$c")
       val cl = DitDahA1Cluster.instantiate(cParam)
       cl.io.clock := io.clock
       cl.io.reset := io.reset
-      cl.io.clusterId := c.U(2)
+      cl.io.clusterId := clusterIdVal.U(2)
 
-      // Pipelined 1-bit timeTick + registered timeSync per cluster
+      val clTickSrc = platBridgeOpt.flatMap(_.io.timeTickOut).getOrElse(io.timeTick.getOrElse(false.B))
       cl.io.timeTick.foreach { tt =>
         if nClusters == 1 then
           tt := clTickSrc
@@ -603,7 +662,7 @@ object DitDahA1ChiClusterFabric
           tt := tickReg
       }
       cl.io.timeSync.foreach { ts =>
-        val srcSync = platBridge.io.timeSync.get
+        val srcSync = platBridgeOpt.get.io.timeSync.get
         if nClusters == 1 then
           ts :<= srcSync
         else
@@ -621,8 +680,8 @@ object DitDahA1ChiClusterFabric
           val gh = c * 4 + h
           cl.io.interrupts.get(h).external := io.meip.get.asBits.bit(gh)
           if parameter.localInterruptBase.nonEmpty then
-            cl.io.interrupts.get(h).software := platBridge.io.localInterrupts.get(gh).software
-            cl.io.interrupts.get(h).timer := platBridge.io.localInterrupts.get(gh).timer
+            cl.io.interrupts.get(h).software := platBridgeOpt.get.io.localInterrupts.get(gh).software
+            cl.io.interrupts.get(h).timer := platBridgeOpt.get.io.localInterrupts.get(gh).timer
           else
             cl.io.interrupts.get(h).software := io.msip.get.asBits.bit(gh)
             cl.io.interrupts.get(h).timer := io.mtip.get.asBits.bit(gh)
@@ -631,7 +690,7 @@ object DitDahA1ChiClusterFabric
         for h <- 0 until localHarts do cl.io.supervisorExternal.get(h) := se.asBits.bit(c * 4 + h)
       }
       cl.io.setSupervisorSoftware.foreach { sswi =>
-        for h <- 0 until localHarts do sswi(h) := platBridge.io.setSupervisorSoftware.get(c * 4 + h)
+        for h <- 0 until localHarts do sswi(h) := platBridgeOpt.get.io.setSupervisorSoftware.get(c * 4 + h)
       }
       io.resetVector.foreach { rv =>
         for h <- 0 until localHarts do cl.io.resetVector.get(h) := rv(c * 4 + h)
@@ -667,44 +726,188 @@ object DitDahA1ChiClusterFabric
           DitDahA1ChiRnfParameter(
             chi = chiParam,
             mshrCount = 8,
-            nodeId = rnfIds(c),
+            nodeId = rnfNodeIdVal,
             defaultHomeNodeId = hnfId,
             linkPhysicalAddressBits = parameter.physicalAddressBits,
             linkTxnIdBits = lp.txnIdBits,
             linkNodeIdBits = lp.nodeIdBits,
             enableFormalLayers = false,
-            moduleNameOverride = s"DitDahA1ChiRnf_n${rnfIds(c)}"
+            moduleNameOverride = s"DitDahA1ChiRnf_n$rnfNodeIdVal"
           )
         )
       rnf.io.clock.clock := io.clock
       rnf.io.reset.reset := io.reset
       rnf.io.linkEnable := true.B
       rnf.io.cluster :<>= cl.io.link.get
-      icnRnfPorts(c) :<>= rnf.io.chi
       (cl, rnf)
-    }
 
-    val clusters = clusterPairs.map(_._1)
-    val rnfs = clusterPairs.map(_._2)
+    // -------------------------------------------------------------------------
+    // Mode 1: ExposeRnf - Direct Cluster RN-F IP Export (skip internal ICN/HN-F/SN-F)
+    // -------------------------------------------------------------------------
+    if parameter.isExternalChiRnf then
+      val (cl, rnf) = wireClusterAndRnf(
+        c = 0,
+        clusterIdVal = parameter.externalChiNodeId,
+        rnfNodeIdVal = parameter.externalChiNodeId,
+        platBridgeOpt = None
+      )
+      io.extChiRnf.get :<>= rnf.io.chi
+      io.status :<= cl.io.status
+      io.localWake := false.B
+      io.fabricIdle := cl.io.fabricIdle.getOrElse(cl.io.activeMshrs === 0.U(5)) & rnf.io.idle
+      io.diagParity := rnf.io.diagParity ^ rnf.io.txLinkState.asBits.xorR ^ rnf.io.rxLinkState.asBits.xorR ^ rnf.io.rxLinkActive
+    else
+      // -----------------------------------------------------------------------
+      // Modes None / ExposeCoherentPeer / ExposeSnf - Internal ICN + HN-F
+      // -----------------------------------------------------------------------
+      val extPeerRnf = parameter.isExternalChiPeer && parameter.externalChiPeerRnf
+      val extPeerRni = parameter.isExternalChiPeer && parameter.externalChiPeerRni
+      val rnfIds = (0 until nClusters).toVector ++ Option.when(extPeerRnf)(parameter.externalChiPeerRnfNodeId)
+      val rniIds = Option.when(parameter.enableCoherentDmaPort)(8).toVector ++
+        Option.when(extPeerRni)(parameter.externalChiPeerRniNodeId)
 
-    io.status.trap := clusters.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
-    io.status.busy := clusters.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
-    io.status.sleep := clusters.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
+      // 1. Optional Platform AXI router + SN-F Bridge (skipped when ExposeSnf)
+      val platAndSnfOpt = Option.when(!parameter.isExternalChiSnf) {
+        val platBridge = DitDahA1AxiPlatformBridge.instantiate(parameter)
+        platBridge.io.clock := io.clock
+        platBridge.io.reset := io.reset
+        platBridge.io.timeTick.foreach(_ := io.timeTick.get)
+        io.axi.foreach(_ :<>= platBridge.io.axi.get)
+        io.axi5.foreach(_ :<>= platBridge.io.axi5.get)
+        io.mmioAxi.foreach(_ :<>= platBridge.io.mmioAxi.get)
+        io.debugMemory.foreach(_ :<>= platBridge.io.debugMemory.get)
+        io.debugHart.foreach(_ := platBridge.io.debugHart.get)
 
-    val localWake: Referable[Bool] = platBridge.io.localInterrupts.map { li =>
-      (0 until parameter.hartCount).map[Referable[Bool]](h => li(h).software | li(h).timer).reduce(_ | _)
-    }.getOrElse(false.B) | platBridge.io.setSupervisorSoftware.map { ss =>
-      (0 until parameter.hartCount).map[Referable[Bool]](h => ss(h)).reduce(_ | _)
-    }.getOrElse(false.B)
-    io.localWake := localWake
+        val snfSlots = math.min(8, math.max(2, 1 << parameter.axiIdBits))
+        val snf = DitDahA1ChiSnfAxiBridge.instantiate(
+          DitDahA1ChiSnfAxiBridgeParameter(
+            chi = chiParam,
+            axiAddressBits = parameter.physicalAddressBits,
+            axiDataBits = parameter.axiDataBits,
+            axiIdBits = parameter.axiIdBits,
+            axiRegionBits = parameter.axiParameter.regionBits,
+            slots = snfSlots,
+            nodeId = snfId,
+            enableEarlyWriteAck = false,
+            enableAxi5 = parameter.externalAxi5,
+            enableAxi5Atomic = parameter.effectiveAxi5Atomic,
+            enableAxi5Wakeup = parameter.effectiveAxi5Wakeup,
+            enableAxi5Poison = parameter.effectiveAxi5Poison,
+            enableFormalLayers = false
+          )
+        )
+        snf.io.clock.clock := io.clock
+        snf.io.reset.reset := io.reset
+        snf.io.txEnable := true.B
+        if parameter.externalAxi5 then platBridge.io.upAxi5.get :<>= snf.io.axi5.get
+        else platBridge.io.upAxi.get :<>= snf.io.axi.get
+        (platBridge, snf)
+      }
 
-    val clustersIdle = clusters.map[Referable[Bool]](cl => cl.io.fabricIdle.getOrElse(cl.io.activeMshrs === 0.U(5))).reduce(_ & _)
-    val rnfsIdle = rnfs.map[Referable[Bool]](r => r.io.activeMshrs === 0.U(4)).reduce(_ & _)
-    io.fabricIdle := clustersIdle & rnfsIdle & hnf.io.idle.get & icn.io.idle.get &
-      snf.io.idle & platBridge.io.idle & rniOpt.map(_.io.idle).getOrElse(true.B)
+      // 2. Directory Home Node (HN-F) with True DCT + True DMT + Non-Blocking PoC
+      val hnf = DitDahA1ChiHnf.instantiate(
+        DitDahA1ChiHnfParameter(
+          chi = chiParam,
+          hnfNodeId = hnfId,
+          snfNodeId = snfId,
+          rnfNodeIds = rnfIds,
+          rniNodeIds = rniIds,
+          pocEntries = 8,
+          dirEntries = 2048,
+          dirWays = 4,
+          enableFormalLayers = false,
+          exportIdle = true
+        )
+      )
+      hnf.io.clock.clock := io.clock
+      hnf.io.reset.reset := io.reset
 
-    val rnfDiag = rnfs.map[Referable[Bool]](r =>
-      r.io.diagParity ^ r.io.txLinkState.asBits.xorR ^ r.io.rxLinkState.asBits.xorR ^ r.io.rxLinkActive
-    ).reduce(_ ^ _)
-    io.diagParity := rnfDiag ^ icn.io.status.tick ^ hnf.io.status.tick
-    val _ = rniOpt
+      // 3. Configurable Crossbar / Ring CHI-E Interconnect (ICN)
+      val icn = DitDahA1ChiIcn.instantiate(
+        DitDahA1ChiIcnParameter(
+          chi = chiParam,
+          topology = parameter.chiTopology,
+          rnfNodeIds = rnfIds,
+          rniNodeIds = rniIds,
+          hnfNodeIds = Vector(hnfId),
+          snfNodeIds = Vector(snfId),
+          samRanges = Vector(AddressRange("hnf0", BigInt(0), BigInt(1) << samBits)),
+          samHnfIndex = Vector(0),
+          enableFormalLayers = false,
+          exportIdle = true
+        )
+      )
+      icn.io.clock.clock := io.clock
+      icn.io.reset.reset := io.reset
+      hnf.io.icn :<>= icn.io.hnf0
+      icn.io.hnfSnpTgt0 :<= hnf.io.snpTgt
+      icn.io.hnfMem0 :<>= hnf.io.mem
+
+      // Connect ICN SN-F port either to internal SN-F bridge or top-level extChiSnf
+      platAndSnfOpt match
+        case Some((_, snf)) => snf.io.chi :<>= icn.io.snf0
+        case None           => io.extChiSnf.get :<>= icn.io.snf0
+
+      // 4. Optional Internal RN-I IO-Coherent DMA Bridge & Optional External Peer RN-I
+      val rniOpt = Option.when(parameter.enableCoherentDmaPort) {
+        val rni = DitDahA1ChiRniDmaBridge.instantiate(
+          DitDahA1ChiRniDmaBridgeParameter(
+            chi = chiParam,
+            axiAddressBits = parameter.physicalAddressBits,
+            axiDataBits = parameter.axiDataBits,
+            axiIdBits = parameter.axiIdBits,
+            axiRegionBits = parameter.axiParameter.regionBits,
+            maxOutstanding = parameter.dmaMaxOutstanding,
+            srcNodeId = 8,
+            homeNodeId = hnfId,
+            homeNodeCount = 1,
+            memoryRegions = parameter.memoryRegions,
+            enableFormalLayers = false
+          )
+        )
+        rni.io.clock.clock := io.clock
+        rni.io.reset.reset := io.reset
+        rni.io.txEnable := true.B
+        rni.io.dmaAxi :<>= io.dmaAxi.get
+        icn.io.rni0.get :<>= rni.io.chi
+        rni
+      }
+      io.extChiPeerRni.foreach { peerRni =>
+        if parameter.enableCoherentDmaPort then icn.io.rni1.get :<>= peerRni
+        else icn.io.rni0.get :<>= peerRni
+      }
+
+      // 5. Internal Clusters (1..4) + Dedicated Per-Cluster CHI-E RN-F Endpoints + Optional External Peer RN-F
+      val icnRnfPorts = Seq(icn.io.rnf0) ++ icn.io.rnf1 ++ icn.io.rnf2 ++ icn.io.rnf3
+      val clusterPairs = Seq.tabulate(nClusters) { c =>
+        val (cl, rnf) = wireClusterAndRnf(c, c, rnfIds(c), platAndSnfOpt.map(_._1))
+        icnRnfPorts(c) :<>= rnf.io.chi
+        (cl, rnf)
+      }
+      io.extChiPeerRnf.foreach(icnRnfPorts(nClusters) :<>= _)
+
+      val clusters = clusterPairs.map(_._1)
+      val rnfs = clusterPairs.map(_._2)
+
+      io.status.trap := clusters.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
+      io.status.busy := clusters.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
+      io.status.sleep := clusters.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
+
+      val localWake: Referable[Bool] = platAndSnfOpt.map(_._1).flatMap(_.io.localInterrupts).map { li =>
+        (0 until parameter.hartCount).map[Referable[Bool]](h => li(h).software | li(h).timer).reduce(_ | _)
+      }.getOrElse(false.B) | platAndSnfOpt.map(_._1).flatMap(_.io.setSupervisorSoftware).map { ss =>
+        (0 until parameter.hartCount).map[Referable[Bool]](h => ss(h)).reduce(_ | _)
+      }.getOrElse(false.B)
+      io.localWake := localWake
+
+      val clustersIdle = clusters.map[Referable[Bool]](cl => cl.io.fabricIdle.getOrElse(cl.io.activeMshrs === 0.U(5))).reduce(_ & _)
+      val rnfsIdle = rnfs.map[Referable[Bool]](_.io.idle).reduce(_ & _)
+      val snfAndPlatIdle: Referable[Bool] = platAndSnfOpt.map { case (pb, snf) => snf.io.idle & pb.io.idle }.getOrElse(true.B)
+      io.fabricIdle := clustersIdle & rnfsIdle & hnf.io.idle.get & icn.io.idle.get &
+        snfAndPlatIdle & rniOpt.map(_.io.idle).getOrElse(true.B)
+
+      val rnfDiag = rnfs.map[Referable[Bool]](r =>
+        r.io.diagParity ^ r.io.txLinkState.asBits.xorR ^ r.io.rxLinkState.asBits.xorR ^ r.io.rxLinkActive
+      ).reduce(_ ^ _)
+      io.diagParity := rnfDiag ^ icn.io.status.tick ^ hnf.io.status.tick
+      val _ = rniOpt

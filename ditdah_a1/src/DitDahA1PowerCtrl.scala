@@ -63,6 +63,47 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     readsIdle & addressesIdle & dataIdle & !wInBurst & !overflow &
       !axi.ar.valid & !axi.aw.valid & !axi.w.valid & !axi.r.valid & !axi.b.valid
 
+  /** Track outstanding AXI5 read, write, and atomic-read transactions for bus idleness. */
+  def axi5Idle(axi: Referable[Axi5Bundle])(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[Bool] =
+    val wInBurst = RegInit(false.B)
+    val overflow = RegInit(false.B)
+    val arFire = axi.ar.valid & axi.ar.ready
+    val rDone = axi.r.valid & axi.r.ready & axi.r.bits.last
+    val awFire = axi.aw.valid & axi.aw.ready
+    val awExpectsR = axi.aw.bits.atop.map(a => a.asBits.bit(5)).getOrElse(false.B)
+    val awRFire = awFire & awExpectsR
+    val wFire = axi.w.valid & axi.w.ready
+    val bDone = axi.b.valid & axi.b.ready
+    when(wFire) { wInBurst := !axi.w.bits.last }
+    val rdCount = RegInit(0.U(6))
+    val rdAdd = (arFire & awRFire).?(2.U(6), (arFire | awRFire).?(1.U(6), 0.U(6)))
+    val rdSub = rDone.?(1.U(6), 0.U(6))
+    val rdWouldOverflow = ((rdAdd === 2.U(6)) & !rDone & (rdCount >= 62.U(6))) |
+      ((rdAdd === 1.U(6)) & !rDone & (rdCount === 63.U(6))) |
+      ((rdAdd === 2.U(6)) & rDone & (rdCount === 63.U(6)))
+    val rdWouldUnderflow = (rdAdd === 0.U(6)) & rDone & (rdCount === 0.U(6))
+    when(rdWouldOverflow) {
+      overflow := true.B
+    }.otherwise {
+      when(!rdWouldUnderflow) {
+        rdCount := (rdCount + rdAdd - rdSub).asBits.bits(5, 0).asUInt
+      }
+    }
+    def drained(start: Referable[Bool], done: Referable[Bool]): Referable[Bool] =
+      val count = RegInit(0.U(6))
+      when(start & !done) {
+        when(count === 63.U(6)) { overflow := true.B }
+          .otherwise { count := (count + 1.U(6)).asBits.bits(5, 0).asUInt }
+      }
+      when(!start & done & (count =/= 0.U(6))) { count := (count - 1.U(6)).asBits.bits(5, 0).asUInt }
+      count === 0.U(6)
+    val readsIdle = rdCount === 0.U(6)
+    val addressesIdle = drained(awFire, bDone)
+    val dataIdle = drained(wFire & !wInBurst, bDone)
+    val wakeIdle = axi.awakeup.map(!_).getOrElse(true.B)
+    readsIdle & addressesIdle & dataIdle & !wInBurst & !overflow & wakeIdle &
+      !axi.ar.valid & !axi.aw.valid & !axi.w.valid & !axi.r.valid & !axi.b.valid
+
   def architecture(parameter: DitDahA1Parameter) =
     val io = summon[Interface[DitDahA1PowerCtrlIO]]
     given ClockScope = ClockScope.posedge(io.clock)

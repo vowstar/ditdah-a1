@@ -56,6 +56,7 @@ class DitDahA1ChiRnfIO(parameter: DitDahA1ChiRnfParameter) extends HWBundle(para
   val cluster      = Flipped(new CoherentLinkPort(parameter.linkParameter))
   val chi          = Aligned(new ChiELinkPort(parameter.chi, hasSnp = true))
   val activeMshrs  = Aligned(UInt(4))
+  val idle         = Aligned(Bool())
   val txLinkState  = Aligned(UInt(2))
   val rxLinkState  = Aligned(UInt(2))
   val rxLinkActive = Aligned(Bool())
@@ -2261,6 +2262,15 @@ object DitDahA1ChiRnf
     io.chi.txSActive := fsm.io.txSActive | (txState =/= sStop) | (rxState =/= sStop) |
                         mshr.anyActive | snp.active | rxSnpBuf.valid | rxRspBuf.valid | rxDatBuf.valid |
                         tx.reqVReg | tx.rspVReg | tx.datVReg | tx.reqPendReg | tx.rspPendReg | tx.datPendReg
+
+    io.idle := !mshr.anyActive & !snp.active &
+               !rxSnpBuf.valid & !rxRspBuf.valid & !rxDatBuf.valid &
+               !tx.reqVReg & !tx.rspVReg & !tx.datVReg &
+               !tx.reqPendReg & !tx.rspPendReg & !tx.datPendReg &
+               !io.cluster.req.valid &
+               !rxSnpChan.flitPend & !rxSnpChan.flitV &
+               !io.chi.rxRsp.flitPend & !io.chi.rxRsp.flitV &
+               !io.chi.rxDat.flitPend & !io.chi.rxDat.flitV
 
     val hooks = FormalHooks(
       txRspSendAck, compAckIdx, txRspSendSnp, txDatSendSnp, txDatSendWr, txDatSendWr64B, wrDatIdx,

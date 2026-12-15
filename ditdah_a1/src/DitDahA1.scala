@@ -78,18 +78,36 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       val rnmiWake: Referable[Bool] = io.rnmi.map { r =>
         (0 until parameter.hartCount).map[Referable[Bool]](h => r(h).pending).reduce(_ | _)
       }.getOrElse(false.B)
-      val mainAxiIdle: Referable[Bool] = if parameter.axiMemPorts == 1 then
-        DitDahA1PowerCtrl.axiIdle(io.axi.get)
-      else
-        (0 until parameter.axiMemPorts).map[Referable[Bool]](p => DitDahA1PowerCtrl.axiIdle(io.axiMem.get(p))).reduce(_ & _)
+      val mainAxiIdle: Referable[Bool] =
+        if io.axi.nonEmpty then DitDahA1PowerCtrl.axiIdle(io.axi.get)
+        else if io.axi5.nonEmpty then DitDahA1PowerCtrl.axi5Idle(io.axi5.get)
+        else if io.axiMem.nonEmpty then
+          (0 until parameter.axiMemPorts).map[Referable[Bool]](p => DitDahA1PowerCtrl.axiIdle(io.axiMem.get(p))).reduce(_ & _)
+        else true.B
       val mmioAxiIdle: Referable[Bool] = io.mmioAxi.map(DitDahA1PowerCtrl.axiIdle).getOrElse(true.B)
       val dmaAxiIdle: Referable[Bool] = io.dmaAxi.map(DitDahA1PowerCtrl.axiIdle).getOrElse(true.B)
+      val extChiRnfWake: Referable[Bool] = io.extChiRnf.map { ch =>
+        ch.rxSActive | ch.rxRsp.flitPend | ch.rxRsp.flitV | ch.rxDat.flitPend | ch.rxDat.flitV |
+          ch.rxSnp.map(s => s.flitPend | s.flitV).getOrElse(false.B)
+      }.getOrElse(false.B)
+      val extChiPeerRnfWake: Referable[Bool] = io.extChiPeerRnf.map { ch =>
+        ch.txSActive | ch.txReq.flitPend | ch.txReq.flitV | ch.txRsp.flitPend | ch.txRsp.flitV |
+          ch.txDat.flitPend | ch.txDat.flitV
+      }.getOrElse(false.B)
+      val extChiPeerRniWake: Referable[Bool] = io.extChiPeerRni.map { ch =>
+        ch.txSActive | ch.txReq.flitPend | ch.txReq.flitV | ch.txRsp.flitPend | ch.txRsp.flitV |
+          ch.txDat.flitPend | ch.txDat.flitV
+      }.getOrElse(false.B)
+      val extChiSnfWake: Referable[Bool] = io.extChiSnf.map { ch =>
+        ch.rxSActive | ch.rxRsp.flitPend | ch.rxRsp.flitV | ch.rxDat.flitPend | ch.rxDat.flitV
+      }.getOrElse(false.B)
+      val extChiWake: Referable[Bool] = extChiRnfWake | extChiPeerRnfWake | extChiPeerRniWake | extChiSnfWake
       pwr.io.clock := io.clock.clock
       pwr.io.reset := processorReset
       qport :<>= pwr.io.qchannel
       pwr.io.allHartsSleep := allSleep
-      pwr.io.fabricIdle := fabricIdle & mainAxiIdle & mmioAxiIdle & dmaAxiIdle
-      pwr.io.wakePending := irqWake | seipWake | rnmiWake | extraWake | reriCeIrq.getOrElse(false.B) | reriUeRnmi.getOrElse(false.B)
+      pwr.io.fabricIdle := fabricIdle & mainAxiIdle & mmioAxiIdle & dmaAxiIdle & !extChiWake
+      pwr.io.wakePending := irqWake | seipWake | rnmiWake | extraWake | extChiWake | reriCeIrq.getOrElse(false.B) | reriUeRnmi.getOrElse(false.B)
       pwr.io.needL2Flush := (parameter.l2CacheBytes != 0).B
       pwr.io.dftClockBypass := io.dft.map(_.clockBypass).getOrElse(false.B)
     }
@@ -161,9 +179,14 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       (reset, haltWake)
     fabric.io.clock := io.clock.clock
     fabric.io.reset := processorReset
-    io.axi.get :<>= fabric.io.axi
+    io.axi.foreach(_ :<>= fabric.io.axi.get)
+    io.axi5.foreach(_ :<>= fabric.io.axi5.get)
     io.mmioAxi.foreach(_ :<>= fabric.io.mmioAxi.get)
     io.dmaAxi.foreach(fabric.io.dmaAxi.get :<>= _)
+    io.extChiRnf.foreach(_ :<>= fabric.io.extChiRnf.get)
+    io.extChiPeerRnf.foreach(fabric.io.extChiPeerRnf.get :<>= _)
+    io.extChiPeerRni.foreach(fabric.io.extChiPeerRni.get :<>= _)
+    io.extChiSnf.foreach(_ :<>= fabric.io.extChiSnf.get)
     fabric.io.timeTick.foreach(_ := io.timeTick.get.tick)
     fabric.io.timeValue.foreach(_ := io.timeValue.get.value)
     fabric.io.meip.foreach(_ := io.meip.get.lines)

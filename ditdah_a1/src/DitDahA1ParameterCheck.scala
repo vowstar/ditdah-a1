@@ -394,6 +394,16 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(memoryRegions = Seq.empty).validateRtl() }
     rejects { rtl.copy(memoryRegions = Seq(MemoryRegion(executable = false))).validateRtl() }
     rejects { rtl.copy(memoryRegions = Seq(MemoryRegion(base = (BigInt(1) << 56) - 8, size = 16))); () }
+    checkVectorAndCluster(baseline, rtl, debugWindow, device)
+    checkExternalChiAndAxi5(baseline, rtl, device)
+    println("Configuration contracts passed")
+
+  private def checkVectorAndCluster(
+    baseline: DitDahA1Parameter,
+    rtl: DitDahA1Parameter,
+    debugWindow: DitDahA1Parameter,
+    device: MemoryRegion
+  ): Unit =
     // Vector configuration contracts
     assert(!baseline.enableVector)
     assert(baseline.vectorLanes == 0)
@@ -595,4 +605,67 @@ object DitDahA1ParameterCheck:
       chiInterconnect = true, l3CacheBytes = 524288).validateRtl() }
     rejects { debugFull.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
       chiInterconnect = true, coherentDataBits = 256).validateRtl() }
-    println("Configuration contracts passed")
+
+  private def checkExternalChiAndAxi5(baseline: DitDahA1Parameter, rtl: DitDahA1Parameter, device: MemoryRegion): Unit =
+    assert(baseline.externalChiMode == "None" && !baseline.externalChiPeerRnf && !baseline.externalChiPeerRni &&
+      baseline.externalChiNodeId == 0 && !baseline.externalAxi5 && baseline.axi5Atomic && baseline.axi5Wakeup && !baseline.axi5Poison)
+    val chiBase = rtl.copy(
+      hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, chiInterconnect = true, coherentDataBits = 256,
+      axiDataBits = 128, axiMemPorts = 1, enableInterrupts = true, enableCounters = true
+    )
+    for nid <- 0 to 3 do
+      val extRnfCfg = chiBase.copy(externalChiMode = "ExposeRnf", externalChiNodeId = nid)
+      extRnfCfg.validateRtl()
+      assert(extRnfCfg.isExternalChiRnf && !extRnfCfg.hasExternalAxiPort)
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(extRnfCfg)) == extRnfCfg)
+      val impl = DitDahA1Config.document(extRnfCfg)("implementation")
+      assert(impl("externalChiMode").str == "ExposeRnf" && impl("externalChiNodeId").num == nid)
+    for (pRnf, pRni) <- Seq((true, false), (false, true), (true, true)); axi5 <- Seq(false, true); poison <- Seq(false, true) do
+      val peerCfg = chiBase.copy(
+        hartCount = if pRnf then 12 else 16,
+        externalChiMode = "ExposeCoherentPeer",
+        externalChiPeerRnf = pRnf,
+        externalChiPeerRni = pRni,
+        enableCoherentDmaPort = true,
+        externalAxi5 = axi5,
+        axi5Atomic = true,
+        axi5Wakeup = true,
+        axi5Poison = poison
+      )
+      peerCfg.validateRtl()
+      assert(peerCfg.isExternalChiPeer && peerCfg.hasExternalAxiPort)
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(peerCfg)) == peerCfg)
+      val impl = DitDahA1Config.document(peerCfg)("implementation")
+      assert(impl("externalChiPeerRnf").bool == pRnf && impl("externalChiPeerRni").bool == pRni)
+      assert(impl("externalAxi5").bool == axi5 && impl("axi5Poison").bool == (axi5 && poison))
+    val extSnfCfg = chiBase.copy(hartCount = 8, externalChiMode = "ExposeSnf", enableCoherentDmaPort = true)
+    extSnfCfg.validateRtl()
+    assert(extSnfCfg.isExternalChiSnf && !extSnfCfg.hasExternalAxiPort)
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(extSnfCfg)) == extSnfCfg)
+    for atom <- Seq(false, true); wake <- Seq(false, true); pois <- Seq(false, true) do
+      val a5 = chiBase.copy(externalAxi5 = true, axi5Atomic = atom, axi5Wakeup = wake, axi5Poison = pois)
+      a5.validateRtl()
+      assert(a5.axi5Parameter.isAxi4Compatible == (!atom && !wake && !pois))
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(a5)) == a5)
+    rejects { rtl.copy(externalChiMode = "Invalid"); () }
+    rejects { rtl.copy(externalChiPeerRnf = true); () }
+    rejects { rtl.copy(externalChiPeerRni = true); () }
+    rejects { rtl.copy(externalChiMode = "ExposeCoherentPeer"); () }
+    rejects { rtl.copy(externalChiNodeId = 1); () }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", externalChiNodeId = -1); () }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", externalChiNodeId = 4); () }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", externalChiNodeId = 16); () }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", externalChiNodeId = 128); () }
+    rejects { rtl.copy(externalAxi5 = true).validateRtl() }
+    rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true, externalAxi5 = true).validateRtl() }
+    rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true, externalChiMode = "ExposeSnf").validateRtl() }
+    rejects { chiBase.copy(hartCount = 8, externalChiMode = "ExposeRnf").validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", enableCoherentDmaPort = true).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", enableSplitMmioAxi = true).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", externalAxi5 = true).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeRnf", localInterruptBase = Some(device.base), memoryRegions = chiBase.memoryRegions :+ device).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeSnf", enableSplitMmioAxi = true).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeSnf", externalAxi5 = true).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeSnf", localInterruptBase = Some(device.base), memoryRegions = chiBase.memoryRegions :+ device).validateRtl() }
+    rejects { chiBase.copy(hartCount = 16, externalChiMode = "ExposeCoherentPeer", externalChiPeerRnf = true).validateRtl() }

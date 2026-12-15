@@ -31,6 +31,14 @@ case class DitDahA1Parameter(
   chiTopology: String = "Crossbar",
   chiPipelineStages: Int = 1,
   chiLCreditDepth: Int = 4,
+  externalChiMode: String = "None",
+  externalChiPeerRnf: Boolean = false,
+  externalChiPeerRni: Boolean = false,
+  externalChiNodeId: Int = 0,
+  externalAxi5: Boolean = false,
+  axi5Atomic: Boolean = true,
+  axi5Wakeup: Boolean = true,
+  axi5Poison: Boolean = false,
   coherentDataBits: Int = 256,
   axiDataBits: Int = 128,
   enableSplitMmioAxi: Boolean = false,
@@ -147,6 +155,16 @@ case class DitDahA1Parameter(
   require(chiPipelineStages >= 0 && chiPipelineStages <= 4, "chiPipelineStages must be between 0 and 4")
   require(chiLCreditDepth >= 2 && chiLCreditDepth <= 15, "chiLCreditDepth must be between 2 and 15")
   require(chiLCreditDepth >= 2 * chiPipelineStages + 2, "chiLCreditDepth must be at least 2 * chiPipelineStages + 2")
+  require(Set("None", "ExposeRnf", "ExposeCoherentPeer", "ExposeSnf").contains(externalChiMode),
+    "externalChiMode must be None, ExposeRnf, ExposeCoherentPeer, or ExposeSnf")
+  require(!(externalChiPeerRnf || externalChiPeerRni) || externalChiMode == "ExposeCoherentPeer",
+    "External CHI peer ports require externalChiMode == ExposeCoherentPeer")
+  require(externalChiMode != "ExposeCoherentPeer" || externalChiPeerRnf || externalChiPeerRni,
+    "ExposeCoherentPeer requires externalChiPeerRnf or externalChiPeerRni")
+  require(externalChiNodeId >= 0 && externalChiNodeId <= 3,
+    "externalChiNodeId must be in [0, 3] to match 2-bit clusterId / mhartid encoding")
+  require(externalChiNodeId == 0 || externalChiMode == "ExposeRnf",
+    "Non-zero externalChiNodeId requires externalChiMode == ExposeRnf")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
   require(Set(1, 2, 4).contains(axiMemPorts), "axiMemPorts must be 1, 2, or 4")
   require(Set(1, 2, 4).contains(axiWriteSlots), "axiWriteSlots must be 1, 2, or 4")
@@ -278,8 +296,28 @@ case class DitDahA1Parameter(
         require(axiMemPorts == 1, "CHI interconnect requires axiMemPorts == 1")
         require(l3CacheBytes == 0, "CHI interconnect does not support an HN-F L3 cache")
         require(!enableJtag, "CHI interconnect does not support JTAG debug memory sideband")
+        if externalChiMode == "ExposeRnf" then
+          require(clusterCount == 1, "ExposeRnf requires a single cluster (hartCount <= 4)")
+          require(externalChiNodeId >= 0 && externalChiNodeId <= 3,
+            "ExposeRnf externalChiNodeId must be in [0, 3]")
+          require(localInterruptBase.isEmpty, "ExposeRnf requires localInterruptBase = None")
+          require(!enableCoherentDmaPort, "ExposeRnf does not support an internal coherent DMA port")
+          require(!enableSplitMmioAxi, "ExposeRnf does not support split MMIO AXI")
+          require(!externalAxi5, "ExposeRnf exposes CHI-E RN-F rather than external AXI5")
+        else if externalChiMode == "ExposeSnf" then
+          require(localInterruptBase.isEmpty, "ExposeSnf requires localInterruptBase = None")
+          require(!enableSplitMmioAxi, "ExposeSnf does not support split MMIO AXI")
+          require(!externalAxi5, "ExposeSnf exposes CHI-E SN-F rather than external AXI5")
+        else if externalChiMode == "ExposeCoherentPeer" then
+          require(!externalChiPeerRnf || clusterCount <= 3,
+            "ExposeCoherentPeer with externalChiPeerRnf requires clusterCount <= 3 (hartCount <= 12)")
+      else
+        require(externalChiMode == "None", "External CHI export requires chiInterconnect")
+        require(!externalAxi5, "External AXI5 mode requires chiInterconnect")
     else
       require(!chiInterconnect, "CHI interconnect requires clusterInterconnect")
+      require(externalChiMode == "None", "External CHI export requires chiInterconnect")
+      require(!externalAxi5, "External AXI5 mode requires chiInterconnect")
       require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
       require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
       require(axiMemPorts == 1, "Multiple AXI memory ports require clusterInterconnect")
@@ -346,6 +384,38 @@ case class DitDahA1Parameter(
   val axiIdBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(
     math.max(math.max(hartCount, resolvedFabricReadSlots), math.max(axiWriteSlots, dmaMaxOutstanding)) - 1))
   def axiParameter: AxiParameter = AxiParameter(physicalAddressBits, axiDataBits, axiIdBits)
+  def isExternalChiRnf: Boolean = chiInterconnect && externalChiMode == "ExposeRnf"
+  def isExternalChiPeer: Boolean = chiInterconnect && externalChiMode == "ExposeCoherentPeer"
+  def isExternalChiSnf: Boolean = chiInterconnect && externalChiMode == "ExposeSnf"
+  def hasExternalAxiPort: Boolean = !isExternalChiRnf && !isExternalChiSnf
+  def effectiveAxi5Atomic: Boolean = externalAxi5 && axi5Atomic
+  def effectiveAxi5Wakeup: Boolean = externalAxi5 && axi5Wakeup
+  def effectiveAxi5Poison: Boolean = externalAxi5 && axi5Poison
+  def externalChiPeerRnfNodeId: Int = clusterCount
+  def externalChiPeerRniNodeId: Int = if enableCoherentDmaPort then 9 else 8
+  def externalChiHnfNodeId: Int = 16
+  def externalChiSnfNodeId: Int = 32
+  def externalChiParameter: ChiEParameter = ChiEParameter(
+    nodeIdBits = 7,
+    txnIdBits = 12,
+    addrBits = math.max(44, math.min(52, math.max(48, physicalAddressBits))),
+    dataBits = 256,
+    lCreditDepth = chiLCreditDepth,
+    pipelineStages = chiPipelineStages,
+    enableDct = true,
+    enableDmt = true,
+    enableFormalLayers = false
+  )
+  def axi5Parameter: Axi5Parameter = Axi5Parameter(
+    addressBits = physicalAddressBits,
+    dataBits = axiDataBits,
+    idBits = axiIdBits,
+    regionBits = axiParameter.regionBits,
+    userBits = axiParameter.userBits,
+    atomicTransactions = effectiveAxi5Atomic,
+    wakeup = effectiveAxi5Wakeup,
+    poison = effectiveAxi5Poison
+  )
   def clusterCount: Int = if !clusterInterconnect then 0 else (hartCount + 3) / 4
   def coherentLinkParameter: CoherentLinkParameter = CoherentLinkParameter(physicalAddressBits, coherentDataBits)
   def probeDataBits: Int = if clusterInterconnect then coherentDataBits else 64
@@ -408,6 +478,14 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "chiTopology" -> writeJs(p.chiTopology),
       "chiPipelineStages" -> writeJs(p.chiPipelineStages),
       "chiLCreditDepth" -> writeJs(p.chiLCreditDepth),
+      "externalChiMode" -> writeJs(p.externalChiMode),
+      "externalChiPeerRnf" -> writeJs(p.externalChiPeerRnf),
+      "externalChiPeerRni" -> writeJs(p.externalChiPeerRni),
+      "externalChiNodeId" -> writeJs(p.externalChiNodeId),
+      "externalAxi5" -> writeJs(p.externalAxi5),
+      "axi5Atomic" -> writeJs(p.axi5Atomic),
+      "axi5Wakeup" -> writeJs(p.axi5Wakeup),
+      "axi5Poison" -> writeJs(p.axi5Poison),
       "coherentDataBits" -> writeJs(p.coherentDataBits),
       "axiDataBits" -> writeJs(p.axiDataBits),
       "enableSplitMmioAxi" -> writeJs(p.enableSplitMmioAxi),
@@ -521,6 +599,14 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         chiTopology = get("chiTopology", d.chiTopology),
         chiPipelineStages = get("chiPipelineStages", d.chiPipelineStages),
         chiLCreditDepth = get("chiLCreditDepth", d.chiLCreditDepth),
+        externalChiMode = get("externalChiMode", d.externalChiMode),
+        externalChiPeerRnf = get("externalChiPeerRnf", d.externalChiPeerRnf),
+        externalChiPeerRni = get("externalChiPeerRni", d.externalChiPeerRni),
+        externalChiNodeId = get("externalChiNodeId", d.externalChiNodeId),
+        externalAxi5 = get("externalAxi5", d.externalAxi5),
+        axi5Atomic = get("axi5Atomic", d.axi5Atomic),
+        axi5Wakeup = get("axi5Wakeup", d.axi5Wakeup),
+        axi5Poison = get("axi5Poison", d.axi5Poison),
         coherentDataBits = get("coherentDataBits", d.coherentDataBits),
         axiDataBits = get("axiDataBits", d.axiDataBits),
         enableSplitMmioAxi = get("enableSplitMmioAxi", d.enableSplitMmioAxi),
