@@ -22,7 +22,7 @@ The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no
 Optional Svnapot, Svpbmt, Svinval and host/guest pointer masking extend supervisor memory; atomic accesses require a qualified region with end-to-end exclusive monitoring.
 Mandatory RVA23S64 ISA extensions are verified in a single unified configuration (Sv39 and Sv48 implemented; Sv57 is not implemented).
 
-See the [system top](ditdah_a1/src/DitDahA1.scala), [core](ditdah_a1/src/DitDahA1Core.scala) and [parameters](ditdah_a1/src/DitDahA1Parameter.scala).
+See the [system top](ditdah_a1/src/DitDahA1.scala), [core](ditdah_a1/src/DitDahA1Core.scala), [parameters](ditdah_a1/src/DitDahA1Parameter.scala) and [commercial objectives](doc/commercial_objectives.md).
 
 ## Build
 
