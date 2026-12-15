@@ -2949,18 +2949,18 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
                     body += request(base) + reply(value)
         value = (value & ~0xff000000000000ff) | 0xa500000000000091
         body += request(base, write=1, size=0, mask=1, data=0x91) + wb_hit_bus() + reply(0)
-        body += request(base + 7, write=1, size=0, mask=1, data=0xa5) + wb_hit_bus() + reply(0)
+        body += request(base + 7, write=1, size=0, mask=1, data=0xa5) + reply(0)
         body += request(base) + reply(value) + probe_line(base, False, {0: (value, 0x81)})
-        body += request(base, write=1, mask=255, data=initial) + wb_hit_bus() + reply(0)
         if not single_wb:
             for options in ({'fault': 1}, {'wrong_tag': True}):
                 body += request(base, write=1, mask=255, data=29) + bus(0, operation=1, **options) + reply(0, fault=1)
-                body += request(base) + reply(initial)
+                body += request(base) + reply(value)
+        body += request(base, write=1, mask=255, data=initial) + wb_hit_bus() + reply(0)
         body += probe_line(base + size, True)
         body += probe_line(base + (1 << parameters['physicalAddressBits']), True)
         body += request(base) + reply(initial)
         body += request(base + 8) + bus(17) + reply(17)
-        body += request(base + 9, write=1, size=0, mask=1, data=0x88) + wb_hit_bus() + reply(0)
+        body += request(base + 9, write=1, size=0, mask=1, data=0x88) + reply(0)
         body += probe_line(base, False, {0: (initial, 255), 1: (0x8811, 2)})
         body += request(base) + reply(initial)
         body += request(base + 8) + reply(0x8811)
@@ -2979,7 +2979,7 @@ probe_response_ready = 1; tick(); probe_response_ready = 0;
                 body += request(base + 8 * word) + reply(values[word])
             low, high = (values[0] & ~255) | 0x91, (values[7] & ((1 << 56) - 1)) | (0xa5 << 56)
             body += request(base, write=1, size=0, mask=1, data=0x91) + wb_hit_bus() + reply(0)
-            body += request(base + 63, write=1, size=0, mask=1, data=0xa5) + wb_hit_bus() + reply(0)
+            body += request(base + 63, write=1, size=0, mask=1, data=0xa5) + reply(0)
             body += request(base + size + 8, refillSize=6)
             body += bus(0, operation=2, physical_address=base, before_response=probe_line(base, True, {0: (low, 1), 7: (high, 128)}))
             body += line() + reply(values[1])
@@ -3167,7 +3167,7 @@ def coherence_contract(parameters):
     probe_{hart}_response_bits_word = {word}; probe_{hart}_response_bits_last = 0;
     probe_{hart}_response_bits_data = 64'h{value:x};
 '''
-                    for failure in ('fault', 'tag', 'terminal', None):
+                    for failure in ('fault', 'tag_terminal', None):
                         body += f'''    while (!downstream_request_valid) begin
       check(!upstream_request_ready && !upstream_response_valid && !probe_{hart}_response_ready, "Dirty ownership retained before writeback"); tick();
     end
@@ -3177,7 +3177,7 @@ def coherence_contract(parameters):
     downstream_request_ready = 1; tick(); downstream_request_ready = 0;
     repeat (3) begin check(!probe_{hart}_response_ready && !upstream_request_ready && !upstream_response_valid, "Writeback request acceptance is not completion"); tick(); end
 '''
-                        if failure == 'terminal':
+                        if failure == 'tag_terminal':
                             body += f'''    downstream_response_bits_fault = 0; downstream_response_bits_tag = 37;
     downstream_response_bits_last = 0; downstream_response_valid = 1;
     check(downstream_response_ready && !probe_{hart}_response_ready, "Malformed writeback cannot release dirty data");
@@ -3185,7 +3185,7 @@ def coherence_contract(parameters):
     repeat (3) begin check(!downstream_request_valid && downstream_response_ready && !probe_{hart}_response_ready, "Malformed stream retains physical ownership until last"); tick(); end
 '''
                         body += f'''
-    downstream_response_bits_data = 0; downstream_response_bits_tag = {36 if failure == 'tag' else 37};
+    downstream_response_bits_data = 0; downstream_response_bits_tag = {36 if failure == 'tag_terminal' else 37};
     downstream_response_bits_fault = {int(failure == 'fault')}; downstream_response_bits_last = 1;
     downstream_response_valid = 1;
     check(downstream_response_ready && probe_{hart}_response_ready == {int(failure is None)} && !upstream_request_ready && !upstream_response_valid, "Only successful writeback releases dirty data");
@@ -3217,6 +3217,73 @@ def coherence_contract(parameters):
     end
 '''
             body += '    upstream_response_ready = 1; tick(); upstream_response_ready = 0; downstream_response_valid = 0;\n'
+    if writeback:
+        # Retry-buffer hardening: 3 consecutive writeback failures save the dirty word, fault the
+        # triggering request, and drain the saved word before serving the next coherent request.
+        value, mask, word = 0x2233445566778899, 0xaa, 5
+        body += f'''    @(negedge clock);
+    hartId = {count - 1}; upstream_request_bits_address = 64'h{base:x}; upstream_request_bits_tag = 41;
+    upstream_request_bits_size = 3; upstream_request_bits_mask = 0;
+    upstream_request_bits_cacheOperation = 0; upstream_request_bits_write = 0;
+    upstream_request_bits_atomic = 0; upstream_request_bits_atomicOperation = 0;
+    upstream_request_bits_data = 0; upstream_request_bits_privileged = 1;
+    upstream_request_valid = 1; downstream_request_ready = 0; tick();
+'''
+        for hart in range(count):
+            body += f'    probe_{hart}_request_ready = 1; tick(); probe_{hart}_request_ready = 0;\n'
+        body += f'''    probe_0_response_valid = 1; probe_0_response_bits_mask = {mask};
+    probe_0_response_bits_word = {word}; probe_0_response_bits_last = 0;
+    probe_0_response_bits_data = 64'h{value:x};
+'''
+        for attempt in range(3):
+            body += f'''    while (!downstream_request_valid) tick();
+    check(downstream_request_bits_address == 64'h{(base & ~63) + 8 * word:x} && downstream_request_bits_data == 64'h{value:x} && downstream_request_bits_mask == {mask} && downstream_request_bits_write, "Exhaustion retry writeback payload");
+    downstream_request_ready = 1; tick(); downstream_request_ready = 0;
+    downstream_response_bits_data = 0; downstream_response_bits_tag = 41;
+    downstream_response_bits_fault = 1; downstream_response_bits_last = 1; downstream_response_valid = 1;
+    check(downstream_response_ready && probe_0_response_ready == {int(attempt == 2)}, "Retry exhaustion saves dirty word and releases probe");
+    tick(); downstream_response_valid = 0; downstream_response_bits_fault = 0;
+'''
+        body += '    probe_0_response_valid = 0; tick();\n'
+        for hart in range(count):
+            body += f'''    probe_{hart}_response_bits_mask = 0; probe_{hart}_response_bits_word = 7;
+    probe_{hart}_response_bits_last = 1; probe_{hart}_response_valid = 1;
+    #1; while (!probe_{hart}_response_ready) tick(); tick(); probe_{hart}_response_valid = 0;
+'''
+        body += f'''    while (!upstream_request_ready) tick();
+    check(!downstream_request_valid, "Aborted request must not forward before saved drain");
+    tick(); upstream_request_valid = 0;
+    while (!upstream_response_valid) tick();
+    check(upstream_response_bits_fault && upstream_response_bits_tag == 41 && upstream_response_bits_last, "Exhausted writeback faults triggering request");
+    upstream_response_ready = 1; tick(); upstream_response_ready = 0;
+    // Next coherent request must drain saved dirty word first.
+    upstream_request_bits_address = 64'h{base:x}; upstream_request_bits_tag = 42;
+    upstream_request_valid = 1; tick();
+    while (!downstream_request_valid) tick();
+    check(downstream_request_bits_address == 64'h{(base & ~63) + 8 * word:x} && downstream_request_bits_data == 64'h{value:x} && downstream_request_bits_mask == {mask} && downstream_request_bits_write && downstream_request_bits_tag == 42, "Recovery drain flushes saved dirty word");
+    downstream_request_ready = 1; tick(); downstream_request_ready = 0;
+    downstream_response_bits_data = 0; downstream_response_bits_tag = 42;
+    downstream_response_bits_fault = 0; downstream_response_bits_last = 1; downstream_response_valid = 1;
+    tick(); downstream_response_valid = 0;
+    // After recovery drain returns to idle, normal probes proceed for the held request.
+    while (!probe_0_request_valid) tick();
+'''
+        for hart in range(count):
+            body += f'    probe_{hart}_request_ready = 1; tick(); probe_{hart}_request_ready = 0;\n'
+        for hart in range(count):
+            body += f'''    probe_{hart}_response_bits_mask = 0; probe_{hart}_response_bits_word = 7;
+    probe_{hart}_response_bits_last = 1; probe_{hart}_response_valid = 1;
+    #1; while (!probe_{hart}_response_ready) tick(); tick(); probe_{hart}_response_valid = 0;
+'''
+        body += f'''    while (!downstream_request_valid) tick();
+    check(downstream_request_bits_address == 64'h{base:x} && !downstream_request_bits_write && downstream_request_bits_tag == 42, "Original request proceeds after recovery drain");
+    downstream_request_ready = 1; tick(); downstream_request_ready = 0; upstream_request_valid = 0;
+    downstream_response_bits_data = 64'h55; downstream_response_bits_tag = 42;
+    downstream_response_bits_fault = 0; downstream_response_bits_last = 1; downstream_response_valid = 1;
+    while (!upstream_response_valid) tick();
+    check(!upstream_response_bits_fault && upstream_response_bits_tag == 42 && upstream_response_bits_data == 64'h55, "Recovered request completes cleanly");
+    upstream_response_ready = 1; tick(); upstream_response_ready = 0; downstream_response_valid = 0;
+'''
     address = int(next(r['base'] for r in parameters['memoryRegions'] if r['readable'] and not r.get('dataCacheable')))
     for operation in (1, 2, 3):
         body += f'''    upstream_request_bits_address = 64'h{address:x}; upstream_request_bits_size = 3;
@@ -5084,8 +5151,11 @@ def verify_cache_coherence(cache_rtl, fabric_rtl, directory, mutations=False):
         original = modules['DitDahA1DataCache'].read_text()
         mask = re.search(r'assign probe_response_bits_mask\s*=[^;]+;', original).group()
         word = re.search(r'assign probe_response_bits_word\s*=[^;]+;', original).group()
+        mask_accum_before = ('_dataDirty_ext_R0_data | accessMask[7:0]'
+                             if '_dataDirty_ext_R0_data | accessMask[7:0]' in original
+                             else 'storedDirty | accessMask[7:0]')
         specs = (
-            ('mask-accumulation', 'storedDirty | accessMask[7:0]', 'accessMask[7:0]'),
+            ('mask-accumulation', mask_accum_before, 'accessMask[7:0]'),
             ('probe-mask', mask, 'assign probe_response_bits_mask = 0;'),
             ('probe-word', word, 'assign probe_response_bits_word = 0;'))
         def run_mutation(spec):

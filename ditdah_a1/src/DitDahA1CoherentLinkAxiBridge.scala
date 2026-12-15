@@ -200,11 +200,13 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           }.otherwise {
             locReq :<= reqIn
             locMask := reqIn.mask
-            val unsupported = !inIsLocal & !inIsCompOnly
-            val drainWrite = unsupported & (reqIn.write | (reqIn.opcode === CoherentReqOp.WriteUnique.U(4)))
+            val localUnsupported = inIsLocal & (reqIn.opcode === CoherentReqOp.WriteBackFull.U(4))
+            val unsupported = (!inIsLocal & !inIsCompOnly) | localUnsupported
+            val drainWrite = unsupported & (reqIn.write | (reqIn.opcode === CoherentReqOp.WriteUnique.U(4)) |
+              (reqIn.opcode === CoherentReqOp.WriteBackFull.U(4)))
             locFault := unsupported
             locIsClint := inIsClint
-            when(!inIsLocal) {
+            when(!inIsLocal | localUnsupported) {
               locState := drainWrite.?(1.U(3), 3.U(3))
             }.otherwise {
               locState := reqIn.write.?(1.U(3), 2.U(3))
@@ -219,24 +221,30 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     val earlyWrBits = Integer.numberOfTrailingZeros(earlyWrCnt)
     val earlyWrValid = Seq.fill(earlyWrCnt)(RegInit(false.B))
     val earlyWrDone = Seq.fill(earlyWrCnt)(RegInit(false.B))
+    val earlyWrIsCopyBack = Seq.fill(earlyWrCnt)(RegInit(false.B))
     val earlyWrSrc = Seq.fill(earlyWrCnt)(RegInit(0.U(link.nodeIdBits)))
     val earlyWrTxn = Seq.fill(earlyWrCnt)(RegInit(0.U(link.txnIdBits)))
     val earlyWrMask = Seq.fill(earlyWrCnt)(RegInit(0.U(8)))
     val earlyWrLine = Seq.fill(earlyWrCnt)(Seq.fill(8)(Reg(UInt(64))))
 
     val d = io.link.datOut.bits
+    val dIsCopyBack = d.opcode === CoherentDatOp.CopyBackWrData.U(3)
     val wordsPerBeat = dataBits / 64
     val earlyFree = earlyWrValid.map(v => !v)
     val earlyHasFree = earlyFree.reduce(_ | _)
     val earlyMatches = (0 until earlyWrCnt).map(e =>
-      earlyWrValid(e) & !earlyWrDone(e) & (earlyWrSrc(e) === d.srcId) & (earlyWrTxn(e) === d.txnId))
+      earlyWrValid(e) & !earlyWrDone(e) & (earlyWrIsCopyBack(e) === dIsCopyBack) &
+        (earlyWrSrc(e) === d.srcId) & (earlyWrTxn(e) === d.txnId))
     val hitEarly = earlyMatches.reduce(_ | _)
     val directWrMatches = (0 until writeSlots).map(w =>
-      (wrState(w) === 1.U(3)) & !hitEarly & (wrReq(w).srcId === d.srcId) & (wrReq(w).txnId === d.txnId))
+      (wrState(w) === 1.U(3)) & !hitEarly &
+        ((wrReq(w).opcode === CoherentReqOp.WriteBackFull.U(4)) === dIsCopyBack) &
+        (wrReq(w).srcId === d.srcId) & (wrReq(w).txnId === d.txnId))
     val directLocMatch = (locState === 1.U(3)) & !hitEarly &
+      ((locReq.opcode === CoherentReqOp.WriteBackFull.U(4)) === dIsCopyBack) &
       (locReq.srcId === d.srcId) & (locReq.txnId === d.txnId)
     val directMmioMatch = mmioState.map(ms =>
-      (ms === 1.U(3)) & !hitEarly &
+      (ms === 1.U(3)) & !hitEarly & !dIsCopyBack &
         (mmioReq.get.srcId === d.srcId) & (mmioReq.get.txnId === d.txnId)).getOrElse(false.B)
     val directMatch = directWrMatches.reduce(_ | _) | directLocMatch | directMmioMatch
     io.link.datOut.ready := directMatch | hitEarly | earlyHasFree
@@ -279,6 +287,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           when(allocate) {
             earlyWrValid(e) := true.B
             earlyWrDone(e) := false.B
+            earlyWrIsCopyBack(e) := dIsCopyBack
             earlyWrSrc(e) := d.srcId
             earlyWrTxn(e) := d.txnId
           }
@@ -298,6 +307,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     for e <- 0 until earlyWrCnt do
       for w <- 0 until writeSlots do
         when((wrState(w) === 1.U(3)) & earlyWrValid(e) & earlyWrDone(e) &
+          (earlyWrIsCopyBack(e) === (wrReq(w).opcode === CoherentReqOp.WriteBackFull.U(4))) &
           (earlyWrSrc(e) === wrReq(w).srcId) & (earlyWrTxn(e) === wrReq(w).txnId)) {
           for slot <- 0 until 8 do wrLine(w)(slot) := earlyWrLine(e)(slot)
           when(wrReq(w).opcode =/= CoherentReqOp.WriteBackFull.U(4)) { wrMask(w) := earlyWrMask(e) }
@@ -309,6 +319,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           earlyWrDone(e) := false.B
         }
       when((locState === 1.U(3)) & earlyWrValid(e) & earlyWrDone(e) &
+        (earlyWrIsCopyBack(e) === (locReq.opcode === CoherentReqOp.WriteBackFull.U(4))) &
         (earlyWrSrc(e) === locReq.srcId) & (earlyWrTxn(e) === locReq.txnId)) {
         locData := earlyWrLine(e)(0)
         locMask := earlyWrMask(e)
@@ -317,7 +328,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
         earlyWrDone(e) := false.B
       }
       mmioState.foreach { ms =>
-        when((ms === 1.U(3)) & earlyWrValid(e) & earlyWrDone(e) &
+        when((ms === 1.U(3)) & earlyWrValid(e) & earlyWrDone(e) & !earlyWrIsCopyBack(e) &
           (earlyWrSrc(e) === mmioReq.get.srcId) & (earlyWrTxn(e) === mmioReq.get.txnId)) {
           mmioData.get := earlyWrLine(e)(0)
           mmioMask.get := earlyWrMask(e)
@@ -325,6 +336,16 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           earlyWrValid(e) := false.B
           earlyWrDone(e) := false.B
         }
+      }
+      // Evict any stale earlyWrBuf entry when an unsupported non-draining local request is rejected.
+      val rejLocReq = io.link.req.valid & io.link.req.ready & !inIsMmio & !inIsRead & !inIsWrite &
+        !((!inIsLocal & (reqIn.write | (reqIn.opcode === CoherentReqOp.WriteUnique.U(4)) |
+          (reqIn.opcode === CoherentReqOp.WriteBackFull.U(4)))) |
+          (inIsLocal & (reqIn.write | (reqIn.opcode === CoherentReqOp.WriteBackFull.U(4)))))
+      when(rejLocReq & earlyWrValid(e) & earlyWrDone(e) &
+        (earlyWrSrc(e) === reqIn.srcId) & (earlyWrTxn(e) === reqIn.txnId)) {
+        earlyWrValid(e) := false.B
+        earlyWrDone(e) := false.B
       }
 
     // Local CLINT / Debug window bridge (locState == 2)
@@ -531,9 +552,19 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
           wrAxiBeatData := (0 until axiWords).reverse.map(word => wCurLine(b * axiWords + word).asBits).reduce(_ ## _).asUInt
         }
     }
+    def axiSingleBeatMask(sz: Referable[UInt], addr: Referable[UInt]): Referable[UInt] =
+      val a0 = addr.asBits.bit(0)
+      val a10 = addr.asBits.bits(1, 0).asUInt
+      val a20 = addr.asBits.bits(2, 0).asUInt
+      (sz === 0.U(3)).?(1.U(8),
+        (sz === 1.U(3)).?(a0.?(1.U(8), 3.U(8)),
+          (sz === 2.U(3)).?((15.U(8) >> a10).asBits.bits(7, 0).asUInt,
+            (255.U(8) >> a20).asBits.bits(7, 0).asUInt)))
+
+    val wLegalMask = (wCurMask.asBits & axiSingleBeatMask(wCurReq.size, wCurReq.addr).asBits).asUInt
     io.axi.w.bits.data := wrAxiBeatData
     io.axi.w.bits.strb := wIsLine.?(((BigInt(1) << axiBytes) - 1).U(axiBytes),
-      (wCurMask << wLane).asBits.bits(axiBytes - 1, 0).asUInt)
+      (wLegalMask << wLane).asBits.bits(axiBytes - 1, 0).asUInt)
     io.axi.w.bits.last := !wIsLine | (wCurBeat === (axiLineBeats - 1).U(4))
 
     val awFire = awAny & io.axi.aw.ready
@@ -632,9 +663,10 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.aw.bits.qos := 0.U(4)
       mm.aw.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 
+      val mmLegalMask = (mk.asBits & axiSingleBeatMask(mr.size, mr.addr).asBits).asUInt
       mm.w.valid := (ms === 4.U(3)) & !mWDone
       mm.w.bits.data := (md << mShift).asBits.bits(axiBits - 1, 0).asUInt
-      mm.w.bits.strb := (mk << mLane).asBits.bits(axiBytes - 1, 0).asUInt
+      mm.w.bits.strb := (mmLegalMask << mLane).asBits.bits(axiBytes - 1, 0).asUInt
       mm.w.bits.last := true.B
 
       when((ms === 4.U(3)) & mm.aw.valid & mm.aw.ready) { mAwDone := true.B }
@@ -829,5 +861,6 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       parameter, io, rdState, rdReq, wrState, wrReq, wrAwDone, wrWDone, wrFault,
       awLock, awLockSlot, axiWCnt, axiWFifo, axiWHead, axiWTail,
       locState, locReq, locIsClint, mmioState, mmioReq,
-      Some(directMatch | hitEarly | earlyHasFree)
+      Some(directMatch | hitEarly | earlyHasFree),
+      Some((wCurReq, wIsLine, earlyWrValid, earlyWrDone, earlyWrIsCopyBack, earlyWrSrc, earlyWrTxn))
     )

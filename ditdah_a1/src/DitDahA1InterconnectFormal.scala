@@ -75,7 +75,16 @@ object DitDahA1InterconnectFormal:
     locIsClint: Referable[Bool],
     mmioState: Option[Referable[UInt]],
     mmioReq: Option[Referable[CoherentReq]],
-    datOutExpectReady: Option[Referable[Bool]] = None
+    datOutExpectReady: Option[Referable[Bool]] = None,
+    wstrbAndEarly: Option[(
+      Referable[CoherentReq],
+      Referable[Bool],
+      Seq[Referable[Bool]],
+      Seq[Referable[Bool]],
+      Seq[Referable[Bool]],
+      Seq[Referable[UInt]],
+      Seq[Referable[UInt]]
+    )] = None
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -126,6 +135,52 @@ object DitDahA1InterconnectFormal:
       DitDahA1Formal.assertDecoupledStable(
         io.axi.w.valid, io.axi.w.ready, wBits, axiBits + axiBytes + 1, "bridge_axi_w_stable"
       )
+
+      wstrbAndEarly.foreach { case (wCurReq, wIsLine, earlyWrValid, earlyWrDone, earlyWrIsCopyBack, earlyWrSrc, earlyWrTxn) =>
+        val axiSizeLog = Integer.numberOfTrailingZeros(axiBytes)
+        def legalAxiStrb(sz: Referable[UInt], addr: Referable[UInt])(using Block): Referable[Bits] =
+          val lane = addr.asBits.bits(axiSizeLog - 1, 0).asUInt
+          val a0 = addr.asBits.bit(0)
+          val a10 = addr.asBits.bits(1, 0).asUInt
+          val a20 = addr.asBits.bits(2, 0).asUInt
+          val szMask = (sz === 0.U(3)).?(1.U(8),
+            (sz === 1.U(3)).?(a0.?(1.U(8), 3.U(8)),
+              (sz === 2.U(3)).?((15.U(8) >> a10).asBits.bits(7, 0).asUInt,
+                (255.U(8) >> a20).asBits.bits(7, 0).asUInt)))
+          (szMask << lane).asBits.bits(axiBytes - 1, 0)
+        val wAllowedStrb = legalAxiStrb(wCurReq.size, wCurReq.addr)
+        DitDahA1Formal.assertActive(
+          !(io.axi.w.valid & !wIsLine) | ((io.axi.w.bits.strb.asBits & (wAllowedStrb ^ ((BigInt(1) << axiBytes) - 1).B(axiBytes))) === 0.B(axiBytes)),
+          "bridge_axi_wstrb_align"
+        )
+        io.mmioAxi.foreach { mm =>
+          val mmAllowed = legalAxiStrb(mmioReq.get.size, mmioReq.get.addr)
+          DitDahA1Formal.assertActive(
+            !mm.w.valid | ((mm.w.bits.strb.asBits & (mmAllowed ^ ((BigInt(1) << axiBytes) - 1).B(axiBytes))) === 0.B(axiBytes)),
+            "bridge_mmio_wstrb_align"
+          )
+        }
+        // Early write buffer opcode-matching: a WriteNoSnp slot cannot be woken solely by an opcode-mismatched CopyBackWrData entry.
+        val prevWr1 = Seq.fill(writeSlots)(RegInit(false.B))
+        val prevWrIsWb = Seq.fill(writeSlots)(RegInit(false.B))
+        val prevWrDirectHit = Seq.fill(writeSlots)(RegInit(false.B))
+        val prevWrEarlyMatch = Seq.fill(writeSlots)(RegInit(false.B))
+        val dOp = io.link.datOut.bits.opcode === CoherentDatOp.CopyBackWrData.U(3)
+        for w <- 0 until writeSlots do
+          val wIsWb = wrReq(w).opcode === CoherentReqOp.WriteBackFull.U(4)
+          prevWr1(w) := wrState(w) === 1.U(3)
+          prevWrIsWb(w) := wIsWb
+          prevWrDirectHit(w) := io.link.datOut.valid & io.link.datOut.ready & io.link.datOut.bits.last &
+            (dOp === wIsWb) & (wrReq(w).srcId === io.link.datOut.bits.srcId) & (wrReq(w).txnId === io.link.datOut.bits.txnId)
+          prevWrEarlyMatch(w) := earlyWrValid.indices.map(e =>
+            earlyWrValid(e) & earlyWrDone(e) & (earlyWrIsCopyBack(e) === wIsWb) &
+              (earlyWrSrc(e) === wrReq(w).srcId) & (earlyWrTxn(e) === wrReq(w).txnId)
+          ).reduce(_ | _)
+          DitDahA1Formal.assertActive(
+            !(prevWr1(w) & (wrState(w) === 2.U(3))) | (prevWrDirectHit(w) | prevWrEarlyMatch(w)),
+            s"bridge_early_wr_opcode_match_$w"
+          )
+      }
 
       val (rspInBits, rspInW) = packCoherentRsp(link, io.link.rspIn.bits)
       DitDahA1Formal.assertDecoupledStable(
@@ -982,8 +1037,21 @@ object DitDahA1InterconnectFormal:
     val lp = parameter.coherentLinkParameter
     val paHi = parameter.physicalAddressBits - 1
 
+    val hnCount = if parameter.clusterCount <= 2 then 2 else 4
+    val reqIsUncached = (io.rn.req.bits.opcode === CoherentReqOp.ReadNoSnp.U(4)) |
+      (io.rn.req.bits.opcode === CoherentReqOp.WriteNoSnp.U(4)) |
+      (io.rn.req.bits.opcode === CoherentReqOp.Atomic.U(4))
+    val reqRoutesToHn = if hnCount == 2 then
+      io.rn.req.bits.addr.asBits.bit(8) === io.hnId.asBits.bit(0)
+    else
+      io.rn.req.bits.addr.asBits.bits(9, 8) === io.hnId.asBits
+
     DitDahA1Formal.assume(parameter):
       DitDahA1Formal.assumeConst(io.hnId.asBits, 2, "hn_assume_id_const")
+      DitDahA1Formal.assumeActive(
+        !(io.rn.req.valid & !reqIsUncached) | reqRoutesToHn,
+        "hn_assume_req_routes_to_hn_id"
+      )
 
     DitDahA1Formal.safety(parameter):
       DitDahA1Formal.assertActive(io.rn.datOut.ready, "hn_rn_dat_out_always_ready")

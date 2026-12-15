@@ -30,6 +30,26 @@ module ditdah_formal_sync_reset(
 endmodule
 """
 
+MULTICLOCK_RESET_SV = """\
+module ditdah_formal_multiclock_reset(
+  input logic clock,
+  input logic reset
+);
+  (* gclk *) reg f_gclk;
+  reg f_clk = 1'b0;
+  reg [1:0] f_rst = 2'd2;
+  always @* begin
+    assume (clock == f_clk);
+    if (f_rst != 2'd0) assume (reset);
+    else assume (!reset);
+  end
+  always @(posedge f_gclk) begin
+    f_clk <= ~f_clk;
+    if (f_rst != 2'd0 && f_clk) f_rst <= f_rst - 2'd1;
+  end
+endmodule
+"""
+
 
 def formal_jobs(default: int = 4) -> int:
     raw = os.environ.get("FORMAL_JOBS", str(default))
@@ -101,6 +121,7 @@ def run_slang_sby_task(
     extra_sv_files: list[Path] | None = None,
     reset_signal: str = "reset",
     clock_signal: str = "clock",
+    multiclock: bool = False,
     extra_slang_flags: list[str] | None = None,
     extra_script_lines: list[str] | None = None,
     vcd: bool = False,
@@ -155,11 +176,18 @@ def run_slang_sby_task(
     extra_layer_headers = [src for src in staged_formal if src.name in included_layers]
 
     reset_sv = task_root / "ditdah_formal_sync_reset.sv"
-    reset_bind = (
-        SYNC_RESET_SV
-        + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset "
-        + f"(.clock({clock_signal}), .reset({reset_signal}));\n"
-    )
+    if multiclock:
+        reset_bind = (
+            MULTICLOCK_RESET_SV
+            + f"bind {top} ditdah_formal_multiclock_reset u_ditdah_formal_multiclock_reset "
+            + f"(.clock({clock_signal}), .reset({reset_signal}));\n"
+        )
+    else:
+        reset_bind = (
+            SYNC_RESET_SV
+            + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset "
+            + f"(.clock({clock_signal}), .reset({reset_signal}));\n"
+        )
     reset_sv.write_text(reset_bind)
 
     all_inputs: list[Path] = [*staged_rtl, *top_formal, reset_sv]
@@ -189,6 +217,8 @@ def run_slang_sby_task(
         f"mode {mode}",
         f"depth {depth}",
     ]
+    if multiclock:
+        options_lines.append("multiclock on")
     if not vcd:
         options_lines.append("vcd off")
 

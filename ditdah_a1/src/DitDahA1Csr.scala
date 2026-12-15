@@ -796,6 +796,13 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     }
     val mipPendingWire = Wire(Bits(14)); mipPendingWire := 0.B(14)
     val mipSwSeipWire = Wire(Bool()); mipSwSeipWire := false.B
+    val irqPendingWire = Wire(Bits(14)); irqPendingWire := 0.B(14)
+    val stimeExpiredWire = Wire(Bool()); stimeExpiredWire := false.B
+    val stimeExpiredRegWire = Option.when(parameter.enableInterrupts && parameter.enableSupervisorMode && parameter.enableSstc)(Wire(Bool()))
+    stimeExpiredRegWire.foreach(_ := false.B)
+    val virtualTimerWire = Wire(Bool()); virtualTimerWire := false.B
+    val vstimeExpiredRegWire = Option.when(parameter.enableInterrupts && parameter.enableHypervisorMode && parameter.enableSstc)(Wire(Bool()))
+    vstimeExpiredRegWire.foreach(_ := false.B)
     val nmieWire = Wire(Bool()); nmieWire := true.B
     val mnppReg = Option.when(parameter.enableSmrnmi)(RegInit(3.U(2)))
     val mnpvReg = Option.when(parameter.enableSmrnmi && parameter.enableHypervisorMode)(RegInit(false.B))
@@ -893,6 +900,11 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val irqPending = machineLevels | supervisorLevelsIrq | hvip.getOrElse(0.U(14)).asBits |
         (guestTimerEnabled & vstimeExpiredReg.getOrElse(virtualTimer)).?(64.B(14), 0.B(14)) | (overflowPending.getOrElse(false.B).asBits ## 0.B(13))
       mipPendingWire := pending
+      irqPendingWire := irqPending
+      stimeExpiredWire := stimeExpired
+      stimeExpiredRegWire.foreach(_ := stimeExpiredReg.get)
+      virtualTimerWire := virtualTimer
+      vstimeExpiredRegWire.foreach(_ := vstimeExpiredReg.get)
       val pendingRmw = (pending.bits(13, 10) ## mipSwSeipWire.asBits ## pending.bits(8, 0)).asUInt
       val mask = if parameter.enableSupervisorMode then mideleg.get.asBits.bits(13, 0) else 0.B(14)
       val supervisorCsrMask = mask & (if parameter.enableHypervisorMode then 0x3bbb.B(14) else 0x3fff.B(14))
@@ -1085,7 +1097,13 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.virtualInstruction.foreach(_ := virtualAccess | (virtualMode & implementedLegal & machineStateAllowed &
       (requiredPrivilege =/= 3.U(2)) & (!privilegeAllowed | guestTvm | !hypervisorStateAllowed)))
 
-    DitDahA1CoreFormal.csr(parameter, io, hgatp, mipPendingWire, mipSwSeipWire)
+    DitDahA1CoreFormal.csr(
+      parameter, io, hgatp, mipPendingWire, mipSwSeipWire,
+      irqPendingWire, readAddress, writeAddress,
+      stce, hstce, guestTimerEnabled,
+      stimeExpiredWire, stimeExpiredRegWire,
+      virtualTimerWire, vstimeExpiredRegWire, hvip
+    )
     DitDahA1RasFormal.smrnmiCsr(
       parameter, io, nmieReg.getOrElse(true.B), mnppReg.getOrElse(3.U(2)), mnpvReg.getOrElse(false.B),
       io.rnmiTrap.getOrElse(false.B), io.mnret.getOrElse(false.B)

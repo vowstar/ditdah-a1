@@ -382,3 +382,64 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       val mmioAxiIdle = io.mmioAxi.map(DitDahA1PowerCtrl.axiIdle).getOrElse(true.B)
       fabricIdleOut := instIdle & dataIdle & wideIdle & mainAxiIdle & mmioAxiIdle
     }
+
+    {
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      DitDahA1Formal.assume(parameter):
+        for h <- 0 until parameter.hartCount do
+          for (tag, port) <- Seq((s"inst_$h", io.instruction(h)), (s"data_$h", io.data(h))) do
+            val (reqBits, reqWidth) = DitDahA1Formal.packMemoryRequest(parameter, port.request.bits)
+            val prevStall = RegInit(false.B)
+            val prevBits = Reg(Bits(reqWidth))
+            prevStall := port.request.valid & !port.request.ready
+            prevBits := reqBits
+            DitDahA1Formal.assumeActive(!prevStall | port.request.valid, s"fabric_assume_${tag}_req_valid_stable")
+            DitDahA1Formal.assumeActive(!prevStall | (reqBits === prevBits), s"fabric_assume_${tag}_req_bits_stable")
+      DitDahA1Formal.safety(parameter):
+        readers.foreach { queue =>
+          DitDahA1Formal.assertActive(!(axi.io.axi.ar.ready & queue.io.ar.ready), "fabric_ar_ready_mutex_rq_axi")
+          DitDahA1Formal.assertActive(!(axi.io.axi.r.valid & queue.io.r.valid), "fabric_r_valid_mutex_rq_axi")
+          DitDahA1Formal.assertActive(
+            io.axi.ar.valid === exclusive.?(axi.io.axi.ar.valid, queue.io.ar.valid),
+            "fabric_ar_valid_mux_exact"
+          )
+          DitDahA1Formal.assertActive(
+            io.axi.r.ready === exclusive.?(axi.io.axi.r.ready, queue.io.r.ready),
+            "fabric_r_ready_mux_exact"
+          )
+          DitDahA1Formal.assertActive(!(exclusive & !queue.io.empty), "fabric_exclusive_requires_rq_empty")
+        }
+        val arPay = io.axi.ar.bits.addr.asBits ## io.axi.ar.bits.id.asBits ## io.axi.ar.bits.len.asBits ##
+          io.axi.ar.bits.size.asBits ## io.axi.ar.bits.burst.asBits
+        val awPay = io.axi.aw.bits.addr.asBits ## io.axi.aw.bits.id.asBits ## io.axi.aw.bits.len.asBits ##
+          io.axi.aw.bits.size.asBits ## io.axi.aw.bits.burst.asBits
+        val wPay = io.axi.w.bits.data.asBits ## io.axi.w.bits.strb.asBits ## io.axi.w.bits.last.asBits
+        DitDahA1Formal.assertDecoupledStable(io.axi.ar.valid, io.axi.ar.ready, arPay, arPay.width, "fabric_axi_ar_stable")
+        DitDahA1Formal.assertDecoupledStable(io.axi.aw.valid, io.axi.aw.ready, awPay, awPay.width, "fabric_axi_aw_stable")
+        DitDahA1Formal.assertDecoupledStable(io.axi.w.valid, io.axi.w.ready, wPay, wPay.width, "fabric_axi_w_stable")
+        io.mmioAxi.foreach { mm =>
+          val mArPay = mm.ar.bits.addr.asBits ## mm.ar.bits.id.asBits ## mm.ar.bits.len.asBits ## mm.ar.bits.size.asBits
+          val mAwPay = mm.aw.bits.addr.asBits ## mm.aw.bits.id.asBits ## mm.aw.bits.len.asBits ## mm.aw.bits.size.asBits
+          DitDahA1Formal.assertDecoupledStable(mm.ar.valid, mm.ar.ready, mArPay, mArPay.width, "fabric_mmio_ar_stable")
+          DitDahA1Formal.assertDecoupledStable(mm.aw.valid, mm.aw.ready, mAwPay, mAwPay.width, "fabric_mmio_aw_stable")
+        }
+        io.idle.foreach { idleSig =>
+          val anyReqOrResp = (0 until parameter.hartCount).map { h =>
+            io.instruction(h).request.valid | io.instruction(h).response.valid |
+              io.data(h).request.valid | io.data(h).response.valid
+          }.reduce(_ | _)
+          DitDahA1Formal.assertActive(!idleSig | !anyReqOrResp, "fabric_idle_implies_no_port_activity")
+        }
+      DitDahA1Formal.cover(parameter):
+        DitDahA1Formal.coverActive(io.axi.ar.valid & io.axi.ar.ready, "fabric_cover_axi_ar_fire")
+        DitDahA1Formal.coverActive(io.axi.aw.valid & io.axi.aw.ready, "fabric_cover_axi_aw_fire")
+        DitDahA1Formal.coverActive(io.axi.r.valid & io.axi.r.ready & io.axi.r.bits.last, "fabric_cover_axi_r_last")
+        DitDahA1Formal.coverActive(io.axi.b.valid & io.axi.b.ready, "fabric_cover_axi_b_fire")
+        readers.foreach { _ =>
+          DitDahA1Formal.coverActive(!exclusive & io.axi.ar.valid & io.axi.ar.ready, "fabric_cover_rq_ar_fire")
+        }
+        io.mmioAxi.foreach { mm =>
+          DitDahA1Formal.coverActive((mm.ar.valid & mm.ar.ready) | (mm.aw.valid & mm.aw.ready), "fabric_cover_mmio_fire")
+        }
+    }

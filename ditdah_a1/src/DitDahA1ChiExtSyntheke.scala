@@ -55,7 +55,7 @@ object DitDahA1ChiExtRstDist
 
 /** Syntheke wrapper around DitDahA1ChiSnfAxiBridge with protocol-typed CHI-E and AXI5 ports. */
 class DitDahA1ChiSnfAxi5PortLayers(p: DitDahA1ChiSnfAxiBridgeParameter) extends LayerInterface(p):
-  def layers = Seq.empty
+  def layers = if p.formalEnabled then Seq(DitDahA1LayerSchema.formalLayer) else Seq.empty
 class DitDahA1ChiSnfAxi5PortProbe(p: DitDahA1ChiSnfAxiBridgeParameter)
     extends DVBundle[DitDahA1ChiSnfAxiBridgeParameter, DitDahA1ChiSnfAxi5PortLayers](p)
 class DitDahA1ChiSnfAxi5PortIO(p: DitDahA1ChiSnfAxiBridgeParameter) extends HWBundle(p):
@@ -85,6 +85,43 @@ object DitDahA1ChiSnfAxi5Port
     io.axi5           :<>= br.io.axi5.get
     io.status.tick    := br.io.idle
 
+    if p.formalEnabled then
+      val formalClk = io.clock.clock
+      val formalRst = io.reset.reset
+      val fAwPay = io.axi5.aw.bits.addr.asBits ## io.axi5.aw.bits.id.asBits ## io.axi5.aw.bits.len.asBits ##
+        io.axi5.aw.bits.size.asBits ## io.axi5.aw.bits.burst.asBits
+      val fArPay = io.axi5.ar.bits.addr.asBits ## io.axi5.ar.bits.id.asBits ## io.axi5.ar.bits.len.asBits ##
+        io.axi5.ar.bits.size.asBits ## io.axi5.ar.bits.burst.asBits
+      val fWPay = io.axi5.w.bits.data.asBits ## io.axi5.w.bits.strb.asBits ## io.axi5.w.bits.last.asBits
+      layer("Formal"):
+        given ClockScope = ClockScope.posedge(formalClk)
+        given ResetScope = ResetScope.syncActiveHigh(formalRst)
+        layer("Assume"):
+          val prevRStall = RegInit(false.B)
+          val prevBStall = RegInit(false.B)
+          prevRStall := io.axi5.r.valid & !io.axi5.r.ready
+          prevBStall := io.axi5.b.valid & !io.axi5.b.ready
+          DitDahA1Formal.assumeActive(!prevRStall | io.axi5.r.valid, "chi_snf_port_assume_r_valid_stable")
+          DitDahA1Formal.assumeActive(!prevBStall | io.axi5.b.valid, "chi_snf_port_assume_b_valid_stable")
+        layer("Safety"):
+          DitDahA1Formal.assertActive(
+            !(io.axi5.aw.valid | io.axi5.ar.valid | io.axi5.w.valid) | !io.status.tick,
+            "chi_snf_port_not_idle_during_axi_req"
+          )
+          DitDahA1Formal.assertActive(!io.axi5.aw.valid | !io.axi5.aw.bits.lock, "chi_snf_port_aw_no_lock")
+          DitDahA1Formal.assertActive(!io.axi5.ar.valid | !io.axi5.ar.bits.lock, "chi_snf_port_ar_no_lock")
+          DitDahA1Formal.assertDecoupledStable(io.axi5.aw.valid, io.axi5.aw.ready, fAwPay, p.axiAddressBits + p.axiIdBits + 13, "chi_snf_port_aw_stable")
+          DitDahA1Formal.assertDecoupledStable(io.axi5.ar.valid, io.axi5.ar.ready, fArPay, p.axiAddressBits + p.axiIdBits + 13, "chi_snf_port_ar_stable")
+          DitDahA1Formal.assertDecoupledStable(io.axi5.w.valid, io.axi5.w.ready, fWPay, p.axiDataBits + (p.axiDataBits / 8) + 1, "chi_snf_port_w_stable")
+          io.axi5.awakeup.foreach { wake =>
+            DitDahA1Formal.assertActive(!(io.axi5.aw.valid | io.axi5.ar.valid) | wake, "chi_snf_port_awakeup_guards_req")
+          }
+        layer("Cover"):
+          DitDahA1Formal.coverActive(io.status.tick, "chi_snf_port_cover_idle")
+          DitDahA1Formal.coverActive(io.chi.rxLinkActiveReq, "chi_snf_port_cover_link_req")
+          DitDahA1Formal.coverActive(io.axi5.ar.valid & io.axi5.ar.ready, "chi_snf_port_cover_ar_fire")
+          DitDahA1Formal.coverActive(io.axi5.aw.valid & io.axi5.aw.ready, "chi_snf_port_cover_aw_fire")
+
 /** Minimal AXI5 protocol endpoint stub for Axi5Protocol negotiation and AXI4 degradation checks. */
 case class DitDahA1Axi5StubParam(
   addressBits: Int = 48,
@@ -94,7 +131,8 @@ case class DitDahA1Axi5StubParam(
   userBits: Int = 0,
   atomicTransactions: Boolean = true,
   wakeup: Boolean = true,
-  poison: Boolean = false
+  poison: Boolean = false,
+  enableFormalLayers: Boolean = false
 ) extends Parameter derives ReadWriter:
   def axi5Parameter: Axi5Parameter = Axi5Parameter(
     addressBits = addressBits,
@@ -108,7 +146,7 @@ case class DitDahA1Axi5StubParam(
   )
 
 class DitDahA1Axi5StubLayers(p: DitDahA1Axi5StubParam) extends LayerInterface(p):
-  def layers = Seq.empty
+  def layers = if p.enableFormalLayers then Seq(DitDahA1LayerSchema.formalLayer) else Seq.empty
 class DitDahA1Axi5StubProbe(p: DitDahA1Axi5StubParam) extends DVBundle[DitDahA1Axi5StubParam, DitDahA1Axi5StubLayers](p)
 class DitDahA1Axi5MasterStubIO(p: DitDahA1Axi5StubParam) extends HWBundle(p):
   val clock  = Flipped(new ClockBundle)
@@ -163,7 +201,28 @@ object DitDahA1Axi5MasterStub
     a.ar.bits.user.foreach(_ := 0.U(p.userBits))
     a.r.ready := true.B
     a.awakeup.foreach(_ := false.B)
-    io.status.tick := a.r.valid | a.b.valid
+    val statusPulse = Wire(Bool())
+    statusPulse := a.r.valid | a.b.valid
+    io.status.tick := statusPulse
+
+    if p.enableFormalLayers then
+      val formalClk = io.clock.clock
+      val formalRst = io.reset.reset
+      layer("Formal"):
+        given ClockScope = ClockScope.posedge(formalClk)
+        given ResetScope = ResetScope.syncActiveHigh(formalRst)
+        layer("Assume"):
+          // Non-exclusive reads (ar.bits.lock == 0) never receive EXOKAY (2'b01) per AXI5 A3.4.4.
+          DitDahA1Formal.assumeActive(!a.r.valid | (a.r.bits.resp =/= 1.U(2)), "axi5_mstub_assume_r_resp_no_exokay")
+        layer("Safety"):
+          DitDahA1Formal.assertActive(!a.aw.valid & !a.w.valid & !a.ar.valid, "axi5_mstub_quiescent_outputs")
+          DitDahA1Formal.assertActive(a.b.ready & a.r.ready, "axi5_mstub_resp_ready")
+          a.aw.bits.atop.foreach(atop => DitDahA1Formal.assertActive(atop === 0.U(6), "axi5_mstub_atop_zero"))
+          a.awakeup.foreach(wake => DitDahA1Formal.assertActive(!wake, "axi5_mstub_wakeup_low"))
+          DitDahA1Formal.assertActive(io.status.tick === (a.r.valid | a.b.valid), "axi5_mstub_status_exact")
+        layer("Cover"):
+          DitDahA1Formal.coverActive(io.status.tick, "axi5_mstub_cover_resp_seen")
+          DitDahA1Formal.coverActive(!io.status.tick, "axi5_mstub_cover_idle")
 
 @generator
 object DitDahA1Axi5SlaveStub
@@ -186,7 +245,28 @@ object DitDahA1Axi5SlaveStub
     a.r.bits.last := true.B
     a.r.bits.user.foreach(_ := 0.U(p.userBits))
     a.r.bits.poison.foreach(_ := 0.U(p.axi5Parameter.poisonBits))
-    io.status.tick := a.aw.valid | a.ar.valid | a.awakeup.getOrElse(false.B)
+    val statusPulse = Wire(Bool())
+    statusPulse := a.aw.valid | a.ar.valid | a.awakeup.getOrElse(false.B)
+    io.status.tick := statusPulse
+
+    if p.enableFormalLayers then
+      val formalClk = io.clock.clock
+      val formalRst = io.reset.reset
+      layer("Formal"):
+        given ClockScope = ClockScope.posedge(formalClk)
+        given ResetScope = ResetScope.syncActiveHigh(formalRst)
+        layer("Assume"):
+          DitDahA1Formal.assumeActive(!a.aw.valid | (a.aw.bits.burst =/= 3.U(2)), "axi5_sstub_assume_aw_burst_legal")
+        layer("Safety"):
+          DitDahA1Formal.assertActive(!a.b.valid & !a.r.valid, "axi5_sstub_quiescent_responses")
+          DitDahA1Formal.assertActive(a.aw.ready & a.w.ready & a.ar.ready, "axi5_sstub_req_ready")
+          DitDahA1Formal.assertActive(
+            io.status.tick === (a.aw.valid | a.ar.valid | a.awakeup.getOrElse(false.B)),
+            "axi5_sstub_status_exact"
+          )
+        layer("Cover"):
+          DitDahA1Formal.coverActive(io.status.tick, "axi5_sstub_cover_req_seen")
+          DitDahA1Formal.coverActive(!io.status.tick, "axi5_sstub_cover_idle")
 
 // -----------------------------------------------------------------------------
 // Syntheke Wrappers: Axi5Protocol, Dual-Cluster External CHI-E, External SN-F
@@ -299,7 +379,8 @@ object DitDahA1ChiExtSyntheke:
     sShapePoison: Option[Boolean] = None,
     mMca: Boolean = true,
     sMca: Boolean = true,
-    slaveSeparateClockHz: Option[Long] = None
+    slaveSeparateClockHz: Option[Long] = None,
+    enableFormalLayers: Boolean = false
   ): Wrapper[DitDahA1Axi5HarnessPorts] =
     wrapper(moduleName) {
       val sysClk = ClockDomain.Properties(frequencyHz = 100000000L).declare
@@ -363,7 +444,8 @@ object DitDahA1ChiExtSyntheke:
           Right(DitDahA1Axi5StubParam(
             addressBits = e.addressBits, dataBits = e.dataBits, idBits = e.idBits,
             regionBits = e.regionBits, userBits = e.userBits,
-            atomicTransactions = e.atomicTransactions, wakeup = e.wakeup, poison = e.poison
+            atomicTransactions = e.atomicTransactions, wakeup = e.wakeup, poison = e.poison,
+            enableFormalLayers = enableFormalLayers
           ))
         }
         (clock = clock, reset = reset, axi5 = axi5, status = status)
@@ -391,7 +473,8 @@ object DitDahA1ChiExtSyntheke:
           Right(DitDahA1Axi5StubParam(
             addressBits = e.addressBits, dataBits = e.dataBits, idBits = e.idBits,
             regionBits = e.regionBits, userBits = e.userBits,
-            atomicTransactions = e.atomicTransactions, wakeup = e.wakeup, poison = e.poison
+            atomicTransactions = e.atomicTransactions, wakeup = e.wakeup, poison = e.poison,
+            enableFormalLayers = enableFormalLayers
           ))
         }
         (clock = clock, reset = reset, axi5 = axi5, status = status)
@@ -549,7 +632,8 @@ object DitDahA1ChiExtSyntheke:
     }
 
   def buildExtSnfWrapper(
-    moduleName: String = "DitDahA1ChiExtSnfSystem"
+    moduleName: String = "DitDahA1ChiExtSnfSystem",
+    enableFormalLayers: Boolean = false
   ): Wrapper[DitDahA1ChiExtSnfPorts] =
     wrapper(moduleName) {
       val sysClk = ClockDomain.Properties(frequencyHz = 100000000L).declare
@@ -636,7 +720,8 @@ object DitDahA1ChiExtSyntheke:
             axiAddressBits = a.addressBits, axiDataBits = a.dataBits, axiIdBits = a.idBits,
             axiRegionBits = a.regionBits, slots = 4, nodeId = 32,
             enableAxi5 = true, enableAxi5Atomic = a.atomicTransactions,
-            enableAxi5Wakeup = a.wakeup, enableAxi5Poison = a.poison
+            enableAxi5Wakeup = a.wakeup, enableAxi5Poison = a.poison,
+            enableFormalLayers = enableFormalLayers
           ))
         }
         (clock = clock, reset = reset, chi = chi, axi5 = axi5, status = status)
@@ -670,6 +755,7 @@ object DitDahA1ChiExtAxi5Main:
     var negativeTest = Option.empty[String]
     var outputDir = Path.of("result", "chi-ext-axi5")
     var doElaborate = false
+    var enableFormalLayers = false
 
     var i = 0
     while i < args.length do
@@ -678,6 +764,7 @@ object DitDahA1ChiExtAxi5Main:
         case "--negative-test" if i + 1 < args.length => negativeTest = Some(args(i + 1)); i += 2
         case "--output" if i + 1 < args.length        => outputDir = Path.of(args(i + 1)); i += 2
         case "--elaborate"                            => doElaborate = true; i += 1
+        case "--formal-layers"                        => enableFormalLayers = true; i += 1
         case other => throw IllegalArgumentException(s"Unknown argument: $other")
 
     if mode == "axi4-degrade" then
@@ -709,7 +796,7 @@ object DitDahA1ChiExtAxi5Main:
 
     val built: Wrapper[?] = (mode, negativeTest) match
       case ("axi5-protocol", None) =>
-        DitDahA1ChiExtSyntheke.buildAxi5Harness()
+        DitDahA1ChiExtSyntheke.buildAxi5Harness(enableFormalLayers = enableFormalLayers)
       case ("axi5-protocol", Some("atomic-mismatch")) =>
         DitDahA1ChiExtSyntheke.buildAxi5Harness(mAtomic = true, sAtomic = false, sShapeAtomic = Some(true))
       case ("axi5-protocol", Some("wakeup-mismatch")) =>
@@ -752,7 +839,7 @@ object DitDahA1ChiExtAxi5Main:
       case ("dual-cluster", Some("clock-mismatch")) =>
         DitDahA1ChiExtSyntheke.buildDualClusterWrapper(rnfSeparateClockHz = Some(50000000L))
       case ("ext-snf", None) =>
-        DitDahA1ChiExtSyntheke.buildExtSnfWrapper()
+        DitDahA1ChiExtSyntheke.buildExtSnfWrapper(enableFormalLayers = enableFormalLayers)
       case (m, neg) =>
         throw IllegalArgumentException(s"Unsupported mode=$m negativeTest=$neg")
 

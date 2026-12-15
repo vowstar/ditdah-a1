@@ -429,9 +429,13 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         way.get := selectedWay
       }
       if parameter.dCacheWriteback then
+        val probeUpperZero =
+          if parameter.physicalAddressBits < 64 then probeAddress.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
+          else true.B
         val matching = (0 until ways).map { w =>
           val pSlice = valid.bits((w + 1) * wayWords - 1, w * wayWords)
-          (tagReads(w) === probeAddress.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt) &
+          probeUpperZero &
+            (tagReads(w) === probeAddress.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt) &
             ((pSlice.asUInt >> (invalidateIndex.asBits ## 0.B(3)).asUInt).asBits.bits(7, 0) =/= 0.B(8))
         }
         val matchedProbeWay = (0 until ways).reverse.foldLeft[Referable[UInt]](0.U(wayBits)) { (acc, w) =>
@@ -544,8 +548,13 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       io.probe.response.bits.last := !probeMatch.get | !dirtyLine | (pw === (8 - probeWords).U(3))
       when(probeAccepted) { probeRequest.get :<= io.probe.request.bits; ps := 1.U(3) }
       when(ps === 1.U(3)) {
+        val probeUpperZero =
+          if parameter.physicalAddressBits < 64 then probeAddress.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
+          else true.B
         val probeTag = selectWay(tagReads, probeSelection, tagBits)
-        val matching = (probeTag === probeAddress.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt) & ((valid & probeLineMask) =/= 0.B(words))
+        val matching = probeUpperZero &
+          (probeTag === probeAddress.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt) &
+          ((valid & probeLineMask) =/= 0.B(words))
         probeMatch.get := matching
         pw := 0.U(3)
         probeData.get := 0.U(parameter.probeDataBits)

@@ -44,6 +44,28 @@ object DitDahA1DmiBridge extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           busy := true.B
         }
         when(io.upstream.response.valid & io.upstream.response.ready) { busy := false.B }
+        DitDahA1Formal.assume(parameter):
+          val prevUpStall = RegInit(false.B)
+          prevUpStall := io.upstream.request.valid & !io.upstream.request.ready
+          DitDahA1Formal.assumeActive(!prevUpStall | io.upstream.request.valid, "dmi_bridge_assume_up_req_stable")
+        DitDahA1Formal.safety(parameter):
+          DitDahA1Formal.assertActive(io.upstream.request.ready === (!busy & !tapReset.asBool), "dmi_bridge_up_ready_exact")
+          DitDahA1Formal.assertActive(io.upstream.response.valid === (busy & (ackSync === toggle)), "dmi_bridge_up_resp_valid_exact")
+          DitDahA1Formal.assertActive(!(busy & io.upstream.request.ready), "dmi_bridge_no_req_while_busy")
+          DitDahA1Formal.assertActive(!(!busy & io.upstream.response.valid), "dmi_bridge_no_resp_when_idle")
+          val prevBusyHold = RegInit(false.B)
+          val prevPayload = RegInit(0.B(41))
+          val prevToggle = RegInit(false.B)
+          prevBusyHold := busy & !(io.upstream.response.valid & io.upstream.response.ready)
+          prevPayload := payload
+          prevToggle := toggle
+          DitDahA1Formal.assertActive(
+            !prevBusyHold | (busy & (payload === prevPayload) & (toggle === prevToggle)),
+            "dmi_bridge_cdc_payload_stable_while_busy"
+          )
+        DitDahA1Formal.cover(parameter):
+          DitDahA1Formal.coverActive(io.upstream.request.valid & io.upstream.request.ready, "dmi_bridge_cover_up_req_fire")
+          DitDahA1Formal.coverActive(io.upstream.response.valid & io.upstream.response.ready, "dmi_bridge_cover_up_resp_fire")
         (toggle, payload)
       }
     }
@@ -70,5 +92,26 @@ object DitDahA1DmiBridge extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           ack := requestSync
           waiting := false.B
         }
+        DitDahA1Formal.assume(parameter):
+          DitDahA1Formal.assumeActive(
+            !io.downstream.response.valid | waiting | accepted,
+            "dmi_bridge_assume_down_resp_only_when_active"
+          )
+        DitDahA1Formal.safety(parameter):
+          DitDahA1Formal.assertActive(
+            io.downstream.request.valid === ((requestSync =/= ack) & !waiting),
+            "dmi_bridge_down_req_valid_exact"
+          )
+          DitDahA1Formal.assertActive(
+            io.downstream.response.ready === (waiting | accepted),
+            "dmi_bridge_down_resp_ready_exact"
+          )
+          DitDahA1Formal.assertActive(
+            !(waiting & io.downstream.request.valid),
+            "dmi_bridge_no_down_req_while_waiting"
+          )
+        DitDahA1Formal.cover(parameter):
+          DitDahA1Formal.coverActive(io.downstream.request.valid & io.downstream.request.ready, "dmi_bridge_cover_down_req_fire")
+          DitDahA1Formal.coverActive(io.downstream.response.valid & io.downstream.response.ready, "dmi_bridge_cover_down_resp_fire")
       }
     }

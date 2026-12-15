@@ -146,3 +146,66 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       negateResult := function.asBits.bit(1).?(negativeA, (negativeA ^ negativeB) & (b =/= 0.U(64)))
       busy := true.B
     }
+
+    // Embedded Formal/{Safety,Cover} layer for Booth/Wallace multiply + restoring divider.
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(!(busy & valid), "muldiv_busy_valid_mutex")
+      DitDahA1Formal.assertActive(io.output.valid === (valid | mulStage2), "muldiv_output_valid_exact")
+      DitDahA1Formal.assertActive(
+        io.input.ready === ((!busy & !valid) | (io.output.valid & io.output.ready)),
+        "muldiv_input_ready_exact"
+      )
+      DitDahA1Formal.assertActive(
+        !(busy & functionCode.asBits.bit(2) & wordOperation) | (remaining <= 31.U(6)),
+        "muldiv_word_div_remaining_bounded"
+      )
+      DitDahA1Formal.assertActive(
+        !(io.output.valid & wordOperation) |
+          (io.output.bits.asBits.bits(63, 32) === io.output.bits.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32))),
+        "muldiv_word_sign_extended"
+      )
+      // Carry-select 64+64 CPA equivalence against direct 128-bit sum.
+      val refCpa128 = (mulSum + mulCarry).asBits.bits(127, 0).asUInt
+      DitDahA1Formal.assertActive(!mulStage2 | (mulProd === refCpa128), "muldiv_cpa_exact_128")
+      DitDahA1Formal.assertDecoupledStable(io.output.valid, io.output.ready, io.output.bits.asBits, 64, "muldiv_output_stable")
+      // Booth + Wallace CSA identity checks on accepted multiply instructions.
+      val inEnc = io.input.bits.decoded.instruction.instruction.asBits
+      val inFn = if parameter.enableC then io.input.bits.decoded.functionCode.get.asBits.bits(2, 0).asUInt else inEnc.bits(14, 12).asUInt
+      val inWord = inEnc.bits(6, 0) === 0x3b.B(7)
+      val inFireMul = io.input.valid & io.input.ready & !inFn.asBits.bit(2)
+      val prevMul = RegInit(false.B)
+      val prevFn = RegInit(0.U(3))
+      val prevWord = RegInit(false.B)
+      val prevA = RegInit(0.U(64))
+      val prevB = RegInit(0.U(64))
+      prevMul := inFireMul
+      when(inFireMul) {
+        prevFn := inFn
+        prevWord := inWord
+        prevA := io.input.bits.operand1
+        prevB := io.input.bits.operand2
+      }
+      DitDahA1Formal.assertActive(!prevMul | mulStage2, "muldiv_mul_single_cycle_to_stage2")
+      DitDahA1Formal.assertActive(
+        !(prevMul & ((prevA === 0.U(64)) | (prevB === 0.U(64)))) | (mulProd === 0.U(128)),
+        "muldiv_booth_wallace_zero_annihilator"
+      )
+      DitDahA1Formal.assertActive(
+        !(prevMul & (prevFn === 0.U(3)) & (prevB === 1.U(64))) | (mulProd.asBits.bits(63, 0).asUInt === prevA),
+        "muldiv_booth_wallace_mul_by_one"
+      )
+      DitDahA1Formal.assertActive(
+        !(prevMul & (prevFn === 0.U(3)) & (prevA === 1.U(64))) | (mulProd.asBits.bits(63, 0).asUInt === prevB),
+        "muldiv_booth_wallace_one_by_mul"
+      )
+      DitDahA1Formal.assertActive(
+        !(prevMul & (prevFn === 0.U(3)) & (prevB === BigInt("ffffffffffffffff", 16).U(64))) |
+          (mulProd.asBits.bits(63, 0).asUInt === (0.U(64) - prevA).asBits.bits(63, 0).asUInt),
+        "muldiv_booth_wallace_mul_by_neg_one"
+      )
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(mulStage2 & io.output.ready, "muldiv_cover_mul_complete")
+      DitDahA1Formal.coverActive(mulStage2 & !io.output.ready, "muldiv_cover_mul_backpressure")
+      DitDahA1Formal.coverActive(valid & functionCode.asBits.bit(2) & io.output.ready, "muldiv_cover_div_complete")
+      DitDahA1Formal.coverActive(io.output.valid & io.output.ready & io.input.valid, "muldiv_cover_back_to_back")
+      DitDahA1Formal.coverActive(io.output.valid & wordOperation & io.output.bits.asBits.bit(31), "muldiv_cover_word_negative")

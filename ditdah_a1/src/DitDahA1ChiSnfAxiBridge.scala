@@ -25,6 +25,7 @@ case class DitDahA1ChiSnfAxiBridgeParameter(
   enableAxi5Atomic: Boolean = false,
   enableAxi5Wakeup: Boolean = false,
   enableAxi5Poison: Boolean = false,
+  directResponder: Boolean = false,
   enableFormalLayers: Boolean = false
 ) extends Parameter derives ReadWriter:
   chi.validate()
@@ -1385,8 +1386,9 @@ object DitDahA1ChiSnfAxiBridge
         dPayload := (0 until chiWordsPerBeat).reverse.map(w => dCurLine(b * chiWordsPerBeat + w).asBits).reduce(_ ## _).asUInt
       }
 
-    val dIsDmt       = p.enableDmt.B & !dCurIsAtomic & (dCurRetNid =/= dCurSrcId)
-    val dRespIsCompI = dCurIsRdSep | dCurIsAtomic | !dIsDmt
+    val dIsDirectRn  = parameter.directResponder.B | dCurIsAtomic
+    val dIsDmt       = p.enableDmt.B & !dIsDirectRn & (dCurRetNid =/= dCurSrcId)
+    val dRespIsCompI = dCurIsRdSep | dIsDirectRn | !dIsDmt
     // Prioritize non-data error (NDERR) over data poison error (DERR)
     val dRespErr     = dCurErr.?(ChiEResp.ErrNDERR.U(2), dCurPoisonErr.?(ChiEResp.ErrDERR.U(2), ChiEResp.ErrOK.U(2)))
     val datFlit = Wire(new ChiEDatFlit(p))
@@ -1394,7 +1396,7 @@ object DitDahA1ChiSnfAxiBridge
     datFlit.tgtId      := dIsDmt.?(dCurRetNid, dCurSrcId)
     datFlit.srcId      := parameter.nodeId.U(p.nodeIdBits)
     datFlit.txnId      := dIsDmt.?(dCurRetTxnId, dCurTxnId)
-    datFlit.homeNid    := dCurSrcId
+    datFlit.homeNid    := dIsDirectRn.?(parameter.nodeId.U(p.nodeIdBits), dCurSrcId)
     datFlit.opcode     := dCurIsRdSep.?(ChiEDatOp.DataSepResp.U(4), ChiEDatOp.CompData.U(4))
     datFlit.respErr    := dRespErr
     datFlit.resp       := dRespIsCompI.?(ChiEResp.CompI.U(3), ChiEResp.CompUC.U(3))
@@ -1496,6 +1498,7 @@ object DitDahA1ChiSnfAxiBridge
         // Latched expectations for registered TX DAT (DMT/Non-DMT, ReadNoSnpSep, Atomics, Poison) & TX RSP
         val gDatIssuedNormal  = RegInit(false.B)
         val gDatExpIsDmt      = RegInit(false.B)
+        val gDatExpIsDirectRn = RegInit(false.B)
         val gDatExpIsRdSep    = RegInit(false.B)
         val gDatExpIsAtomic   = RegInit(false.B)
         val gDatExpErr        = RegInit(false.B)
@@ -1606,8 +1609,9 @@ object DitDahA1ChiSnfAxiBridge
 
         gDatIssuedNormal := txDatIssueNormal
         when(txDatIssueNormal) {
-          gDatExpIsDmt     := dIsDmt
-          gDatExpIsRdSep   := dCurIsRdSep
+          gDatExpIsDmt      := dIsDmt
+          gDatExpIsDirectRn := dIsDirectRn
+          gDatExpIsRdSep    := dCurIsRdSep
           gDatExpIsAtomic  := dCurIsAtomic
           gDatExpErr       := dCurErr
           gDatExpPoisonErr := dCurPoisonErr
@@ -1616,7 +1620,7 @@ object DitDahA1ChiSnfAxiBridge
           ).reduce(_ | _)
           gDatExpTgt       := dIsDmt.?(dCurRetNid, dCurSrcId)
           gDatExpTxn       := dIsDmt.?(dCurRetTxnId, dCurTxnId)
-          gDatExpHome      := dCurSrcId
+          gDatExpHome      := dIsDirectRn.?(parameter.nodeId.U(p.nodeIdBits), dCurSrcId)
           gDatExpDbid      := dIsDmt.?(dCurTxnId, 0.U(p.txnIdBits))
           gDatExpDataId    := dDataId
         }
@@ -1688,7 +1692,7 @@ object DitDahA1ChiSnfAxiBridge
             (!(inSize === 5.U(3)) | (inAddr.asBits.bits(3, 0) === 0.B(4)))
           val legalInReqOp = if parameter.axi5Atomic then (inBaseLegal | inAtStLdSw | inAtCmp) else inBaseLegal
           DitDahA1Formal.assumeActive(
-            !io.chi.txReq.flitV | (legalInReqOp & (rxReqIsDrop | (inSize <= 6.U(3)))),
+            !io.chi.txReq.flitV | (legalInReqOp & (rxReqIsDrop | ((inSize <= 6.U(3)) & !rxReqUnpacked.expCompAck))),
             "snf_assume_rx_req_legal"
           )
 
@@ -1784,7 +1788,13 @@ object DitDahA1ChiSnfAxiBridge
                 (outDat.txnId === gDatExpTxn) &
                 (outDat.homeNid === gDatExpHome) &
                 (outDat.dbid === gDatExpDbid) &
-                (gDatExpIsDmt | ((outDat.tgtId === outDat.homeNid) & (outDat.dbid === 0.U(p.txnIdBits)))) &
+                (gDatExpIsDmt | (
+                  (outDat.dbid === 0.U(p.txnIdBits)) &
+                    gDatExpIsDirectRn.?(
+                      outDat.homeNid === parameter.nodeId.U(p.nodeIdBits),
+                      outDat.tgtId === outDat.homeNid
+                    )
+                )) &
                 (outDat.srcId === parameter.nodeId.U(p.nodeIdBits)) &
                 (outDat.be === 0.U(p.beBits)) &
                 (outDat.dataId === gDatExpDataId) &

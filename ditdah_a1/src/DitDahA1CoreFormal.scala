@@ -419,11 +419,64 @@ object DitDahA1CoreFormal:
     io: Interface[DitDahA1CsrIO],
     hgatp: Option[Referable[UInt]],
     mipPending: Referable[Bits],
-    mipSwSeip: Referable[Bool]
+    mipSwSeip: Referable[Bool],
+    irqPending: Referable[Bits],
+    readAddress: Referable[UInt],
+    writeAddress: Referable[UInt],
+    stce: Option[Referable[Bool]],
+    hstce: Option[Referable[Bool]],
+    guestTimerEnabled: Referable[Bool],
+    stimeExpired: Referable[Bool],
+    stimeExpiredReg: Option[Referable[Bool]],
+    virtualTimer: Referable[Bool],
+    vstimeExpiredReg: Option[Referable[Bool]],
+    hvip: Option[Referable[UInt]]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
+    if parameter.enableInterrupts && parameter.enableSupervisorMode && parameter.enableSstc then
+      val stimeReg = stimeExpiredReg.get
+      val stceEn = stce.get
+      DitDahA1Formal.safety(parameter):
+        val prevStimeNext = RegInit(false.B)
+        val prevStimeWr = RegInit(false.B)
+        prevStimeNext := stimeExpired & !(io.write & (writeAddress === 0x14d.U(12)))
+        prevStimeWr := io.write & (writeAddress === 0x14d.U(12))
+        DitDahA1Formal.assertActive(stimeReg === prevStimeNext, "csr_sstc_stime_expired_reg_tracks_cmp")
+        DitDahA1Formal.assertActive(!prevStimeWr | !stimeReg, "csr_sstc_stime_expired_reg_clears_on_write")
+        DitDahA1Formal.assertActive(!stceEn | (irqPending.bit(5) === stimeReg), "csr_sstc_stip_uses_stime_expired_reg")
+        if parameter.enableHypervisorMode then
+          val hstceEn = hstce.get
+          val vstimeReg = vstimeExpiredReg.get
+          val hvipBits = hvip.get.asBits
+          DitDahA1Formal.assertActive((hvipBits & 0x3bbb.B(14)) === 0.B(14), "csr_hvip_warl_mask")
+          val prevVstimeNext = RegInit(false.B)
+          val prevVstimeWr = RegInit(false.B)
+          val vstimeClearWr = io.write & ((writeAddress === 0x24d.U(12)) | (writeAddress === 0x605.U(12)))
+          prevVstimeNext := virtualTimer & !vstimeClearWr
+          prevVstimeWr := vstimeClearWr
+          DitDahA1Formal.assertActive(guestTimerEnabled === (hstceEn & stceEn), "csr_henvcfg_stce_masked_by_menvcfg")
+          DitDahA1Formal.assertActive(
+            !(readAddress === 0x60a.U(12)) | (io.readData.asBits.bit(63) === (hstceEn & stceEn)),
+            "csr_henvcfg_read_stce_masked"
+          )
+          DitDahA1Formal.assertActive(vstimeReg === prevVstimeNext, "csr_sstc_vstime_expired_reg_tracks_cmp")
+          DitDahA1Formal.assertActive(!prevVstimeWr | !vstimeReg, "csr_sstc_vstime_expired_reg_clears_on_write")
+          DitDahA1Formal.assertActive(
+            irqPending.bit(6) === (hvipBits.bit(6) | (guestTimerEnabled & vstimeReg)),
+            "csr_sstc_vstip_masked_by_henvcfg_stce"
+          )
+          DitDahA1Formal.assertActive(
+            !(!stceEn & !hvipBits.bit(6)) | !irqPending.bit(6),
+            "csr_menvcfg_stce_zero_masks_vstip"
+          )
+      DitDahA1Formal.cover(parameter):
+        DitDahA1Formal.coverActive(stimeReg & stceEn, "csr_cover_stime_expired_reg_active")
+        DitDahA1Formal.coverActive(stimeExpired & io.write & (writeAddress === 0x14d.U(12)), "csr_cover_stime_write_clears_expired")
+        if parameter.enableHypervisorMode then
+          DitDahA1Formal.coverActive(vstimeExpiredReg.get & guestTimerEnabled, "csr_cover_vstime_expired_reg_active")
+          DitDahA1Formal.coverActive(hstce.get & !stceEn, "csr_cover_henvcfg_stce_masked_off")
     hgatp.foreach { h =>
       val sv48 = parameter.virtualAddressBits == 48
       DitDahA1Formal.safety(parameter):
@@ -478,6 +531,24 @@ object DitDahA1CoreFormal:
                 !(seen & predLocked) | (addr === pAddr),
                 s"csr_pmp_tor_pred_lock_$i"
               )
+          val expectedNapot = (0 until parameter.pmpEntries).reverse.map { i =>
+            val cfgI = pmp.config.asBits.bits(i * 8 + 7, i * 8)
+            val addrI = pmp.address.asBits.bits((i + 1) * wb - 1, i * wb)
+            DitDahA1Pmp.napotCmpMask(0.B(1) ## addrI, cfgI.bit(3))
+          }.reduce(_ ## _).asUInt
+          val expectedTorNe = (0 until parameter.pmpEntries).reverse.map { i =>
+            val addrI = pmp.address.asBits.bits((i + 1) * wb - 1, i * wb).asUInt
+            val ne = if i == 0 then addrI =/= 0.U(wb) else
+              pmp.address.asBits.bits(i * wb - 1, (i - 1) * wb).asUInt < addrI
+            ne.asBits
+          }.reduce(_ ## _).asUInt
+          val expectedAnyActive = (0 until parameter.pmpEntries).map { i =>
+            val cfgI = pmp.config.asBits.bits(i * 8 + 7, i * 8)
+            cfgI.bit(7) | (cfgI.bits(4, 3) =/= 0.B(2))
+          }.reduce(_ | _)
+          DitDahA1Formal.assertActive(pmp.napotMask === expectedNapot, "csr_pmp_napot_mask_exact")
+          DitDahA1Formal.assertActive(pmp.torNonempty === expectedTorNe, "csr_pmp_tor_nonempty_exact")
+          DitDahA1Formal.assertActive(pmp.anyActive === expectedAnyActive, "csr_pmp_any_active_exact")
         DitDahA1Formal.cover(parameter):
           val lastIdx = parameter.pmpEntries - 1
           val lastCfg = pmp.config.asBits.bits(lastIdx * 8 + 7, lastIdx * 8)
@@ -516,6 +587,26 @@ object DitDahA1CoreFormal:
       val fits = (checkedSize <= 3.U(3)) & (endExclusive <= (BigInt(1) << parameter.physicalAddressBits).U(66))
       val e0NapotAll = (cfg0.bits(4, 3) === 3.B(2)) & (addr0 === allOnesWord)
       val eLastNapotAll = (cfgLast.bits(4, 3) === 3.B(2)) & (addrLast === allOnesWord)
+      DitDahA1Formal.assume(parameter):
+        val maskWidth = wb + 1
+        val expectedNapot = (0 until parameter.pmpEntries).reverse.map { i =>
+          val cfgI = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
+          val addrI = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb)
+          DitDahA1Pmp.napotCmpMask(0.B(1) ## addrI, cfgI.bit(3))
+        }.reduce(_ ## _).asUInt
+        val expectedTorNe = (0 until parameter.pmpEntries).reverse.map { i =>
+          val addrI = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb).asUInt
+          val ne = if i == 0 then addrI =/= 0.U(wb) else
+            pmpState.address.asBits.bits(i * wb - 1, (i - 1) * wb).asUInt < addrI
+          ne.asBits
+        }.reduce(_ ## _).asUInt
+        val expectedAnyActive = (0 until parameter.pmpEntries).map { i =>
+          val cfgI = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
+          cfgI.bit(7) | (cfgI.bits(4, 3) =/= 0.B(2))
+        }.reduce(_ | _)
+        DitDahA1Formal.assumeActive(pmpState.napotMask === expectedNapot, s"${label}_assume_napot_mask")
+        DitDahA1Formal.assumeActive(pmpState.torNonempty === expectedTorNe, s"${label}_assume_tor_nonempty")
+        DitDahA1Formal.assumeActive(pmpState.anyActive === expectedAnyActive, s"${label}_assume_any_active")
       DitDahA1Formal.safety(parameter):
         DitDahA1Formal.assertActive(
           !(e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 7.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & fits) | pmpAllowed,
@@ -786,6 +877,8 @@ object DitDahA1CoreFormal:
       val orderedDemand = demandFire & (currentAtomic | block | curDevice | (curPbmt =/= 0.U(2)))
       DitDahA1Formal.assertActive(!orderedDemand | sbEmpty, "lsu_sb_drained_before_ordered_op")
       val loadDemand = demandFire & !io.memory.request.bits.write & !io.memory.request.bits.atomic & (io.memory.request.bits.cacheOperation === 0.U(2))
+      val lockedLoad = demandLocked & !io.memory.request.bits.write & !io.memory.request.bits.atomic & (io.memory.request.bits.cacheOperation === 0.U(2))
+      DitDahA1Formal.assertActive(!lockedLoad | ((fwdMask.asBits & ldReqMask.asBits).asUInt === 0.U(8)), "lsu_sb_locked_load_no_overlap")
       DitDahA1Formal.assertActive(!loadDemand | ((fwdMask.asBits & ldReqMask.asBits).asUInt === 0.U(8)), "lsu_sb_no_stlf_overlap_on_mem_load")
 
       // External snoop address match forces SB drain priority over new unlocked demand requests.

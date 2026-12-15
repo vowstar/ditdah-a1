@@ -104,3 +104,50 @@ object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     }
     io.tdo := tdo
     io.tdoEnable := tdoEnable
+
+    DitDahA1Formal.assume(parameter):
+      DitDahA1Formal.assumeActive(
+        !io.dmi.response.valid | (io.dmi.response.bits.status =/= 1.U(2)),
+        "jtag_dtm_assume_resp_status_legal"
+      )
+    DitDahA1Formal.safety(parameter):
+      val rawReset = io.reset.asBool | !io.trstN
+      DitDahA1Formal.assertActive(rawReset | io.dmi.response.ready, "jtag_dtm_resp_always_ready")
+      DitDahA1Formal.assertActive(rawReset | (sticky =/= 1.U(2)), "jtag_dtm_sticky_never_reserved")
+      DitDahA1Formal.assertActive(
+        rawReset | !io.dmi.request.valid |
+          ((state === 8.U(4)) & (ir === 17.U(5)) & (sticky === 0.U(2)) & !waiting & io.dmi.request.ready &
+            ((io.dmi.request.bits.op === 1.U(2)) | (io.dmi.request.bits.op === 2.U(2)))),
+        "jtag_dtm_req_valid_preconditions"
+      )
+      DitDahA1Formal.assertActive(
+        rawReset | !(attempt & (waiting | !io.dmi.request.ready)) | !io.dmi.request.valid,
+        "jtag_dtm_busy_or_stall_blocks_req"
+      )
+      val prevTlr = RegInit(false.B)
+      val prevHardReset = RegInit(false.B)
+      val prevDmiReset = RegInit(false.B)
+      val prevBusyOverrun = RegInit(false.B)
+      val prevReqFire = RegInit(false.B)
+      val prevReqAddr = RegInit(0.U(7))
+      val hardReset = (state === 8.U(4)) & (ir === 16.U(5)) & drShift.bit(17)
+      val dmiReset = (state === 8.U(4)) & (ir === 16.U(5)) & drShift.bit(16)
+      prevTlr := state === 0.U(4)
+      prevHardReset := hardReset
+      prevDmiReset := dmiReset & !hardReset & (state =/= 0.U(4))
+      prevBusyOverrun := attempt & (waiting | !io.dmi.request.ready)
+      prevReqFire := io.dmi.request.valid
+      prevReqAddr := io.dmi.request.bits.address
+      DitDahA1Formal.assertActive(
+        rawReset | !(prevTlr | prevHardReset) | (!waiting & (sticky === 0.U(2)) & (responseData === 0.U(32)) & (address === 0.U(7))),
+        "jtag_dtm_reset_clears_state"
+      )
+      DitDahA1Formal.assertActive(rawReset | !prevDmiReset | (sticky === 0.U(2)), "jtag_dtm_dmireset_clears_sticky")
+      DitDahA1Formal.assertActive(rawReset | !prevBusyOverrun | (sticky === 3.U(2)), "jtag_dtm_overrun_sets_busy_sticky")
+      DitDahA1Formal.assertActive(rawReset | !prevReqFire | (waiting & (address === prevReqAddr)), "jtag_dtm_req_sets_waiting_and_addr")
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(io.dmi.request.valid & (io.dmi.request.bits.op === 1.U(2)), "jtag_dtm_cover_dmi_read")
+      DitDahA1Formal.coverActive(io.dmi.request.valid & (io.dmi.request.bits.op === 2.U(2)), "jtag_dtm_cover_dmi_write")
+      DitDahA1Formal.coverActive(completing, "jtag_dtm_cover_dmi_complete")
+      DitDahA1Formal.coverActive(sticky === 3.U(2), "jtag_dtm_cover_sticky_busy")
+      DitDahA1Formal.coverActive((state === 8.U(4)) & (ir === 16.U(5)) & drShift.bit(16), "jtag_dtm_cover_dmireset")

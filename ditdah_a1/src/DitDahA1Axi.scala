@@ -365,3 +365,66 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     when(((issuing & awDone) | awFire) & ((issuing & wDone) | wLastFire)) {
       state := 3.U(3)
     }
+
+    DitDahA1Formal.assume(parameter):
+      val (upReqBits, upReqWidth) = DitDahA1Formal.packMemoryRequest(parameter, io.memory.request.bits)
+      val prevUpStall = RegInit(false.B)
+      val prevUpBits = Reg(Bits(upReqWidth))
+      prevUpStall := io.memory.request.valid & !io.memory.request.ready
+      prevUpBits := upReqBits
+      DitDahA1Formal.assumeActive(!prevUpStall | io.memory.request.valid, "axi_assume_mem_req_valid_stable")
+      DitDahA1Formal.assumeActive(!prevUpStall | (upReqBits === prevUpBits), "axi_assume_mem_req_bits_stable")
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(io.memory.request.ready === (state === 0.U(3)), "axi_mem_req_ready_idle_only")
+      DitDahA1Formal.assertActive(!(ar.valid & aw.valid), "axi_ar_aw_mutually_exclusive")
+      DitDahA1Formal.assertActive(!(ar.valid & w.valid), "axi_ar_w_mutually_exclusive")
+      DitDahA1Formal.assertActive(!ar.valid | (ar.bits.burst === 1.U(2)), "axi_ar_burst_incr")
+      DitDahA1Formal.assertActive(!aw.valid | (aw.bits.burst === 1.U(2)), "axi_aw_burst_incr")
+      DitDahA1Formal.assertActive(b.ready === (state === 3.U(3)), "axi_b_ready_wait_write_only")
+      if !parameter.enableLineRefill then
+        DitDahA1Formal.assertActive(r.ready === (state === 2.U(3)), "axi_r_ready_wait_read_only")
+      else
+        DitDahA1Formal.assertActive(r.ready === ((state === 2.U(3)) | (state === 6.U(3))), "axi_r_ready_wait_read_or_drain")
+      if !parameter.vectorReadBursts then
+        DitDahA1Formal.assertActive(!w.valid | w.bits.last, "axi_scalar_w_always_last")
+      val arPay = ar.bits.addr.asBits ## ar.bits.id.asBits ## ar.bits.len.asBits ##
+        ar.bits.size.asBits ## ar.bits.burst.asBits ## ar.bits.lock.asBits ##
+        ar.bits.cache.asBits ## ar.bits.prot.asBits ## ar.bits.qos.asBits
+      val awPay = aw.bits.addr.asBits ## aw.bits.id.asBits ## aw.bits.len.asBits ##
+        aw.bits.size.asBits ## aw.bits.burst.asBits ## aw.bits.lock.asBits ##
+        aw.bits.cache.asBits ## aw.bits.prot.asBits ## aw.bits.qos.asBits
+      val wPay = w.bits.data.asBits ## w.bits.strb.asBits ## w.bits.last.asBits
+      val respPay = io.memory.response.bits.data.asBits ## io.memory.response.bits.tag.asBits ##
+        io.memory.response.bits.fault.asBits ## io.memory.response.bits.last.asBits
+      DitDahA1Formal.assertDecoupledStable(ar.valid, ar.ready, arPay, arPay.width, "axi_ar_stable")
+      DitDahA1Formal.assertDecoupledStable(aw.valid, aw.ready, awPay, awPay.width, "axi_aw_stable")
+      DitDahA1Formal.assertDecoupledStable(w.valid, w.ready, wPay, wPay.width, "axi_w_stable")
+      if !parameter.vectorReadBursts then
+        DitDahA1Formal.assertDecoupledStable(io.memory.response.valid, io.memory.response.ready, respPay, respPay.width, "axi_mem_resp_stable")
+      // Failed SC without eligibility returns 1 immediately without touching AXI channels.
+      val scIneligible = io.memory.request.valid & io.memory.request.ready &
+        io.memory.request.bits.atomic & (io.memory.request.bits.atomicOperation === 3.U(5)) &
+        !io.memory.request.bits.scEligible &
+        (if parameter.enableZicbom then io.memory.request.bits.cacheOperation =/= 3.U(2) else true.B)
+      val prevScIneligible = RegInit(false.B)
+      prevScIneligible := scIneligible
+      DitDahA1Formal.assertActive(
+        !prevScIneligible | ((state === 4.U(3)) & io.memory.response.valid & !io.memory.response.bits.fault &
+          (io.memory.response.bits.data === 1.U(64)) & !ar.valid & !aw.valid & !w.valid),
+        "axi_sc_ineligible_local_fail"
+      )
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(ar.valid & ar.ready, "axi_cover_ar_fire")
+      DitDahA1Formal.coverActive(aw.valid & aw.ready, "axi_cover_aw_fire")
+      DitDahA1Formal.coverActive(b.valid & b.ready, "axi_cover_b_fire")
+      DitDahA1Formal.coverActive(r.valid & r.ready & r.bits.last, "axi_cover_r_last_fire")
+      DitDahA1Formal.coverActive(
+        io.memory.response.valid & io.memory.response.ready & !io.memory.response.bits.fault,
+        "axi_cover_resp_ok"
+      )
+      DitDahA1Formal.coverActive(
+        io.memory.response.valid & io.memory.response.ready & io.memory.response.bits.fault,
+        "axi_cover_resp_fault"
+      )
+      if parameter.enableA then
+        DitDahA1Formal.coverActive(ar.valid & ar.ready & ar.bits.lock, "axi_cover_exclusive_ar")

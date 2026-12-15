@@ -239,3 +239,137 @@ object DitDahA1BitManip:
       isBclr, isBset, isBinv, isBext,
       specialHit, specialData.asUInt
     )
+
+class DitDahA1BitManipUnitIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  val clock = Flipped(Clock())
+  val reset = Flipped(Reset())
+  val instruction = Flipped(UInt(32))
+  val operation = Flipped(UInt(DitDahA1Isa.operationBits))
+  val operand1 = Flipped(UInt(64))
+  val operand2 = Flipped(UInt(64))
+  val exCtrl = Aligned(UInt(DitDahA1BitManip.ctrlBits))
+  val specialHit = Aligned(Bool())
+  val specialVal = Aligned(UInt(64))
+  val slowBm = Aligned(Bool())
+
+@generator
+object DitDahA1BitManipUnit
+    extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1BitManipUnitIO, DitDahA1UnitProbe]:
+  override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1BitManipUnit"
+  def architecture(parameter: DitDahA1Parameter) =
+    val io = summon[Interface[DitDahA1BitManipUnitIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val ctrl = DitDahA1BitManip.encodeCtrl(parameter, io.instruction.asBits, io.operation)
+    val pkt = Wire(new IssuedPacket(parameter))
+    pkt.operand1 := io.operand1
+    pkt.operand2 := io.operand2
+    pkt.operand3.foreach(_ := 0.U(parameter.floatingPointBits))
+    pkt.decoded.instruction.pc := 0.U(64)
+    pkt.decoded.instruction.instruction := io.instruction
+    pkt.decoded.instruction.length := 4.U(3)
+    pkt.decoded.instruction.tag := 0.U(8)
+    pkt.decoded.instruction.fault := false.B
+    pkt.decoded.instruction.cause := 0.U(64)
+    pkt.decoded.instruction.tval := 0.U(64)
+    pkt.decoded.instruction.predictedTaken := false.B
+    pkt.decoded.instruction.predictedPc.foreach(_ := 0.U(64))
+    pkt.decoded.instruction.predictedHistory.foreach(_ := 0.U(20))
+    pkt.decoded.instruction.guestValue.foreach(_ := 0.U(62))
+    pkt.decoded.instruction.implicitRead.foreach(_ := false.B)
+    pkt.decoded.instruction.gva.foreach(_ := false.B)
+    pkt.decoded.operation := io.operation
+    pkt.decoded.functionCode.foreach(_ := (io.instruction.asBits.bit(30).asBits ## io.instruction.asBits.bits(14, 12)).asUInt)
+    pkt.decoded.rs1 := io.instruction.asBits.bits(19, 15).asUInt
+    pkt.decoded.rs2 := io.instruction.asBits.bits(24, 20).asUInt
+    pkt.decoded.rd := io.instruction.asBits.bits(11, 7).asUInt
+    pkt.decoded.usesRs1 := true.B
+    pkt.decoded.usesRs2 := true.B
+    pkt.decoded.writesRd := true.B
+    pkt.decoded.serializing := false.B
+    pkt.decoded.immediate := 0.U(64)
+    pkt.decoded.exCtrl := ctrl
+    pkt.decoded.floating.foreach(_ := false.B)
+    pkt.decoded.fpWrite.foreach(_ := false.B)
+    pkt.decoded.vector.foreach(_ := false.B)
+
+    val bm = DitDahA1BitManip.decodeAndSpecial(parameter, pkt)
+    val slow = DitDahA1BitManip.isSlowCtrl(ctrl)
+    io.exCtrl := ctrl
+    io.specialHit := bm.specialHit
+    io.specialVal := bm.specialVal
+    io.slowBm := slow
+
+    DitDahA1Formal.safety(parameter):
+      val ctrlBits = ctrl.asBits
+      val kind = ctrlBits.bits(28, 25).asUInt
+      // Primary bitmanip category flags are mutually exclusive (at most 1 hot).
+      val catFlags = Seq(
+        bm.zbaAdd, bm.isSlliUw,
+        bm.isAndn, bm.isOrn, bm.isXnor,
+        bm.isMin, bm.isMinu, bm.isMax, bm.isMaxu,
+        bm.isRol, bm.isRor, bm.isRolw, bm.isRorw, bm.isRori, bm.isRoriw,
+        bm.isBclr, bm.isBset, bm.isBinv, bm.isBext,
+        bm.specialHit
+      )
+      val catSum = catFlags.map(f => (0.B(4) ## f.asBits).asUInt).reduce((x, y) => (x + y).asBits.bits(4, 0).asUInt)
+      DitDahA1Formal.assertActive(catSum <= 1.U(5), "bm_ctrl_categories_onehot0")
+      // Zba shift-amount flags are mutually exclusive and imply zbaAdd.
+      val shSum = Seq(bm.zbaSh1, bm.zbaSh2, bm.zbaSh3).map(f => (0.B(1) ## f.asBits).asUInt).reduce((x, y) => (x + y).asBits.bits(1, 0).asUInt)
+      DitDahA1Formal.assertActive(shSum <= 1.U(2), "bm_zba_shift_onehot0")
+      DitDahA1Formal.assertActive(!(bm.zbaUw | bm.zbaSh1 | bm.zbaSh2 | bm.zbaSh3) | bm.zbaAdd, "bm_zba_subflags_imply_add")
+      // specialHit <-> kind != 0, and isSlowCtrl exactness.
+      DitDahA1Formal.assertActive(bm.specialHit === (kind =/= 0.U(4)), "bm_special_hit_matches_kind")
+      val expectedSlow = ((kind >= 1.U(4)) & (kind <= 6.U(4))) | ((kind >= 12.U(4)) & (kind <= 14.U(4)))
+      DitDahA1Formal.assertActive(slow === expectedSlow, "bm_slow_ctrl_exact")
+      DitDahA1Formal.assertActive(bm.specialHit | (bm.specialVal === 0.U(64)), "bm_special_val_zero_when_inactive")
+
+      val a = io.operand1.asBits
+      val b = io.operand2.asBits
+      if parameter.enableZbb then
+        DitDahA1Formal.assertActive(!(kind === 1.U(4)) | (bm.specialVal <= 64.U(64)), "bm_clz_range")
+        DitDahA1Formal.assertActive(!(kind === 2.U(4)) | (bm.specialVal <= 64.U(64)), "bm_ctz_range")
+        DitDahA1Formal.assertActive(!(kind === 3.U(4)) | (bm.specialVal <= 64.U(64)), "bm_cpop_range")
+        DitDahA1Formal.assertActive(!(kind === 4.U(4)) | (bm.specialVal <= 32.U(64)), "bm_clzw_range")
+        DitDahA1Formal.assertActive(!(kind === 5.U(4)) | (bm.specialVal <= 32.U(64)), "bm_ctzw_range")
+        DitDahA1Formal.assertActive(!(kind === 6.U(4)) | (bm.specialVal <= 32.U(64)), "bm_cpopw_range")
+        DitDahA1Formal.assertActive(!((kind === 1.U(4)) & (io.operand1 === 0.U(64))) | (bm.specialVal === 64.U(64)), "bm_clz_zero")
+        DitDahA1Formal.assertActive(!((kind === 2.U(4)) & (io.operand1 === 0.U(64))) | (bm.specialVal === 64.U(64)), "bm_ctz_zero")
+        DitDahA1Formal.assertActive(!((kind === 3.U(4)) & (io.operand1 === 0.U(64))) | (bm.specialVal === 0.U(64)), "bm_cpop_zero")
+        DitDahA1Formal.assertActive(
+          !((kind === 3.U(4)) & (io.operand1 === BigInt("ffffffffffffffff", 16).U(64))) | (bm.specialVal === 64.U(64)),
+          "bm_cpop_all_ones"
+        )
+        DitDahA1Formal.assertActive(!((kind === 1.U(4)) & a.bit(63)) | (bm.specialVal === 0.U(64)), "bm_clz_msb_set")
+        DitDahA1Formal.assertActive(!((kind === 2.U(4)) & a.bit(0)) | (bm.specialVal === 0.U(64)), "bm_ctz_lsb_set")
+        val sextBRef = (a.bit(7).?(BigInt("ffffffffffffff", 16).B(56), 0.B(56)) ## a.bits(7, 0)).asUInt
+        val sextHRef = (a.bit(15).?(BigInt("ffffffffffff", 16).B(48), 0.B(48)) ## a.bits(15, 0)).asUInt
+        val zextHRef = (0.B(48) ## a.bits(15, 0)).asUInt
+        val rev8Ref = (0 until 8).map(i => a.bits(i * 8 + 7, i * 8)).reduce(_ ## _).asUInt
+        val orcBRef = (0 until 8).reverse.map(i => (a.bits(i * 8 + 7, i * 8) =/= 0.B(8)).?(255.B(8), 0.B(8))).reduce(_ ## _).asUInt
+        DitDahA1Formal.assertActive(!(kind === 7.U(4)) | (bm.specialVal === sextBRef), "bm_sext_b_exact")
+        DitDahA1Formal.assertActive(!(kind === 8.U(4)) | (bm.specialVal === sextHRef), "bm_sext_h_exact")
+        DitDahA1Formal.assertActive(!(kind === 9.U(4)) | (bm.specialVal === zextHRef), "bm_zext_h_exact")
+        DitDahA1Formal.assertActive(!(kind === 10.U(4)) | (bm.specialVal === orcBRef), "bm_orc_b_exact")
+        DitDahA1Formal.assertActive(!(kind === 11.U(4)) | (bm.specialVal === rev8Ref), "bm_rev8_exact")
+      if parameter.enableZbc then
+        DitDahA1Formal.assertActive(!((kind === 12.U(4)) & ((io.operand1 === 0.U(64)) | (io.operand2 === 0.U(64)))) | (bm.specialVal === 0.U(64)), "bm_clmul_zero")
+        DitDahA1Formal.assertActive(!((kind === 12.U(4)) & (io.operand2 === 1.U(64))) | (bm.specialVal === io.operand1), "bm_clmul_by_one")
+        DitDahA1Formal.assertActive(!((kind === 14.U(4)) & (io.operand2 === 1.U(64))) | (bm.specialVal === 0.U(64)), "bm_clmulh_by_one")
+        DitDahA1Formal.assertActive(!((kind === 13.U(4)) & (io.operand2 === 1.U(64))) | (bm.specialVal === (0.B(63) ## a.bit(63).asBits).asUInt), "bm_clmulr_by_one")
+      if parameter.enableZicond then
+        val isNez = io.instruction.asBits.bit(13)
+        val czeroRef = (isNez === (b === 0.B(64))).?(io.operand1, 0.U(64))
+        DitDahA1Formal.assertActive(!(kind === 15.U(4)) | (bm.specialVal === czeroRef), "bm_czero_exact")
+
+    DitDahA1Formal.cover(parameter):
+      val kind = ctrl.asBits.bits(28, 25).asUInt
+      if parameter.enableZba then DitDahA1Formal.coverActive(bm.zbaAdd & bm.zbaSh3, "bm_cover_zba_sh3add")
+      if parameter.enableZbb then
+        DitDahA1Formal.coverActive((kind === 1.U(4)) & (io.operand1 =/= 0.U(64)), "bm_cover_zbb_clz")
+        DitDahA1Formal.coverActive((kind === 3.U(4)) & (bm.specialVal === 32.U(64)), "bm_cover_zbb_cpop_half")
+        DitDahA1Formal.coverActive(kind === 11.U(4), "bm_cover_zbb_rev8")
+      if parameter.enableZbc then DitDahA1Formal.coverActive((kind === 12.U(4)) & (bm.specialVal =/= 0.U(64)), "bm_cover_zbc_clmul")
+      if parameter.enableZbs then DitDahA1Formal.coverActive(bm.isBext, "bm_cover_zbs_bext")
+      if parameter.enableZicond then DitDahA1Formal.coverActive((kind === 15.U(4)) & (io.operand2 === 0.U(64)), "bm_cover_zicond_zero")

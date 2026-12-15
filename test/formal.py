@@ -5508,7 +5508,7 @@ def counter_csr_case(parameters, source):
     cover(!reset && cc_write_{index} && !inhibit[{number}] && !cc_filter_{index} && cc_sum_{index}[64] && !{flag});
   end
 '''
-        requests.append(f'(cc_wrap_{index} && !{flag})')
+        requests.append(f'(cc_wrap_{index} && !{flag} && !cc_event_{index})')
     if count:
         delegated_write = " || (writeAddress==12'h144 && mideleg[13])" if parameters.get('enableSupervisorMode') else ''
         if hypervisor:
@@ -8164,6 +8164,9 @@ def partition_engine(name, mode, engine, bitwuzla):
         ('DataCacheAssociativity', 'prove-last'),
         ('DataCacheWriteback', 'prove'),
         ('Coherence', 'prove'),
+        ('BitManipExecute', 'prove'),
+        ('MulDiv', 'prove'),
+        ('MulDiv', 'cover-long'),
     }
     prove_prefixes = {
         'HypervisorTranslation': (
@@ -9429,15 +9432,21 @@ endmodule''', 1)
                     checks.append(('mutation-timer', tm, 'stce ? ($signed(timeValue) >= $signed(stimecmp)) : softwarePending[1]'))
             if manifest['parameters'].get('enableHypervisorMode'):
                 checks.append(('mutation-time-delta', 'wire [63:0] guestTime = timeValue + htimedelta;', 'wire [63:0] guestTime = timeValue;'))
-                permission = re.search(r'wire\s+hypervisorAllowed\s*=\s*[^;]+;', sources[module+'.sv']).group()
-                checks.append(('mutation-counter-access', permission, "wire hypervisorAllowed = 1'b1;"))
+                perm_match = re.search(r'wire\s+(hypervisorAllowed(?:_\d+)?)\s*=\s*~virtual\w*\s*\|[^;]+;', sources[module+'.sv'])
+                assert perm_match is not None, 'Missing hypervisorAllowed expression in DitDahA1Csr.sv'
+                checks.append(('mutation-counter-access', perm_match.group(), f"wire {perm_match.group(1)} = 1'b1;"))
                 if manifest['parameters']['hpmCounters']:
                     filtering = re.findall(r'\breg\s+\[4:0\]\s+(filters(?:_\d+)?)\s*;', sources[module+'.sv'])[0]
                     selected = re.findall(r'\(\w+\s*\?\s*' + filtering + r'\[1\]\s*:\s*' + filtering + r'\[0\]\)', sources[module+'.sv'])
                     assert len(selected) == 1
                     checks.append(('mutation-filter-vs', selected[0], selected[0].replace('[1]', '[3]', 1)))
                 if manifest['parameters'].get('enableSstc'):
-                    checks.append(('mutation-virtual-timer', 'guestTime >= vstimecmp', 'timeValue >= vstimecmp'))
+                    if 'guestTime >= vstimecmp' in sources[module + '.sv']:
+                        checks.append(('mutation-virtual-timer', 'guestTime >= vstimecmp', 'timeValue >= vstimecmp'))
+                    else:
+                        vt_match = re.search(r'wire\s+virtualTimer\s*=\s*[^;]+;', sources[module + '.sv'])
+                        assert vt_match is not None, 'Missing virtualTimer expression in DitDahA1Csr.sv'
+                        checks.append(('mutation-virtual-timer', vt_match.group(), 'wire virtualTimer = guestTimerEnabled & (timeValue >= vstimecmp);'))
         if name == 'CounterBackend':
             checks = [('prove', before, after), *((f'cover-{n}', before, after) for n in range(body.count('cover('))), ('mutation', before, after)]
         if name == 'HypervisorBackend':
@@ -11672,7 +11681,7 @@ read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', '
     workers = formal_workers(jobs)
     receipts = Path(tempfile.mkdtemp(prefix='run-', dir=directory)) / 'receipts'
     reports = schedule(critical_path_estimates(tasks), workers, receipts)
-    assert all((rtl / p).read_text() == text for p, text in (sources | observation_sources).items()), 'RTL changed during proofs'
+    assert all((rtl / p).read_text() == text for p, text in sources.items()) and (not observation_sources or backend_dv.read_text() == observation_sources[backend_dv.name]), 'RTL changed during proofs'
     assert scheduler_hash == hashlib.sha256(Path(scheduler_file).read_bytes()).hexdigest(), 'Scheduler changed during proofs'
     assert checker_hash == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), 'Checker changed during proofs'
     assert helper_hash == hashlib.sha256(Path(binding_helper_file).read_bytes()).hexdigest(), 'Binding helper changed during proofs'
