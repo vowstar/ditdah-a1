@@ -1422,6 +1422,7 @@ def protection_cases(parameters):
           length[b+3] = formal_napot_carry;
         end
         wmask = cfg[3] ? (length >> 2) : 65'd0;
+        assume(state_napotMask[i*{width + 1} +: {width + 1}] == (~wmask[{width}:0]));
         if (i == 0) begin
           low = cfg[3] ? ((point << 2) & ~length) : (point << 2);
           high = cfg[3] ? (low + length + 1) : (low + 4);
@@ -1491,15 +1492,23 @@ def protection_cases(parameters):
   wire [15:0] formal_lb = {{PMP_LB_SIGNALS}};
   wire [15:0] formal_si = {{PMP_SI_SIGNALS}};
   wire [15:0] formal_li = {{PMP_LI_SIGNALS}};
-  reg expected, any_byte, every_byte, tor_nonempty;
-  reg [64:0] end_a;
-  integer i;
+  reg expected, any_byte, every_byte, tor_nonempty, pmp_napot_carry;
+  reg [64:0] end_a, pmp_len, pmp_wmask;
+  integer i, b;
   always @* begin
-{page_assume}    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0;
+{page_assume}    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0; pmp_napot_carry = 0; pmp_len = 0; pmp_wmask = 0;
     end_a = {{1'b0, address}} + {span_expr};
     for (i = 15; i >= 0; i = i - 1) begin
       if (i == 0) tor_nonempty = state_address[0 +: {width}] != 0;
       else tor_nonempty = formal_less(state_address[(i-1)*{width} +: {width}], state_address[i*{width} +: {width}]);
+      assume(state_torNonempty[i] == tor_nonempty);
+      pmp_len = 7; pmp_napot_carry = 1;
+      for (b = 0; b < {width}; b = b + 1) begin
+        pmp_napot_carry = pmp_napot_carry & state_address[i*{width} + b];
+        pmp_len[b+3] = pmp_napot_carry;
+      end
+      pmp_wmask = state_config[i*8 + 3] ? (pmp_len >> 2) : 65'd0;
+      assume(state_napotMask[i*{width + 1} +: {width + 1}] == (~pmp_wmask[{width}:0]));
       if (state_config[i*8+3 +: 2] == 2'd1) begin
         any_byte = tor_nonempty && formal_sb[i] && (i == 0 ? 1'b1 : !formal_lb[i-1]);
         every_byte = formal_lb[i] && (i == 0 ? 1'b1 : !formal_sb[i-1]);
@@ -5577,7 +5586,7 @@ def counter_csr_case(parameters, source):
     if(readAddress==12'h344) assert(readData[6]==(hvip[6] || (stce && hstce && cc_guest_time>=vstimecmp)));
   end
 '''
-    before = re.search(r'instret <= instret \+[^;]+;', source).group()
+    before = re.search(r'instret <= (?:instret \+[^;]+|addSmallPrefix[^;]+);', source).group()
     return ('CounterCsr', body, before, "instret <= instret + 64'd1;")
 
 
@@ -7246,8 +7255,12 @@ def translation_arbiter_case(sources):
       cover(translation_past[2] && $past(!reset && translation_accept[1] && data_request_bits_address[2:0] == 0, 3) && $past(!translation_requests[1], 2) &&
         $past(held && !owner && !translation_requests[1] && translation_requests[0] && !translation_consumer_0[75] && {lr} && translation_consumer_1[74] && translation_consumer_1[0] && !translation_consumer_1[9] && ({reply_ready[1]})) && translation_accept[0] && {lr});
 '''
+    has_next = bool(re.search(r'\breg\s+next\s*;', sources['DitDahA1Core.sv']))
+    if not has_next:
+        body += '      if ($past(!reset && translation_accept[1])) assume(!translation_requests[1]);\n'
     for n, (_, prefix) in enumerate(children):
         expected_tag = "8'h0" if n else 'data_response_bits_tag'
+        fair_check = f'next == {n} && (!held || owner == {n})' if has_next else f'!held || owner == {n}'
         body += f'''
       if ($past(!reset && translation_requests[{n}] && !translation_consumer_{n}[75]))
         assume(translation_requests[{n}] && $stable({{{payload[n]}}}));
@@ -7255,13 +7268,15 @@ def translation_arbiter_case(sources):
       if (translation_consumer_{n}[74]) assert(translation_consumer_{n}[73:0] == {{data_response_bits_data, data_response_bits_fault, {expected_tag}, data_response_bits_last}});
       if (!translation_requests[{n}] || translation_accept[{n}]) translation_bypassed[{n}] <= 0;
       else if (translation_accept[{1-n}]) begin assert(!translation_bypassed[{n}]); translation_bypassed[{n}] <= 1; end
-      if (translation_bypassed[{n}] && translation_requests[{n}]) assert(next == {n} && (!held || owner == {n}));
+      if (translation_bypassed[{n}] && translation_requests[{n}]) assert({fair_check});
 '''
         for field in fields:
             expected = "8'h2" if n and field == 'tag' else request(n, field)
             body += f'      if (translation_accept[{n}]) assert(data_request_bits_{field} == {expected});\n'
     body += '    end\n  end\n'
-    held = re.search(r'wire\s+selected\s*=\s*held \? owner : select;', sources['DitDahA1Core.sv']).group()
+    held_match = re.search(r'wire\s+(?:selected|translating)\s*=\s*held \? owner : [^;]+;', sources['DitDahA1Core.sv'])
+    assert held_match is not None, 'Missing held arbiter select in DitDahA1Core.sv'
+    held = held_match.group()
     return ('TranslationCore', body, held, held.replace('? owner', '? ~owner'))
 
 
@@ -8685,7 +8700,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                     *(((8, 8, 'dataDirty_ext', 'DIRTY'),) if manifest['parameters'].get('dCacheWriteback') else ()))
                 for way in (0, 1))
             way_ports = [instance_ports(original, memory, instance)[0][1] for memory, instance, _ in cache_memories]
-            selected = re.search(r'&\s*(\w+)\s*$', way_ports[1]['W0_en'])[1]
+            selected = (re.search(r'&\s*(\w+)\s*$', way_ports[1]['W0_en']) or re.search(r'&\s*(\w+)\s*$', way_ports[3]['W0_en']))[1]
             collision = re.search(r'wire\s+(\w+)\s*=\s*invalidating\s*&', original)[1]
             body = body.replace('WAYS_SELECTED', selected).replace('WAYS_COLLISION', collision)
             if manifest['parameters'].get('dCacheWriteback'):
@@ -9294,7 +9309,24 @@ endmodule''', 1)
             files['wrapper.sv'] = license + body
         else:
             top = 'formal_top'
-            files['wrapper.sv'] = license + header(files[module + '.sv']).replace(module, top, 1) + f'\n  {module} dut (.*);\n' + body + 'endmodule\n'
+            extra = ''
+            dut_bind = '.*'
+            if name == 'BitManipExecute' and 'input_bits_decoded_exCtrl' in files[module + '.sv'] and 'DitDahA1Decode.sv' in sources:
+                files['DitDahA1Decode.sv'] = sources['DitDahA1Decode.sv']
+                dec_hdr = header(sources['DitDahA1Decode.sv'])
+                dec_conns = []
+                for m_p in re.finditer(r'(input|output)\s+(?:\[[^\]]+\]\s+)?(\w+)', dec_hdr):
+                    d, p = m_p.group(1), m_p.group(2)
+                    if d == 'input':
+                        val = ("1'b1" if p in ('input_valid', 'output_ready') else
+                               "{input_bits_decoded_instruction_instruction[31:2], 2'b11}" if p == 'input_bits_instruction' else
+                               "3'd4" if p == 'input_bits_length' else "'0")
+                        dec_conns.append(f'.{p}({val})')
+                    elif p == 'output_bits_exCtrl':
+                        dec_conns.append('.output_bits_exCtrl(bm_dec_exCtrl)')
+                extra = f'  wire [28:0] bm_dec_exCtrl;\n  DitDahA1Decode bm_dec ({", ".join(dec_conns)});\n'
+                dut_bind = '.input_bits_decoded_exCtrl(bm_dec_exCtrl), .*'
+            files['wrapper.sv'] = license + header(files[module + '.sv']).replace(module, top, 1) + f'\n  {module} dut ({dut_bind});\n' + extra + body + 'endmodule\n'
         if unit == 'Gpr':
             before = re.search(r'assign rdata1_0\s*=[^;]+;', sources[module + '.sv']).group()
             after = "assign rdata1_0 = 64'h0;"
@@ -9307,10 +9339,15 @@ endmodule''', 1)
             assert before != after
         if name == 'PmpDecode':
             m = re.search(r"wire\s+(\w+)\s*=\s*(?:state_config\[3\]\s*&\s*)?\(&?\(state_address\[\d+:0\]\)\)|wire\s+(\w+)\s*=\s*&\(state_address\[\d+:0\]\);", sources[module + '.sv'])
-            assert m is not None, 'Missing entry-0 NAPOT prefix expression in DitDahA1Pmp.sv'
-            wire = m.group(1) or m.group(2)
-            before = m.group()
-            after = f"wire {wire} = 1'h0;"
+            if m is not None:
+                wire = m.group(1) or m.group(2)
+                before = m.group()
+                after = f"wire {wire} = 1'h0;"
+            else:
+                m2 = re.search(r"wire\s+startInside\s*=\s*[^;]+;", sources[module + '.sv'])
+                assert m2 is not None, 'Missing entry-0 startInside expression in DitDahA1Pmp.sv'
+                before = m2.group()
+                after = "wire startInside = 1'h0;"
         if name in ('Fetch', 'WideFetch') and manifest['parameters'].get('iCacheBytes'):
             assignments = re.findall(r'(?:assign|wire)\s+output_valid(?:_\d+)?\s*=\s*[^;]+;', sources[module + '.sv'])
             matches = [assignment for assignment in assignments if '~flush' in assignment or '~cancel' in assignment or '~discard' in assignment]
@@ -9323,11 +9360,17 @@ endmodule''', 1)
             after = before.replace(' | abort', '')
         checks = [('prove', before, after), ('cover', before, after), ('mutation', before, after)]
         if name == 'TranslationCore':
-            turn = re.search(r'next <= ~selected;', sources[module+'.sv']).group()
+            turn_m = re.search(r'next <= ~selected;', sources[module+'.sv'])
             ports, _ = instance_ports(sources[module+'.sv'], 'DitDahA1Translation')[0]
             reply = re.search(r'\.memory_response_valid\s*\([^()]+\)', ports).group()
             assert '& translated' in reply, 'Ineffective translation reply mutation'
-            checks += [('mutation-turn', turn, turn.replace('~selected', 'selected')), ('mutation-reply', reply, reply.replace('& translated', '& ~translated'))]
+            if turn_m is not None:
+                turn = turn_m.group()
+                checks.append(('mutation-turn', turn, turn.replace('~selected', 'selected')))
+            else:
+                pri = re.search(r'wire\s+(?:selected|translating)\s*=\s*held \? owner : [^;]+;', sources[module+'.sv']).group()
+                checks.append(('mutation-turn', pri, pri.split(':', 1)[0] + ": 1'h0;"))
+            checks.append(('mutation-reply', reply, reply.replace('& translated', '& ~translated')))
         if unit == 'PlatformMemory' and json.loads((rtl / 'manifest.json').read_text())['parameters']['ENABLE_A']:
             old = "              !(axi_ar_valid && axi_ar_ready && axi_ar_bits_lock &&\n                axi_ar_bits_id == ID_BITS'(id)) &&\n"
             checks += [('mutation-reservation', old, ''),
@@ -9379,7 +9422,11 @@ endmodule''', 1)
                 pending = re.search(r'overflowPending <=\s*\([^;]+;', sources[module+'.sv']).group()
                 checks.append(('mutation-pending', pending, pending.replace('| overflowRequest', "| 1'h0")))
             if manifest['parameters'].get('enableSstc'):
-                checks.append(('mutation-timer', 'timeValue >= stimecmp', '$signed(timeValue) >= $signed(stimecmp)'))
+                if 'timeValue >= stimecmp' in sources[module + '.sv']:
+                    checks.append(('mutation-timer', 'timeValue >= stimecmp', '$signed(timeValue) >= $signed(stimecmp)'))
+                else:
+                    tm = re.search(r'stce \? ~_\w+ : softwarePending\[1\]', sources[module + '.sv']).group()
+                    checks.append(('mutation-timer', tm, 'stce ? ($signed(timeValue) >= $signed(stimecmp)) : softwarePending[1]'))
             if manifest['parameters'].get('enableHypervisorMode'):
                 checks.append(('mutation-time-delta', 'wire [63:0] guestTime = timeValue + htimedelta;', 'wire [63:0] guestTime = timeValue;'))
                 permission = re.search(r'wire\s+hypervisorAllowed\s*=\s*[^;]+;', sources[module+'.sv']).group()

@@ -208,12 +208,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val barePending = Option.when(fastBareMode)(RegInit(false.B))
     val bareCheck = barePending.map(_ & (state === 1.U(stateBits))).getOrElse(false.B)
     val bareFastIssue = Wire(Bool()); bareFastIssue := false.B
-    val pmpAnyLocked: Referable[Bool] = if parameter.pmpEntries == 0 then false.B else
-      var cur: Seq[Referable[Bool]] = (0 until parameter.pmpEntries).map(i =>
-        io.pmp.get.config.asBits.bit(i * 8 + 7) | (io.pmp.get.config.asBits.bits(i * 8 + 4, i * 8 + 3) =/= 0.B(2)))
-      while cur.size > 1 do
-        cur = cur.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq
-      cur.head
+    val pmpAnyLocked: Referable[Bool] = if parameter.pmpEntries == 0 then false.B else io.pmp.get.anyActive
     val fastCacheable64 = DitDahA1Memory.dataCacheable(parameter, (inputAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
     val fastCacheable8 = DitDahA1Memory.dataCacheable(parameter, (inputAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
     val heldAddress = physicalAddress.map(a => if cacheBlocks then
@@ -374,7 +369,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val alias = (0 until 2).map(n => pending.get(n) & (owner.get =/= n.U(1)) &
         (address.map(_(n)).getOrElse(packets(n).address.asBits.bits(63, 3).asUInt) === heldAddress.asBits.bits(63, 3).asUInt)).reduce(_ | _)
       val allowed = (0 until 2).map(n => (owner.get === n.U(1)) & effect.get(n)).reduce(_ | _)
-      val bareCanIssue = !bareCheck | (!denied & (initialState === 1.U(stateBits)))
+      val bareCanIssue = !bareCheck
       cancelledWire := cancelled
       aliasWire := alias
       allowedWire := allowed
@@ -450,7 +445,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val normalScElig = scEligible.getOrElse(false.B)
     request.bits.scEligible := (if fastBareMode then bareFastIssue.?(inputScElig, normalScElig) else normalScElig)
     request.bits.wide.foreach(_ := false.B)
-    request.bits.refillSize := (if fastBareMode then bareFastIssue.?(fastGrant, bareCheck.?(initialGrant, refillSize.getOrElse(0.U(3)))) else refillSize.getOrElse(0.U(3)))
+    request.bits.refillSize := (if fastBareMode then bareFastIssue.?(fastGrant, refillSize.getOrElse(0.U(3))) else refillSize.getOrElse(0.U(3)))
     request.bits.pbmt.foreach(_ := (if fastBareMode then bareFastIssue.?(0.U(2), pbmt.get) else pbmt.get))
     request.bits.debug.foreach(_ := (if fastBareMode then bareFastIssue.?(io.debugMode.get, debugOrigin.get) else debugOrigin.get))
     response.ready := state === 2.U(stateBits)
@@ -538,12 +533,13 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       state := (if parameter.enableTranslation then 4.U(stateBits) else initialState)
       if fastBareMode then
         val bareAdmit = io.bare.get & !io.input.bits.instruction.fault & !misaligned & !inputSplit & !inputBlock & !io.cancel.get & !poisoned.get
+        val bareNoPmpNeeded = (io.privilege === 3.U(2)) & !pmpAnyLocked
         when(bareAdmit) {
           physicalAddress.get := inputAddress
           pbmt.foreach(_ := 0.U(2))
           scEligible.foreach(_ := inputScElig)
-          barePending.get := !bareFastIssue
-          when(bareFastIssue) { refillSize.foreach(_ := fastGrant) }
+          barePending.get := !bareFastIssue & !bareNoPmpNeeded
+          when(bareFastIssue | bareNoPmpNeeded) { refillSize.foreach(_ := fastGrant) }
           state := 1.U(stateBits)
         }
       if parameter.pmpEntries != 0 && !parameter.enableTranslation then
@@ -789,7 +785,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
 
       val stMask8 = ldReqMask
       val stData64 = (current.storeData << (ldOff.asBits ## 0.B(3)).asUInt).asBits.bits(63, 0).asUInt
-      val stLineAllocVal = (if fastBareMode then bareCheck.?(initialGrant, refillSize.getOrElse(0.U(3))) else refillSize.getOrElse(0.U(3))) === 6.U(3)
+      val stLineAllocVal = refillSize.getOrElse(0.U(3)) === 6.U(3)
 
       // Only ordinary cacheable loads with zero STLF overlap may bypass a non-empty store buffer.
       val demandIssueNormal = normalReqValidWire & !stBufEligible &

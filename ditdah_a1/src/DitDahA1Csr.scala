@@ -869,21 +869,34 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             (hiLt | (hiEq & loLt), hiEq & loEq)
           }.toIndexedSeq
         !cur.head._1
+      val stimeExpired = if parameter.enableSupervisorMode && parameter.enableSstc then ge64Prefix(effectiveTime, stimecmp.get) else false.B
+      val stimeExpiredReg = Option.when(parameter.enableSupervisorMode && parameter.enableSstc)(RegInit(false.B))
+      stimeExpiredReg.foreach(_ := stimeExpired & !(io.write & (writeAddress === 0x14d.U(12))))
       val supervisorLevels = if parameter.enableSupervisorMode then
         val software = softwarePending.get.asBits
-        val timer = if parameter.enableSstc then stce.get.?(ge64Prefix(effectiveTime, stimecmp.get), software.bit(1)) else software.bit(1)
+        val timer = if parameter.enableSstc then stce.get.?(stimeExpired, software.bit(1)) else software.bit(1)
         val supExt = software.bit(2) | hwSeip
         mipSwSeipWire := software.bit(2)
         0.B(4) ## supExt.asBits ## 0.B(3) ## timer.asBits ## 0.B(3) ## software.bits(0, 0) ## 0.B(1)
       else 0.B(14)
+      val supervisorLevelsIrq = if parameter.enableSupervisorMode && parameter.enableSstc then
+        val software = softwarePending.get.asBits
+        val timer = stce.get.?(stimeExpiredReg.get, software.bit(1))
+        val supExt = software.bit(2) | hwSeip
+        0.B(4) ## supExt.asBits ## 0.B(3) ## timer.asBits ## 0.B(3) ## software.bits(0, 0) ## 0.B(1)
+      else supervisorLevels
       val virtualTimer = guestTimerEnabled & ge64Prefix(guestTime, vstimecmp.getOrElse(0.U(64)))
+      val vstimeExpiredReg = Option.when(parameter.enableHypervisorMode && parameter.enableSstc)(RegInit(false.B))
+      vstimeExpiredReg.foreach(_ := virtualTimer & !(io.write & ((writeAddress === 0x24d.U(12)) | (writeAddress === 0x605.U(12)))))
       val pending = machineLevels | supervisorLevels | hvip.getOrElse(0.U(14)).asBits |
         virtualTimer.?(64.B(14), 0.B(14)) | (overflowPending.getOrElse(false.B).asBits ## 0.B(13))
+      val irqPending = machineLevels | supervisorLevelsIrq | hvip.getOrElse(0.U(14)).asBits |
+        (guestTimerEnabled & vstimeExpiredReg.getOrElse(virtualTimer)).?(64.B(14), 0.B(14)) | (overflowPending.getOrElse(false.B).asBits ## 0.B(13))
       mipPendingWire := pending
       val pendingRmw = (pending.bits(13, 10) ## mipSwSeipWire.asBits ## pending.bits(8, 0)).asUInt
       val mask = if parameter.enableSupervisorMode then mideleg.get.asBits.bits(13, 0) else 0.B(14)
       val supervisorCsrMask = mask & (if parameter.enableHypervisorMode then 0x3bbb.B(14) else 0x3fff.B(14))
-      val active = enables.asBits & pending
+      val active = enables.asBits & irqPending
       val machinePending = active & (mask ^ 0x3fff.B(14))
       val guestMask = hideleg.getOrElse(0.U(64)).asBits.bits(13, 0)
       val supervisorPending = active & mask & (guestMask ^ 0x3fff.B(14))
@@ -947,14 +960,26 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       }
     if parameter.pmpEntries != 0 then
       val width = parameter.physicalAddressBits - 2
+      val maskWidth = width + 1
+      val allOnesMask = ((BigInt(1) << maskWidth) - 1).U(maskWidth)
       val config = Seq.fill(parameter.pmpEntries)(RegInit(0.U(6)))
       val address = Seq.fill(parameter.pmpEntries)(RegInit(0.U(width)))
+      val napotMask = Seq.fill(parameter.pmpEntries)(RegInit(allOnesMask))
+      val torNonempty = RegInit(0.U(parameter.pmpEntries))
+      val anyActive = RegInit(false.B)
       val encoded = config.map(value => (value.asBits.bits(5, 5) ## 0.B(2) ## value.asBits.bits(4, 0)).asUInt)
       io.pmp.get.config := encoded.reverse.map(_.asBits).reduce(_ ## _).asUInt
       io.pmp.get.address := address.reverse.map(_.asBits).reduce(_ ## _).asUInt
+      io.pmp.get.napotMask := napotMask.reverse.map(_.asBits).reduce(_ ## _).asUInt
+      io.pmp.get.torNonempty := torNonempty
+      io.pmp.get.anyActive := anyActive
       val cfgCsr = (readAddress.asBits.bits(11, 4) === 0x3a.B(8)) & !readAddress.asBits.bit(0)
       val addrCsr = (readAddress >= 0x3b0.U(12)) & (readAddress < 0x3f0.U(12))
       when(cfgCsr | addrCsr) { implementedLegal := true.B }
+      val nextCfg = Wire(Vec(parameter.pmpEntries, UInt(6)))
+      val nextAddr = Wire(Vec(parameter.pmpEntries, UInt(width)))
+      val wrCfg = Wire(Vec(parameter.pmpEntries, Bool()))
+      val wrAddr = Wire(Vec(parameter.pmpEntries, Bool()))
       for index <- config.indices do
         val slot = index % 8
         val csr = 0x3a0 + (index / 8) * 2
@@ -966,13 +991,33 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             io.readData := encoded.slice(index, index + 8).reverse.map(_.asBits).reduce(_ ## _).asUInt
           }
         when(readAddress === (0x3b0 + index).U(12)) { io.readData := address(index) }
-        when(io.write & (writeAddress === csr.U(12)) & !locked) {
-          val value = io.writeData.asBits.bits(slot * 8 + 7, slot * 8)
-          config(index) := (value.bits(7, 7) ## (value.bits(4, 0) & value.bit(0).?(31.B(5), 29.B(5)))).asUInt
+        val wCfg = io.write & (writeAddress === csr.U(12)) & !locked
+        val wAddr = io.write & (writeAddress === (0x3b0 + index).U(12)) & !locked & !predecessorLocked
+        val value = io.writeData.asBits.bits(slot * 8 + 7, slot * 8)
+        val newCfg = (value.bits(7, 7) ## (value.bits(4, 0) & value.bit(0).?(31.B(5), 29.B(5)))).asUInt
+        val newAddr = io.writeData.asBits.bits(width - 1, 0).asUInt
+        wrCfg(index) := wCfg
+        wrAddr(index) := wAddr
+        nextCfg(index) := wCfg.?(newCfg, config(index))
+        nextAddr(index) := wAddr.?(newAddr, address(index))
+        when(wCfg) { config(index) := newCfg }
+        when(wAddr) { address(index) := newAddr }
+        when(wCfg | wAddr) {
+          napotMask(index) := DitDahA1Pmp.napotCmpMask(0.B(1) ## nextAddr(index).asBits, nextCfg(index).asBits.bit(3)).asUInt
         }
-        when(io.write & (writeAddress === (0x3b0 + index).U(12)) & !locked & !predecessorLocked) {
-          address(index) := io.writeData.asBits.bits(width - 1, 0).asUInt
-        }
+      val anyWrAddr = (0 until parameter.pmpEntries).map[Referable[Bool]](wrAddr(_)).reduce(_ | _)
+      val anyWrCfg = (0 until parameter.pmpEntries).map[Referable[Bool]](wrCfg(_)).reduce(_ | _)
+      when(anyWrAddr) {
+        torNonempty := (0 until parameter.pmpEntries).reverse.map { i =>
+          val ne = if i == 0 then nextAddr(0) =/= 0.U(width) else nextAddr(i - 1) < nextAddr(i)
+          ne.asBits
+        }.reduce(_ ## _).asUInt
+      }
+      when(anyWrCfg) {
+        anyActive := (0 until parameter.pmpEntries).map { i =>
+          nextCfg(i).asBits.bit(5) | (nextCfg(i).asBits.bits(4, 3) =/= 0.B(2))
+        }.reduce(_ | _)
+      }
     val machineContextAllowed = if contextControl then (privilege === 3.U(2)) | machineStateen.get(0).asBits.bit(0) else true.B
     val guestContextAllowed = if contextControl then !virtualMode | hypervisorStateen.get(0).asBits.bit(0) else true.B
     io.triggerCsr.foreach { tc =>

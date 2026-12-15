@@ -91,23 +91,28 @@ object DitDahA1Alu:
     val resOr = (a.asBits | bitEffB).asUInt
     val resAnd = (a.asBits & bitEffB).asUInt
 
-    val alu = Wire(UInt(64))
-    alu := mainAdd
-    when(funct3 === 1.B(3)) { alu := leftShifted }
-    when((funct3 === 2.B(3)) | (funct3 === 3.B(3))) { alu := lessThan.asBits.asUInt }
-    when(funct3 === 4.B(3)) { alu := resXor }
-    when(funct3 === 5.B(3)) { alu := rightShifted }
-    when(funct3 === 6.B(3)) { alu := resOr }
-    when(funct3 === 7.B(3)) { alu := resAnd }
-    when(bm.zbaAdd) { alu := mainAdd }
-    when(bm.isSlliUw) { alu := leftShifted }
-    when(isMinMax) { alu := minMaxVal }
-    when(isRot64 | isRotWord) { alu := rotOut }
-    when(bm.isBext) { alu := (0.B(63) ## rightShifted.asBits.bit(0).asBits).asUInt }
-    when(bm.isBclr) { alu := resAnd }
-    when(bm.isBset) { alu := resOr }
-    when(bm.isBinv) { alu := resXor }
-    when(bm.specialHit) { alu := bm.specialVal }
+    val bmOverride = bm.zbaAdd | bm.isSlliUw | isMinMax | isRot64 | isRotWord | bm.isBext | bm.isBclr | bm.isBset | bm.isBinv | bm.specialHit
+    val selAdd = bm.zbaAdd | (!bmOverride & (funct3 === 0.B(3)))
+    val selLsh = bm.isSlliUw | (!bmOverride & (funct3 === 1.B(3)))
+    val selSlt = !bmOverride & ((funct3 === 2.B(3)) | (funct3 === 3.B(3)))
+    val selXor = bm.isBinv | (!bmOverride & (funct3 === 4.B(3)))
+    val selRsh = !bmOverride & (funct3 === 5.B(3))
+    val selOr  = bm.isBset | (!bmOverride & (funct3 === 6.B(3)))
+    val selAnd = bm.isBclr | (!bmOverride & (funct3 === 7.B(3)))
+    val selRot = isRot64 | isRotWord
+    val alu = (
+      selAdd.?(mainAdd.asBits, 0.B(64)) |
+      selLsh.?(leftShifted.asBits, 0.B(64)) |
+      selSlt.?(0.B(63) ## lessThan.asBits, 0.B(64)) |
+      selXor.?(resXor.asBits, 0.B(64)) |
+      selRsh.?(rightShifted.asBits, 0.B(64)) |
+      selOr.?(resOr.asBits, 0.B(64)) |
+      selAnd.?(resAnd.asBits, 0.B(64)) |
+      isMinMax.?(minMaxVal.asBits, 0.B(64)) |
+      selRot.?(rotOut.asBits, 0.B(64)) |
+      bm.isBext.?(0.B(63) ## rightShifted.asBits.bit(0).asBits, 0.B(64)) |
+      bm.specialHit.?(bm.specialVal.asBits, 0.B(64))
+    ).asUInt
 
     val sextWord = word | isRotWord
     val aluFinal = sextWord.?((alu.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## alu.asBits.bits(31, 0)).asUInt, alu)
@@ -211,7 +216,8 @@ object DitDahA1Alu:
     fake.decoded.floating.foreach(_ := false.B)
     fake.decoded.fpWrite.foreach(_ := false.B)
     fake.decoded.vector.foreach(_ := false.B)
-    fake.decoded.functionCode.foreach(_ := (insnWord.asBits.bits(30, 30) ## insnWord.asBits.bits(14, 12)).asUInt)
+    val lateInsn32 = if parameter.enableC then (len === 2.U(3)).?(DitDahA1Compressed(insnWord, parameter), insnWord.asBits) else insnWord.asBits
+    fake.decoded.functionCode.foreach(_ := (lateInsn32.bits(30, 30) ## lateInsn32.bits(14, 12)).asUInt)
     fake.decoded.instruction.guestValue.foreach(_ := 0.U(62))
     fake.decoded.instruction.implicitRead.foreach(_ := false.B)
     fake.decoded.instruction.gva.foreach(_ := false.B)
@@ -234,8 +240,9 @@ object DitDahA1Alu:
     fake.decoded.serializing := false.B
     fake.decoded.rd := insnWord.asBits.bits(11, 7).asUInt
     fake.decoded.immediate := imm
+    fake.decoded.exCtrl := DitDahA1BitManip.encodeCtrl(parameter, lateInsn32, op)
     val (aluVal, _, _) = apply(parameter, fake)
-    val fn = insnWord.asBits.bits(14, 12).asUInt
+    val fn = lateInsn32.bits(14, 12).asUInt
     val eq = a === b
     val ltU = a < b
     val ltS = (a.asBits.bit(63) =/= b.asBits.bit(63)).?(a.asBits.bit(63), ltU)

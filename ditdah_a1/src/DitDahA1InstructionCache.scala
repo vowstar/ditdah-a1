@@ -91,8 +91,8 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     }.getOrElse(up.request.bits)
     val promote = pendingValid.map(_ => pendingPromote | directAccept).getOrElse(accepted)
     val localLookupHit = Wire(Bool())
-    val readArray = pendingValid.map(pv => (pv & (idle | readAhead)) | (accepted & !pv & (idle | readAhead))).getOrElse(
-      if parameter.fastFetchLocal then up.request.valid & (idle | (!killed & (localLookupHit | completeResponse))) else accepted)
+    val readArray = pendingValid.map(pv => (pv | up.request.valid) & (idle | lookup | completeResponse)).getOrElse(
+      up.request.valid & (idle | lookup | completeResponse))
     val cancel = io.cancel | io.invalidate
     io.discardedPending.foreach(_ := pendingValid.get & cancel)
     val pendingWide = pending.map(_ => Reg(Bool()))

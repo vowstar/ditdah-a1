@@ -2237,12 +2237,13 @@ object DitDahA1ChiHnf
           wDirty    := pocDirDirty.get(m)
           wUnique   := pocDirUnique.get(m)
         }
-      sramWrEn.get   := anyWr
+      val sramWrFire = anyWr & !allocReqFire
+      sramWrEn.get   := sramWrFire
       sramWrSet.get  := wSet
       sramWrWay.get  := wWay
       sramWrData.get := (wTag.asBits ## wSharers ## wHasOwner.asBits ## wOwner.asBits ## wDirty.asBits ## wUnique.asBits).asUInt
       val wrSetMask = (0 until dirCount).reverse.map(s => (wSet === s.U(dirIdxW)).asBits).reduce(_ ## _)
-      when(anyWr) {
+      when(sramWrFire) {
         for w <- 0 until dirWays do
           when(wWay === w.U(dirWayW)) {
             sramValidVec.get(w) := wValid.?(sramValidVec.get(w) | wrSetMask, sramValidVec.get(w) & ~wrSetMask)
@@ -2338,7 +2339,7 @@ object DitDahA1ChiHnf
             }
           }
         }.otherwise {
-          when(anyWr & (wrPoc === m.U(pocIdxW))) {
+          when(sramWrFire & (wrPoc === m.U(pocIdxW))) {
             pocDirWrPend.get(m) := false.B
           }
         }

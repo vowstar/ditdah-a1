@@ -135,6 +135,9 @@ class TranslationPort(parameter: DitDahA1Parameter) extends Bundle:
 class PmpState(parameter: DitDahA1Parameter) extends Bundle:
   val config = Aligned(UInt(parameter.pmpEntries * 8))
   val address = Aligned(UInt(parameter.pmpEntries * (parameter.physicalAddressBits - 2)))
+  val napotMask = Aligned(UInt(parameter.pmpEntries * (parameter.physicalAddressBits - 1)))
+  val torNonempty = Aligned(UInt(parameter.pmpEntries))
+  val anyActive = Aligned(Bool())
 
 class HpmExternalEvents extends Bundle:
   val iCacheMiss = Aligned(Bool())
@@ -204,6 +207,7 @@ class DecodedPacket(parameter: DitDahA1Parameter) extends Bundle:
   val serializing = Aligned(Bool())
   val rd = Aligned(UInt(5))
   val immediate = Aligned(UInt(64))
+  val exCtrl = Aligned(UInt(DitDahA1BitManip.ctrlBits))
 class IssuedPacket(parameter: DitDahA1Parameter) extends Bundle:
   val operand3 = Option.when(parameter.floatingPointBits != 0)(Aligned(UInt(parameter.floatingPointBits)))
   val decoded = Aligned(new DecodedPacket(parameter))

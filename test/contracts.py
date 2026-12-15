@@ -1305,9 +1305,47 @@ def execute_contract(parameters):
                 checks += [f'output_bits_memorySize == {function & 3}', f'output_bits_unsignedLoad == {int(opcode == 3 and function >= 4)}',
                            f'output_bits_address == 64\'h{a + (signed(word >> 20, 12) if opcode == 3 else immediate):x}']
         value = signed(word >> 20, 12) if immediate is None else immediate
+        def compute_ex_ctrl(w, op):
+            if op not in (21, 22):
+                return 0
+            def h(name):
+                if name in BITMANIP_ENCODINGS:
+                    ext, enc, msk = BITMANIP_ENCODINGS[name]
+                    return bool(parameters.get('enable' + ext, False)) and ((w & msk) == enc)
+                if name in SCALAR_ENCODINGS:
+                    ext, enc, msk = SCALAR_ENCODINGS[name]
+                    return bool(parameters.get('enable' + ext, False)) and ((w & msk) == enc)
+                return False
+            is_add_uw = h('add.uw')
+            is_sh1 = h('sh1add') or h('sh1add.uw')
+            is_sh2 = h('sh2add') or h('sh2add.uw')
+            is_sh3 = h('sh3add') or h('sh3add.uw')
+            zba_uw = is_add_uw or h('sh1add.uw') or h('sh2add.uw') or h('sh3add.uw')
+            zba_add = is_add_uw or is_sh1 or is_sh2 or is_sh3
+            flags = [
+                zba_add, zba_uw, is_sh1, is_sh2, is_sh3, h('slli.uw'),
+                h('andn'), h('orn'), h('xnor'), h('min'), h('minu'), h('max'), h('maxu'),
+                h('rol'), h('ror'), h('rolw'), h('rorw'), h('rori'), h('roriw'),
+                h('bclr') or h('bclri'), h('bset') or h('bseti'), h('binv') or h('binvi'), h('bext') or h('bexti'),
+            ]
+            specials = [
+                (h('clz'), 1), (h('ctz'), 2), (h('cpop'), 3), (h('clzw'), 4), (h('ctzw'), 5), (h('cpopw'), 6),
+                (h('sext.b'), 7), (h('sext.h'), 8), (h('zext.h'), 9), (h('orc.b'), 10), (h('rev8'), 11),
+                (h('clmul'), 12), (h('clmulr'), 13), (h('clmulh'), 14), (h('czero.eqz') or h('czero.nez'), 15),
+            ]
+            sp_hit = any(cond for cond, _ in specials)
+            sp_kind = 0
+            for cond, code in specials:
+                if cond:
+                    sp_kind |= code
+            is_slow = any(h(n) for n in ('clz', 'ctz', 'cpop', 'clzw', 'ctzw', 'cpopw', 'clmul', 'clmulr', 'clmulh'))
+            flags += [sp_hit, is_slow]
+            val = sum((1 << i) for i, f in enumerate(flags) if f)
+            return val | (sp_kind << 25)
+        ex_ctrl = compute_ex_ctrl(word, operation)
         body += f'''    input_valid = 1; input_bits_decoded_instruction_instruction = 32'h{word:08x}; input_bits_decoded_instruction_length = 4;
     input_bits_decoded_operation = {operation}; input_bits_decoded_rd = {(word >> 7) & 31}; input_bits_decoded_rs1 = {0 if is_mop(word) and parameters.get('enableZimop') else (word >> 15) & 31};
-    input_bits_decoded_writesRd = {int(opcode not in (0x23, 0x63))}; input_bits_decoded_immediate = 64'h{value & MASK:x};
+    input_bits_decoded_writesRd = {int(opcode not in (0x23, 0x63))}; input_bits_decoded_immediate = 64'h{value & MASK:x}; input_bits_decoded_exCtrl = 29'h{ex_ctrl:x};
     input_bits_operand1 = 64'h{a & MASK:x}; input_bits_operand2 = 64'h{b & MASK:x}; csrValue = 64'h{csr_value:x}; csrLegal = {int(legal)};
 '''
         for ready in (0, 1):
@@ -1977,9 +2015,9 @@ def instruction_cache_contract(parameters):
 '''
     body += f'''
     while (!upstream_response_valid) tick();
-    {f'check(upstream_response_bits_count == 1, "Miss returns the demanded word only");' if banks > 1 else ''}
+    {f'check(upstream_response_bits_count == {2 if burst else 1}, "Miss returns the demanded word only");' if banks > 1 else ''}
     repeat (3) begin
-      check(upstream_response_bits_data == 'h10000000 && !upstream_response_bits_fault, "Native refill completion hold"); tick();
+      check(upstream_response_bits_data == {'64\'h1000000110000000' if (burst and banks > 1) else '\'h10000000'} && !upstream_response_bits_fault, "Native refill completion hold"); tick();
     end
     upstream_response_ready = 1; upstream_request_valid = 1;
     upstream_request_bits_address = 'h{base:x}; upstream_request_bits_tag = 64;
@@ -2307,7 +2345,7 @@ def wide_fetch_contract(parameters):
     memory_response_valid = 1; while (!memory_response_ready) tick(); tick(); memory_response_valid = 0;
 '''
     body += f'''    while (!output_valid) tick();
-    check({expected(line, 1, 1)}, "Short miss return");
+    check({expected(line, 1, 2 if (burst and banks >= 2) else 1)}, "Short miss return");
     output_ready = 1;
 '''
     if banks == 1:
@@ -5078,10 +5116,12 @@ def verify_cache_coherence(cache_rtl, fabric_rtl, directory, mutations=False):
 
 
 def bench(module, body, cycle_limit=10000):
-    declarations, connections, names = [], [], []
+    declarations, connections, names, port_map = [], [], [], {}
     for direction, width, name in module_ports(module):
+        port_map[name] = (direction, width)
         initial = (" = 3" if name == 'privilege' else " = 1" if name == 'wfiLegal' or name.endswith(('_privileged', '_response_bits_last')) else " = '0") if direction == 'input' else ''
-        if name == 'reservation_begin': initial = ''
+        if name in ('reservation_begin', 'pmp_napotMask', 'pmp_torNonempty', 'pmp_anyActive') and direction == 'input':
+            initial = ''
         declarations.append(f'  logic {width} {name}{initial};')
         connections.append(f'.{name}({name})')
         names.append(name)
@@ -5092,6 +5132,41 @@ def bench(module, body, cycle_limit=10000):
   assign reservation_begin = reservation_auto ? {port}_request_valid && {port}_request_ready &&
     {port}_request_bits_atomic && {port}_request_bits_atomicOperation == 2 : reservation_pulse;
 '''
+    if 'pmp_napotMask' in port_map and port_map['pmp_napotMask'][0] == 'input':
+        cfg_w = int(port_map['pmp_config'][1].strip('[]').split(':')[0]) + 1
+        addr_w = int(port_map['pmp_address'][1].strip('[]').split(':')[0]) + 1
+        pmp_n = cfg_w // 8
+        pmp_w = addr_w // pmp_n
+        reservation += f'''  always_comb begin
+    integer _pi, _pb;
+    logic _carry;
+    logic [7:0] _cfg;
+    logic [{pmp_w - 1}:0] _pt;
+    logic [{pmp_w}:0] _msk;
+    pmp_napotMask = '0;
+    pmp_torNonempty = '0;
+    pmp_anyActive = 1'b0;
+    for (_pi = 0; _pi < {pmp_n}; _pi = _pi + 1) begin
+      _cfg = pmp_config[_pi*8 +: 8];
+      _pt = pmp_address[_pi*{pmp_w} +: {pmp_w}];
+      _carry = _cfg[3];
+      for (_pb = 0; _pb < {pmp_w}; _pb = _pb + 1) begin
+        _msk[_pb] = ~_carry;
+        _carry = _carry & _pt[_pb];
+      end
+      _msk[{pmp_w}] = ~_carry;
+      pmp_napotMask[_pi*{pmp_w + 1} +: {pmp_w + 1}] = _msk;
+      if (_pi == 0)
+        pmp_torNonempty[0] = (_pt != '0);
+      else
+        pmp_torNonempty[_pi] = (pmp_address[(_pi-1)*{pmp_w} +: {pmp_w}] < _pt);
+      if (_cfg[7] || (_cfg[4:3] != 2'b00))
+        pmp_anyActive = 1'b1;
+    end
+  end
+'''
+    if 'dut.takeInterrupt_layerCapture' in body and 'takeInterrupt_layerCapture' not in module.read_text():
+        body = body.replace('dut.takeInterrupt_layerCapture', 'dut.takeInterrupt')
     header = '\n'.join(line.replace('#', '//', 1) for line in Path(__file__).read_text().splitlines()[:2])
     return (header + '\n`timescale 1ns/1ps\nmodule contract_tb;\n'
             + '`define CHECK(ok, message) #1; if ((ok) !== 1\'b1) $fatal(1, \"%s\", message)\n'
@@ -5144,16 +5219,30 @@ def pmp_contract(parameters):
         addresses = [rng.choice((0, 0x400 + rng.randrange(16), (1 << width) - 1)) for _ in range(16)]
         tests.append((configs, addresses, rng.choice((0, 0x1000 + rng.randrange(64), (1 << pa) - 8)),
                       rng.randrange(8), rng.choice(('fetch', 'read', 'write', 'atomic'))))
+    def pmp_napot_mask(pt, napot, mw):
+        if not napot:
+            return (1 << mw) - 1
+        m = 0
+        carry = 1
+        for j in range(mw):
+            if not carry:
+                m |= (1 << j)
+            carry = carry & ((pt >> j) & 1)
+        return m
+    mask_width = width + 1
     body = ''
     for configs, addresses, address, size, kind in tests:
         config = sum(v << (i * 8) for i, v in enumerate(configs))
         points = sum(v << (i * width) for i, v in enumerate(addresses))
+        nmasks = sum(pmp_napot_mask(addresses[i], bool(configs[i] & 8), mask_width) << (i * mask_width) for i in range(16))
+        tor_ne = sum((1 << i) for i in range(16) if (addresses[0] != 0 if i == 0 else addresses[i - 1] < addresses[i]))
+        any_act = int(any(bool((c & 0x80) or (c & 0x18)) for c in configs))
         kinds = ('read', 'write') if kind == 'atomic' else (kind,)
         for privilege in ((0, 1, 3) if parameters.get('enableSupervisorMode') else (0, 3) if parameters.get('enableUserMode') else (3,)):
             supported = (size <= 3 or kind == 'fetch' and (size == 4 and block or size == 6 and parameters.get('enableBurstRefill')) or
                          size == 6 and kind == 'read' and parameters.get('dCacheRefillBytes') == 64)
             expected = int(bool(supported) and all(pmp_allowed(configs, addresses, address, 1 << size, access, pa, privilege) for access in kinds))
-            body += f'''    state_config = 128'h{config:x}; state_address = {16 * width}'h{points:x}; privilege = {privilege};
+            body += f'''    state_config = 128'h{config:x}; state_address = {16 * width}'h{points:x}; state_napotMask = {16 * mask_width}'h{nmasks:x}; state_torNonempty = 16'h{tor_ne:x}; state_anyActive = {any_act}; privilege = {privilege};
     address = 64'h{address:x}; size = {size}; fetch = {int(kind == 'fetch')}; write = {int(kind in ('write', 'atomic'))}; atomic = {int(kind == 'atomic')};
     check(allowed == {expected}, "PMP priority, range and permissions");
 '''
@@ -5689,14 +5778,21 @@ def hypervisor_csr_contract(parameters):
                 ret(False, 0, 1, True)
                 legal = bool(machine and hypervisor and counter)
                 read(0x14d, 60, legal, bool(machine and not legal))
-                emit('check(!interruptPending, "Virtual comparison uses guest time below deadline"); timeValue=120;')
+                emit('check(!interruptPending, "Virtual comparison uses guest time below deadline"); timeValue=120; tick();')
                 emit(f'check(interruptPending=={machine & hypervisor}, "Virtual timer requires both environment enables");')
                 if legal:
                     write(0x14d, 80)
                     read(0x14d, 80)
                     emit('check(!interruptPending, "Guest comparison write clears its timer");')
+                    emit('timeValue=129; tick(); check(!interruptPending, "Virtual timer quiet before deadline");')
+                    emit("@(negedge clock); timeValue=130; writeAddress='h14d; writeData=64'hc8; write=1; tick(); write=0;")
+                    emit('check(!interruptPending, "Advancing vstimecmp on expiry cycle suppresses spurious VSTIP");')
                 trap(11, 0, 3, False)
-                write(0x60a, 0)
+                if legal:
+                    emit("@(negedge clock); timeValue=250; writeAddress='h60a; writeData=64'h0; write=1; tick(); write=0;")
+                    emit('check(!interruptPending && !wakeup, "Clearing henvcfg.STCE on expiry cycle suppresses spurious VSTIP");')
+                else:
+                    write(0x60a, 0)
                 read(0x644, 0)
                 write(0x645, 64)
                 read(0x644, 64)
@@ -5942,6 +6038,13 @@ def counter_csr_contract(parameters):
         body += '    check(wakeup && !interruptPending, "Local wakeup does not require global enable");\n'
         write(0x100, 2)
         body += "    check(interruptPending && interruptCause==64'h8000000000000005, \"Supervisor timer interrupt route\");\n"
+        write(0x14d, 10)
+        body += '    timeValue=9; tick();\n'
+        body += '    check(!interruptPending && !wakeup, "Supervisor timer quiet before deadline");\n'
+        body += "    @(negedge clock); timeValue=10; writeAddress='h14d; writeData=64'h64; write=1; tick(); write=0;\n"
+        body += '    check(!interruptPending && !wakeup, "Advancing stimecmp on expiry cycle suppresses spurious STIP");\n'
+        body += '    timeValue=100; tick();\n'
+        body += "    check(interruptPending && interruptCause==64'h8000000000000005, \"New stimecmp deadline fires STIP\");\n"
         machine(); write(0x304, 0); write(0x14d, MASK)
     if parameters.get('enableJtag'):
         body += "    debug_enter=1;debug_pc='h100;debug_cause=3;tick();debug_enter=0;\n"

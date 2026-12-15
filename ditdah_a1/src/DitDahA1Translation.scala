@@ -347,12 +347,17 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         io.instructionLocalReady.foreach(_ := availableLocal(0) & (fast | ((state === 0.U(3)) & (!misses(1) | !next))))
         io.instructionLocalResponseValid.foreach(_ := held(0) | walked | (availableLocal(0) & fast))
       if i == 1 then
-        io.registeredDataValid := held(i) | walked
-        io.registeredDataResponse :<= saved
+        io.registeredDataValid := held(1)
+        io.registeredDataResponse :<= heldResponse(1)
       when(fastResponse & !port.response.ready) {
         held(i) := true.B
         heldResponse(i) :<= lookups(i)._2
       }
+      if i == 1 then
+        when(walked & !held(1) & !port.response.ready) {
+          held(1) := true.B
+          heldResponse(1) :<= saved
+        }
       when(held(i) & port.response.ready) { held(i) := false.B }
       when(port.request.valid & port.request.ready & lookups(i)._3) {
         for bank <- Seq(i + 1) ++ Option.when(i == 1)(3) do

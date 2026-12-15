@@ -232,7 +232,17 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
         prefix = f'$write("HART {hart} "); ' if harts > 1 else ''
         backend = fetch.replace('.frontend.fetch', '.backend')
         backend_src = (rtl / 'DitDahA1Backend.sv').read_text()
-        decoded = backend + '.decodedPackets_0_instruction'
+        has_dec_ring = bool(re.search(r'\bdecodedRing_0_instruction_pc\b', backend_src))
+        def dec_field(field):
+            if not has_dec_ring:
+                return f'{backend}.decodedPackets_0_instruction_{field}'
+            if issue_width <= 1:
+                return f'{backend}.decodedRing_0_instruction_{field}'
+            bits = (issue_width - 1).bit_length()
+            expr = f'{backend}.decodedRing_{issue_width - 1}_instruction_{field}'
+            for i in range(issue_width - 2, -1, -1):
+                expr = f'({backend}.decHead == {bits}\'h{i:x} ? {backend}.decodedRing_{i}_instruction_{field} : {expr})'
+            return expr
         issued = backend + '.issuedPackets_0_decoded_instruction'
         _, recovery = backend_control_signals(backend_src)
         has_late = bool(re.search(r'\blateRedirect\b', backend_src))
@@ -252,7 +262,7 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
         rec_cond = f'({backend}.lateRedirect || {backend}.{recovery})' if has_late else f'{backend}.{recovery}'
         rec_pc, rec_tag = rec_field('pc'), rec_field('tag')
         observers.append(f'''  always @(posedge clock) if (!reset && pipeline_events && issue_count[{hart}] != 0)
-    $display("ISSUE_GROUP {hart} %0d %016h %08h %0d", metric_cycles, {decoded}_pc, {decoded}_instruction, issue_count[{hart}]);''')
+    $display("ISSUE_GROUP {hart} %0d %016h %08h %0d", metric_cycles, {dec_field('pc')}, {dec_field('instruction')}, issue_count[{hart}]);''')
         if re.search(rf'\b{re.escape(recovery)}\b', backend_src):
             observers.append(f'''  always @(posedge clock) if (!reset && {"1'b1" if parameters.get('branchPredictorEntries') else 'pipeline_events'} && {rec_cond})
     $display("RECOVERY {hart} %0d %016h %02h %016h", metric_cycles, {rec_pc}, {rec_tag}, {backend}.redirectPc);''')

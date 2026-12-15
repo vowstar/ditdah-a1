@@ -222,3 +222,4 @@ object DitDahA1Decode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         out.writesRd := !in.fault & writesScalarRd
         out.serializing := !in.fault
       }
+    out.exCtrl := DitDahA1BitManip.encodeCtrl(parameter, insn, out.operation)

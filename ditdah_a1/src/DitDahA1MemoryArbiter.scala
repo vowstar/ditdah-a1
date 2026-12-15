@@ -86,9 +86,9 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
     val held = RegInit(false.B)
     val owner = Reg(UInt(1))
-    val next = RegInit(0.U(1))
-    val selected = held.?(owner, select(Seq(data.request.valid, translation.request.valid), next))
-    val translating = selected === 1.U(1)
+    // Keep payload mux select purely registered/translation-state driven so late data.request.valid stays off the 150-bit bus mux.
+    val translating = held.?(owner === 1.U(1), translation.request.valid)
+    val selected = translating.?(1.U(1), 0.U(1))
     down.request.valid := translating.?(translation.request.valid, data.request.valid)
     down.request.bits :<= data.request.bits
     when(translating) { down.request.bits :<= translation.request.bits; down.request.bits.tag := 2.U(8) }
@@ -96,7 +96,7 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     translation.request.ready := translating & down.request.ready
     when(down.request.valid & !down.request.ready) { held := true.B; owner := selected }
     when(!down.request.valid) { held := false.B }
-    when(down.request.valid & down.request.ready) { held := false.B; next := (~selected.asBits).asUInt }
+    when(down.request.valid & down.request.ready) { held := false.B }
     val translated = down.response.bits.tag === 2.U(8)
     data.response.valid := down.response.valid & !translated
     data.response.bits :<= down.response.bits

@@ -1031,6 +1031,20 @@ def compressed_cases(base, protection=False, sv39=False, config=None):
     p.expected_registers = {1: link, 9: 1, 10: link, 11: 0}
     yield 'compressed_control', p
 
+    p = Program(base)
+    p.emit(addi(20, 0, -1), addi(21, 0, 7), addi(9, 0, 3), muldiv(22, 20, 21, 5))
+    groups = {base + p.offset: 2}
+    p.half(0x4429, 0x8c05)
+    p.emit(muldiv(22, 20, 21, 5))
+    groups[base + p.offset] = 2
+    p.half(0x4705, 0xe311, 0x4505)
+    p.emit(muldiv(22, 20, 21, 5))
+    groups[base + p.offset] = 2
+    p.half(0x4781, 0xc391, 0x4605, 0x0685)
+    p.pipeline_groups = groups
+    p.expected_registers = {8: 7, 10: 0, 12: 0, 13: 1, 14: 1, 15: 0}
+    yield 'compressed_late_dep', p.finish()
+
     if sv39:
         virtual = 0x40000000
         for kind in ('page', 'success', 'pma', *(('pmp',) if protection else ())):
