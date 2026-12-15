@@ -343,7 +343,7 @@ MULDIV = r'''
   reg [6:0] age;
   reg [63:0] first, second;
   reg [3:0] operation;
-  wire [63:0] division_mask = operation[3] ? 64'h80000000 : 64'h8000000000000000;
+  wire [5:0] division_limit = operation[3] ? 6'd31 : 6'd63;
   always @(posedge clock) begin
     past_valid <= 1;
     if (!past_valid) assume(reset);
@@ -372,8 +372,7 @@ MULDIV = r'''
         assert(age <= (operation[3] ? 32 : 64));
         assert(functionCode == operation[2:0] && wordOperation == operation[3]);
         if (operation[2]) begin
-          assert(remaining == (division_mask >> age));
-          if (busy && age != 0) assert(remaining != 0);
+          if (busy) assert(remaining == (division_limit - age[5:0]));
           assert(valid == (age == (operation[3] ? 32 : 64)));
         end else begin
           assert(output_valid);
@@ -909,7 +908,7 @@ def pipeline_case(source, parameters):
                         mul_bit = f'{p}_functionCode[2]' if parameters.get('enableC') else f'{p}_instruction_instruction[14]'
                         exec_mul = (('isMulDecoded' if re.search(r'\bisMulDecoded\b', source) else 'execHasMul') if previous == 0 else f'({p}_operation == 14 && !{mul_bit})') if parameters.get('enableM', True) else "1'b0"
                         exec_late = (f'(issLateValid && issLateLane == {previous})' if re.search(r'\bissLateLane\b', source) else 'issLateValid') if enable_late and previous > 0 else "1'b0"
-                        exec_mem = ('(ep_load || _execute_output_bits_store)' if re.search(r'\bep_load\b', source) else '(_execute_output_bits_load || _execute_output_bits_store)') if previous == 0 else f'execLane{previous}Mem'
+                        exec_mem = ('(ep_load || _execute_output_bits_store)' if re.search(r'\bep_load\b', source) else '(_execute_output_bits_load || _execute_output_bits_store)') if previous == 0 else (f'execLane{previous}Mem' if re.search(rf'\bexecLane{previous}Mem\b', source) else f'selLane{previous}Mem')
                         exec_fault = '_execute_output_bits_instruction_fault' if previous == 0 else f'{p}_instruction_fault'
                         ready = f'_execute_output_valid && !{exec_fault} && !{exec_mem} && !{exec_mul} && !{exec_late}'
                         value = ('ep_value' if re.search(r'\bep_value\b', source) else '_execute_output_bits_value') if previous == 0 else f'pipeline_execution_{previous}'
@@ -1486,7 +1485,7 @@ def protection_cases(parameters):
     aligned_hit = '(formal_sb[i] || formal_si[i]) && (!formal_lb[i] || formal_li[i])' if check_empty else 'formal_si[i] || formal_li[i] || (formal_sb[i] && !formal_lb[i])'
     pmp = f'''
   function automatic formal_less(input [{width - 1}:0] a, input [{width - 1}:0] b);
-    formal_less = {less_chunks};
+    formal_less = a < b;
   endfunction
   wire [15:0] formal_sb = {{PMP_SB_SIGNALS}};
   wire [15:0] formal_lb = {{PMP_LB_SIGNALS}};
@@ -8734,6 +8733,8 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 if unit == 'MulDiv':
                     body += "  always @* assume(input_bits_decoded_operation==14 && input_bits_decoded_instruction_instruction[31:25]==1 && (input_bits_decoded_instruction_instruction[6:0]==7'h33 || (input_bits_decoded_instruction_instruction[6:0]==7'h3b && (input_bits_decoded_instruction_instruction[14:12]==0 || input_bits_decoded_instruction_instruction[14:12]>=4))));\n"
         module = 'DitDahA1' + ('Pmp' if name == 'PmpDecode' else unit)
+        if unit == 'Fetch' and any(p == 'idlePc' for _, _, p in module_ports(sources[module + '.sv'])):
+            body += '\n  always @* assume(idlePc == request_bits_pc);\n'
         if name == 'PmpInterval':
             module = 'formal_interval'
             files = {module + '.sv': license + 'module formal_interval(input [64:0] low, high, input [63:0] address, input [2:0] size);\nendmodule\n'}
@@ -9301,12 +9302,15 @@ endmodule''', 1)
             before = re.search(r"_commit_output_bits_csrWrite\s*&\s*\([^()]*12'h3F0\)", sources[module + '.sv']).group()
             after = "1'h0"
         elif name == 'Backend':
-            before = re.search(r'wire\s+available\s*=[^;]+;', sources[module + '.sv']).group()
+            before = re.search(r'wire\s+(?:available|_\$\d+)\s*=\s*\(~(?:issuedValid|issuedCount)[^;]*& ~executePending[^;]*;', sources[module + '.sv']).group()
             after = before.replace(' & ~executePending', '')
             assert before != after
         if name == 'PmpDecode':
-            before = re.search(r"wire\s+prefix\s*=\s*state_config\[3\]\s*&\s*\(&\(state_address\[\d+:0\]\)\);", sources[module + '.sv']).group()
-            after = "wire prefix = 1'h0;"
+            m = re.search(r"wire\s+(\w+)\s*=\s*(?:state_config\[3\]\s*&\s*)?\(&?\(state_address\[\d+:0\]\)\)|wire\s+(\w+)\s*=\s*&\(state_address\[\d+:0\]\);", sources[module + '.sv'])
+            assert m is not None, 'Missing entry-0 NAPOT prefix expression in DitDahA1Pmp.sv'
+            wire = m.group(1) or m.group(2)
+            before = m.group()
+            after = f"wire {wire} = 1'h0;"
         if name in ('Fetch', 'WideFetch') and manifest['parameters'].get('iCacheBytes'):
             assignments = re.findall(r'(?:assign|wire)\s+output_valid(?:_\d+)?\s*=\s*[^;]+;', sources[module + '.sv'])
             matches = [assignment for assignment in assignments if '~flush' in assignment or '~cancel' in assignment or '~discard' in assignment]

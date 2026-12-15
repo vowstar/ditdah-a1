@@ -3959,7 +3959,7 @@ def backend_muldiv_contract():
         body += send(words, 0x180, 10)
         if held:
             body += '''
-    while (!data_request_valid || dut.mulDiv.remaining != 4) tick();
+    while (!data_request_valid || dut.mulDiv.remaining != 2) tick();
     check(dut.executePending && !dut.mulDiv.output_valid, "Fault response did not precede mulDiv completion");
     data_request_ready = 1; tick(); data_request_ready = 0;
     data_response_bits_tag = 10; data_response_bits_fault = 1; data_response_valid = 1;

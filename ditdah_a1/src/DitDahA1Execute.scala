@@ -34,37 +34,91 @@ object DitDahA1Alu:
     val encoding = insn.instruction.asBits
     val function = d.functionCode.map(_.asBits).getOrElse(encoding.bits(30, 30) ## encoding.bits(14, 12))
     val funct3 = function.bits(2, 0)
-    val addImm = (a + imm).asBits.bits(63, 0).asUInt
+    val aluOp = (op === AluImmediate.U(operationBits)) | (op === AluRegister.U(operationBits))
+    val word = (op === AluWordImmediate.U(operationBits)) | (op === AluWordRegister.U(operationBits))
+    val register = (op === AluRegister.U(operationBits)) | (op === AluWordRegister.U(operationBits))
+    val rhs = register.?(b, imm)
     val pcImm = (insn.pc + imm).asBits.bits(63, 0).asUInt
+    val bm = DitDahA1BitManip.decodeAndSpecial(parameter, in)
+
+    // Shared 64-bit adder for add/addi/addw/addiw/sub/subw, Load/Store/Jalr address, and Zba.
+    val isSub = register & (funct3 === 0.B(3)) & function.bit(3) & !bm.zbaAdd
+    val addBase = bm.zbaUw.?(0.B(32) ## a.asBits.bits(31, 0), a.asBits)
+    val addLhs = bm.zbaSh3.?(addBase.bits(60, 0) ## 0.B(3),
+      bm.zbaSh2.?(addBase.bits(61, 0) ## 0.B(2),
+      bm.zbaSh1.?(addBase.bits(62, 0) ## 0.B(1), addBase))).asUInt
+    val addB = (op === Add.U(operationBits)).?(b, rhs)
+    val addRhs = isSub.?(~addB.asBits, addB.asBits).asUInt
+    val mainAdd = (addLhs + addRhs + isSub.asBits.asUInt).asBits.bits(63, 0).asUInt
+
+    // Shared 64-bit comparator for slt/slti/sltu/sltiu and Zbb min/minu/max/maxu.
+    val isMinMax = bm.isMin | bm.isMinu | bm.isMax | bm.isMaxu
+    val isSignedCmp = !(bm.isMinu | bm.isMaxu) & (bm.isMin | bm.isMax | !funct3.bit(0))
+    val cmpA = ((a.asBits.bit(63) ^ isSignedCmp).asBits ## a.asBits.bits(62, 0)).asUInt
+    val cmpB = ((rhs.asBits.bit(63) ^ isSignedCmp).asBits ## rhs.asBits.bits(62, 0)).asUInt
+    val lessThan = cmpA < cmpB
+    val minMaxVal = ((bm.isMin | bm.isMinu) === lessThan).?(a, b)
+
+    // Shared 64-bit left and right shifters serving RV64I shifts, Zba slli.uw, Zbb rotates, and Zbs bext.
+    val isRotWord = bm.isRolw | bm.isRorw | bm.isRoriw
+    val isRot64 = bm.isRol | bm.isRor | bm.isRori
+    val isRotLeft = bm.isRol | bm.isRolw
+    val isRotRight = bm.isRor | bm.isRori | bm.isRorw | bm.isRoriw
+    val compressed = parameter.enableC.B & (insn.length === 2.U(3))
+    val rawShamt6 = register.?(b.asBits.bits(5, 0), compressed.?(imm.asBits.bits(5, 0), encoding.bits(25, 20))).asUInt
+    val shamt6 = (word | isRotWord).?((0.B(1) ## rawShamt6.asBits.bits(4, 0)).asUInt, rawShamt6)
+    val comp6 = (0.U(6) - rawShamt6).asBits.bits(5, 0).asUInt
+    val compShift = isRotWord.?((0.B(1) ## comp6.asBits.bits(4, 0)).asUInt, comp6)
+
+    val leftAmt = isRotRight.?(compShift, shamt6)
+    val leftIn = (bm.isSlliUw | isRotWord).?((0.B(32) ## a.asBits.bits(31, 0)).asUInt, a)
+    val leftShifted = (leftIn << leftAmt).asBits.bits(63, 0).asUInt
+
+    val rightAmt = isRotLeft.?(compShift, shamt6)
+    val isArithRight = (aluOp | word) & (funct3 === 5.B(3)) & function.bit(3) & !(isRot64 | isRotWord | bm.isBext)
+    val rightWordSrc = (isArithRight & a.asBits.bit(31)).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## a.asBits.bits(31, 0)
+    val rightIn = (word | isRotWord).?(rightWordSrc.asUInt, a)
+    val rightShifted = isArithRight.?((rightIn.asBits.asSInt >> rightAmt).asBits.asUInt, rightIn >> rightAmt)
+    val rotOut = (leftShifted.asBits | rightShifted.asBits).asUInt
+
+    // Shared single-bit mask decoder and bitwise unit (and/or/xor/andn/orn/xnor/bclr/bset/binv).
+    val singleBit = (1.U(64) << rawShamt6).asBits.bits(63, 0)
+    val isSingleBitOp = bm.isBclr | bm.isBset | bm.isBinv
+    val invBitB = bm.isAndn | bm.isOrn | bm.isXnor | bm.isBclr
+    val bitSrcB = isSingleBitOp.?(singleBit, rhs.asBits)
+    val bitEffB = invBitB.?(~bitSrcB, bitSrcB)
+    val resXor = (a.asBits ^ bitEffB).asUInt
+    val resOr = (a.asBits | bitEffB).asUInt
+    val resAnd = (a.asBits & bitEffB).asUInt
+
+    val alu = Wire(UInt(64))
+    alu := mainAdd
+    when(funct3 === 1.B(3)) { alu := leftShifted }
+    when((funct3 === 2.B(3)) | (funct3 === 3.B(3))) { alu := lessThan.asBits.asUInt }
+    when(funct3 === 4.B(3)) { alu := resXor }
+    when(funct3 === 5.B(3)) { alu := rightShifted }
+    when(funct3 === 6.B(3)) { alu := resOr }
+    when(funct3 === 7.B(3)) { alu := resAnd }
+    when(bm.zbaAdd) { alu := mainAdd }
+    when(bm.isSlliUw) { alu := leftShifted }
+    when(isMinMax) { alu := minMaxVal }
+    when(isRot64 | isRotWord) { alu := rotOut }
+    when(bm.isBext) { alu := (0.B(63) ## rightShifted.asBits.bit(0).asBits).asUInt }
+    when(bm.isBclr) { alu := resAnd }
+    when(bm.isBset) { alu := resOr }
+    when(bm.isBinv) { alu := resXor }
+    when(bm.specialHit) { alu := bm.specialVal }
+
+    val sextWord = word | isRotWord
+    val aluFinal = sextWord.?((alu.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## alu.asBits.bits(31, 0)).asUInt, alu)
+
     val value = Wire(UInt(64))
     value := 0.U(64)
     when(op === Lui.U(operationBits)) { value := imm }
     when(op === Auipc.U(operationBits)) { value := pcImm }
-    when(op === Addi.U(operationBits)) { value := addImm }
-    when(op === Add.U(operationBits)) { value := (a + b).asBits.bits(63, 0).asUInt }
-    val word = (op === AluWordImmediate.U(operationBits)) | (op === AluWordRegister.U(operationBits))
-    val register = (op === AluRegister.U(operationBits)) | (op === AluWordRegister.U(operationBits))
-    val rhs = register.?(b, imm)
-    val left = word.?((a.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## a.asBits.bits(31, 0)).asUInt, a)
-    val shift = word.?((0.B(1) ## rhs.asBits.bits(4, 0)).asUInt, rhs.asBits.bits(5, 0).asUInt)
-    val lessSigned = left.asBits.asSInt < rhs.asBits.asSInt
-    val alu = Wire(UInt(64))
-    alu := (register & function.bit(3)).?((left - rhs).asBits.bits(63, 0).asUInt, (left + rhs).asBits.bits(63, 0).asUInt)
-    when(funct3 === 1.B(3)) { alu := (left << shift).asBits.bits(63, 0).asUInt }
-    when(funct3 === 2.B(3)) { alu := lessSigned.asBits.asUInt }
-    when(funct3 === 3.B(3)) { alu := (left < rhs).asBits.asUInt }
-    when(funct3 === 4.B(3)) { alu := (left.asBits ^ rhs.asBits).asUInt }
-    when(funct3 === 5.B(3)) {
-      val logicalLeft = word.?((0.B(32) ## a.asBits.bits(31, 0)).asUInt, a)
-      alu := function.bit(3).?((left.asBits.asSInt >> shift).asBits.asUInt, logicalLeft >> shift)
-    }
-    when(funct3 === 6.B(3)) { alu := (left.asBits | rhs.asBits).asUInt }
-    when(funct3 === 7.B(3)) { alu := (left.asBits & rhs.asBits).asUInt }
-    when((op === AluImmediate.U(operationBits)) | (op === AluRegister.U(operationBits)) | word) {
-      value := word.?((alu.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## alu.asBits.bits(31, 0)).asUInt, alu)
-    }
-    val computed = if DitDahA1BitManip.encodings(parameter).nonEmpty then DitDahA1BitManip.result(parameter, in, value) else value
-    (computed, addImm, pcImm)
+    when((op === Addi.U(operationBits)) | (op === Add.U(operationBits))) { value := mainAdd }
+    when(aluOp | word) { value := aluFinal }
+    (value, mainAdd, pcImm)
 
   def result(parameter: DitDahA1Parameter, in: Referable[IssuedPacket], out: Referable[ResultPacket])(using Arena, Context, Block, InstanceContext):
       (Referable[UInt], Referable[UInt], Referable[UInt]) =

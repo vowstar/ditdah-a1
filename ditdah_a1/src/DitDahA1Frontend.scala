@@ -164,35 +164,55 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         (a.asBits.bits(alignBits + 5, alignBits) ^ h.asBits.bits(5, 0) ^ h.asBits.bits(11, 6) ^ h.asBits.bits(17, 12) ^ (0.B(4) ## h.asBits.bits(19, 18))).asUInt
       def t2Tag(a: Referable[UInt], h: Referable[UInt]) =
         (a.asBits.bits(alignBits + 12, alignBits + 6) ^ h.asBits.bits(6, 0) ^ h.asBits.bits(13, 7) ^ (0.B(1) ## h.asBits.bits(19, 14))).asUInt
-      val bhtIdx = update.pc.asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
-      val btbIdx = update.pc.asBits.bits(btbIndexBits + alignBits - 1, alignBits).asUInt
-      val btbTag = update.pc.asBits.bits(63, btbIndexBits + alignBits).asUInt
-      val bhtHit = (bhtValid.asUInt >> bhtIdx).asBits.bit(0)
-      val counter = ((bhtHigh.asUInt >> bhtIdx).asBits.bit(0).asBits ## (bhtLow.asUInt >> bhtIdx).asBits.bit(0).asBits).asUInt
-      val increment = (counter === 3.U(2)).?(counter, (counter + 1.U(2)).asBits.bits(1, 0).asUInt)
-      val decrement = (counter === 0.U(2)).?(counter, (counter - 1.U(2)).asBits.bits(1, 0).asUInt)
-      val nextCnt = bhtHit.?(update.taken.?(increment, decrement), update.taken.?(2.U(2), 1.U(2)))
-      val entryMask = (1.U(entries) << bhtIdx).asBits.bits(entries - 1, 0)
       val nextRetGhr = (update.history.asBits.bits(18, 0) ## update.taken.asBits).asUInt
       if useTage then
-        val (t1v, t1t, t1h, t1l) = t1.get
-        val (t2v, t2t, t2h, t2l) = t2.get
-        val u1Idx = t1Idx(update.pc, update.history)
-        val u1Tag = t1Tag(update.pc, update.history)
-        val u1Hit = (t1v.asUInt >> u1Idx).asBits.bit(0) & (t1t.ref(u1Idx) === u1Tag)
-        val u1Cnt = ((t1h.asUInt >> u1Idx).asBits.bit(0).asBits ## (t1l.asUInt >> u1Idx).asBits.bit(0).asBits).asUInt
-        val u1Next = update.taken.?((u1Cnt === 3.U(2)).?(u1Cnt, (u1Cnt + 1.U(2)).asBits.bits(1, 0).asUInt),
-          (u1Cnt === 0.U(2)).?(u1Cnt, (u1Cnt - 1.U(2)).asBits.bits(1, 0).asUInt))
-        val u1Mask = (1.U(t1Entries) << u1Idx).asBits.bits(t1Entries - 1, 0)
-        val u2Idx = t2Idx(update.pc, update.history)
-        val u2Tag = t2Tag(update.pc, update.history)
-        val u2Hit = (t2v.asUInt >> u2Idx).asBits.bit(0) & (t2t.ref(u2Idx) === u2Tag)
-        val u2Cnt = ((t2h.asUInt >> u2Idx).asBits.bit(0).asBits ## (t2l.asUInt >> u2Idx).asBits.bit(0).asBits).asUInt
-        val u2Next = update.taken.?((u2Cnt === 3.U(2)).?(u2Cnt, (u2Cnt + 1.U(2)).asBits.bits(1, 0).asUInt),
-          (u2Cnt === 0.U(2)).?(u2Cnt, (u2Cnt - 1.U(2)).asBits.bits(1, 0).asUInt))
-        val u2Mask = (1.U(t2Entries) << u2Idx).asBits.bits(t2Entries - 1, 0)
+        // Register table training inputs by 1 cycle to break execute -> TAGE update path;
+        // retGhr / specGhr recovery remains immediate on the redirect cycle.
+        val updValid = RegInit(false.B)
+        val updPc = Reg(UInt(64))
+        val updNextPc = Reg(UInt(64))
+        val updCond = Reg(Bool())
+        val updTaken = Reg(Bool())
+        val updMispred = Reg(Bool())
+        val updHist = Reg(UInt(20))
+        updValid := update.valid & !update.clear
+        when(update.valid & !update.clear) {
+          updPc := update.pc
+          updNextPc := update.nextPc
+          updCond := update.conditional
+          updTaken := update.taken
+          updMispred := update.mispredicted
+          updHist := update.history
+        }
         when(update.valid & !update.clear & update.conditional) {
           retGhr := nextRetGhr
+        }
+        val bhtIdx = updPc.asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
+        val btbIdx = updPc.asBits.bits(btbIndexBits + alignBits - 1, alignBits).asUInt
+        val btbTag = updPc.asBits.bits(63, btbIndexBits + alignBits).asUInt
+        val bhtHit = (bhtValid.asUInt >> bhtIdx).asBits.bit(0)
+        val counter = ((bhtHigh.asUInt >> bhtIdx).asBits.bit(0).asBits ## (bhtLow.asUInt >> bhtIdx).asBits.bit(0).asBits).asUInt
+        val increment = (counter === 3.U(2)).?(counter, (counter + 1.U(2)).asBits.bits(1, 0).asUInt)
+        val decrement = (counter === 0.U(2)).?(counter, (counter - 1.U(2)).asBits.bits(1, 0).asUInt)
+        val nextCnt = bhtHit.?(updTaken.?(increment, decrement), updTaken.?(2.U(2), 1.U(2)))
+        val entryMask = (1.U(entries) << bhtIdx).asBits.bits(entries - 1, 0)
+        val (t1v, t1t, t1h, t1l) = t1.get
+        val (t2v, t2t, t2h, t2l) = t2.get
+        val u1Idx = t1Idx(updPc, updHist)
+        val u1Tag = t1Tag(updPc, updHist)
+        val u1Hit = (t1v.asUInt >> u1Idx).asBits.bit(0) & (t1t.ref(u1Idx) === u1Tag)
+        val u1Cnt = ((t1h.asUInt >> u1Idx).asBits.bit(0).asBits ## (t1l.asUInt >> u1Idx).asBits.bit(0).asBits).asUInt
+        val u1Next = updTaken.?((u1Cnt === 3.U(2)).?(u1Cnt, (u1Cnt + 1.U(2)).asBits.bits(1, 0).asUInt),
+          (u1Cnt === 0.U(2)).?(u1Cnt, (u1Cnt - 1.U(2)).asBits.bits(1, 0).asUInt))
+        val u1Mask = (1.U(t1Entries) << u1Idx).asBits.bits(t1Entries - 1, 0)
+        val u2Idx = t2Idx(updPc, updHist)
+        val u2Tag = t2Tag(updPc, updHist)
+        val u2Hit = (t2v.asUInt >> u2Idx).asBits.bit(0) & (t2t.ref(u2Idx) === u2Tag)
+        val u2Cnt = ((t2h.asUInt >> u2Idx).asBits.bit(0).asBits ## (t2l.asUInt >> u2Idx).asBits.bit(0).asBits).asUInt
+        val u2Next = updTaken.?((u2Cnt === 3.U(2)).?(u2Cnt, (u2Cnt + 1.U(2)).asBits.bits(1, 0).asUInt),
+          (u2Cnt === 0.U(2)).?(u2Cnt, (u2Cnt - 1.U(2)).asBits.bits(1, 0).asUInt))
+        val u2Mask = (1.U(t2Entries) << u2Idx).asBits.bits(t2Entries - 1, 0)
+        when(updValid & !update.clear & updCond) {
           when(u2Hit) {
             t2h := (t2h & ~u2Mask) | u2Next.asBits.bit(1).?(u2Mask, 0.B(t2Entries))
             t2l := (t2l & ~u2Mask) | u2Next.asBits.bit(0).?(u2Mask, 0.B(t2Entries))
@@ -200,27 +220,40 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
             when(u1Hit) {
               t1h := (t1h & ~u1Mask) | u1Next.asBits.bit(1).?(u1Mask, 0.B(t1Entries))
               t1l := (t1l & ~u1Mask) | u1Next.asBits.bit(0).?(u1Mask, 0.B(t1Entries))
-              when(update.mispredicted) {
+              when(updMispred) {
                 t2v := t2v | u2Mask
                 t2t.ref(u2Idx) := u2Tag
-                t2h := (t2h & ~u2Mask) | update.taken.?(u2Mask, 0.B(t2Entries))
-                t2l := (t2l & ~u2Mask) | (!update.taken).?(u2Mask, 0.B(t2Entries))
+                t2h := (t2h & ~u2Mask) | updTaken.?(u2Mask, 0.B(t2Entries))
+                t2l := (t2l & ~u2Mask) | (!updTaken).?(u2Mask, 0.B(t2Entries))
               }
             }.otherwise {
               bhtValid := bhtValid | entryMask
               bhtHigh := (bhtHigh & ~entryMask) | nextCnt.asBits.bit(1).?(entryMask, 0.B(entries))
               bhtLow := (bhtLow & ~entryMask) | nextCnt.asBits.bit(0).?(entryMask, 0.B(entries))
-              when(update.mispredicted) {
+              when(updMispred) {
                 t1v := t1v | u1Mask
                 t1t.ref(u1Idx) := u1Tag
-                t1h := (t1h & ~u1Mask) | update.taken.?(u1Mask, 0.B(t1Entries))
-                t1l := (t1l & ~u1Mask) | (!update.taken).?(u1Mask, 0.B(t1Entries))
+                t1h := (t1h & ~u1Mask) | updTaken.?(u1Mask, 0.B(t1Entries))
+                t1l := (t1l & ~u1Mask) | (!updTaken).?(u1Mask, 0.B(t1Entries))
               }
             }
           }
         }
+        when(updValid & !update.clear & !updCond) {
+          btbValid := btbValid | (1.U(btbEntries) << btbIdx).asBits.bits(btbEntries - 1, 0)
+          tags.ref(btbIdx) := btbTag
+          targets.ref(btbIdx) := updNextPc
+        }
       else
-        val fullHit = (bhtValid.asUInt >> bhtIdx).asBits.bit(0) &
+        val bhtIdx = update.pc.asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
+        val btbIdx = update.pc.asBits.bits(btbIndexBits + alignBits - 1, alignBits).asUInt
+        val btbTag = update.pc.asBits.bits(63, btbIndexBits + alignBits).asUInt
+        val bhtHit = (bhtValid.asUInt >> bhtIdx).asBits.bit(0)
+        val counter = ((bhtHigh.asUInt >> bhtIdx).asBits.bit(0).asBits ## (bhtLow.asUInt >> bhtIdx).asBits.bit(0).asBits).asUInt
+        val increment = (counter === 3.U(2)).?(counter, (counter + 1.U(2)).asBits.bits(1, 0).asUInt)
+        val decrement = (counter === 0.U(2)).?(counter, (counter - 1.U(2)).asBits.bits(1, 0).asUInt)
+        val entryMask = (1.U(entries) << bhtIdx).asBits.bits(entries - 1, 0)
+        val fullHit = bhtHit &
           (tags.ref(btbIdx) === btbTag) & (btbCond.get.ref(btbIdx) === update.conditional)
         val fullNextCnt = fullHit.?(update.taken.?(increment, decrement), update.taken.?(2.U(2), 1.U(2)))
         when(update.valid & !update.clear) {
@@ -231,12 +264,6 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           targets.ref(btbIdx) := update.nextPc
           btbCond.get.ref(btbIdx) := update.conditional
           when(update.conditional) { retGhr := nextRetGhr }
-        }
-      if useTage then
-        when(update.valid & !update.clear & !update.conditional) {
-          btbValid := btbValid | (1.U(btbEntries) << btbIdx).asBits.bits(btbEntries - 1, 0)
-          tags.ref(btbIdx) := btbTag
-          targets.ref(btbIdx) := update.nextPc
         }
       when(update.clear) {
         bhtValid := 0.B(entries); btbValid := 0.B(btbEntries); specGhr := 0.U(20); retGhr := 0.U(20)

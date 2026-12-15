@@ -85,29 +85,40 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val hasLast = if checkEmpty then !empty | (io.address =/= 0.U(64)) else true.B
     val carryToHigh = addressCarry(lowWidth + 2)
 
-    // On a NAPOT match, differences in the word are permitted through the
-    // first zero of the point, inclusive, and nowhere above that zero.
-    def maskedEqual(a: Referable[Bits], point: Referable[Bits], low: Int, high: Int, napot: Referable[Bool]): Referable[Bool] =
-      balReduce((low to high by 3).map { lo =>
-        val hi = math.min(lo + 2, high)
-        val x = a.bits(hi - low, lo - low)
-        val p = point.bits(hi, lo)
-        val width = hi - lo + 1
-        val mask = (0 until width).reverse.map { k =>
-          if k == 0 then true.B
-          else p.bits(k - 1, 0) === ((1 << k) - 1).B(k)
-        }.map[Referable[Bits]](_.asBits).reduce(_ ## _)
-        val prefix = if lo == 0 then napot else napot & (point.bits(lo - 1, 0) === ((BigInt(1) << lo) - 1).B(lo))
-        (x === p) | (prefix & (((x ^ p) & ~mask) === 0.B(width)))
-      })(_ & _)
-
-    def less(a: Referable[Bits], b: Referable[Bits]): Referable[Bool] =
-      balReduce((0 until wordBits by 3).map { low =>
-        val high = math.min(low + 2, wordBits - 1)
-        val lower = a.bits(high, low).asUInt < b.bits(high, low).asUInt
-        if high == wordBits - 1 then lower
-        else lower & (a.bits(wordBits - 1, high + 1) === b.bits(wordBits - 1, high + 1))
-      })(_ | _)
+    // On a NAPOT match, bit j is masked iff napot and all lower bits of point are ones.
+    // Use a 4-bit-grouped parallel prefix-AND tree to keep depth O(log N) without CLA incrementers.
+    def napotCmpMask(point: Referable[Bits], napot: Referable[Bool]): Referable[Bits] =
+      val w = point.width
+      val groups = (w + 3) / 4
+      val groupAll = (0 until groups).map { g =>
+        val lo = g * 4
+        val hi = math.min(lo + 3, w - 1)
+        val gw = hi - lo + 1
+        point.bits(hi, lo) === ((1 << gw) - 1).B(gw)
+      }
+      val prefixAll = groupAll.toArray
+      var stride = 1
+      while stride < groups do
+        for g <- (groups - 1) to stride by -1 do
+          if ((g / stride) & 1) == 1 then
+            val anchor = (g / stride) * stride - 1
+            prefixAll(g) = prefixAll(g) & prefixAll(anchor)
+        stride <<= 1
+      val groupPrefix = Array.ofDim[Referable[Bool]](groups)
+      groupPrefix(0) = napot
+      for g <- 1 until groups do
+        groupPrefix(g) = napot & prefixAll(g - 1)
+      val maskBits = (0 until w).map { j =>
+        val g = j / 4
+        val k = j % 4
+        val carry = k match
+          case 0 => groupPrefix(g)
+          case 1 => groupPrefix(g) & point.bit(g * 4)
+          case 2 => groupPrefix(g) & point.bit(g * 4) & point.bit(g * 4 + 1)
+          case _ => groupPrefix(g) & (point.bits(g * 4 + 2, g * 4) === 7.B(3))
+        (!carry).asBits
+      }
+      maskBits.reverse.reduce(_ ## _)
 
     val machine = if parameter.enableUserMode then io.privilege === 3.U(2) else true.B
     val points = (0 until parameter.pmpEntries).map { index =>
@@ -123,12 +134,16 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val napot = config.bit(3)
       if checkEmpty then
         val matchPoint = 0.B(1) ## point
+        val cmpMask = napotCmpMask(matchPoint, napot)
         val startBelow = !startHigh & (startLow.asUInt < matchPoint.asUInt)
         val lastBelow = !lastHigh & (lastLow.asUInt < matchPoint.asUInt)
-        val startInside = !startHigh & maskedEqual(startLow, matchPoint, 0, wordBits, napot)
-        val lastInside = !lastHigh & maskedEqual(lastLow, matchPoint, 0, wordBits, napot)
+        val startInside = !startHigh & (((startLow ^ matchPoint) & cmpMask) === 0.B(wordBits + 1))
+        val lastInside = !lastHigh & (((lastLow ^ matchPoint) & cmpMask) === 0.B(wordBits + 1))
         (startBelow, lastBelow, startInside, lastInside)
       else
+        val cmpMask = napotCmpMask(point, napot)
+        val cmpMaskLo = cmpMask.bits(lowWidth - 1, 0)
+        val cmpMaskHi = cmpMask.bits(wordBits - 1, lowWidth)
         val pointLow = point.bits(lowWidth - 1, 0)
         val pointHigh = point.bits(wordBits - 1, lowWidth)
         val startUpper = startUpperShared
@@ -141,10 +156,10 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         // For integer upper words U and P, U + 1 < P iff U < P and U + 1 != P.
         val lastBelow = (startUpperBelow & !(carryToHigh & nextUpperEqual & !lastLowBelow)) |
           (!carryToHigh & startUpperEqual & lastLowBelow)
-        val startUpperInside = maskedEqual(startUpper, point, lowWidth, wordBits - 1, napot)
-        val nextUpperInside = maskedEqual(nextUpper, point, lowWidth, wordBits - 1, napot)
-        val startInside = startUpperInside & maskedEqual(startLow, point, 0, lowWidth - 1, napot)
-        val lastInside = carryToHigh.?(nextUpperInside, startUpperInside) & maskedEqual(lastLow, point, 0, lowWidth - 1, napot)
+        val startUpperInside = ((startUpper ^ pointHigh) & cmpMaskHi) === 0.B(upperWidth)
+        val nextUpperInside = ((nextUpper ^ pointHigh) & cmpMaskHi) === 0.B(upperWidth)
+        val startInside = startUpperInside & (((startLow ^ pointLow) & cmpMaskLo) === 0.B(lowWidth))
+        val lastInside = carryToHigh.?(nextUpperInside, startUpperInside) & (((lastLow ^ pointLow) & cmpMaskLo) === 0.B(lowWidth))
         (startBelow, lastBelow, startInside, lastInside)
     }
     val entries = points.indices.map { index =>
@@ -158,7 +173,7 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val alignedHit = if checkEmpty then (startBelow | startInside) & (!lastBelow | lastInside)
       else startInside | lastInside | (startBelow & !lastBelow)
       val alignedFull = startInside & lastInside
-      val torNonempty = if index == 0 then point =/= 0.B(wordBits) else less(points(index - 1), point)
+      val torNonempty = if index == 0 then point =/= 0.B(wordBits) else points(index - 1).asUInt < point.asUInt
       val torHit = torNonempty & startBelow & (if index == 0 then true.B else !comparisons(index - 1)._2)
       val torFull = lastBelow & (if index == 0 then true.B else !comparisons(index - 1)._1)
       val hit = (tor & torHit) | (naturallyAligned & alignedHit)
