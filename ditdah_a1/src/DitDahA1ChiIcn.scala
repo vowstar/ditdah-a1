@@ -584,6 +584,7 @@ object DitDahA1ChiIcn
     val anyHnfMemActive = (0 until numHnf).map(h => hnfMemFsms(h).rxActiveReq | hnfMemFsms(h).rxActOrRun).reduce(_ | _)
 
     val anyHnfSnpBusy = hnfSnpRxSl.map(_.flitBusy).reduce(_ | _)
+    val snpRingBusy = Wire(Bool()); snpRingBusy := false.B
     val anyRnfSyscoReq: Referable[Bool] =
       if p.enableSysco then
         (0 until numRnf).map(i => rnfPorts(i).txSyscoReq.get).reduce(_ | _)
@@ -596,6 +597,10 @@ object DitDahA1ChiIcn
       if p.enableSysco then
         (0 until numHnf).map(h => hnfPorts(h).txSyscoAck.get).reduce(_ | _)
       else false.B
+    val rnfSyscoAckRegs = Option.when(p.enableSysco)(Seq.fill(numRnf)(RegInit(false.B)))
+    val rnfSyscoDisconn: Seq[Referable[Bool]] = (0 until numRnf).map { i =>
+      if p.enableSysco then !rnfPorts(i).txSyscoReq.get & !rnfSyscoAckRegs.get(i) else false.B
+    }
 
     for i <- 0 until numRnf do
       val f = rnfFsms(i)
@@ -609,8 +614,8 @@ object DitDahA1ChiIcn
       f.txSActiveExtra := txPendLocal | rnfSnpTxSl(i).anyAct | rnfRspTxSl(i).anyAct | rnfDatTxSl(i).anyAct |
         rnfReqRxSl(i).anyAct | rnfRspRxSl(i).anyAct | rnfDatRxSl(i).anyAct
       if p.enableSysco then
-        val syscoAckReg = RegInit(false.B)
-        val rnfQuiesced = !txPendLocal & !anyHnfSnpBusy &
+        val syscoAckReg = rnfSyscoAckRegs.get(i)
+        val rnfQuiesced = !txPendLocal & !anyHnfSnpBusy & !snpRingBusy &
           !rnfSnpTxSl(i).flitBusy & !rnfRspTxSl(i).flitBusy & !rnfDatTxSl(i).flitBusy &
           !rnfReqRxSl(i).flitBusy & !rnfRspRxSl(i).flitBusy & !rnfDatRxSl(i).flitBusy
         val canDropAck = rnfQuiesced & (anyRnfSyscoReq | !anyHnfSyscoAck)
@@ -916,17 +921,43 @@ object DitDahA1ChiIcn
     val memReqMetrics = buildChannelFabric(p.reqFlitBits, memReqDstW, memReqSrcs, memReqDsts)
 
     // 4b. SNP Fabric (HN-F -> RN-F via hnfSnpTgt sideband NodeID)
+    // Snoops targeting a SYSCOREQ-disconnected RN-F are answered locally with a clean-miss SnpResp(SnpI).
+    val syscoProxyRspSrcs = scala.collection.mutable.ArrayBuffer.empty[FabricSrc]
     val snpSrcs = (0 until numHnf).map { h =>
       val rawFlit = hnfSnpRx(h).deqFlit.asBits.bits(p.snpFlitBits - 1, 0).asUInt
       val tgtId   = hnfSnpRx(h).deqFlit.asBits.bits(snpTaggedW - 1, p.snpFlitBits).asUInt
-      val isRet   = fieldU(rawFlit, ChiEFlitCodec.snpLayout(p), "opcode") === ChiESnpOp.SnpLCrdReturn.U(5)
+      val isRet   = fieldU(rawFlit, snpLayout, "opcode") === ChiESnpOp.SnpLCrdReturn.U(5)
       val dst     = routeSnpToRnf(tgtId)
-      val rdy     = Wire(Bool())
-      hnfSnpDeqReady(h) := isRet | rdy
-      FabricSrc(hnfSnpRx(h).deqValid & !isRet, rawFlit, dst, rdy, hnfStop(h), isUpstream = false.B)
+      val tgtDisconn: Referable[Bool] =
+        if p.enableSysco then (0 until numRnf).map(i => (dst === i.U(snpDstW)) & rnfSyscoDisconn(i)).reduce(_ | _)
+        else false.B
+      val snpRdy = Wire(Bool())
+      if p.enableSysco then
+        val proxyRdy = Wire(Bool())
+        val proxyW = Wire(new ChiERspFlit(p))
+        proxyW.qos      := fieldU(rawFlit, snpLayout, "qos")
+        proxyW.tgtId    := parameter.hnfNodeIds(h).U(p.nodeIdBits)
+        proxyW.srcId    := tgtId
+        proxyW.txnId    := fieldU(rawFlit, snpLayout, "txnId")
+        proxyW.opcode   := ChiERspOp.SnpResp.U(5)
+        proxyW.respErr  := ChiEResp.ErrOK.U(2)
+        proxyW.resp     := ChiEResp.SnpI.U(3)
+        proxyW.fwdState := ChiEResp.CompI.U(3)
+        proxyW.cBusy    := 0.U(3)
+        proxyW.dbid     := 0.U(p.txnIdBits)
+        proxyW.pCrdType := 0.U(4)
+        proxyW.tagOp    := 0.U(2)
+        proxyW.traceTag := fieldB(rawFlit, snpLayout, "traceTag")
+        val proxyDst = (numRnf + numRni + h).U(rspDatDstW)
+        syscoProxyRspSrcs += FabricSrc(hnfSnpRx(h).deqValid & !isRet & tgtDisconn, ChiEFlitCodec.packRsp(p, proxyW), proxyDst, proxyRdy, hnfStop(h), isUpstream = false.B)
+        hnfSnpDeqReady(h) := isRet | tgtDisconn.?(proxyRdy, snpRdy)
+      else
+        hnfSnpDeqReady(h) := isRet | snpRdy
+      FabricSrc(hnfSnpRx(h).deqValid & !isRet & !tgtDisconn, rawFlit, dst, snpRdy, hnfStop(h), isUpstream = false.B)
     }
     val snpDsts = (0 until numRnf).map(i => FabricDst(rnfSnpEnqValid(i), rnfSnpEnqFlit(i), rnfSnpTx(i).enqReady, rnfStop(i)))
     val snpMetrics = buildChannelFabric(p.snpFlitBits, snpDstW, snpSrcs, snpDsts)
+    snpRingBusy := snpMetrics.inFlight =/= 0.U(6)
 
     // 4c. RSP Fabric (All-to-All by TgtID with bubble reservation for HN-F/SN-F progress completions)
     val rspSrcs =
@@ -964,7 +995,7 @@ object DitDahA1ChiIcn
         val rdy = Wire(Bool())
         snfRspDeqReady(s) := isRet | rdy
         FabricSrc(snfRspRx(s).deqValid & !isRet, snfRspRx(s).deqFlit, dst, rdy, snfStop(s), isUpstream = false.B)
-      }
+      } ++ syscoProxyRspSrcs.toSeq
     val rspDsts =
       (0 until numRnf).map(i => FabricDst(rnfRspEnqValid(i), rnfRspEnqFlit(i), rnfRspTx(i).enqReady, rnfStop(i))) ++
       (0 until numRni).map(i => FabricDst(rniRspEnqValid(i), rniRspEnqFlit(i), rniRspTx(i).enqReady, rniStop(i))) ++
@@ -1142,6 +1173,27 @@ object DitDahA1ChiIcn
             DitDahA1Formal.assumeActive(!(!prevRxReq & f.rxActiveReq) | !f.rxActiveAckOut, s"icn_assume_rx_req_rise_$idx")
             DitDahA1Formal.assumeActive(!(prevRxReq & !f.rxActiveReq) | f.rxActiveAckOut, s"icn_assume_rx_req_fall_$idx")
 
+          // Compliant 4-phase SYSCOREQ/SYSCOACK handshakes on every RN-F and HN-F port
+          if p.enableSysco then
+            for i <- 0 until numRnf do
+              val prevSyscoReq = RegInit(false.B)
+              val prevSyscoAck = RegInit(false.B)
+              prevSyscoReq := rnfPorts(i).txSyscoReq.get
+              prevSyscoAck := rnfSyscoAckRegs.get(i)
+              val reqRise = !prevSyscoReq & rnfPorts(i).txSyscoReq.get
+              val reqFall = prevSyscoReq & !rnfPorts(i).txSyscoReq.get
+              DitDahA1Formal.assumeActive(!reqRise | !prevSyscoAck, s"icn_assume_rnf_sysco_req_rise_$i")
+              DitDahA1Formal.assumeActive(!reqFall | prevSyscoAck, s"icn_assume_rnf_sysco_req_fall_$i")
+            for h <- 0 until numHnf do
+              val prevHnfReq = RegInit(false.B)
+              val prevHnfAck = RegInit(false.B)
+              prevHnfReq := anyRnfSyscoReq
+              prevHnfAck := hnfPorts(h).txSyscoAck.get
+              val ackRise = !prevHnfAck & hnfPorts(h).txSyscoAck.get
+              val ackFall = prevHnfAck & !hnfPorts(h).txSyscoAck.get
+              DitDahA1Formal.assumeActive(!ackRise | prevHnfReq, s"icn_assume_hnf_sysco_ack_rise_$h")
+              DitDahA1Formal.assumeActive(!ackFall | !prevHnfReq, s"icn_assume_hnf_sysco_ack_fall_$h")
+
         layer("Safety"):
           // 1. Exact flit conservation (zero drop, zero duplication) across all 5 independent channel fabrics
           if !parameter.isRing then
@@ -1225,6 +1277,10 @@ object DitDahA1ChiIcn
             val rId = parameter.rnfNodeIds(i).U(p.nodeIdBits)
             DitDahA1Formal.assertActive(!rnfRspEnqValid(i) | (fieldU(rnfRspEnqFlit(i), rspLayout, "tgtId") === rId), s"icn_route_rnf_rsp_tgt_$i")
             DitDahA1Formal.assertActive(!rnfDatEnqValid(i) | (fieldU(rnfDatEnqFlit(i), datLayout, "tgtId") === rId), s"icn_route_rnf_dat_tgt_$i")
+            if p.enableSysco then
+              val outSnpReal = rnfPorts(i).rxSnp.get.flitV & (fieldU(rnfPorts(i).rxSnp.get.flit, snpLayout, "opcode") =/= ChiESnpOp.SnpLCrdReturn.U(5))
+              DitDahA1Formal.assertActive(!rnfSyscoDisconn(i) | !rnfSnpEnqValid(i), s"icn_sysco_no_snp_enq_to_disconnected_rnf_$i")
+              DitDahA1Formal.assertActive(!rnfSyscoDisconn(i) | !outSnpReal, s"icn_sysco_no_snp_to_disconnected_rnf_$i")
           for i <- 0 until numRni do
             val rId = parameter.rniNodeIds(i).U(p.nodeIdBits)
             DitDahA1Formal.assertActive(!rniRspEnqValid(i) | (fieldU(rniRspEnqFlit(i), rspLayout, "tgtId") === rId), s"icn_route_rni_rsp_tgt_$i")

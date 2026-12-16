@@ -892,8 +892,10 @@ object DitDahA1ChiHnf
       busy & (sameDirSet | sameLine | sameSnpLine)
     }.reduce(_ | _)
 
+    val syscoAllDisconnected: Referable[Bool] =
+      if p.enableSysco then !io.icn.txSyscoReq.get & !icnSyscoAckReg.get else false.B
     val syscoAllowAlloc: Referable[Bool] =
-      if p.enableSysco then io.icn.txSyscoReq.get else true.B
+      if p.enableSysco then io.icn.txSyscoReq.get | (!inReqIsRnf & !icnSyscoAckReg.get) else true.B
     val canAllocReq = anyPocFree & !reqHazard & syscoAllowAlloc
     rnReqReady := inReqIsLCrdRet | canAllocReq
     val allocReqFire = rnReqRx.deqValid & !inReqIsLCrdRet & canAllocReq
@@ -1583,7 +1585,7 @@ object DitDahA1ChiHnf
       val selfMask     = pocIsRnf(m).?(rnfBitMask(pocSrcRnfIdx(m)), 0.B(numRnf))
       val tagMatch     = curValid & (curTag === pocDirTag(m))
       val tagConflict  = curValid & (curTag =/= pocDirTag(m)) & (curSharers =/= 0.B(numRnf))
-      val otherSharers = tagMatch.?(curSharers & ~selfMask, 0.B(numRnf))
+      val otherSharers = (tagMatch & !syscoAllDisconnected).?(curSharers & ~selfMask, 0.B(numRnf))
       val hasOtherSh   = otherSharers =/= 0.B(numRnf)
       val ownerInOther = curHasOwner & rnfBitAt(otherSharers, curOwner)
       val primaryTgt   = ownerInOther.?(curOwner, lowestSetIdx(otherSharers))
@@ -1668,6 +1670,9 @@ object DitDahA1ChiHnf
                     }
                     pocState(m) := pSnpSend
                   }.otherwise {
+                    when(syscoAllDisconnected & tagMatch) {
+                      dirCmdOp(m) := 1.U(3)
+                    }
                     pocMemIsRetry(m) := false.B
                     pocState(m)      := pMemRdReq
                   }
@@ -1709,6 +1714,9 @@ object DitDahA1ChiHnf
                       }
                       pocState(m) := pSnpSend
                     }.otherwise {
+                      when(syscoAllDisconnected & tagMatch) {
+                        dirCmdOp(m) := 1.U(3)
+                      }
                       pocMemIsRetry(m) := false.B
                       pocState(m)      := pMemRdReq
                     }
@@ -1733,6 +1741,10 @@ object DitDahA1ChiHnf
                         when(pocIsRnf(m)) {
                           dirCmdOp(m)    := 2.U(3)
                           dirCmdDirty(m) := false.B
+                        }.otherwise {
+                          when(syscoAllDisconnected & tagMatch) {
+                            dirCmdOp(m) := 1.U(3)
+                          }
                         }
                         pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
                         pocRnRspResp(m) := ChiEResp.CompUC.U(3)
@@ -1904,6 +1916,9 @@ object DitDahA1ChiHnf
                   when((isReadSharedOp(op) | isReadOnceOp(op)) & (remOtherSh =/= 0.B(numRnf))) {
                     pocState(m) := pLookup
                   }.otherwise {
+                    when(syscoAllDisconnected & tagMatch) {
+                      dirCmdOp(m) := 1.U(3)
+                    }
                     pocMemIsRetry(m) := false.B
                     pocState(m)      := pMemRdReq
                   }
@@ -2616,6 +2631,12 @@ object DitDahA1ChiHnf
           DitDahA1Formal.assertActive(!(snpTx.txFire & snpFlitW.retToSrc) | !retAlreadySentOnSel, "hnf_snp_single_rettosrc")
           // Non-backinv snoop never targets the initiating master on its own active request line
           DitDahA1Formal.assertActive(!(fSnpFire & !fSnpWasBackInv) | (io.snpTgt.nodeId =/= fSnpExpNid), "hnf_snp_no_self_snoop")
+          if p.enableSysco then
+            DitDahA1Formal.assertActive(!syscoAllDisconnected | !outSnpNonRet, "hnf_sysco_no_snp_when_disconnected")
+            DitDahA1Formal.assertActive(
+              !(syscoAllDisconnected & rnReqRx.deqValid & !inReqIsLCrdRet & !inReqIsRnf & anyPocFree & !reqHazard) | allocReqFire,
+              "hnf_sysco_rni_not_blocked_when_disconnected"
+            )
 
           // 7. DMT ReadNoSnp carries exact returnNid/returnTxnId; AllowRetry=1 on initial attempt; TraceTag propagated
           val outMemOp        = fieldU(io.mem.txReq.flit, reqLayout, "opcode")

@@ -2263,7 +2263,7 @@ object DitDahA1ChiRnf
 
     val reqAlloc = buildClusterReqAlloc(parameter, io, mshr, snp, rxSnpBuf, rxSnpLineTag, txInRun, rxInRun, syscoConnected & syscoWantConn)
     syscoReqReg.foreach { sreq =>
-      val canDisconnect = !mshr.anyActive & !snp.active & !rxSnpBuf.valid & !rxSnpChan.flitV &
+      val canDisconnect = !mshr.anyActive & !snp.active & !snp.ignoreTrailRsp & !rxSnpBuf.valid & !rxSnpChan.flitV &
         !tx.reqVReg & !tx.rspVReg & !tx.datVReg
       when(!sreq & !syscoAckIn & syscoWantConn) { sreq := true.B }
       when(sreq & syscoAckIn & !syscoWantConn & canDisconnect) { sreq := false.B }
