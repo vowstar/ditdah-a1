@@ -27,10 +27,45 @@ class JtagPort extends Bundle:
   val tdo = Aligned(Bool())
   val tdoEnable = Aligned(Bool())
 
+case class DitDahA1ClockMuxParameter(invertClk0: Boolean = false) extends Parameter
+object DitDahA1ClockMuxParameter:
+  given upickle.default.ReadWriter[DitDahA1ClockMuxParameter] = upickle.default.macroRW
+
+class DitDahA1ClockMuxLayers(parameter: DitDahA1ClockMuxParameter) extends LayerInterface(parameter):
+  def layers = Seq.empty
+
+class DitDahA1ClockMuxProbe(parameter: DitDahA1ClockMuxParameter)
+    extends DVBundle[DitDahA1ClockMuxParameter, DitDahA1ClockMuxLayers](parameter)
+
+class DitDahA1ClockMuxIO(parameter: DitDahA1ClockMuxParameter) extends HWBundle(parameter):
+  val clk0 = Flipped(Clock())
+  val clk1 = Flipped(Clock())
+  val sel = Flipped(Bool())
+  val clkOut = Aligned(Clock())
+
+case class DitDahA1ClockMuxVerilogParameter(INVERT_CLK0: Int) extends VerilogParameter
+
+@generator
+object DitDahA1ClockMux
+    extends VerilogWrapper[
+      DitDahA1ClockMuxParameter,
+      DitDahA1ClockMuxLayers,
+      DitDahA1ClockMuxIO,
+      DitDahA1ClockMuxProbe,
+      DitDahA1ClockMuxVerilogParameter
+    ]:
+  def verilogModuleName(parameter: DitDahA1ClockMuxParameter) = "DitDahA1ClockMux"
+  def verilogParameter(parameter: DitDahA1ClockMuxParameter) =
+    DitDahA1ClockMuxVerilogParameter(if parameter.invertClk0 then 1 else 0)
+
 private[a1] object DebugReset:
   class Signal extends Bundle:
     val value = Aligned(Reset())
-  def release(clock: Ref[Clock], reset: Ref[Reset])(using Arena, Context, Block, InstanceContext) =
+  def release(
+    clock: Ref[Clock],
+    reset: Ref[Reset],
+    testMode: Option[Referable[Bool]] = None
+  )(using Arena, Context, Block, InstanceContext) =
     given ClockScope = ClockScope.posedge(clock)
     given ResetScope = ResetScope.asyncActiveHigh(reset)
     val meta = RegInit(true.B)
@@ -38,5 +73,5 @@ private[a1] object DebugReset:
     meta := false.B
     held := meta
     val released = Wire(new Signal)
-    released.value := held.asReset
+    released.value := testMode.map(tm => tm.?(reset.asBool, held)).getOrElse(held).asReset
     released.value

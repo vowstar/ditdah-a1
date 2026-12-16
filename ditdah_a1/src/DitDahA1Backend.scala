@@ -696,6 +696,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.clock := io.clock
     csr.io.reset := io.reset
     csr.io.hartId := io.hartId
+    csr.io.resetVector.foreach(_ := io.resetVector.get)
+    csr.io.rnmiVectorIn.foreach(_ := io.rnmiVector.get)
+    csr.io.mimpid.foreach(_ := io.mimpid.get)
+    io.sstcWake.foreach(_ := csr.io.sstcWake.get)
+    io.criticalErr.foreach(_ := csr.io.criticalErr.get)
     csr.io.timeValue.foreach(_ := io.timeValue.get)
     if parameter.enableInterrupts then csr.io.interrupts.get :<= io.interrupts.get
     if parameter.enableSmrnmi then csr.io.rnmi.get :<= io.rnmi.get
@@ -769,6 +774,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       commitCsr: Referable[Bool], decodedPacket0: Referable[DecodedPacket],
       takeInterrupt: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool],
       stopDispatch: Referable[Bool], enterDebug: Referable[Bool], haltReq: Referable[Bool],
+      resetHaltCause: Referable[Bool],
       traceStall: Referable[Bool], postTriggerDebug: Referable[Bool],
       resumePc: Option[Reg[UInt]], debugBreakPending: Option[Reg[Bool]],
       debugTriggerPending: Option[Reg[Bool]], stepIssued: Option[Reg[Bool]])
@@ -836,10 +842,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     csr.io.debug.foreach { debug =>
       debug.enter := enterDebug
       debug.pc := resumePc.get
+      val haltCause: Referable[UInt] = if parameter.enableBootStraps then resetHaltCause.?(5.U(3), 3.U(3)) else 3.U(3)
       if parameter.triggerCount > 0 then
-        debug.cause := debugTriggerPending.get.?(2.U(3), debugBreakPending.get.?(1.U(3), haltReq.?(3.U(3), 4.U(3))))
+        debug.cause := debugTriggerPending.get.?(2.U(3), debugBreakPending.get.?(1.U(3), haltReq.?(haltCause, 4.U(3))))
       else
-        debug.cause := debugBreakPending.get.?(1.U(3), haltReq.?(3.U(3), 4.U(3)))
+        debug.cause := debugBreakPending.get.?(1.U(3), haltReq.?(haltCause, 4.U(3)))
       debug.dret := debugReturn
       when(debugBreak) { debugBreakPending.get := true.B }
       when(enterDebug) { debugBreakPending.get := false.B }
@@ -1573,6 +1580,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val (retire, retired, retireCount, retirement, breakpoint, triggerFireCommit, debugTriggerBreak, debugBreak, debugReturn, nmiReturn, floatingOperands) =
       connectCommitStage(parameter, commit, csr, lsu, commitCount, commitValid, commitPackets, commitCsr,
         decodedPackets(0), takeAnyInterrupt, debugging, stepping, stopDispatch, enterDebug, haltReq,
+        io.debug.flatMap(_.resetHaltCause).getOrElse(false.B),
         traceStall, postTriggerDebug, resumePc, debugBreakPending, debugTriggerPending, stepIssued)
     triggers.foreach { t =>
       val finalTrap = takeInterrupt | (retired & retire.bits.instruction.fault & !debugging & !debugBreak & !debugTriggerBreak)

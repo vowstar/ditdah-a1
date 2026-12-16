@@ -18,6 +18,9 @@ class DitDahA1JtagDtmIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val tdo = Aligned(Bool())
   val tdoEnable = Aligned(Bool())
   val dmi = Aligned(new DmiPort)
+  val testMode = Option.when(parameter.enableDft)(Flipped(Bool()))
+  val scanClock = Option.when(parameter.enableDft)(Flipped(Clock()))
+  val jtagIdcode = Option.when(parameter.enableBootStraps)(Flipped(UInt(32)))
 
 @generator
 object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1JtagDtmIO, DitDahA1UnitProbe]:
@@ -25,15 +28,33 @@ object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
   def architecture(parameter: DitDahA1Parameter) =
     require(parameter.jtagIdcode.nonEmpty, "JTAG transport requires an explicit IDCODE")
     val io = summon[Interface[DitDahA1JtagDtmIO]]
+    val testModeBool = io.testMode.getOrElse(false.B)
+    val tckPos: Ref[Clock] =
+      if parameter.enableDft then
+        val m = DitDahA1ClockMux.instantiate(DitDahA1ClockMuxParameter(invertClk0 = false))
+        m.io.clk0 := io.tck
+        m.io.clk1 := io.scanClock.get
+        m.io.sel := io.testMode.get
+        m.io.clkOut
+      else io.tck
+    val tckNegOpt: Option[Ref[Clock]] = Option.when(parameter.enableDft) {
+      val m = DitDahA1ClockMux.instantiate(DitDahA1ClockMuxParameter(invertClk0 = true))
+      m.io.clk0 := io.tck
+      m.io.clk1 := io.scanClock.get
+      m.io.sel := io.testMode.get
+      m.io.clkOut
+    }
+    val effectiveTrstReset = !io.trstN & !testModeBool
     val reset = Wire(new DebugReset.Signal)
-    reset.value := (io.reset.asBool | !io.trstN).asReset
-    val tapReset = DebugReset.release(io.tck, reset.value)
-    given ClockScope = ClockScope.posedge(io.tck)
+    reset.value := (io.reset.asBool | effectiveTrstReset).asReset
+    val tapReset = DebugReset.release(tckPos, reset.value, io.testMode)
+    given ClockScope = ClockScope.posedge(tckPos)
     given ResetScope = ResetScope.asyncActiveHigh(tapReset)
     val state = RegInit(0.U(4))
     val irShift = RegInit(1.B(5))
     val drShift = RegInit(0.B(41))
-    val ir = ClockScope.negedge(io.tck) {
+    val irScope = tckNegOpt.map(ClockScope.posedge).getOrElse(ClockScope.negedge(io.tck))
+    val ir = irScope {
       val value = RegInit(1.U(5))
       when(state === 0.U(4)) { value := 1.U(5) }
       when(state === 15.U(4)) { value := irShift.asUInt }
@@ -60,9 +81,10 @@ object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
       responseData := io.dmi.response.bits.data
       when((sticky === 0.U(2)) & (completionStatus =/= 0.U(2))) { sticky := completionStatus }
     }
+    val effectiveIdcode = io.jtagIdcode.map(v => 0.B(9) ## v.asBits.bits(31, 1) ## 1.B(1)).getOrElse(parameter.jtagIdcode.get.B(41))
     when(state === 3.U(4)) {
       drShift := 0.B(41)
-      when(ir === 1.U(5)) { drShift := parameter.jtagIdcode.get.B(41) }
+      when(ir === 1.U(5)) { drShift := effectiveIdcode }
       when(ir === 16.U(5)) { drShift := 0.B(9) ## dtmcs }
       when(ir === 17.U(5)) {
         drShift := address.asBits ## completing.?(io.dmi.response.bits.data, responseData).asBits ## captureStatus.asBits
@@ -95,7 +117,7 @@ object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
       responseData := 0.U(32)
       address := 0.U(7)
     }
-    val (tdo, tdoEnable) = ClockScope.negedge(io.tck) {
+    val (tdo, tdoEnable) = irScope {
       val value = RegInit(false.B)
       val enable = RegInit(false.B)
       value := (state === 11.U(4)).?(irShift.bit(0), (state === 4.U(4)) & drShift.bit(0))
@@ -111,7 +133,7 @@ object DitDahA1JtagDtm extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
         "jtag_dtm_assume_resp_status_legal"
       )
     DitDahA1Formal.safety(parameter):
-      val rawReset = io.reset.asBool | !io.trstN
+      val rawReset = io.reset.asBool | effectiveTrstReset
       DitDahA1Formal.assertActive(rawReset | io.dmi.response.ready, "jtag_dtm_resp_always_ready")
       DitDahA1Formal.assertActive(rawReset | (sticky =/= 1.U(2)), "jtag_dtm_sticky_never_reserved")
       DitDahA1Formal.assertActive(

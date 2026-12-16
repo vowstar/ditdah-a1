@@ -531,7 +531,9 @@ object DitDahA1ChiExtSyntheke:
         txnIdBits = 12,
         addrBits = 48,
         dataBits = 256,
-        lCreditDepth = 4
+        lCreditDepth = 4,
+        reqRsvdcBits = peerCpu.externalChiParameter.reqRsvdcBits,
+        enableSysco = peerCpu.enableChiSysco
       )
       val rnfChiShape = peerChiShape.copy(dataBits = rnfDataBits)
       val axi5Shape = Axi5Protocol.Shape(
@@ -647,7 +649,9 @@ object DitDahA1ChiExtSyntheke:
         txnIdBits = 12,
         addrBits = 48,
         dataBits = 256,
-        lCreditDepth = 4
+        lCreditDepth = 4,
+        reqRsvdcBits = cpu.externalChiParameter.reqRsvdcBits,
+        enableSysco = cpu.enableChiSysco
       )
       val axi5Shape = Axi5Protocol.Shape(
         addressBits = 48,
@@ -716,7 +720,8 @@ object DitDahA1ChiExtSyntheke:
           val c = edge(chi)
           val a = edge(axi5)
           Right(DitDahA1ChiSnfAxiBridgeParameter(
-            chi = ChiEParameter(c.nodeIdBits, c.txnIdBits, c.addrBits, c.dataBits, c.lCreditDepth, 1),
+            chi = ChiEParameter(c.nodeIdBits, c.txnIdBits, c.addrBits, c.dataBits, c.lCreditDepth, 1,
+              reqRsvdcBits = c.reqRsvdcBits, enableSysco = c.enableSysco),
             axiAddressBits = a.addressBits, axiDataBits = a.dataBits, axiIdBits = a.idBits,
             axiRegionBits = a.regionBits, slots = 4, nodeId = 32,
             enableAxi5 = true, enableAxi5Atomic = a.atomicTransactions,

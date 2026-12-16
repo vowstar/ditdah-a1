@@ -417,6 +417,14 @@ object DitDahA1ChiHnf
 
     io.icn.rxLinkActiveReq := icnLinkFsm.io.txLinkActiveReq
     io.icn.txLinkActiveAck := icnLinkFsm.io.rxLinkActiveAck
+    val icnSyscoAckReg = Option.when(p.enableSysco)(RegInit(false.B))
+    val icnSyscoCanDrop = Wire(Bool()); icnSyscoCanDrop := false.B
+    icnSyscoAckReg.foreach { ack =>
+      when(!ack & io.icn.txSyscoReq.get) { ack := true.B }
+      when(ack & !io.icn.txSyscoReq.get & icnSyscoCanDrop) { ack := false.B }
+      io.icn.txSyscoAck.get := ack
+      io.icn.rxSyscoReq.get := false.B
+    }
 
     memLinkFsm.io.clock.clock          := io.clock.clock
     memLinkFsm.io.reset.reset          := io.reset.reset
@@ -704,6 +712,7 @@ object DitDahA1ChiHnf
     val pocMemAttr       = Seq.fill(pocCount)(RegInit(0.U(4)))
     val pocOrder         = Seq.fill(pocCount)(RegInit(0.U(2)))
     val pocTraceTag      = Seq.fill(pocCount)(RegInit(false.B))
+    val pocRsvdc         = Option.when(p.reqRsvdcBits > 0)(Seq.fill(pocCount)(RegInit(0.U(p.reqRsvdcBits))))
     val pocExpCompAck    = Seq.fill(pocCount)(RegInit(false.B))
     val pocNeedRnReadRcpt = Seq.fill(pocCount)(RegInit(false.B))
     val pocSentRnReadRcpt = Seq.fill(pocCount)(RegInit(false.B))
@@ -825,7 +834,10 @@ object DitDahA1ChiHnf
     val memTxPending = memReqTx.flitVOut | memRspTx.flitVOut | memDatTx.flitVOut |
       memReqSendValid | memRspSendValid | memDatSendValid
 
+    val icnSyscoRxPending = rnRspRx.deqValid | rnDatRx.deqValid |
+      io.icn.txRsp.flitV | io.icn.txDat.flitV
     icnTxHasPend := anyPocActive | icnRxPending | icnTxPending | io.icn.txLinkActiveReq | icnRxActOrRun
+    icnSyscoCanDrop := !anyPocActive & !icnSyscoRxPending & !icnTxPending
     memTxHasPend := anyPocActive | memRxPending | memTxPending | io.mem.rxLinkActiveReq | memRxActOrRun
     memWakeNeed  := anyPocActive | memTxPending | (icnRxState =/= sStop) | io.icn.txLinkActiveReq
 
@@ -854,6 +866,7 @@ object DitDahA1ChiHnf
     val inReqOrder     = fieldU(inReqRaw, reqLayout, "order")
     val inReqExpAck    = fieldB(inReqRaw, reqLayout, "expCompAck")
     val inReqTraceTag  = fieldB(inReqRaw, reqLayout, "traceTag")
+    val inReqRsvdc     = Option.when(p.reqRsvdcBits > 0)(fieldU(inReqRaw, reqLayout, "rsvdc"))
     val inReqIsLCrdRet = inReqOp === ChiEReqOp.ReqLCrdReturn.U(7)
 
     val inReqDirIdx    = inReqAddr.asBits.bits(6 + dirIdxW - 1, 6).asUInt
@@ -879,7 +892,9 @@ object DitDahA1ChiHnf
       busy & (sameDirSet | sameLine | sameSnpLine)
     }.reduce(_ | _)
 
-    val canAllocReq = anyPocFree & !reqHazard
+    val syscoAllowAlloc: Referable[Bool] =
+      if p.enableSysco then io.icn.txSyscoReq.get else true.B
+    val canAllocReq = anyPocFree & !reqHazard & syscoAllowAlloc
     rnReqReady := inReqIsLCrdRet | canAllocReq
     val allocReqFire = rnReqRx.deqValid & !inReqIsLCrdRet & canAllocReq
 
@@ -917,6 +932,7 @@ object DitDahA1ChiHnf
           pocMemAttr(m)      := inReqMemAttr
           pocOrder(m)        := inReqOrder
           pocTraceTag(m)     := inReqTraceTag
+          pocRsvdc.foreach(_(m) := inReqRsvdc.get)
           pocExpCompAck(m)   := inReqExpAck
           pocNeedRnReadRcpt(m) := isReadNoSnpOp(inReqOp) & (inReqOrder =/= ChiEOrder.NoOrder.U(2))
           pocSentRnReadRcpt(m) := false.B
@@ -1316,6 +1332,7 @@ object DitDahA1ChiHnf
     memReqFlitW.expCompAck    := false.B
     memReqFlitW.tagOp         := 0.U(2)
     memReqFlitW.traceTag      := false.B
+    memReqFlitW.rsvdc.foreach(_ := 0.U(p.reqRsvdcBits))
 
     for m <- 0 until pocCount do
       when(memReqSel === m.U(pocIdxW)) {
@@ -1328,6 +1345,7 @@ object DitDahA1ChiHnf
         memReqFlitW.allowRetry := !pocMemIsRetry(m)
         memReqFlitW.pCrdType   := pocMemIsRetry(m).?(pocMemPCrdType(m), 0.U(4))
         memReqFlitW.traceTag   := pocTraceTag(m)
+        memReqFlitW.rsvdc.foreach(_ := pocRsvdc.get(m))
         // Normalize MemAttr strictly into legal ICN_SNF Normal Memory encodings {0x0, 0x1, 0x5, 0xd} (Device=0)
         val snfSafeMemAttr: Referable[UInt] = (pocMemAttr(m).asBits.bit(1) | !pocMemAttr(m).asBits.bit(2)).?(
           pocMemAttr(m).asBits.bit(0).?(0x1.U(4), 0x0.U(4)),

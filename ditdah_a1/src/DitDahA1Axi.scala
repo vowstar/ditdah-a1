@@ -56,7 +56,8 @@ object DitDahA1Axi extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(value =/= 0.U(2)) { channel.cache := (value === 1.U(2)).?(ncCache, 0.U(4)) }
     }
     val privileged = if parameter.enableUserMode then request.privileged else true.B
-    channel.prot := (request.fetch.asBits ## 0.B(1) ## privileged.asBits).asUInt
+    val nonSecure = parameter.axiNonSecure.B
+    channel.prot := (request.fetch.asBits ## nonSecure.asBits ## privileged.asBits).asUInt
     channel.qos := 0.U(4)
     channel.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 

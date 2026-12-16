@@ -260,6 +260,7 @@ object DitDahA1ChiSnfAxiBridge
     val rxFifoNs     = Seq.fill(fifoDepth)(RegInit(false.B))
     val rxFifoQos    = Seq.fill(fifoDepth)(RegInit(0.U(4)))
     val rxFifoTrace  = Seq.fill(fifoDepth)(RegInit(false.B))
+    val rxFifoRsvdc  = Option.when(p.reqRsvdcBits > 0)(Seq.fill(fifoDepth)(RegInit(0.U(p.reqRsvdcBits))))
     val rxReqHead    = RegInit(0.U(fifoPtrBits))
     val rxReqTail    = RegInit(0.U(fifoPtrBits))
     val rxReqCnt     = RegInit(0.U(5))
@@ -287,6 +288,7 @@ object DitDahA1ChiSnfAxiBridge
     val sNs              = Seq.fill(nSlots)(RegInit(false.B))
     val sQos             = Seq.fill(nSlots)(RegInit(0.U(4)))
     val sTraceTag        = Seq.fill(nSlots)(RegInit(false.B))
+    val sRsvdc           = Option.when(p.reqRsvdcBits > 0)(Seq.fill(nSlots)(RegInit(0.U(p.reqRsvdcBits))))
     val sNeedReadReceipt = Seq.fill(nSlots)(RegInit(false.B))
     val sBeat0Ready      = Seq.fill(nSlots)(RegInit(false.B))
     val sBeat0Sent       = Seq.fill(nSlots)(RegInit(false.B))
@@ -475,6 +477,9 @@ object DitDahA1ChiSnfAxiBridge
     val headNs     = Wire(Bool()); headNs := rxFifoNs(0)
     val headQos    = Wire(UInt(4)); headQos := rxFifoQos(0)
     val headTrace  = Wire(Bool()); headTrace := rxFifoTrace(0)
+    val headRsvdc  = Option.when(p.reqRsvdcBits > 0) {
+      val w = Wire(UInt(p.reqRsvdcBits)); w := rxFifoRsvdc.get(0); w
+    }
     for i <- 1 until fifoDepth do
       when(rxReqHead === i.U(fifoPtrBits)) {
         headOp     := rxFifoOp(i)
@@ -489,6 +494,7 @@ object DitDahA1ChiSnfAxiBridge
         headNs     := rxFifoNs(i)
         headQos    := rxFifoQos(i)
         headTrace  := rxFifoTrace(i)
+        headRsvdc.foreach(_ := rxFifoRsvdc.get(i))
       }
 
     val slotFree    = sState.map(_ === stIdle)
@@ -522,6 +528,7 @@ object DitDahA1ChiSnfAxiBridge
           rxFifoNs(i)     := rxReqUnpacked.ns
           rxFifoQos(i)    := rxReqUnpacked.qos
           rxFifoTrace(i)  := rxReqUnpacked.traceTag
+          rxFifoRsvdc.foreach(_(i) := rxReqUnpacked.rsvdc.get)
         }
       rxReqTail := incMod(fifoPtrBits, rxReqTail, fifoDepth)
     }
@@ -543,6 +550,7 @@ object DitDahA1ChiSnfAxiBridge
     val allocNs       = rxReqPop.?(headNs, rxReqUnpacked.ns)
     val allocQos      = rxReqPop.?(headQos, rxReqUnpacked.qos)
     val allocTrace    = rxReqPop.?(headTrace, rxReqUnpacked.traceTag)
+    val allocRsvdc    = Option.when(p.reqRsvdcBits > 0)(rxReqPop.?(headRsvdc.get, rxReqUnpacked.rsvdc.get))
 
     when(slotAllocFire) {
       val isRdSep  = allocOp === ChiEReqOp.ReadNoSnpSep.U(7)
@@ -618,6 +626,7 @@ object DitDahA1ChiSnfAxiBridge
           sNs(s)              := allocNs
           sQos(s)             := allocQos
           sTraceTag(s)        := allocTrace
+          sRsvdc.foreach(_(s) := allocRsvdc.get)
           sNeedReadReceipt(s) := isRd & (allocOrder =/= ChiEOrder.NoOrder.U(2))
           sBeat0Ready(s)      := false.B
           sBeat0Sent(s)       := false.B
@@ -788,6 +797,9 @@ object DitDahA1ChiSnfAxiBridge
     val arMemAttr = Wire(UInt(4)); arMemAttr := sMemAttr(0)
     val arNs      = Wire(Bool()); arNs := sNs(0)
     val arQos     = Wire(UInt(4)); arQos := sQos(0)
+    val arRsvdc   = Option.when(p.reqRsvdcBits > 0) {
+      val w = Wire(UInt(p.reqRsvdcBits)); w := sRsvdc.get(0); w
+    }
     for s <- 1 until nSlots do
       when(arSlot === s.U(slotBits)) {
         arAddrChi := sAddr(s)
@@ -795,6 +807,7 @@ object DitDahA1ChiSnfAxiBridge
         arMemAttr := sMemAttr(s)
         arNs      := sNs(s)
         arQos     := sQos(s)
+        arRsvdc.foreach(_ := sRsvdc.get(s))
       }
 
     val arIsSingle = arSizeChi <= axiSizeLog.U(3)
@@ -824,7 +837,9 @@ object DitDahA1ChiSnfAxiBridge
     val arSizeOut  = arIsSingle.?(arSizeChi, axiSizeLog.U(3))
     val arBurstOut = 1.U(2)
     val arCacheOut = mapMemAttrToAxiCache(arMemAttr)
-    val arProtOut  = (0.B(1) ## arNs.asBits ## 0.B(1)).asUInt
+    val arPrivOut  = arRsvdc.map(_.asBits.bit(0)).getOrElse(false.B)
+    val arInstrOut = arRsvdc.map(_.asBits.bit(1)).getOrElse(false.B)
+    val arProtOut  = (arInstrOut.asBits ## arNs.asBits ## arPrivOut.asBits).asUInt
 
     io.axi.foreach { a =>
       a.ar.valid      := arValid
@@ -960,6 +975,9 @@ object DitDahA1ChiSnfAxiBridge
     val awMemAttr   = Wire(UInt(4)); awMemAttr := sMemAttr(0)
     val awNs        = Wire(Bool()); awNs := sNs(0)
     val awQos       = Wire(UInt(4)); awQos := sQos(0)
+    val awRsvdc     = Option.when(p.reqRsvdcBits > 0) {
+      val w = Wire(UInt(p.reqRsvdcBits)); w := sRsvdc.get(0); w
+    }
     val awSingle    = Wire(Bool()); awSingle := sSingleBeatAxi(0)
     val awRunStart  = Wire(UInt(4)); awRunStart := sRunStart(0)
     val awRunEnd    = Wire(UInt(4)); awRunEnd := sRunEnd(0)
@@ -975,6 +993,7 @@ object DitDahA1ChiSnfAxiBridge
         awMemAttr  := sMemAttr(s)
         awNs       := sNs(s)
         awQos      := sQos(s)
+        awRsvdc.foreach(_ := sRsvdc.get(s))
         awSingle   := sSingleBeatAxi(s)
         awRunStart := sRunStart(s)
         awRunEnd   := sRunEnd(s)
@@ -1005,7 +1024,8 @@ object DitDahA1ChiSnfAxiBridge
     val rawAwCache = mapMemAttrToAxiCache(awMemAttr)
     // AXI5 forbids Device Bufferable (4'b0001) on atomic transactions; clamp to Device Non-Bufferable (4'b0000)
     val awCacheOut = (awIsAtomic & (rawAwCache === 1.U(4))).?(0.U(4), rawAwCache)
-    val awProtOut  = (0.B(1) ## awNs.asBits ## 0.B(1)).asUInt
+    val awPrivOut  = awRsvdc.map(_.asBits.bit(0)).getOrElse(false.B)
+    val awProtOut  = (0.B(1) ## awNs.asBits ## awPrivOut.asBits).asUInt
 
     io.axi.foreach { a =>
       a.aw.valid      := awValid

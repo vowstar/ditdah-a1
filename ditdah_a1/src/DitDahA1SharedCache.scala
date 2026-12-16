@@ -14,6 +14,8 @@ class DitDahA1SharedCacheIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val upstream = Flipped(new AxiBundle(parameter.axiParameter))
   val downstream = Aligned(new AxiBundle(parameter.axiParameter))
   val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
+  val flushReq = Option.when(parameter.enablePowerControl)(Flipped(Bool()))
+  val flushDone = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 @generator
 object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1SharedCacheIO, DitDahA1UnitProbe]:
@@ -174,7 +176,19 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       when(port.valid & port.ready) { valid := valid & ~mask }
     }
     io.idle.foreach { l2Idle =>
-      l2Idle := idle & !writing & !fastArLock & !awLock & !wLock & !maintaining &
+      val isIdle = idle & !writing & !fastArLock & !awLock & !wLock & !maintaining &
         !up.ar.valid & !up.aw.valid & !up.w.valid
+      l2Idle := isIdle
+      val flDone = RegInit(false.B)
+      val flReq = io.flushReq.get
+      when(!flReq) {
+        flDone := false.B
+      }.otherwise {
+        when(!flDone & isIdle) {
+          valid := 0.B(rows)
+          flDone := true.B
+        }
+      }
+      io.flushDone.get := flDone
     }
     DitDahA1InterconnectFormal.sharedCache(parameter, io, valid)

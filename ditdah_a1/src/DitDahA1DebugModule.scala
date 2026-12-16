@@ -15,11 +15,13 @@ class DitDahA1DebugModuleIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val hartsReset = Flipped(Bool())
   val hartsResetVec = Flipped(Vec(parameter.hartCount, Bool()))
   val ndmreset = Aligned(Bool())
-  val harts = Flipped(Vec(parameter.hartCount, new DebugHartPort))
+  val harts = Flipped(Vec(parameter.hartCount, new DebugHartPort(parameter.enableBootStraps)))
   val dmi = Flipped(new DmiPort)
   val memory = Flipped(new MemoryPort(parameter))
   val memoryHart = Flipped(UInt(4))
   val sba = Option.when(parameter.enableDebugSba)(Aligned(new AxiBundle(AxiParameter(parameter.physicalAddressBits, 64, 1))))
+  val extResetHaltReq = Option.when(parameter.enableBootStraps)(Flipped(Bool()))
+  val debugWake = Option.when(parameter.enableAlwaysOnClock)(Aligned(Bool()))
 
 private object DebugProgram:
   val exception = 0x80
@@ -76,6 +78,8 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val haveReset = Seq.fill(harts)(RegInit(true.B))
     val resetHaltReq = Seq.fill(harts)(RegInit(false.B))
     val resetHaltPending = Seq.fill(harts)(RegInit(false.B))
+    val extBootSampled = Option.when(parameter.enableBootStraps)(RegInit(false.B))
+    val extResetHaltPending = Option.when(parameter.enableBootStraps)(RegInit(false.B))
     val haltGroup = Seq.fill(harts)(RegInit(0.U(2)))
     val haltGroupPending = Seq.fill(harts)(RegInit(false.B))
     val prevMode = Seq.fill(harts)(RegInit(false.B))
@@ -112,18 +116,29 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     for n <- 0 until harts do
       prevMode(n) := !hartReset(n) & io.harts(n).mode
       val quickHalt = (quickState === 1.U(2)) & (owner === n.U(selectBits))
-      io.harts(n).haltReq := active & (halt(n) | resetHaltPending(n) | quickHalt | haltGroupPending(n))
+      val extHaltN: Referable[Bool] = if n == 0 then extResetHaltPending.getOrElse(false.B) else false.B
+      io.harts(n).haltReq := (active & (halt(n) | resetHaltPending(n) | quickHalt | haltGroupPending(n))) | extHaltN
+      io.harts(n).resetHaltCause.foreach(_ := (active & resetHaltPending(n)) | extHaltN)
       io.harts(n).entryPc := base.U(64)
       io.harts(n).exceptionPc := (base + DebugProgram.exception).U(64)
       when(active & groupFire(n) & (!io.harts(n).mode | resume(n))) { haltGroupPending(n) := true.B }
       when(io.harts(n).mode) {
         resetHaltPending(n) := false.B
+        if n == 0 then extResetHaltPending.foreach(_ := false.B)
         when(!resume(n)) { haltGroupPending(n) := false.B }
       }
       when(resume(n) & !io.harts(n).mode) { resume(n) := false.B; acknowledged(n) := true.B }
       when(hartReset(n)) {
         haveReset(n) := true.B; resume(n) := false.B; acknowledged(n) := false.B; haltGroupPending(n) := false.B
         when(active & resetHaltReq(n)) { resetHaltPending(n) := true.B }
+        if n == 0 then
+          for (pending, extReq) <- extResetHaltPending.zip(io.extResetHaltReq) do
+            when(extReq) { pending := true.B }
+      }
+    for ((sampled, pending), extReq) <- extBootSampled.zip(extResetHaltPending).zip(io.extResetHaltReq) do
+      when(!sampled) {
+        sampled := true.B
+        when(extReq) { pending := true.B }
       }
 
     // Quick Access FSM transitions
@@ -224,7 +239,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       axi.ar.bits.burst := 1.U(2)
       axi.ar.bits.lock := false.B
       axi.ar.bits.cache := 0.U(4)
-      axi.ar.bits.prot := 0.U(3)
+      axi.ar.bits.prot := (if parameter.axiNonSecure then 2 else 0).U(3)
       axi.ar.bits.qos := 0.U(4)
       axi.ar.bits.region.foreach(_ := 0.U(4))
       axi.r.ready := sbState === 2.U(3)
@@ -236,7 +251,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       axi.aw.bits.burst := 1.U(2)
       axi.aw.bits.lock := false.B
       axi.aw.bits.cache := 0.U(4)
-      axi.aw.bits.prot := 0.U(3)
+      axi.aw.bits.prot := (if parameter.axiNonSecure then 2 else 0).U(3)
       axi.aw.bits.qos := 0.U(4)
       axi.aw.bits.region.foreach(_ := 0.U(4))
       axi.w.valid := (sbState === 3.U(3)) & !sbWDone
@@ -395,6 +410,7 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
               }
               when(value.asBits.bit(2)) {
                 resetHaltReq(n) := false.B; resetHaltPending(n) := false.B
+                if n == 0 then extResetHaltPending.foreach(_ := false.B)
                 clrResetHaltMask(n) := true.B
               }
             }
@@ -735,6 +751,12 @@ object DitDahA1DebugModule extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         resetHaltReq(n) := false.B; resetHaltPending(n) := false.B
         haltGroup(n) := 0.U(2); haltGroupPending(n) := false.B
       for word <- program do word := 0.U(32)
+    }
+
+    io.debugWake.foreach { w =>
+      val anyHartWake = (0 until harts).map(n => io.harts(n).haltReq | resume(n)).reduce(_ | _)
+      val sbaBusy = sbaFormalOpt.map(_._1).getOrElse(false.B)
+      w := active | ndmreset | anyHartWake | busy | sbaBusy | replyValid
     }
 
     DitDahA1DebugFormal.debugModule(

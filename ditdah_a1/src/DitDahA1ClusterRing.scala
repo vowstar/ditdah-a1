@@ -11,7 +11,12 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DitDahA1ClusterRingIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
+  val clkAlwaysOn = Option.when(parameter.enableAlwaysOnClock)(Flipped(Clock()))
   val reset = Flipped(Reset())
+  val clusterIdStrap = Option.when(parameter.enableBootStraps)(Flipped(UInt(8)))
+  val hartIdBase = Option.when(parameter.enableBootStraps)(Flipped(UInt(10)))
+  val rnmiVector = Option.when(parameter.enableBootStraps && parameter.enableSmrnmi)(Flipped(UInt(64)))
+  val mimpid = Option.when(parameter.enableBootStraps)(Flipped(UInt(32)))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Flipped(new TimeSyncBundle))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
@@ -19,14 +24,22 @@ class DitDahA1ClusterRingIO(parameter: DitDahA1Parameter) extends HWBundle(param
   val supervisorExternal = Option.when(parameter.enableSupervisorExternalInterrupt)(Flipped(Vec(parameter.hartCount, Bool())))
   val setSupervisorSoftware = Option.when(parameter.enableAclintSswi)(Flipped(Vec(parameter.hartCount, Bool())))
   val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(Vec(parameter.hartCount, UInt(64))))
-  val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort)))
+  val rnmi = Option.when(parameter.enableSmrnmi)(Flipped(Vec(parameter.hartCount, new RnmiPort)))
+  val hartReset = Option.when(parameter.enablePerHartReset)(Flipped(Vec(parameter.hartCount, Bool())))
+  val hartResetActive = Option.when(parameter.enablePerHartReset)(Aligned(Vec(parameter.hartCount, Bool())))
+  val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort(parameter.enableBootStraps))))
   val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(parameter.hartCount, new HwTracePort)))
   val mem = Option.when(parameter.axiMemPorts == 1)(Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val memPorts = Option.when(parameter.axiMemPorts > 1)(Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
   val dmaLink = Option.when(parameter.enableCoherentDmaPort)(Flipped(new CoherentLinkPort(parameter.coherentLinkParameter)))
   val status = Aligned(new StatusBundle)
   val hartSleep = Option.when(parameter.enableHartStatusPins)(Aligned(Vec(parameter.hartCount, Bool())))
+  val sstcWake = Option.when(parameter.enableSstc && parameter.enablePowerControl)(Aligned(Bool()))
+  val criticalErr = Option.when(parameter.enableCoreStatus)(Aligned(Bool()))
   val activeMshrs = Aligned(UInt(7))
+  val fabricIdle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
+  val l2FlushReq = Option.when(parameter.enablePowerControl)(Flipped(Bool()))
+  val l2FlushDone = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 /** Multi-cluster hierarchical interconnect:
   * - 5..8 harts (clusterCount == 2): 2 clusters + 2 Home Nodes connected via 1-hop registered CoherentLinkSlice.
@@ -144,22 +157,30 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"cluster_$c")
       val cl = DitDahA1Cluster.instantiate(cParam)
       cl.io.clock := io.clock
+      cl.io.clkAlwaysOn.foreach(_ := io.clkAlwaysOn.get)
       cl.io.reset := io.reset
       cl.io.clusterId := c.U(2)
+      cl.io.clusterIdStrap.foreach(_ := io.clusterIdStrap.get)
+      cl.io.hartIdBase.foreach(_ := io.hartIdBase.get)
+      cl.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+      cl.io.mimpid.foreach(_ := io.mimpid.get)
+      cl.io.l2FlushReq.foreach(_ := io.l2FlushReq.get)
       // Pipelined 1-bit timeTick + registered timeSync per cluster (zero global 64b broadcast!)
-      cl.io.timeTick.foreach { tt =>
-        val tickReg = RegInit(false.B)
-        tickReg := io.timeTick.get
-        tt := tickReg
-      }
-      cl.io.timeSync.foreach { ts =>
-        val syncReg = Reg(new TimeSyncBundle)
-        val syncValidReg = RegInit(false.B)
-        syncValidReg := io.timeSync.get.writeValid
-        syncReg.writeValid := syncValidReg
-        when(io.timeSync.get.writeValid) { syncReg.writeData := io.timeSync.get.writeData }
-        ts.writeValid := syncValidReg
-        ts.writeData := syncReg.writeData
+      ClockScope.posedge(io.clkAlwaysOn.getOrElse(io.clock)) {
+        cl.io.timeTick.foreach { tt =>
+          val tickReg = RegInit(false.B)
+          tickReg := io.timeTick.get
+          tt := tickReg
+        }
+        cl.io.timeSync.foreach { ts =>
+          val syncReg = Reg(new TimeSyncBundle)
+          val syncValidReg = RegInit(false.B)
+          syncValidReg := io.timeSync.get.writeValid
+          syncReg.writeValid := syncValidReg
+          when(io.timeSync.get.writeValid) { syncReg.writeData := io.timeSync.get.writeData }
+          ts.writeValid := syncValidReg
+          ts.writeData := syncReg.writeData
+        }
       }
       cl.io.timeValue.foreach(_ := io.timeValue.get)
       io.interrupts.foreach { ints =>
@@ -174,12 +195,22 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
       io.resetVector.foreach { rv =>
         for h <- 0 until localHarts do cl.io.resetVector.get(h) := rv(c * 4 + h)
       }
+      io.rnmi.foreach { rn =>
+        for h <- 0 until localHarts do cl.io.rnmi.get(h) :<= rn(c * 4 + h)
+      }
+      io.hartReset.foreach { hr =>
+        for h <- 0 until localHarts do cl.io.hartReset.get(h) := hr(c * 4 + h)
+      }
+      io.hartResetActive.foreach { hra =>
+        for h <- 0 until localHarts do hra(c * 4 + h) := cl.io.hartResetActive.get(h)
+      }
       io.hartSleep.foreach { hs =>
         for h <- 0 until localHarts do hs(c * 4 + h) := cl.io.hartSleep.get(h)
       }
       io.debug.foreach { dbg =>
         for h <- 0 until localHarts do
           cl.io.debug.get(h).haltReq := dbg(c * 4 + h).haltReq
+          cl.io.debug.get(h).resetHaltCause.foreach(_ := dbg(c * 4 + h).resetHaltCause.get)
           cl.io.debug.get(h).entryPc := dbg(c * 4 + h).entryPc
           cl.io.debug.get(h).exceptionPc := dbg(c * 4 + h).exceptionPc
           dbg(c * 4 + h).mode := cl.io.debug.get(h).mode
@@ -379,6 +410,16 @@ object DitDahA1ClusterRing extends Generator[DitDahA1Parameter, DitDahA1Layers, 
     io.status.trap := clusters.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
     io.status.busy := clusters.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
     io.status.sleep := clusters.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
+    io.sstcWake.foreach(_ := clusters.map[Referable[Bool]](_.io.sstcWake.get).reduce(_ | _))
+    io.criticalErr.foreach(_ := clusters.map[Referable[Bool]](_.io.criticalErr.get).reduce(_ | _))
     val clusterActive = clusters.map(c => (0.B(2) ## c.io.activeMshrs.asBits).asUInt)
     val homeActive = homeNodes.map(h => (0.B(4) ## h.io.activeMshrs.asBits).asUInt)
     io.activeMshrs := balancedReduce(clusterActive ++ homeActive)((a, b) => (a + b).asBits.bits(6, 0).asUInt)
+    io.fabricIdle.foreach { fi =>
+      val clIdle = clusters.map[Referable[Bool]](_.io.fabricIdle.get).reduce(_ & _)
+      val hnIdle = homeNodes.map[Referable[Bool]](_.io.activeMshrs === 0.U(3)).reduce(_ & _)
+      fi := clIdle & hnIdle
+    }
+    io.l2FlushDone.foreach { fd =>
+      fd := clusters.map[Referable[Bool]](_.io.l2FlushDone.get).reduce(_ & _)
+    }

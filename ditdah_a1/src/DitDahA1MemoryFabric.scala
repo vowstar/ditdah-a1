@@ -326,7 +326,7 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       val port = controlled
       val selected = DitDahA1Memory.localInterruptWindow(parameter, port.request.bits.address)
       val responseLocal = RegInit(false.B)
-      localInterrupts.io.clock := io.clock
+      localInterrupts.io.clock := io.clkAlwaysOn.getOrElse(io.clock)
       localInterrupts.io.reset := io.reset
       localInterrupts.io.timeTick := io.timeTick.get
       io.timeValue.foreach(_ := localInterrupts.io.timeValue.get)

@@ -15,17 +15,27 @@ class DitDahA1DmiBridgeIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val reset = Flipped(Reset())
   val upstream = Flipped(new DmiPort)
   val downstream = Aligned(new DmiPort)
+  val testMode = Option.when(parameter.enableDft)(Flipped(Bool()))
+  val wake = Option.when(parameter.enableAlwaysOnClock)(Aligned(Bool()))
 
 @generator
 object DitDahA1DmiBridge extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1DmiBridgeIO, DitDahA1UnitProbe]:
   override def moduleName(parameter: DitDahA1Parameter): String = "DitDahA1DmiBridge"
   def architecture(parameter: DitDahA1Parameter) =
     val io = summon[Interface[DitDahA1DmiBridgeIO]]
-    val tapReset = DebugReset.release(io.tck, io.reset)
-    val systemReset = DebugReset.release(io.clock, io.reset)
+    val tckEff: Ref[Clock] =
+      if parameter.enableDft then
+        val m = DitDahA1ClockMux.instantiate(DitDahA1ClockMuxParameter(invertClk0 = false))
+        m.io.clk0 := io.tck
+        m.io.clk1 := io.clock
+        m.io.sel := io.testMode.get
+        m.io.clkOut
+      else io.tck
+    val tapReset = DebugReset.release(tckEff, io.reset, io.testMode)
+    val systemReset = DebugReset.release(io.clock, io.reset, io.testMode)
     val acknowledged = Wire(Bool())
     val responsePayload = Wire(Bits(34))
-    val (requestToggle, requestPayload) = ClockScope.posedge(io.tck) {
+    val (requestToggle, requestPayload) = ClockScope.posedge(tckEff) {
       ResetScope.asyncActiveHigh(tapReset) {
         val toggle = RegInit(false.B)
         val payload = RegInit(0.B(41))
@@ -81,6 +91,7 @@ object DitDahA1DmiBridge extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         acknowledged := ack
         responsePayload := response
         io.downstream.request.valid := (requestSync =/= ack) & !waiting
+        io.wake.foreach(_ := (requestSync =/= ack) | waiting)
         io.downstream.request.bits.address := requestPayload.bits(40, 34).asUInt
         io.downstream.request.bits.data := requestPayload.bits(33, 2).asUInt
         io.downstream.request.bits.op := requestPayload.bits(1, 0).asUInt

@@ -35,6 +35,8 @@ case class DitDahA1Parameter(
   externalChiPeerRnf: Boolean = false,
   externalChiPeerRni: Boolean = false,
   externalChiNodeId: Int = 0,
+  enableChiSysco: Boolean = false,
+  axiNonSecure: Boolean = false,
   externalAxi5: Boolean = false,
   axi5Atomic: Boolean = true,
   axi5Wakeup: Boolean = true,
@@ -115,6 +117,9 @@ case class DitDahA1Parameter(
   enableCacheEcc: Boolean = false,
   reriRecords: Int = 0,
   enablePowerControl: Boolean = false,
+  enableAlwaysOnClock: Boolean = false,
+  enableBootStraps: Boolean = false,
+  enableCoreStatus: Boolean = false,
   enablePerHartReset: Boolean = false,
   enableDft: Boolean = false,
   plicSources: Int = 16,
@@ -165,6 +170,8 @@ case class DitDahA1Parameter(
     "externalChiNodeId must be in [0, 3] to match 2-bit clusterId / mhartid encoding")
   require(externalChiNodeId == 0 || externalChiMode == "ExposeRnf",
     "Non-zero externalChiNodeId requires externalChiMode == ExposeRnf")
+  require(!enableChiSysco || chiInterconnect,
+    "enableChiSysco requires chiInterconnect")
   require(Set(64, 128, 256, 512).contains(axiDataBits), "axiDataBits must be 64, 128, 256, or 512")
   require(Set(1, 2, 4).contains(axiMemPorts), "axiMemPorts must be 1, 2, or 4")
   require(Set(1, 2, 4).contains(axiWriteSlots), "axiWriteSlots must be 1, 2, or 4")
@@ -286,8 +293,6 @@ case class DitDahA1Parameter(
       val maxMemPorts = if clusterCount == 2 then 2 else 4
       require(axiMemPorts <= maxMemPorts,
         "axiMemPorts must divide the cluster bank or home-node count")
-      require(clusterCount == 1 || (!enableSmrnmi && !enablePerHartReset && !enableDft),
-        "Per-hart RNMI, per-hart reset, and cluster DFT require single-cluster or legacy topology")
       require(dmaMaxOutstanding == 1 || enableCoherentDmaPort,
         "Multi-outstanding DMA requires enableCoherentDmaPort")
       if chiInterconnect then
@@ -309,14 +314,17 @@ case class DitDahA1Parameter(
           require(!enableSplitMmioAxi, "ExposeSnf does not support split MMIO AXI")
           require(!externalAxi5, "ExposeSnf exposes CHI-E SN-F rather than external AXI5")
         else if externalChiMode == "ExposeCoherentPeer" then
+          require(!enableChiSysco, "CHI SYSCOREQ/SYSCOACK is not supported with ExposeCoherentPeer")
           require(!externalChiPeerRnf || clusterCount <= 3,
             "ExposeCoherentPeer with externalChiPeerRnf requires clusterCount <= 3 (hartCount <= 12)")
       else
         require(externalChiMode == "None", "External CHI export requires chiInterconnect")
+        require(!enableChiSysco, "CHI SYSCOREQ/SYSCOACK requires chiInterconnect")
         require(!externalAxi5, "External AXI5 mode requires chiInterconnect")
     else
       require(!chiInterconnect, "CHI interconnect requires clusterInterconnect")
       require(externalChiMode == "None", "External CHI export requires chiInterconnect")
+      require(!enableChiSysco, "CHI SYSCOREQ/SYSCOACK requires chiInterconnect")
       require(!externalAxi5, "External AXI5 mode requires chiInterconnect")
       require(l2CacheBytes == 0 || l2CacheBytes == 131072, "RTL supports zero or 131072 shared cache bytes")
       require(l3CacheBytes == 0, "Sliced L3 requires clusterInterconnect")
@@ -404,8 +412,11 @@ case class DitDahA1Parameter(
     pipelineStages = chiPipelineStages,
     enableDct = true,
     enableDmt = true,
+    reqRsvdcBits = 4,
+    enableSysco = enableChiSysco,
     enableFormalLayers = false
   )
+  def hartIdBits: Int = if enableBootStraps then 18 else 4
   def axi5Parameter: Axi5Parameter = Axi5Parameter(
     addressBits = physicalAddressBits,
     dataBits = axiDataBits,
@@ -482,6 +493,8 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "externalChiPeerRnf" -> writeJs(p.externalChiPeerRnf),
       "externalChiPeerRni" -> writeJs(p.externalChiPeerRni),
       "externalChiNodeId" -> writeJs(p.externalChiNodeId),
+      "enableChiSysco" -> writeJs(p.enableChiSysco),
+      "axiNonSecure" -> writeJs(p.axiNonSecure),
       "externalAxi5" -> writeJs(p.externalAxi5),
       "axi5Atomic" -> writeJs(p.axi5Atomic),
       "axi5Wakeup" -> writeJs(p.axi5Wakeup),
@@ -562,6 +575,9 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "enableCacheEcc" -> writeJs(p.enableCacheEcc),
       "reriRecords" -> writeJs(p.reriRecords),
       "enablePowerControl" -> writeJs(p.enablePowerControl),
+      "enableAlwaysOnClock" -> writeJs(p.enableAlwaysOnClock),
+      "enableBootStraps" -> writeJs(p.enableBootStraps),
+      "enableCoreStatus" -> writeJs(p.enableCoreStatus),
       "enablePerHartReset" -> writeJs(p.enablePerHartReset),
       "enableDft" -> writeJs(p.enableDft),
       "plicSources" -> writeJs(p.plicSources),
@@ -603,6 +619,8 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         externalChiPeerRnf = get("externalChiPeerRnf", d.externalChiPeerRnf),
         externalChiPeerRni = get("externalChiPeerRni", d.externalChiPeerRni),
         externalChiNodeId = get("externalChiNodeId", d.externalChiNodeId),
+        enableChiSysco = get("enableChiSysco", d.enableChiSysco),
+        axiNonSecure = get("axiNonSecure", d.axiNonSecure),
         externalAxi5 = get("externalAxi5", d.externalAxi5),
         axi5Atomic = get("axi5Atomic", d.axi5Atomic),
         axi5Wakeup = get("axi5Wakeup", d.axi5Wakeup),
@@ -683,6 +701,9 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         enableCacheEcc = get("enableCacheEcc", d.enableCacheEcc),
         reriRecords = get("reriRecords", d.reriRecords),
         enablePowerControl = get("enablePowerControl", d.enablePowerControl),
+        enableAlwaysOnClock = get("enableAlwaysOnClock", d.enableAlwaysOnClock),
+        enableBootStraps = get("enableBootStraps", d.enableBootStraps),
+        enableCoreStatus = get("enableCoreStatus", d.enableCoreStatus),
         enablePerHartReset = get("enablePerHartReset", d.enablePerHartReset),
         enableDft = get("enableDft", d.enableDft),
         plicSources = get("plicSources", d.plicSources),

@@ -40,7 +40,12 @@ class DitDahA1CsrIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val pmp = Option.when(parameter.pmpEntries != 0)(Aligned(new PmpState(parameter)))
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
-  val hartId = Flipped(UInt(4))
+  val hartId = Flipped(UInt(parameter.hartIdBits))
+  val resetVector = Option.when(parameter.enableExternalResetVector)(Flipped(UInt(64)))
+  val rnmiVectorIn = Option.when(parameter.enableBootStraps && parameter.enableSmrnmi)(Flipped(UInt(64)))
+  val mimpid = Option.when(parameter.enableBootStraps)(Flipped(UInt(32)))
+  val sstcWake = Option.when(parameter.enableSstc && parameter.enablePowerControl)(Aligned(Bool()))
+  val criticalErr = Option.when(parameter.enableCoreStatus)(Aligned(Bool()))
   val readAddress = Flipped(UInt(12))
   val readData = Aligned(UInt(64))
   val rmwReadData = Option.when(parameter.enableSupervisorExternalInterrupt)(Aligned(UInt(64)))
@@ -269,6 +274,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.waitTimeout.foreach(_ := ((privilege =/= 3.U(2)) & status.asBits.bit(21)) | waitGuestTimeout)
     io.waitVirtual.foreach(_ := waitGuestTimeout)
     val nmieReg = Option.when(parameter.enableSmrnmi)(RegInit(false.B))
+    val inRnmiReg = Option.when(parameter.enableSmrnmi)(RegInit(false.B))
     val effectiveMprv = status.asBits.bit(17) & nmieReg.getOrElse(true.B)
     io.dataPrivilege := (if parameter.enableUserMode then
       ((privilege === 3.U(2)) & effectiveMprv).?(status.asBits.bits(12, 11).asUInt, privilege)
@@ -589,6 +595,14 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val dcsrBits = if parameter.enableHypervisorMode then 18 else 16
       val dcsr = RegInit(3.U(dcsrBits))
       val dpc = RegInit(parameter.resetVector.U(64))
+      val dpcBootLatched = Option.when(parameter.enableExternalResetVector)(RegInit(false.B))
+      val dpcAlignedReset = io.resetVector.map(rv => (rv.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt)
+      val dpcEffective = dpcBootLatched.zip(dpcAlignedReset).map { case (latched, rv) => latched.?(dpc, rv) }.getOrElse(dpc)
+      for (latched, rv) <- dpcBootLatched.zip(dpcAlignedReset) do
+        when(!latched) {
+          latched := true.B
+          dpc := rv
+        }
       val dscratch = RegInit(0.U(64))
       val dscratch1 = Option.when(parameter.debugBase.nonEmpty)(RegInit(0.U(64)))
       debug.mode := debugging
@@ -603,7 +617,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         (savedPrivilege === 1.U(2)).?(dcsr.asBits.bit(17), dcsr.asBits.bit(16)), hostEbreak) else hostEbreak)
       val nmip = io.rnmi.map(_.pending).getOrElse(false.B)
       Seq(0x7b0 -> ((BigInt("40000010", 16).B(64) | dcsr.asBits | (nmip.asBits ## 0.B(3))).asUInt),
-        0x7b1 -> dpc, 0x7b2 -> dscratch).concat(dscratch1.map(0x7b3 -> _)).foreach { (address, value) =>
+        0x7b1 -> dpcEffective, 0x7b2 -> dscratch).concat(dscratch1.map(0x7b3 -> _)).foreach { (address, value) =>
         when(readAddress === address.U(12)) { io.readData := value; implementedLegal := debugging }
       }
       when(debugging & io.write) {
@@ -617,20 +631,24 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           dcsr := ((dcsr.asBits & 0x1c0.B(dcsrBits)) | (io.writeData.asBits.bits(dcsrBits - 1, 0) & mask.B(dcsrBits)) |
             virtual.?(32.B(dcsrBits), 0.B(dcsrBits)) | legalPrv.?(prv, 3.B(2))).asUInt
         }
-        when(writeAddress === 0x7b1.U(12)) { dpc := (io.writeData.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt }
+        when(writeAddress === 0x7b1.U(12)) {
+          dpc := (io.writeData.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
+          dpcBootLatched.foreach(_ := true.B)
+        }
         when(writeAddress === 0x7b2.U(12)) { dscratch := io.writeData }
         dscratch1.foreach(value => when(writeAddress === 0x7b3.U(12)) { value := io.writeData })
       }
       when(debug.enter) {
         debugMode.get := true.B
         dpc := (debug.pc.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
+        dpcBootLatched.foreach(_ := true.B)
         val mask = ((BigInt(1) << dcsrBits) - 1) & ~BigInt(0x1c3 | (if parameter.enableHypervisorMode then 0x20 else 0))
         dcsr := ((dcsr.asBits & mask.B(dcsrBits)) | (debug.cause.asBits ## 0.B(6)) |
           virtualMode.?(32.B(dcsrBits), 0.B(dcsrBits)) | savedPrivilege.asBits).asUInt
       }
       when(debug.dret) {
         debugMode.get := false.B
-        io.returnPc := dpc
+        io.returnPc := dpcEffective
         mode.foreach(_ := dcsr.asBits.bits(1, 0).asUInt)
         user.foreach(_ := dcsr.asBits.bits(1, 0) === 0.B(2))
         virtualState.foreach(_ := (dcsr.asBits.bits(1, 0) =/= 3.B(2)) & dcsr.asBits.bit(5))
@@ -646,6 +664,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         20 -> parameter.enableUserMode, 21 -> parameter.enableVector)
       val misa = extensions.foldLeft(BigInt(2) << 62) { case (value, (bit, enabled)) => if enabled then value.setBit(bit) else value }
       when(readAddress === 0x301.U(12)) { io.readData := misa.U(64) }
+    io.mimpid.foreach(v => when(readAddress === 0xf13.U(12)) { io.readData := v })
     when(readAddress === 0xf14.U(12)) { io.readData := io.hartId }
     val machineRegisters = Seq((0x305, mtvec), (0x340, mscratch), (0x341, mepc), (0x342, mcause), (0x343, mtval))
     val supervisorRegisters = if parameter.enableSupervisorMode then
@@ -817,7 +836,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       nmieWire := nmie
       io.rnmiPending.get := io.rnmi.get.pending & nmie
       io.rnmiWakeup.get := io.rnmi.get.pending
-      io.rnmiVector.get := parameter.rnmiVector.U(64)
+      io.rnmiVector.get := io.rnmiVectorIn.map(v => (v.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt).getOrElse(parameter.rnmiVector.U(64))
       for (address, value) <- Seq(0x740 -> mnscratch, 0x741 -> mnepc, 0x742 -> mncause, 0x744 -> mnstatusVal) do
         when(readAddress === address.U(12)) { io.readData := value; implementedLegal := true.B }
       when(io.write & (writeAddress === 0x740.U(12))) { mnscratch := io.writeData }
@@ -834,6 +853,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(io.mnret.get) {
         io.returnPc := mnepc
         nmie := true.B
+        inRnmiReg.foreach(_ := false.B)
         if parameter.enableSupervisorMode then mode.get := mnpp
         else if parameter.enableUserMode then user.get := mnpp === 0.U(2)
         val toMachine = mnpp === 3.U(2)
@@ -848,10 +868,20 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         mnpp := privilege
         mnpv.foreach(_ := virtualMode)
         nmie := false.B
+        inRnmiReg.foreach(_ := true.B)
         mode.foreach(_ := 3.U(2))
         user.foreach(_ := false.B)
         virtualState.foreach(_ := false.B)
       }
+    io.sstcWake.foreach(_ := false.B)
+    io.criticalErr.foreach { ce =>
+      val latched = RegInit(false.B)
+      val syncTrap = io.trap & !io.trapCause.asBits.bit(63)
+      val rnmiDoubleFault = syncTrap & inRnmiReg.getOrElse(false.B)
+      val vectorLoopFault = syncTrap & (io.trapPc === io.trapVector)
+      when(rnmiDoubleFault | vectorLoopFault) { latched := true.B }
+      ce := latched
+    }
     io.rmwReadData.foreach(_ := io.readData)
     if parameter.enableInterrupts then
       val supported = 0x888 | (if parameter.enableSupervisorMode then 0x222 else 0) |
@@ -922,6 +952,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           bits.bit(bit).?((BigInt("8000000000000000", 16) | bit).U(64), cause)
         }
       io.wakeup.get := active =/= 0.B(14)
+      io.sstcWake.foreach(_ := (stce.getOrElse(false.B) & stimeExpired & enables.asBits.bit(5)) |
+        (virtualTimer & enables.asBits.bit(6)))
       io.interruptPending.get := (machineEnabled | supervisorEnabled | guestEnabled) & nmieWire
       io.interruptCause.get := machineEnabled.?(interruptCause(machinePending), supervisorEnabled.?(interruptCause(supervisorPending), interruptCause(guestPending)))
       for (address, bits) <- Seq((0x304, enables.asBits), (0x344, pending)) ++

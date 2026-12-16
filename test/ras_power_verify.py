@@ -659,7 +659,7 @@ module ras_power_soc_tb(
   logic         power_qreqn, power_qacceptn, power_qdeny, power_qactive;
   logic         power_l2FlushReq, power_l2FlushDone, power_quiesceReq, power_clockGateEn;
   logic         hartReset_0, hartReset_1;
-  logic         dft_scanEnable, dft_clockBypass, dft_ramBypass;
+  logic         dft_testMode, dft_scanEnable, dft_clockBypass;
 
   DitDahA1 dut (
     .meip_lines(2'b0),
@@ -762,9 +762,9 @@ module ras_power_soc_tb(
     .power_clockGateEn(power_clockGateEn),
     .hartReset_0(hartReset_0),
     .hartReset_1(hartReset_1),
+    .dft_testMode(dft_testMode),
     .dft_scanEnable(dft_scanEnable),
-    .dft_clockBypass(dft_clockBypass),
-    .dft_ramBypass(dft_ramBypass)
+    .dft_clockBypass(dft_clockBypass)
   );
 
   // 16 KiB byte-addressed RAM initialized from hex file
@@ -874,7 +874,7 @@ module ras_power_soc_tb(
       eccInject_valid <= 1'b0; eccInject_data <= 64'h0; eccInject_flipMask <= 72'h0;
       eccInject_addr <= 64'h0; eccInject_sourceId <= 8'h0;
       power_qreqn <= 1'b1; power_l2FlushDone <= 1'b0;
-      dft_scanEnable <= 1'b0; dft_clockBypass <= 1'b0; dft_ramBypass <= 1'b0;
+      dft_testMode <= 1'b0; dft_scanEnable <= 1'b0; dft_clockBypass <= 1'b0;
       qch_deny_state <= 4'd0;
       qch_stop_state <= 4'd0;
       cpu_done_flag <= 1'b0;

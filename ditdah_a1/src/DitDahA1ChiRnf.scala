@@ -20,6 +20,7 @@ case class DitDahA1ChiRnfParameter(
   linkPhysicalAddressBits: Int = 56,
   linkTxnIdBits: Int = 6,
   linkNodeIdBits: Int = 4,
+  axiNonSecure: Boolean = true,
   enableFormalLayers: Boolean = false,
   moduleNameOverride: String = ""
 ) extends Parameter derives ReadWriter:
@@ -53,6 +54,8 @@ class DitDahA1ChiRnfIO(parameter: DitDahA1ChiRnfParameter) extends HWBundle(para
   val clock        = Flipped(new ClockBundle)
   val reset        = Flipped(new ResetBundle)
   val linkEnable   = Flipped(Bool())
+  val syscoReqIn   = Option.when(parameter.chi.enableSysco)(Flipped(Bool()))
+  val syscoAckOut  = Option.when(parameter.chi.enableSysco)(Aligned(Bool()))
   val cluster      = Flipped(new CoherentLinkPort(parameter.linkParameter))
   val chi          = Aligned(new ChiELinkPort(parameter.chi, hasSnp = true))
   val activeMshrs  = Aligned(UInt(4))
@@ -392,6 +395,8 @@ object DitDahA1ChiRnf
     val compAckPending  = Seq.fill(count)(RegInit(false.B))
     val clusterRspPend  = Seq.fill(count)(RegInit(false.B))
     val traceTag        = Seq.fill(count)(RegInit(false.B))
+    val privileged      = Seq.fill(count)(RegInit(false.B))
+    val fetch           = Seq.fill(count)(RegInit(false.B))
     val holdValid       = Seq.fill(count)(RegInit(false.B))
     val holdBeat        = Seq.fill(count)(RegInit(0.U(beatBits)))
     val holdData        = Seq.fill(count)(RegInit(0.U(p.dataBits)))
@@ -533,7 +538,9 @@ object DitDahA1ChiRnf
     isWrAny: Referable[Bool],
     isWrPtl: Referable[Bool],
     alignedAddr: Referable[UInt],
-    sizeClamped: Referable[UInt]
+    sizeClamped: Referable[UInt],
+    privileged: Referable[Bool],
+    fetch: Referable[Bool]
   )
 
   private def buildClusterReqAlloc(
@@ -544,7 +551,8 @@ object DitDahA1ChiRnf
     rxSnpBuf: RxChannelBuf,
     rxSnpLineTag: Referable[UInt],
     txInRun: Referable[Bool],
-    rxInRun: Referable[Bool]
+    rxInRun: Referable[Bool],
+    syscoConnected: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): ReqAllocInfo =
     val p          = parameter.chi
     val homeNodeId = parameter.defaultHomeNodeId.U(p.nodeIdBits)
@@ -557,7 +565,7 @@ object DitDahA1ChiRnf
                       (rxSnpBuf.valid & (rxSnpLineTag === reqLineTag))
 
     val canAccept = txInRun & io.chi.txLinkActiveAck & io.linkEnable & rxInRun & io.chi.rxLinkActiveReq &
-                    mshr.anyFree & !mshrSameLine & !snpSameLine
+                    syscoConnected & mshr.anyFree & !mshrSameLine & !snpSameLine
     io.cluster.req.ready := canAccept
     val accept = io.cluster.req.valid & canAccept
 
@@ -623,6 +631,8 @@ object DitDahA1ChiRnf
     val cAlignedAddr = alignAddr(p.addrBits, cReq.addr, cSizeClamped)
     val cIsWrPtl     = (cIsWrNoSnp | cIsWrUn) & !cIsFullSize
     val cIsWrAny     = cIsWb | cIsWrNoSnp | cIsWrUn
+    val cPriv        = cIsWb | cReq.privileged
+    val cFetch       = !(cIsWrAny | cIsAtomic | cIsCmo) & cReq.fetch
 
     when(accept) {
       for m <- 0 until mshr.count do
@@ -659,6 +669,8 @@ object DitDahA1ChiRnf
           mshr.compAckPending(m)  := false.B
           mshr.clusterRspPend(m)  := false.B
           mshr.traceTag(m)        := false.B
+          mshr.privileged(m)      := cPriv
+          mshr.fetch(m)           := cFetch
           mshr.holdValid(m)       := false.B
           when(cIsAtomic) {
             val atomicBe = alignedWindowBe(p.beBits, cAlignedAddr, cSizeClamped)
@@ -667,7 +679,7 @@ object DitDahA1ChiRnf
           }
         }
     }
-    ReqAllocInfo(accept, mshr.freeIdx, cChiOp, cMemAttr, cSnpAttr, cExpCompAck, cIsWrAny, cIsWrPtl, cAlignedAddr, cSizeClamped)
+    ReqAllocInfo(accept, mshr.freeIdx, cChiOp, cMemAttr, cSnpAttr, cExpCompAck, cIsWrAny, cIsWrPtl, cAlignedAddr, cSizeClamped, cPriv, cFetch)
 
   private def buildSnoopeeAndClusterOut(
     parameter: DitDahA1ChiRnfParameter,
@@ -1375,7 +1387,7 @@ object DitDahA1ChiRnf
     reqFlit.opcode        := reqAlloc.chiOp
     reqFlit.size          := reqAlloc.sizeClamped
     reqFlit.addr          := reqAlloc.alignedAddr
-    reqFlit.ns            := true.B
+    reqFlit.ns            := parameter.axiNonSecure.B
     reqFlit.likelyShared  := false.B
     reqFlit.allowRetry    := true.B
     reqFlit.order         := ChiEOrder.NoOrder.U(2)
@@ -1388,6 +1400,7 @@ object DitDahA1ChiRnf
     reqFlit.expCompAck    := reqAlloc.expCompAck
     reqFlit.tagOp         := 0.U(2)
     reqFlit.traceTag      := false.B
+    reqFlit.rsvdc.foreach(_ := (0.B(p.reqRsvdcBits - 2) ## reqAlloc.fetch.asBits ## reqAlloc.privileged.asBits).asUInt)
 
     when(anyReqSend) {
       for m <- 0 until mshr.count do
@@ -1400,6 +1413,7 @@ object DitDahA1ChiRnf
           reqFlit.memAttr    := mshr.memAttr(m)
           reqFlit.snpAttr    := mshr.snpAttr(m)
           reqFlit.expCompAck := mshr.expCompAck(m)
+          reqFlit.rsvdc.foreach(_ := (0.B(p.reqRsvdcBits - 2) ## mshr.fetch(m).asBits ## mshr.privileged(m).asBits).asUInt)
         }
     }
 
@@ -2164,6 +2178,15 @@ object DitDahA1ChiRnf
     val sRun    = ChiELinkState.Run.U(2)
     val sDeac   = ChiELinkState.Deactivate.U(2)
 
+    val syscoReqReg = Option.when(p.enableSysco)(RegInit(false.B))
+    val syscoAckIn: Referable[Bool] = io.chi.txSyscoAck.getOrElse(true.B)
+    val syscoReqOut: Referable[Bool] = syscoReqReg.getOrElse(true.B)
+    val syscoConnected: Referable[Bool] = syscoReqOut & syscoAckIn
+    val syscoWantConn: Referable[Bool] = io.syscoReqIn.getOrElse(true.B)
+    io.chi.txSyscoReq.foreach(_ := syscoReqReg.get)
+    io.chi.rxSyscoAck.foreach(_ := io.chi.rxSyscoReq.get)
+    io.syscoAckOut.foreach(_ := syscoAckIn)
+
     val fsm = DitDahA1ChiLinkFsm.instantiate(p.copy(enableFormalLayers = false))
     val txState      = fsm.io.txState
     val rxState      = fsm.io.rxState
@@ -2174,7 +2197,7 @@ object DitDahA1ChiRnf
 
     fsm.io.clock.clock     := io.clock.clock
     fsm.io.reset.reset     := io.reset.reset
-    fsm.io.txEnable        := (io.linkEnable | io.chi.rxLinkActiveReq | rxInActOrRun) & (rxState =/= sDeac)
+    fsm.io.txEnable        := (io.linkEnable | io.chi.rxLinkActiveReq | rxInActOrRun | (if p.enableSysco then syscoReqOut | syscoAckIn else false.B)) & (rxState =/= sDeac)
     fsm.io.txLinkActiveAck := io.chi.txLinkActiveAck
     fsm.io.rxLinkActiveReq := io.chi.rxLinkActiveReq
     fsm.io.rxSActive       := io.chi.rxSActive
@@ -2238,7 +2261,13 @@ object DitDahA1ChiRnf
     val rxSnpUnpacked = ChiEFlitCodec.unpackSnp(p, rxSnpBuf.headFlit)
     val rxSnpLineTag  = rxSnpUnpacked.addr.asBits.bits(p.snpAddrBits - 1, 3).asUInt
 
-    val reqAlloc = buildClusterReqAlloc(parameter, io, mshr, snp, rxSnpBuf, rxSnpLineTag, txInRun, rxInRun)
+    val reqAlloc = buildClusterReqAlloc(parameter, io, mshr, snp, rxSnpBuf, rxSnpLineTag, txInRun, rxInRun, syscoConnected & syscoWantConn)
+    syscoReqReg.foreach { sreq =>
+      val canDisconnect = !mshr.anyActive & !snp.active & !rxSnpBuf.valid & !rxSnpChan.flitV &
+        !tx.reqVReg & !tx.rspVReg & !tx.datVReg
+      when(!sreq & !syscoAckIn & syscoWantConn) { sreq := true.B }
+      when(sreq & syscoAckIn & !syscoWantConn & canDisconnect) { sreq := false.B }
+    }
     val earlyWrOverflow = buildSnoopeeAndClusterOut(parameter, io, mshr, snp, rxSnpBuf, rxSnpUnpacked, rxSnpLineTag, rxSnpPop, reqAlloc)
     io.diagParity := diagReg ^ earlyWrOverflow
     val (rxRspIsDbid, rxRspIsComp, clusterRspFire, clusterRspIdx) =
@@ -2266,11 +2295,8 @@ object DitDahA1ChiRnf
     io.idle := !mshr.anyActive & !snp.active &
                !rxSnpBuf.valid & !rxRspBuf.valid & !rxDatBuf.valid &
                !tx.reqVReg & !tx.rspVReg & !tx.datVReg &
-               !tx.reqPendReg & !tx.rspPendReg & !tx.datPendReg &
                !io.cluster.req.valid &
-               !rxSnpChan.flitPend & !rxSnpChan.flitV &
-               !io.chi.rxRsp.flitPend & !io.chi.rxRsp.flitV &
-               !io.chi.rxDat.flitPend & !io.chi.rxDat.flitV
+               !rxSnpChan.flitV & !io.chi.rxRsp.flitV & !io.chi.rxDat.flitV
 
     val hooks = FormalHooks(
       txRspSendAck, compAckIdx, txRspSendSnp, txDatSendSnp, txDatSendWr, txDatSendWr64B, wrDatIdx,
@@ -2278,3 +2304,33 @@ object DitDahA1ChiRnf
       rxDatIsComp, rxDatIsFinalBeat, rxDatHomeNid, rxDatDbid, rxDatSrcId, earlyWrOverflow
     )
     buildFormalLayers(parameter, io, mshr, snp, tx, rxSnpBuf, rxRspBuf, rxDatBuf, txState, rxState, hooks)
+    if p.enableSysco then
+      DitDahA1Formal.assumeEnabled(parameter.formalEnabled):
+        val fPrevSyscoReq = RegInit(false.B)
+        val fPrevSyscoAck = RegInit(false.B)
+        fPrevSyscoReq := syscoReqOut
+        fPrevSyscoAck := syscoAckIn
+        val ackRise = !fPrevSyscoAck & syscoAckIn
+        val ackFall = fPrevSyscoAck & !syscoAckIn
+        DitDahA1Formal.assumeActive(!ackRise | fPrevSyscoReq, "chi_rnf_assume_sysco_ack_rise_after_req")
+        DitDahA1Formal.assumeActive(!ackFall | !fPrevSyscoReq, "chi_rnf_assume_sysco_ack_fall_after_req_low")
+        DitDahA1Formal.assumeActive(!(!syscoReqOut & !syscoAckIn) | !rxSnpChan.flitV, "chi_rnf_assume_no_snp_when_sysco_disconnected")
+      DitDahA1Formal.safetyEnabled(parameter.formalEnabled):
+        val fPrevReq = RegInit(false.B)
+        val fPrevAck = RegInit(false.B)
+        val fPrevActive = RegInit(false.B)
+        val fPrevSnpBusy = RegInit(false.B)
+        fPrevReq := syscoReqOut
+        fPrevAck := syscoAckIn
+        fPrevActive := mshr.anyActive
+        fPrevSnpBusy := snp.active | rxSnpBuf.valid
+        val reqRise = !fPrevReq & syscoReqOut
+        val reqFall = fPrevReq & !syscoReqOut
+        DitDahA1Formal.assertActive(!reqRise | !fPrevAck, "chi_rnf_sysco_req_rise_only_when_ack_low")
+        DitDahA1Formal.assertActive(!reqFall | fPrevAck, "chi_rnf_sysco_req_fall_only_when_ack_high")
+        DitDahA1Formal.assertActive(!reqFall | (!fPrevActive & !fPrevSnpBusy), "chi_rnf_sysco_disconnect_requires_quiesced")
+        DitDahA1Formal.assertActive(!(io.cluster.req.valid & io.cluster.req.ready) | syscoConnected, "chi_rnf_sysco_no_req_when_not_connected")
+      DitDahA1Formal.coverEnabled(parameter.formalEnabled):
+        DitDahA1Formal.coverActive(syscoReqOut & syscoAckIn, "chi_rnf_cover_sysco_connected")
+        DitDahA1Formal.coverActive(!syscoReqOut & syscoAckIn, "chi_rnf_cover_sysco_disconnecting")
+        DitDahA1Formal.coverActive(!syscoReqOut & syscoAckIn & snp.active, "chi_rnf_cover_sysco_snoop_during_disconnect")

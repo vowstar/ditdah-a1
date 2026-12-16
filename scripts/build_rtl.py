@@ -219,6 +219,11 @@ def main():
                 if need_vector_fpu:
                     (generated / "DitDahA1VectorFpu.sv").write_bytes(Path("rtl/DitDahA1VectorFpu.sv").read_bytes())
                 (generated / "DitDahA1FloatLibrary.sv").write_text("\n".join(inline(path) for path in sorted(library.rglob("*.v"))))
+            if manifest["parameters"].get("enableDft") and (
+                (generated / "DitDahA1JtagDtm.sv").exists()
+                or (generated / "DitDahA1DmiBridge.sv").exists()
+            ):
+                (generated / "DitDahA1ClockMux.sv").write_bytes(Path("rtl/DitDahA1ClockMux.sv").read_bytes())
             files = sorted(path.name for path in generated.glob("*.sv"))
             (generated / "filelist.f").write_text("\n".join(files) + "\n")
             (generated / "ditdah_a1_config.json").write_text(json.dumps(manifest, indent=2) + "\n")

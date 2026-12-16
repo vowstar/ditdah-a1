@@ -583,6 +583,20 @@ object DitDahA1ChiIcn
        (0 until numRni).map(i => rniFsms(i).rxActiveReq | rniFsms(i).rxActOrRun)).reduce(_ | _)
     val anyHnfMemActive = (0 until numHnf).map(h => hnfMemFsms(h).rxActiveReq | hnfMemFsms(h).rxActOrRun).reduce(_ | _)
 
+    val anyHnfSnpBusy = hnfSnpRxSl.map(_.flitBusy).reduce(_ | _)
+    val anyRnfSyscoReq: Referable[Bool] =
+      if p.enableSysco then
+        (0 until numRnf).map(i => rnfPorts(i).txSyscoReq.get).reduce(_ | _)
+      else false.B
+    val allHnfSyscoAck: Referable[Bool] =
+      if p.enableSysco then
+        (0 until numHnf).map(h => hnfPorts(h).txSyscoAck.get).reduce(_ & _)
+      else true.B
+    val anyHnfSyscoAck: Referable[Bool] =
+      if p.enableSysco then
+        (0 until numHnf).map(h => hnfPorts(h).txSyscoAck.get).reduce(_ | _)
+      else false.B
+
     for i <- 0 until numRnf do
       val f = rnfFsms(i)
       val txPendLocal = rnfSnpEnqValid(i) | rnfRspEnqValid(i) | rnfDatEnqValid(i)
@@ -594,6 +608,18 @@ object DitDahA1ChiIcn
         !f.rxSendLcrdv & (f.rxCreditsOut === 0.U(5)) & ((f.txState === sDeac) | (f.txState === sStop))
       f.txSActiveExtra := txPendLocal | rnfSnpTxSl(i).anyAct | rnfRspTxSl(i).anyAct | rnfDatTxSl(i).anyAct |
         rnfReqRxSl(i).anyAct | rnfRspRxSl(i).anyAct | rnfDatRxSl(i).anyAct
+      if p.enableSysco then
+        val syscoAckReg = RegInit(false.B)
+        val rnfQuiesced = !txPendLocal & !anyHnfSnpBusy &
+          !rnfSnpTxSl(i).flitBusy & !rnfRspTxSl(i).flitBusy & !rnfDatTxSl(i).flitBusy &
+          !rnfReqRxSl(i).flitBusy & !rnfRspRxSl(i).flitBusy & !rnfDatRxSl(i).flitBusy
+        val canDropAck = rnfQuiesced & (anyRnfSyscoReq | !anyHnfSyscoAck)
+        syscoAckReg := rnfPorts(i).txSyscoReq.get.?(
+          allHnfSyscoAck.?(true.B, syscoAckReg),
+          canDropAck.?(false.B, syscoAckReg)
+        )
+        rnfPorts(i).txSyscoAck.get := syscoAckReg
+        rnfPorts(i).rxSyscoReq.get := false.B
     for i <- 0 until numRni do
       val f = rniFsms(i)
       val txPendLocal = rniRspEnqValid(i) | rniDatEnqValid(i)
@@ -616,6 +642,9 @@ object DitDahA1ChiIcn
         !f.rxSendLcrdv & (f.rxCreditsOut === 0.U(5)) & ((f.txState === sDeac) | (f.txState === sStop))
       f.txSActiveExtra := txPendLocal | hnfReqTxSl(h).anyAct | hnfRspTxSl(h).anyAct | hnfDatTxSl(h).anyAct |
         hnfSnpRxSl(h).anyAct | hnfRspRxSl(h).anyAct | hnfDatRxSl(h).anyAct
+      if p.enableSysco then
+        hnfPorts(h).txSyscoReq.get := anyRnfSyscoReq
+        hnfPorts(h).rxSyscoAck.get := false.B
 
       val mf = hnfMemFsms(h)
       val memPendLocal = hnfMemRspEnqValid(h) | hnfMemDatEnqValid(h)

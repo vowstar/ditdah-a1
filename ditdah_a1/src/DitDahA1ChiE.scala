@@ -26,6 +26,8 @@ case class ChiEParameter(
   pipelineStages: Int = 1,
   enableDct: Boolean = true,
   enableDmt: Boolean = true,
+  reqRsvdcBits: Int = 0,
+  enableSysco: Boolean = false,
   enableFormalLayers: Boolean = false
 ) extends Parameter derives ReadWriter:
   validate()
@@ -37,13 +39,14 @@ case class ChiEParameter(
     require(Set(128, 256, 512).contains(dataBits), s"CHI-E dataBits must be 128, 256, or 512, got $dataBits")
     require(lCreditDepth >= 1 && lCreditDepth <= 15, s"CHI-E lCreditDepth must be in [1, 15], got $lCreditDepth")
     require(pipelineStages >= 0 && pipelineStages <= 4, s"CHI-E pipelineStages must be in [0, 4], got $pipelineStages")
+    require(Set(0, 4, 8, 12, 16, 24, 32).contains(reqRsvdcBits), s"CHI-E reqRsvdcBits must be 0, 4, 8, 12, 16, 24, or 32, got $reqRsvdcBits")
 
   def snpAddrBits: Int = addrBits - 3
   def beBits: Int = dataBits / 8
   def tagBits: Int = dataBits / 32
   def tuBits: Int = dataBits / 128
 
-  def reqFlitBits: Int = ChiLinkProtocol.reqFlitBits(nodeIdBits, txnIdBits, addrBits)
+  def reqFlitBits: Int = ChiLinkProtocol.reqFlitBits(nodeIdBits, txnIdBits, addrBits, reqRsvdcBits)
   def snpFlitBits: Int = ChiLinkProtocol.snpFlitBits(nodeIdBits, txnIdBits, addrBits)
   def rspFlitBits: Int = ChiLinkProtocol.rspFlitBits(nodeIdBits, txnIdBits)
   def datFlitBits: Int = ChiLinkProtocol.datFlitBits(nodeIdBits, txnIdBits, dataBits)
@@ -241,6 +244,7 @@ class ChiEReqFlit(p: ChiEParameter) extends Bundle:
   val expCompAck    = Aligned(Bool())
   val tagOp         = Aligned(UInt(2))
   val traceTag      = Aligned(Bool())
+  val rsvdc         = Option.when(p.reqRsvdcBits > 0)(Aligned(UInt(p.reqRsvdcBits)))
 
 class ChiESnpFlit(p: ChiEParameter) extends Bundle:
   val qos         = Aligned(UInt(4))
@@ -311,6 +315,10 @@ class ChiELinkPort(p: ChiEParameter, hasSnp: Boolean = true) extends Bundle:
   val rxRsp           = Flipped(new ChiEChannel(p.rspFlitBits))
   val rxDat           = Flipped(new ChiEChannel(p.datFlitBits))
   val rxSnp           = Option.when(hasSnp)(Flipped(new ChiEChannel(p.snpFlitBits)))
+  val txSyscoReq      = Option.when(p.enableSysco && hasSnp)(Aligned(Bool()))
+  val txSyscoAck      = Option.when(p.enableSysco && hasSnp)(Flipped(Bool()))
+  val rxSyscoReq      = Option.when(p.enableSysco && hasSnp)(Flipped(Bool()))
+  val rxSyscoAck      = Option.when(p.enableSysco && hasSnp)(Aligned(Bool()))
 
 /** Bit-exact AMBA 5 CHI Issue E flit packer and unpacker (LSB = bit 0 = QoS[0]). */
 object ChiEFlitCodec:
@@ -350,7 +358,7 @@ object ChiEFlitCodec:
       "expCompAck"    -> 1,
       "tagOp"         -> 2,
       "traceTag"      -> 1
-    )
+    ) ++ Option.when(p.reqRsvdcBits > 0)("rsvdc" -> p.reqRsvdcBits).toVector
   )
 
   def snpLayout(p: ChiEParameter): Vector[FieldSlice] = buildLayout(
@@ -415,7 +423,7 @@ object ChiEFlitCodec:
     java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, Block, InstanceContext,
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Referable[UInt] =
-    (
+    val base =
       f.traceTag.asBits ##
       f.tagOp.asBits ##
       f.expCompAck.asBits ##
@@ -439,7 +447,7 @@ object ChiEFlitCodec:
       f.srcId.asBits ##
       f.tgtId.asBits ##
       f.qos.asBits
-    ).asUInt
+    f.rsvdc.map(r => (r.asBits ## base).asUInt).getOrElse(base.asUInt)
 
   def unpackReq(p: ChiEParameter, raw: Referable[UInt])(using
     java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, Block, InstanceContext,
@@ -479,6 +487,7 @@ object ChiEFlitCodec:
     out.expCompAck    := takeB()
     out.tagOp         := takeU(2)
     out.traceTag      := takeB()
+    out.rsvdc.foreach(_ := takeU(p.reqRsvdcBits))
     require(off == p.reqFlitBits, s"REQ unpack width mismatch: $off != ${p.reqFlitBits}")
     out
 
@@ -1140,6 +1149,10 @@ object DitDahA1ChiLinkBundleSlice
     io.in.rxSActive       := delayBool(io.out.rxSActive)
     io.in.txLinkActiveAck := delayBool(io.out.txLinkActiveAck)
     io.in.rxLinkActiveReq := delayBool(io.out.rxLinkActiveReq)
+    io.out.txSyscoReq.foreach(_ := delayBool(io.in.txSyscoReq.get))
+    io.in.txSyscoAck.foreach(_ := delayBool(io.out.txSyscoAck.get))
+    io.in.rxSyscoReq.foreach(_ := delayBool(io.out.rxSyscoReq.get))
+    io.out.rxSyscoAck.foreach(_ := delayBool(io.in.rxSyscoAck.get))
 
     val txLinkState = linkStateFromReqAck(io.in.txLinkActiveReq, io.in.txLinkActiveAck)
     val rxLinkState = linkStateFromReqAck(io.out.rxLinkActiveReq, io.out.rxLinkActiveAck)
@@ -1230,6 +1243,8 @@ object DitDahA1ChiRnfStub
     io.chi.txLinkActiveReq := fsm.io.txLinkActiveReq
     io.chi.txSActive       := fsm.io.txSActive
     io.chi.rxLinkActiveAck := fsm.io.rxLinkActiveAck
+    io.chi.txSyscoReq.foreach(_ := true.B)
+    io.chi.rxSyscoAck.foreach(_ := io.chi.rxSyscoReq.get)
 
     val txPendReg = RegInit(false.B)
     val txVReg    = RegInit(false.B)
@@ -1293,6 +1308,8 @@ object DitDahA1ChiHnfStub
     io.chi.rxLinkActiveReq := fsm.io.txLinkActiveReq
     io.chi.rxSActive       := fsm.io.txSActive
     io.chi.txLinkActiveAck := fsm.io.rxLinkActiveAck
+    io.chi.txSyscoAck.foreach(_ := io.chi.txSyscoReq.get)
+    io.chi.rxSyscoReq.foreach(_ := false.B)
 
     io.chi.txReq.lcrdv    := fsm.io.rxSendLcrdv
     io.chi.txRsp.lcrdv    := fsm.io.rxSendLcrdv

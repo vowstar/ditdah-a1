@@ -18,15 +18,20 @@ class DitDahA1PowerCtrlIO(parameter: DitDahA1Parameter) extends HWBundle(paramet
   val wakePending = Flipped(Bool())
   val needL2Flush = Flipped(Bool())
   val dftClockBypass = Flipped(Bool())
+  val syscoReq = Option.when(parameter.enableChiSysco)(Aligned(Bool()))
+  val syscoAck = Option.when(parameter.enableChiSysco)(Flipped(Bool()))
 
-/** Four-phase low-power Q-Channel controller with quiesce, L2 flush, deny, and accept states.
+/** Four-phase low-power Q-Channel controller with quiesce, L2 flush, optional CHI SYSCOREQ/SYSCOACK,
+  * deny, and accept states.
   *
   * State encoding:
-  * - 0: Q_STOPPED (qacceptn=0, qdeny=0, clockGateEn=!dftClockBypass)
-  * - 1: Q_RUN     (qacceptn=1, qdeny=0)
-  * - 2: Q_REQUEST (qacceptn=1, qdeny=0, quiesceReq=1)
-  * - 3: Q_FLUSH   (qacceptn=1, qdeny=0, quiesceReq=1, l2FlushReq=1)
-  * - 4: Q_DENIED  (qacceptn=1, qdeny=1)
+  * - 0: Q_STOPPED      (qacceptn=0, qdeny=0, clockGateEn=!dftClockBypass, syscoReq=0)
+  * - 1: Q_RUN          (qacceptn=1, qdeny=0, syscoReq=1)
+  * - 2: Q_REQUEST      (qacceptn=1, qdeny=0, quiesceReq=1, syscoReq=1)
+  * - 3: Q_FLUSH        (qacceptn=1, qdeny=0, quiesceReq=1, l2FlushReq=1, syscoReq=1)
+  * - 4: Q_DENIED       (qacceptn=1, qdeny=1, syscoReq=1)
+  * - 5: Q_SYSCO_DISCON (qacceptn=1, qdeny=0, quiesceReq=1, syscoReq=0)
+  * - 6: Q_SYSCO_CONN   (qacceptn=!fromStop, qdeny=0, quiesceReq=fromStop, syscoReq=1)
   */
 @generator
 object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1PowerCtrlIO, DitDahA1UnitProbe]:
@@ -37,6 +42,8 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
   val QRequest = 2
   val QFlush = 3
   val QDenied = 4
+  val QSyscoDisconn = 5
+  val QSyscoConn = 6
 
   /** Track outstanding AXI4 read and write transactions to report exact bus idleness. */
   def axiIdle(axi: Referable[AxiBundle])(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[Bool] =
@@ -109,9 +116,12 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
 
-    val state = RegInit(QRun.U(3))
+    val state = RegInit((if parameter.enableChiSysco then QSyscoConn else QRun).U(3))
+    val syscoConnFromStop = Option.when(parameter.enableChiSysco)(RegInit(false.B))
     val canStop = io.allHartsSleep & io.fabricIdle & !io.wakePending
+    val hartsSleepNoWake = io.allHartsSleep & !io.wakePending
     val qreqn = io.qchannel.qreqn
+    val nextAfterFlush = (if parameter.enableChiSysco then QSyscoDisconn else QStopped).U(3)
 
     when(state === QRun.U(3)) {
       when(!qreqn) { state := QRequest.U(3) }
@@ -121,7 +131,7 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         state := QRun.U(3)
       }.otherwise {
         when(canStop) {
-          state := io.needL2Flush.?(QFlush.U(3), QStopped.U(3))
+          state := io.needL2Flush.?(QFlush.U(3), nextAfterFlush)
         }.otherwise {
           state := QDenied.U(3)
         }
@@ -131,15 +141,40 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       when(qreqn) {
         state := QRun.U(3)
       }.otherwise {
-        when(!canStop) {
+        when(!hartsSleepNoWake) {
           state := QDenied.U(3)
         }.otherwise {
-          when(io.qchannel.l2FlushDone) { state := QStopped.U(3) }
+          when(io.qchannel.l2FlushDone & canStop) { state := nextAfterFlush }
         }
       }
     }
+    if parameter.enableChiSysco then
+      val syscoAck = io.syscoAck.get
+      val fromStop = syscoConnFromStop.get
+      when(state === QSyscoDisconn.U(3)) {
+        when(!syscoAck) {
+          when(!qreqn & canStop) {
+            state := QStopped.U(3)
+          }.otherwise {
+            fromStop := false.B
+            state := QSyscoConn.U(3)
+          }
+        }
+      }
+      when(state === QSyscoConn.U(3)) {
+        when(syscoAck) {
+          fromStop := false.B
+          state := QRun.U(3)
+        }
+      }
     when(state === QStopped.U(3)) {
-      when(qreqn) { state := QRun.U(3) }
+      when(qreqn) {
+        if parameter.enableChiSysco then
+          syscoConnFromStop.get := true.B
+          state := QSyscoConn.U(3)
+        else
+          state := QRun.U(3)
+      }
     }
     when(state === QDenied.U(3)) {
       when(qreqn) { state := QRun.U(3) }
@@ -149,13 +184,17 @@ object DitDahA1PowerCtrl extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val isRequest = state === QRequest.U(3)
     val isFlush = state === QFlush.U(3)
     val isDenied = state === QDenied.U(3)
+    val isSyscoDisconn: Referable[Bool] = if parameter.enableChiSysco then state === QSyscoDisconn.U(3) else false.B
+    val isSyscoConn: Referable[Bool] = if parameter.enableChiSysco then state === QSyscoConn.U(3) else false.B
+    val holdAcceptLow = isStopped | (isSyscoConn & syscoConnFromStop.getOrElse(false.B))
 
-    io.qchannel.qacceptn := !isStopped
+    io.qchannel.qacceptn := !holdAcceptLow
     io.qchannel.qdeny := isDenied
-    io.qchannel.qactive := !canStop | isFlush
+    io.qchannel.qactive := !canStop | isFlush | isSyscoConn
     io.qchannel.l2FlushReq := isFlush
-    io.qchannel.quiesceReq := isRequest | isFlush | isStopped
+    io.qchannel.quiesceReq := isRequest | isFlush | isSyscoDisconn | holdAcceptLow
     io.qchannel.clockGateEn := isStopped & !io.dftClockBypass
+    io.syscoReq.foreach(_ := !isStopped & !isSyscoDisconn)
 
     DitDahA1RasFormal.powerCtrl(parameter, io, state, canStop)
 

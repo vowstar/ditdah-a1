@@ -95,6 +95,40 @@ object DitDahA1RasFormal:
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
+    if parameter.enableChiSysco then
+      DitDahA1Formal.assume(parameter):
+        val q = io.qchannel
+        val prevValidA = RegInit(false.B)
+        val prevSyscoReqA = RegInit(true.B)
+        val prevSyscoAckA = RegInit(false.B)
+        val prevReqnA = RegInit(true.B)
+        val prevAcceptnA = RegInit(true.B)
+        val prevDenyA = RegInit(false.B)
+        prevValidA := true.B
+        prevSyscoReqA := io.syscoReq.get
+        prevSyscoAckA := io.syscoAck.get
+        prevReqnA := q.qreqn
+        prevAcceptnA := q.qacceptn
+        prevDenyA := q.qdeny
+        // CHI-E peer 4-phase SYSCOACK contract: ACK rises only when REQ=1, falls only when REQ=0.
+        DitDahA1Formal.assumeActive(
+          !prevValidA | !(prevSyscoAckA === false.B & io.syscoAck.get) | prevSyscoReqA,
+          "qch_assume_sysco_ack_rise_requires_req"
+        )
+        DitDahA1Formal.assumeActive(
+          !prevValidA | !(prevSyscoAckA & !io.syscoAck.get) | !prevSyscoReqA,
+          "qch_assume_sysco_ack_fall_requires_no_req"
+        )
+        // Standard Q-Channel controller contract: qreqn stays stable while awaiting QACCEPTn/QDENY response.
+        DitDahA1Formal.assumeActive(
+          !prevValidA | !(!prevReqnA & prevAcceptnA & !prevDenyA) | !q.qreqn,
+          "qch_assume_qreqn_hold_low_until_resp"
+        )
+        DitDahA1Formal.assumeActive(
+          !prevValidA | !(prevReqnA & !prevAcceptnA) | q.qreqn,
+          "qch_assume_qreqn_hold_high_until_accept"
+        )
+
     DitDahA1Formal.safety(parameter):
       val q = io.qchannel
       val prevValid = RegInit(false.B)
@@ -104,7 +138,7 @@ object DitDahA1RasFormal:
       val prevCanStop = RegInit(false.B)
       val prevNeedFlush = RegInit(false.B)
       val prevFlushDone = RegInit(false.B)
-      val prevState = RegInit(DitDahA1PowerCtrl.QRun.U(3))
+      val prevState = RegInit((if parameter.enableChiSysco then DitDahA1PowerCtrl.QSyscoConn else DitDahA1PowerCtrl.QRun).U(3))
 
       prevValid := true.B
       prevAcceptn := q.qacceptn
@@ -116,7 +150,8 @@ object DitDahA1RasFormal:
       prevState := state
 
       // Legal state range and mutual exclusion of Q_STOPPED (qacceptn=0) and Q_DENIED (qdeny=1).
-      DitDahA1Formal.assertActive(state <= DitDahA1PowerCtrl.QDenied.U(3), "qch_state_legal")
+      val maxState = if parameter.enableChiSysco then DitDahA1PowerCtrl.QSyscoConn else DitDahA1PowerCtrl.QDenied
+      DitDahA1Formal.assertActive(state <= maxState.U(3), "qch_state_legal")
       DitDahA1Formal.assertActive(!(!q.qacceptn & q.qdeny), "qch_no_accept_and_deny")
       DitDahA1Formal.assertActive(!(q.clockGateEn & io.dftClockBypass), "qch_dft_clock_bypass_blocks_gate")
       DitDahA1Formal.assertActive(!(q.clockGateEn & q.qacceptn), "qch_clock_gate_only_when_stopped")
@@ -130,11 +165,46 @@ object DitDahA1RasFormal:
       DitDahA1Formal.assertActive(!(acceptFall & (denyRise | denyFall)), "qch_no_simultaneous_edges_fall")
       DitDahA1Formal.assertActive(!(acceptRise & (denyRise | denyFall)), "qch_no_simultaneous_edges_rise")
       DitDahA1Formal.assertActive(!acceptFall | (!prevReqn & !prevDeny & prevCanStop), "qch_accept_fall_requires_req_and_idle")
-      DitDahA1Formal.assertActive(
-        !acceptFall | ((prevState === DitDahA1PowerCtrl.QRequest.U(3)) & !prevNeedFlush) |
-          ((prevState === DitDahA1PowerCtrl.QFlush.U(3)) & prevFlushDone),
-        "qch_accept_fall_requires_flush_complete"
-      )
+      if !parameter.enableChiSysco then
+        DitDahA1Formal.assertActive(
+          !acceptFall | ((prevState === DitDahA1PowerCtrl.QRequest.U(3)) & !prevNeedFlush) |
+            ((prevState === DitDahA1PowerCtrl.QFlush.U(3)) & prevFlushDone),
+          "qch_accept_fall_requires_flush_complete"
+        )
+      else
+        val prevSyscoReq = RegInit(true.B)
+        val prevSyscoAck = RegInit(false.B)
+        prevSyscoReq := io.syscoReq.get
+        prevSyscoAck := io.syscoAck.get
+        val syscoReqRise = prevValid & !prevSyscoReq & io.syscoReq.get
+        val syscoReqFall = prevValid & prevSyscoReq & !io.syscoReq.get
+        // Strict CHI-E 4-phase SYSCOREQ/SYSCOACK ordering.
+        val inConnectedStates = (state === DitDahA1PowerCtrl.QRun.U(3)) |
+          (state === DitDahA1PowerCtrl.QRequest.U(3)) |
+          (state === DitDahA1PowerCtrl.QFlush.U(3)) |
+          (state === DitDahA1PowerCtrl.QDenied.U(3))
+        DitDahA1Formal.assertActive(!inConnectedStates | io.syscoAck.get, "qch_connected_states_have_sysco_ack")
+        DitDahA1Formal.assertActive(!(state === DitDahA1PowerCtrl.QStopped.U(3)) | !io.syscoAck.get, "qch_stopped_has_sysco_ack_low")
+        DitDahA1Formal.assertActive(!((state === DitDahA1PowerCtrl.QSyscoConn.U(3)) & !q.qacceptn) | q.qreqn, "qch_reconn_from_stop_has_qreqn_high")
+        DitDahA1Formal.assertActive(!syscoReqFall | prevSyscoAck, "qch_sysco_req_fall_requires_ack_high")
+        DitDahA1Formal.assertActive(!syscoReqRise | !prevSyscoAck, "qch_sysco_req_rise_requires_ack_low")
+        // QACCEPTn falls only after SYSCOREQ=0 & SYSCOACK=0; rises only after SYSCOREQ=1 & SYSCOACK=1.
+        DitDahA1Formal.assertActive(
+          !acceptFall | ((prevState === DitDahA1PowerCtrl.QSyscoDisconn.U(3)) & !prevSyscoReq & !prevSyscoAck),
+          "qch_accept_fall_requires_sysco_disconnected"
+        )
+        DitDahA1Formal.assertActive(
+          !acceptRise | ((prevState === DitDahA1PowerCtrl.QSyscoConn.U(3)) & prevSyscoReq & prevSyscoAck),
+          "qch_accept_rise_requires_sysco_connected"
+        )
+        // L2 flush must complete before SYSCOREQ drops when needL2Flush is set.
+        DitDahA1Formal.assertActive(
+          !syscoReqFall | ((prevState === DitDahA1PowerCtrl.QRequest.U(3)) & !prevNeedFlush & prevCanStop) |
+            ((prevState === DitDahA1PowerCtrl.QFlush.U(3)) & prevFlushDone & prevCanStop),
+          "qch_sysco_disconn_requires_flush_complete"
+        )
+        // Never gate clock while SYSCOREQ or SYSCOACK is asserted.
+        DitDahA1Formal.assertActive(!(q.clockGateEn & (io.syscoReq.get | io.syscoAck.get)), "qch_clock_gate_requires_sysco_idle")
       DitDahA1Formal.assertActive(!acceptRise | (prevReqn & !prevDeny), "qch_accept_rise_requires_req_high")
       DitDahA1Formal.assertActive(!denyRise | (!prevReqn & prevAcceptn & !prevCanStop), "qch_deny_rise_requires_req_and_active")
       DitDahA1Formal.assertActive(!denyFall | (prevReqn & prevAcceptn), "qch_deny_fall_requires_req_high")
@@ -144,6 +214,10 @@ object DitDahA1RasFormal:
       DitDahA1Formal.coverActive(!q.qacceptn & q.clockGateEn, "qch_cover_stopped_clock_gated")
       DitDahA1Formal.coverActive(q.qdeny, "qch_cover_denied")
       DitDahA1Formal.coverActive(q.l2FlushReq, "qch_cover_l2_flush")
+      if parameter.enableChiSysco then
+        DitDahA1Formal.coverActive(state === DitDahA1PowerCtrl.QSyscoDisconn.U(3), "qch_cover_sysco_disconn")
+        DitDahA1Formal.coverActive((state === DitDahA1PowerCtrl.QSyscoConn.U(3)) & !q.qacceptn, "qch_cover_sysco_reconn")
+        DitDahA1Formal.coverActive((state === DitDahA1PowerCtrl.QRun.U(3)) & io.syscoReq.get & io.syscoAck.get, "qch_cover_sysco_run")
 
   def hartResetFence(
     parameter: DitDahA1Parameter,

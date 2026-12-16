@@ -10,6 +10,7 @@ import me.jiuyang.zaozi.valuetpe.*
 
 class DitDahA1AxiPlatformBridgeIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
+  val clkAlwaysOn = Option.when(parameter.enableAlwaysOnClock)(Flipped(Clock()))
   val reset = Flipped(Reset())
   val upAxi = Option.when(!parameter.externalAxi5)(Flipped(new AxiBundle(parameter.axiParameter)))
   val upAxi5 = Option.when(parameter.externalAxi5)(Flipped(new Axi5Bundle(parameter.axi5Parameter)))
@@ -95,7 +96,7 @@ object DitDahA1AxiPlatformBridge
     // Optional CLINT / ACLINT local interrupt controller
     val clint = Option.when(parameter.localInterruptBase.nonEmpty) {
       val li = DitDahA1LocalInterrupts.instantiate(parameter)
-      li.io.clock := io.clock
+      li.io.clock := io.clkAlwaysOn.getOrElse(io.clock)
       li.io.reset := io.reset
       li.io.timeTick := io.timeTick.get
       io.timeSync.foreach(_ :<= li.io.timeSync.get)
@@ -564,7 +565,12 @@ object DitDahA1AxiPlatformBridge
 
 class DitDahA1ChiClusterFabricIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
+  val clkAlwaysOn = Option.when(parameter.enableAlwaysOnClock)(Flipped(Clock()))
   val reset = Flipped(Reset())
+  val clusterIdStrap = Option.when(parameter.enableBootStraps)(Flipped(UInt(8)))
+  val hartIdBase = Option.when(parameter.enableBootStraps)(Flipped(UInt(10)))
+  val rnmiVector = Option.when(parameter.enableBootStraps && parameter.enableSmrnmi)(Flipped(UInt(64)))
+  val mimpid = Option.when(parameter.enableBootStraps)(Flipped(UInt(32)))
   val axi = Option.when(parameter.hasExternalAxiPort && !parameter.externalAxi5)(Aligned(new AxiBundle(parameter.axiParameter)))
   val axi5 = Option.when(parameter.hasExternalAxiPort && parameter.externalAxi5)(Aligned(new Axi5Bundle(parameter.axi5Parameter)))
   val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))
@@ -583,15 +589,20 @@ class DitDahA1ChiClusterFabricIO(parameter: DitDahA1Parameter) extends HWBundle(
   val rnmi = Option.when(parameter.enableSmrnmi)(Flipped(Vec(parameter.hartCount, new RnmiPort)))
   val hartReset = Option.when(parameter.enablePerHartReset)(Flipped(Vec(parameter.hartCount, Bool())))
   val hartResetActive = Option.when(parameter.enablePerHartReset)(Aligned(Vec(parameter.hartCount, Bool())))
-  val dft = Option.when(parameter.enableDft)(Flipped(new DftPort))
-  val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort)))
+  val debug = Option.when(parameter.enableJtag)(Aligned(Vec(parameter.hartCount, new DebugHartPort(parameter.enableBootStraps))))
   val debugMemory = Option.when(parameter.enableDebugMemory)(Aligned(new MemoryPort(parameter)))
   val debugHart = Option.when(parameter.enableDebugMemory)(Aligned(UInt(4)))
   val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(parameter.hartCount, new HwTracePort)))
   val status = Aligned(new StatusBundle)
   val hartSleep = Option.when(parameter.enableHartStatusPins)(Aligned(Vec(parameter.hartCount, Bool())))
+  val sstcWake = Option.when(parameter.enableSstc && parameter.enablePowerControl)(Aligned(Bool()))
+  val criticalErr = Option.when(parameter.enableCoreStatus)(Aligned(Bool()))
   val localWake = Aligned(Bool())
   val fabricIdle = Aligned(Bool())
+  val l2FlushReq = Option.when(parameter.enablePowerControl)(Flipped(Bool()))
+  val l2FlushDone = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
+  val syscoReq = Option.when(parameter.enableChiSysco)(Flipped(Bool()))
+  val syscoAck = Option.when(parameter.enableChiSysco)(Aligned(Bool()))
   val diagParity = Aligned(Bool())
 
 /** Full-system AMBA 5 CHI Issue E coherent multi-cluster fabric integrating
@@ -649,29 +660,37 @@ object DitDahA1ChiClusterFabric
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"cluster_$c")
       val cl = DitDahA1Cluster.instantiate(cParam)
       cl.io.clock := io.clock
+      cl.io.clkAlwaysOn.foreach(_ := io.clkAlwaysOn.get)
       cl.io.reset := io.reset
       cl.io.clusterId := clusterIdVal.U(2)
+      cl.io.clusterIdStrap.foreach(_ := io.clusterIdStrap.get)
+      cl.io.hartIdBase.foreach(_ := io.hartIdBase.get)
+      cl.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+      cl.io.mimpid.foreach(_ := io.mimpid.get)
+      cl.io.l2FlushReq.foreach(_ := io.l2FlushReq.get)
 
       val clTickSrc = platBridgeOpt.flatMap(_.io.timeTickOut).getOrElse(io.timeTick.getOrElse(false.B))
-      cl.io.timeTick.foreach { tt =>
-        if nClusters == 1 then
-          tt := clTickSrc
-        else
-          val tickReg = RegInit(false.B)
-          tickReg := clTickSrc
-          tt := tickReg
-      }
-      cl.io.timeSync.foreach { ts =>
-        val srcSync = platBridgeOpt.get.io.timeSync.get
-        if nClusters == 1 then
-          ts :<= srcSync
-        else
-          val syncDataReg = RegInit(0.U(64))
-          val syncValidReg = RegInit(false.B)
-          syncValidReg := srcSync.writeValid
-          when(srcSync.writeValid) { syncDataReg := srcSync.writeData }
-          ts.writeValid := syncValidReg
-          ts.writeData := syncDataReg
+      ClockScope.posedge(io.clkAlwaysOn.getOrElse(io.clock)) {
+        cl.io.timeTick.foreach { tt =>
+          if nClusters == 1 then
+            tt := clTickSrc
+          else
+            val tickReg = RegInit(false.B)
+            tickReg := clTickSrc
+            tt := tickReg
+        }
+        cl.io.timeSync.foreach { ts =>
+          val srcSync = platBridgeOpt.get.io.timeSync.get
+          if nClusters == 1 then
+            ts :<= srcSync
+          else
+            val syncDataReg = RegInit(0.U(64))
+            val syncValidReg = RegInit(false.B)
+            syncValidReg := srcSync.writeValid
+            when(srcSync.writeValid) { syncDataReg := srcSync.writeData }
+            ts.writeValid := syncValidReg
+            ts.writeData := syncDataReg
+        }
       }
       cl.io.timeValue.foreach(_ := io.timeValue.get)
 
@@ -704,13 +723,13 @@ object DitDahA1ChiClusterFabric
       io.hartResetActive.foreach { hra =>
         for h <- 0 until localHarts do hra(c * 4 + h) := cl.io.hartResetActive.get(h)
       }
-      io.dft.foreach(d => cl.io.dft.get :<= d)
       io.hartSleep.foreach { hs =>
         for h <- 0 until localHarts do hs(c * 4 + h) := cl.io.hartSleep.get(h)
       }
       io.debug.foreach { dbg =>
         for h <- 0 until localHarts do
           cl.io.debug.get(h).haltReq := dbg(c * 4 + h).haltReq
+          cl.io.debug.get(h).resetHaltCause.foreach(_ := dbg(c * 4 + h).resetHaltCause.get)
           cl.io.debug.get(h).entryPc := dbg(c * 4 + h).entryPc
           cl.io.debug.get(h).exceptionPc := dbg(c * 4 + h).exceptionPc
           dbg(c * 4 + h).mode := cl.io.debug.get(h).mode
@@ -731,6 +750,7 @@ object DitDahA1ChiClusterFabric
             linkPhysicalAddressBits = parameter.physicalAddressBits,
             linkTxnIdBits = lp.txnIdBits,
             linkNodeIdBits = lp.nodeIdBits,
+            axiNonSecure = parameter.axiNonSecure,
             enableFormalLayers = false,
             moduleNameOverride = s"DitDahA1ChiRnf_n$rnfNodeIdVal"
           )
@@ -738,6 +758,7 @@ object DitDahA1ChiClusterFabric
       rnf.io.clock.clock := io.clock
       rnf.io.reset.reset := io.reset
       rnf.io.linkEnable := true.B
+      rnf.io.syscoReqIn.foreach(_ := io.syscoReq.get)
       rnf.io.cluster :<>= cl.io.link.get
       (cl, rnf)
 
@@ -753,6 +774,10 @@ object DitDahA1ChiClusterFabric
       )
       io.extChiRnf.get :<>= rnf.io.chi
       io.status :<= cl.io.status
+      io.sstcWake.foreach(_ := cl.io.sstcWake.get)
+      io.criticalErr.foreach(_ := cl.io.criticalErr.get)
+      io.l2FlushDone.foreach(_ := cl.io.l2FlushDone.get)
+      io.syscoAck.foreach(_ := rnf.io.syscoAckOut.get)
       io.localWake := false.B
       io.fabricIdle := cl.io.fabricIdle.getOrElse(cl.io.activeMshrs === 0.U(5)) & rnf.io.idle
       io.diagParity := rnf.io.diagParity ^ rnf.io.txLinkState.asBits.xorR ^ rnf.io.rxLinkState.asBits.xorR ^ rnf.io.rxLinkActive
@@ -770,6 +795,7 @@ object DitDahA1ChiClusterFabric
       val platAndSnfOpt = Option.when(!parameter.isExternalChiSnf) {
         val platBridge = DitDahA1AxiPlatformBridge.instantiate(parameter)
         platBridge.io.clock := io.clock
+        platBridge.io.clkAlwaysOn.foreach(_ := io.clkAlwaysOn.get)
         platBridge.io.reset := io.reset
         platBridge.io.timeTick.foreach(_ := io.timeTick.get)
         io.axi.foreach(_ :<>= platBridge.io.axi.get)
@@ -892,6 +918,14 @@ object DitDahA1ChiClusterFabric
       io.status.trap := clusters.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
       io.status.busy := clusters.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
       io.status.sleep := clusters.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
+      io.sstcWake.foreach(_ := clusters.map[Referable[Bool]](_.io.sstcWake.get).reduce(_ | _))
+      io.criticalErr.foreach(_ := clusters.map[Referable[Bool]](_.io.criticalErr.get).reduce(_ | _))
+      io.l2FlushDone.foreach(_ := clusters.map[Referable[Bool]](_.io.l2FlushDone.get).reduce(_ & _))
+      io.syscoAck.foreach { ack =>
+        val allConn = rnfs.map[Referable[Bool]](_.io.syscoAckOut.get).reduce(_ & _)
+        val anyConn = rnfs.map[Referable[Bool]](_.io.syscoAckOut.get).reduce(_ | _)
+        ack := io.syscoReq.get.?(allConn, anyConn)
+      }
 
       val localWake: Referable[Bool] = platAndSnfOpt.map(_._1).flatMap(_.io.localInterrupts).map { li =>
         (0 until parameter.hartCount).map[Referable[Bool]](h => li(h).software | li(h).timer).reduce(_ | _)

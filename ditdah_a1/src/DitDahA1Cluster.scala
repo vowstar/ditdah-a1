@@ -10,8 +10,13 @@ import me.jiuyang.zaozi.valuetpe.*
 class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   private val localHarts = math.min(4, parameter.hartCount)
   val clock = Flipped(Clock())
+  val clkAlwaysOn = Option.when(parameter.enableAlwaysOnClock)(Flipped(Clock()))
   val reset = Flipped(Reset())
   val clusterId = Flipped(UInt(2))
+  val clusterIdStrap = Option.when(parameter.enableBootStraps)(Flipped(UInt(8)))
+  val hartIdBase = Option.when(parameter.enableBootStraps)(Flipped(UInt(10)))
+  val rnmiVector = Option.when(parameter.enableBootStraps && parameter.enableSmrnmi)(Flipped(UInt(64)))
+  val mimpid = Option.when(parameter.enableBootStraps)(Flipped(UInt(32)))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
   val timeSync = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty)(Flipped(new TimeSyncBundle))
   val timeValue = Option.when(parameter.enableCounters && parameter.localInterruptBase.isEmpty)(Flipped(UInt(64)))
@@ -22,8 +27,7 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
   val rnmi = Option.when(parameter.enableSmrnmi)(Flipped(Vec(localHarts, new RnmiPort)))
   val hartReset = Option.when(parameter.enablePerHartReset)(Flipped(Vec(localHarts, Bool())))
   val hartResetActive = Option.when(parameter.enablePerHartReset)(Aligned(Vec(localHarts, Bool())))
-  val dft = Option.when(parameter.enableDft)(Flipped(new DftPort))
-  val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort)))
+  val debug = Option.when(parameter.enableJtag)(Aligned(Vec(localHarts, new DebugHartPort(parameter.enableBootStraps))))
   val hwTrace = Option.when(parameter.enableHwTrace)(Aligned(Vec(localHarts, new HwTracePort)))
   val link = Option.when(!(parameter.clusterCount == 1 && parameter.axiMemPorts > 1))(
     Aligned(new CoherentLinkPort(parameter.coherentLinkParameter)))
@@ -31,8 +35,12 @@ class DitDahA1ClusterIO(parameter: DitDahA1Parameter) extends HWBundle(parameter
     Aligned(Vec(parameter.axiMemPorts, new CoherentLinkPort(parameter.coherentLinkParameter))))
   val status = Aligned(new StatusBundle)
   val hartSleep = Option.when(parameter.enableHartStatusPins)(Aligned(Vec(localHarts, Bool())))
+  val sstcWake = Option.when(parameter.enableSstc && parameter.enablePowerControl)(Aligned(Bool()))
+  val criticalErr = Option.when(parameter.enableCoreStatus)(Aligned(Bool()))
   val activeMshrs = Aligned(UInt(5))
   val fabricIdle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
+  val l2FlushReq = Option.when(parameter.enablePowerControl)(Flipped(Bool()))
+  val l2FlushDone = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
 
 /** Self-contained 4-core Cluster tile: up to 4 cores + private L1 D-caches +
   * 4x4 banked crossbar + 4-bank non-blocking writeback L2 + boundary CoherentLinkSlice.
@@ -54,12 +62,14 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
 
     // Cluster-local 64-bit mtime shadow counter driven by 1-bit timeTick + rare timeSync
     val clusterTime = Option.when(parameter.enableCounters && parameter.localInterruptBase.nonEmpty) {
-      val t = RegInit(0.U(64))
-      val sync = io.timeSync.get
-      val tick = io.timeTick.get
-      val base = sync.writeValid.?(sync.writeData, t)
-      when(sync.writeValid | tick) { t := (base + tick.?(1.U(64), 0.U(64))).asBits.bits(63, 0).asUInt }
-      t
+      ClockScope.posedge(io.clkAlwaysOn.getOrElse(io.clock)) {
+        val t = RegInit(0.U(64))
+        val sync = io.timeSync.get
+        val tick = io.timeTick.get
+        val base = sync.writeValid.?(sync.writeData, t)
+        when(sync.writeValid | tick) { t := (base + tick.?(1.U(64), 0.U(64))).asBits.bits(63, 0).asUInt }
+        t
+      }
     }
 
     val xbar = DitDahA1ClusterCrossbar.instantiate(parameter)
@@ -74,6 +84,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       bank.io.reset := io.reset
       bank.io.bankId := b.U(2)
       bank.io.clusterId := io.clusterId
+      bank.io.flushReq.foreach(_ := io.l2FlushReq.get)
       bank.io.upReq :<>= xbar.io.bankReq(b)
       xbar.io.bankResp(b) :<>= bank.io.upResp
       for h <- 0 until localHarts do xbar.io.bankProbe(b)(h) :<>= bank.io.probe(h)
@@ -139,17 +150,24 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         core.io.reset := hartRst.value
         io.hartResetActive.foreach(_(h) := fence.get.io.coreResetOut)
       else core.io.reset := io.reset
-      core.io.hartId := (io.clusterId.asBits ## h.U(2).asBits).asUInt
+      if parameter.enableBootStraps then
+        val localOffset = (0.B(6) ## io.clusterId.asBits ## h.U(2).asBits).asUInt
+        val sumHart = (io.hartIdBase.get + localOffset).asBits.bits(9, 0)
+        core.io.hartId := (io.clusterIdStrap.get.asBits ## sumHart).asUInt
+      else
+        core.io.hartId := (io.clusterId.asBits ## h.U(2).asBits).asUInt
       core.io.timeValue.foreach(_ := clusterTime.getOrElse(io.timeValue.get))
       io.interrupts.foreach(ints => core.io.interrupts.get :<= ints(h))
       io.rnmi.foreach(r => core.io.rnmi.get :<= r(h))
-      io.dft.foreach(d => core.io.dft.get :<= d)
+      core.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+      core.io.mimpid.foreach(_ := io.mimpid.get)
       io.supervisorExternal.foreach(seip => core.io.supervisorExternal.get := seip(h))
       io.setSupervisorSoftware.foreach(sswi => core.io.setSupervisorSoftware.get := sswi(h))
       io.resetVector.foreach(rv => core.io.resetVector.get := rv(h))
       io.hartSleep.foreach(hs => hs(h) := core.io.status.sleep)
       io.debug.foreach { dbg =>
         core.io.debug.get.haltReq := dbg(h).haltReq
+        core.io.debug.get.resetHaltCause.foreach(_ := dbg(h).resetHaltCause.get)
         core.io.debug.get.entryPc := dbg(h).entryPc
         core.io.debug.get.exceptionPc := dbg(h).exceptionPc
         dbg(h).mode := core.io.debug.get.mode
@@ -221,10 +239,15 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     io.status.trap := cores.map[Referable[Bool]](_.io.status.trap).reduce(_ | _)
     io.status.busy := cores.map[Referable[Bool]](_.io.status.busy).reduce(_ | _)
     io.status.sleep := cores.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
+    io.sstcWake.foreach(_ := cores.map[Referable[Bool]](_.io.sstcWake.get).reduce(_ | _))
+    io.criticalErr.foreach(_ := cores.map[Referable[Bool]](_.io.criticalErr.get).reduce(_ | _))
     io.activeMshrs := balancedReduce(counts)((a, b) => (a + b).asBits.bits(4, 0).asUInt)
     io.fabricIdle.foreach { fi =>
       val cachesIdle = balancedReduce(caches.map[Referable[Bool]](_.io.idle.get))(_ & _)
       val banksIdle = balancedReduce(banks.map[Referable[Bool]](_.io.idle.get))(_ & _)
       val slicesIdle = balancedReduce(slices.map[Referable[Bool]](_.io.idle.get))(_ & _)
       fi := (xbar.io.idle.get & cachesIdle) & (banksIdle & slicesIdle)
+    }
+    io.l2FlushDone.foreach { fd =>
+      fd := balancedReduce(banks.map[Referable[Bool]](_.io.flushDone.get))(_ & _)
     }

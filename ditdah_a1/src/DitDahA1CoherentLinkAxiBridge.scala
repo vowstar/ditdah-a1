@@ -9,6 +9,7 @@ import me.jiuyang.zaozi.valuetpe.*
 
 class DitDahA1CoherentLinkAxiBridgeIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
+  val clkAlwaysOn = Option.when(parameter.enableAlwaysOnClock)(Flipped(Clock()))
   val reset = Flipped(Reset())
   val link = Flipped(new CoherentLinkPort(parameter.coherentLinkParameter))
   val timeTick = Option.when(parameter.localInterruptBase.nonEmpty)(Flipped(Bool()))
@@ -63,7 +64,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     // Optional CLINT / LocalInterrupts
     val clint = Option.when(parameter.localInterruptBase.nonEmpty) {
       val li = DitDahA1LocalInterrupts.instantiate(parameter)
-      li.io.clock := io.clock
+      li.io.clock := io.clkAlwaysOn.getOrElse(io.clock)
       li.io.reset := io.reset
       li.io.timeTick := io.timeTick.get
       io.timeSync.foreach(_ :<= li.io.timeSync.get)
@@ -437,7 +438,8 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     val arPhysAddr = (0.B(64 - parameter.physicalAddressBits) ## arReq.addr.asBits.bits(paHi, 0)).asUInt
     val arDev = DitDahA1Memory.device(parameter, arPhysAddr, arReq.pbmt)
     io.axi.ar.bits.cache := arIsLine.?(14.U(4), arDev.?(0.U(4), 2.U(4)))
-    io.axi.ar.bits.prot := (arReq.fetch.asBits ## 0.B(1) ## arReq.privileged.asBits).asUInt
+    val nsBit = parameter.axiNonSecure.B
+    io.axi.ar.bits.prot := (arReq.fetch.asBits ## nsBit.asBits ## arReq.privileged.asBits).asUInt
     io.axi.ar.bits.qos := 0.U(4)
     io.axi.ar.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
     when(arAny) {
@@ -510,7 +512,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
     io.axi.aw.bits.burst := 1.U(2)
     io.axi.aw.bits.lock := false.B
     io.axi.aw.bits.cache := awIsLine.?(6.U(4), awDev.?(0.U(4), 2.U(4)))
-    io.axi.aw.bits.prot := (0.B(2) ## awReq.privileged.asBits).asUInt
+    io.axi.aw.bits.prot := (0.B(1) ## nsBit.asBits ## awReq.privileged.asBits).asUInt
     io.axi.aw.bits.qos := 0.U(4)
     io.axi.aw.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 
@@ -639,7 +641,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.ar.bits.burst := 1.U(2)
       mm.ar.bits.lock := false.B
       mm.ar.bits.cache := mCache
-      mm.ar.bits.prot := (mr.fetch.asBits ## 0.B(1) ## mr.privileged.asBits).asUInt
+      mm.ar.bits.prot := (mr.fetch.asBits ## nsBit.asBits ## mr.privileged.asBits).asUInt
       mm.ar.bits.qos := 0.U(4)
       mm.ar.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
       when((ms === 2.U(3)) & mm.ar.ready) { ms := 3.U(3) }
@@ -659,7 +661,7 @@ object DitDahA1CoherentLinkAxiBridge extends Generator[DitDahA1Parameter, DitDah
       mm.aw.bits.burst := 1.U(2)
       mm.aw.bits.lock := false.B
       mm.aw.bits.cache := mCache
-      mm.aw.bits.prot := (0.B(2) ## mr.privileged.asBits).asUInt
+      mm.aw.bits.prot := (0.B(1) ## nsBit.asBits ## mr.privileged.asBits).asUInt
       mm.aw.bits.qos := 0.U(4)
       mm.aw.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
 

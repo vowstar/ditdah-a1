@@ -93,6 +93,8 @@ object DitDahA1Config:
         "externalChiPeerRnf" -> (parameter.isExternalChiPeer && parameter.externalChiPeerRnf),
         "externalChiPeerRni" -> (parameter.isExternalChiPeer && parameter.externalChiPeerRni),
         "externalChiNodeId" -> (if parameter.isExternalChiRnf then parameter.externalChiNodeId else 0),
+        "enableChiSysco" -> parameter.enableChiSysco,
+        "axiNonSecure" -> parameter.axiNonSecure,
         "externalAxi5" -> parameter.externalAxi5,
         "axi5Atomic" -> parameter.effectiveAxi5Atomic,
         "axi5Wakeup" -> parameter.effectiveAxi5Wakeup,
@@ -114,6 +116,9 @@ object DitDahA1Config:
         "enableCacheEcc" -> parameter.enableCacheEcc,
         "reriRecords" -> parameter.reriRecords,
         "enablePowerControl" -> parameter.enablePowerControl,
+        "enableAlwaysOnClock" -> parameter.enableAlwaysOnClock,
+        "enableBootStraps" -> parameter.enableBootStraps,
+        "enableCoreStatus" -> parameter.enableCoreStatus,
         "enablePerHartReset" -> parameter.enablePerHartReset,
         "enableDft" -> parameter.enableDft,
         "isaComplete" -> false

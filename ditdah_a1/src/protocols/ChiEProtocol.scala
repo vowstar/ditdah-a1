@@ -25,8 +25,8 @@ object ChiLinkProtocol extends Protocol:
   val validDataBits: Set[Int] = Set(128, 256, 512)
   val maxLCredits: Int = 15
 
-  def reqFlitBits(nodeIdBits: Int, txnIdBits: Int, addrBits: Int): Int =
-    42 + 3 * nodeIdBits + 2 * txnIdBits + addrBits
+  def reqFlitBits(nodeIdBits: Int, txnIdBits: Int, addrBits: Int, reqRsvdcBits: Int = 0): Int =
+    42 + 3 * nodeIdBits + 2 * txnIdBits + addrBits + reqRsvdcBits
 
   def snpFlitBits(nodeIdBits: Int, txnIdBits: Int, addrBits: Int): Int =
     10 + 2 * nodeIdBits + 2 * txnIdBits + addrBits
@@ -44,7 +44,9 @@ object ChiLinkProtocol extends Protocol:
     txnIdBits: Int = 12,
     addrBits: Int = 48,
     dataBits: Int = 256,
-    lCreditDepth: Int = 4
+    lCreditDepth: Int = 4,
+    reqRsvdcBits: Int = 0,
+    enableSysco: Boolean = false
   ) derives Writer:
     def hasSnpChannel: Boolean = role == ChiLinkRole.RnfIcn
 
@@ -68,6 +70,8 @@ object ChiLinkProtocol extends Protocol:
     addrBits: Int,
     dataBits: Int,
     lCreditDepth: Int,
+    reqRsvdcBits: Int,
+    enableSysco: Boolean,
     downNodeId: Option[Int],
     upNodeId: Option[Int],
     dctEnabled: Boolean,
@@ -116,6 +120,9 @@ object ChiLinkProtocol extends Protocol:
     check(d.lCreditDepth >= 1 && d.lCreditDepth <= maxLCredits, s"CHI lCreditDepth ${d.lCreditDepth} out of [1, $maxLCredits]")
     check(u.lCreditDepth >= 1 && u.lCreditDepth <= maxLCredits, s"CHI peer lCreditDepth ${u.lCreditDepth} out of [1, $maxLCredits]")
     check(d.lCreditDepth == u.lCreditDepth, s"CHI lCreditDepth mismatch: ${d.lCreditDepth} vs ${u.lCreditDepth}")
+    check(Set(0, 4, 8, 12, 16, 24, 32).contains(d.reqRsvdcBits), s"unsupported CHI reqRsvdcBits ${d.reqRsvdcBits}")
+    check(d.reqRsvdcBits == u.reqRsvdcBits, s"CHI reqRsvdcBits mismatch: ${d.reqRsvdcBits} vs ${u.reqRsvdcBits}")
+    check(d.enableSysco == u.enableSysco, s"CHI enableSysco mismatch: ${d.enableSysco} vs ${u.enableSysco}")
 
     val maxNodeId = if d.nodeIdBits >= 7 && d.nodeIdBits <= 11 then (1 << d.nodeIdBits) - 1 else 0
     val addrLimitOpt = Option.when(d.addrBits >= 44 && d.addrBits <= 52)(BigInt(1) << d.addrBits)
@@ -191,6 +198,8 @@ object ChiLinkProtocol extends Protocol:
       addrBits = d.addrBits,
       dataBits = d.dataBits,
       lCreditDepth = d.lCreditDepth,
+      reqRsvdcBits = d.reqRsvdcBits,
+      enableSysco = d.enableSysco,
       downNodeId = down.facts.map(_.nodeId),
       upNodeId = up.facts.map(_.nodeId),
       dctEnabled = down.facts.forall(_.dctEnabled) && up.facts.forall(_.dctEnabled),
@@ -217,7 +226,7 @@ object ChiLinkProtocol extends Protocol:
 
   def portType(edge: Edge): ProtocolInterface.Bundle =
     import ProtocolInterface.*
-    val reqW = reqFlitBits(edge.nodeIdBits, edge.txnIdBits, edge.addrBits)
+    val reqW = reqFlitBits(edge.nodeIdBits, edge.txnIdBits, edge.addrBits, edge.reqRsvdcBits)
     val snpW = snpFlitBits(edge.nodeIdBits, edge.txnIdBits, edge.addrBits)
     val rspW = rspFlitBits(edge.nodeIdBits, edge.txnIdBits)
     val datW = datFlitBits(edge.nodeIdBits, edge.txnIdBits, edge.dataBits)
@@ -235,4 +244,10 @@ object ChiLinkProtocol extends Protocol:
       Field("rxDat", chiChannel(datW), flipped = true)
     )
     val snp = Option.when(edge.hasSnpChannel)(Field("rxSnp", chiChannel(snpW), flipped = true)).toVector
-    Bundle(base ++ snp)
+    val sysco = if edge.enableSysco && edge.hasSnpChannel then Vector(
+      Field("txSyscoReq", Bool),
+      Field("txSyscoAck", Bool, flipped = true),
+      Field("rxSyscoReq", Bool, flipped = true),
+      Field("rxSyscoAck", Bool)
+    ) else Vector.empty
+    Bundle(base ++ snp ++ sysco)

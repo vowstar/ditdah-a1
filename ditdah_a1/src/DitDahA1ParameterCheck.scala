@@ -573,8 +573,22 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(rnmiVector = 1); () }
     rejects { rtl.copy(enableSmrnmi = true, rnmiVector = 2).validateCore() }
     rtl.copy(enableC = true, enableSmrnmi = true, rnmiVector = 2).validateCore()
-    rejects { rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
-      clusterInterconnect = true, enableSmrnmi = true).validateRtl() }
+    val ringRas = rtl.copy(hartCount = 8, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, enableSmrnmi = true, enablePerHartReset = true, enableDft = true)
+    ringRas.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(ringRas)) == ringRas)
+    assert(!baseline.enableChiSysco && !baseline.axiNonSecure && !baseline.enableAlwaysOnClock &&
+      !baseline.enableBootStraps && !baseline.enableCoreStatus)
+    val tapeoutCfg = rtl.copy(
+      dCacheBytes = 8192, dCacheWriteback = true, clusterInterconnect = true,
+      chiInterconnect = true, coherentDataBits = 256, axiMemPorts = 1,
+      enablePowerControl = true, enableDft = true, enableChiSysco = true,
+      axiNonSecure = true, enableAlwaysOnClock = true, enableBootStraps = true,
+      enableCoreStatus = true
+    )
+    tapeoutCfg.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(tapeoutCfg)) == tapeoutCfg)
+    rejects { rtl.copy(enableChiSysco = true); () }
     // CHI-E interconnect configuration contracts
     assert(!baseline.chiInterconnect && baseline.chiTopology == "Crossbar" &&
       baseline.chiPipelineStages == 1 && baseline.chiLCreditDepth == 4)
@@ -669,3 +683,4 @@ object DitDahA1ParameterCheck:
     rejects { chiBase.copy(externalChiMode = "ExposeSnf", externalAxi5 = true).validateRtl() }
     rejects { chiBase.copy(externalChiMode = "ExposeSnf", localInterruptBase = Some(device.base), memoryRegions = chiBase.memoryRegions :+ device).validateRtl() }
     rejects { chiBase.copy(hartCount = 16, externalChiMode = "ExposeCoherentPeer", externalChiPeerRnf = true).validateRtl() }
+    rejects { chiBase.copy(externalChiMode = "ExposeCoherentPeer", externalChiPeerRnf = true, enableChiSysco = true).validateRtl() }

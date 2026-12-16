@@ -27,6 +27,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     backend.io.timeValue.foreach(_ := io.timeValue.get)
     backend.io.debug.foreach { debug =>
       debug.haltReq := io.debug.get.haltReq
+      debug.resetHaltCause.foreach(_ := io.debug.get.resetHaltCause.get)
       debug.entryPc := io.debug.get.entryPc
       debug.exceptionPc := io.debug.get.exceptionPc
       io.debug.get.mode := debug.mode
@@ -35,6 +36,10 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     io.hwTrace.foreach(_ :<>= backend.io.hwTrace.get)
     if parameter.enableInterrupts then backend.io.interrupts.get :<= io.interrupts.get
     if parameter.enableSmrnmi then backend.io.rnmi.get :<= io.rnmi.get
+    backend.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+    backend.io.mimpid.foreach(_ := io.mimpid.get)
+    io.sstcWake.foreach(_ := backend.io.sstcWake.get)
+    io.criticalErr.foreach(_ := backend.io.criticalErr.get)
     backend.io.supervisorExternal.foreach(_ := io.supervisorExternal.get)
     backend.io.setSupervisorSoftware.foreach(_ := io.setSupervisorSoftware.get)
     frontend.io.resetVector.foreach(_ := io.resetVector.get)

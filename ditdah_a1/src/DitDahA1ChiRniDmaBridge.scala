@@ -731,6 +731,11 @@ object DitDahA1ChiRniDmaBridge
     reqFlit.expCompAck    := false.B
     reqFlit.tagOp         := 0.U(2)
     reqFlit.traceTag      := false.B
+    reqFlit.rsvdc.foreach { r =>
+      val instrBit = (!reqIsWr) & reqProt.asBits.bit(2)
+      val privBit  = reqProt.asBits.bit(0)
+      r := (0.B(p.reqRsvdcBits - 2) ## instrBit.asBits ## privBit.asBits).asUInt
+    }
     val packedReqFlit = ChiEFlitCodec.packReq(p, reqFlit)
 
     // Registered TX REQ output stage (FLITPEND asserted on cycle T -> FLITV on cycle T+1)

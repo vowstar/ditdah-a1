@@ -20,8 +20,10 @@ from time import monotonic
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "test"))
+sys.path.insert(0, str(ROOT / "formal" / "chi_rnf"))
 from cluster import base_cluster_config
 from formal_slang import formal_jobs, run_slang_sby_parallel
+from chi_rnf_sby import DEFAULT_RNF_PARAM, elaborate_chi_rnf
 
 
 def build_unit(cfg: dict, top: str, out_dir: Path) -> tuple[Path, float]:
@@ -239,6 +241,21 @@ def main() -> int:
     axi5_sstub_rtl = syntheke_rtls["DitDahA1Axi5SlaveStub"]
     chi_snf_port_rtl = syntheke_rtls["DitDahA1ChiSnfAxi5Port"]
 
+    # 16. PowerCtrl with CHI-E SYSCOREQ/SYSCOACK 4-phase Q-Channel sequencing
+    cfg_pwr_sysco = base_cluster_config(harts=1, l2_bytes=131072, vector=False)
+    cfg_pwr_sysco.update(
+        chiInterconnect=True, coherentDataBits=256, axiMemPorts=1,
+        enablePowerControl=True, enableChiSysco=True,
+    )
+    pwr_sysco_rtl, gen_times["PowerCtrlSysco"] = build_unit(cfg_pwr_sysco, "DitDahA1PowerCtrl", out_root / "power_ctrl_sysco")
+
+    # 17. CHI-E RN-F with SYSCOREQ/SYSCOACK 4-phase snoop preservation
+    t0_rnf = monotonic()
+    rnf_sysco_param = json.loads(json.dumps(DEFAULT_RNF_PARAM))
+    rnf_sysco_param["chi"]["enableSysco"] = True
+    rnf_sysco_rtl = elaborate_chi_rnf(out_root / "chi_rnf_sysco", param_dict=rnf_sysco_param, formal_layers=True)
+    gen_times["ChiRnfSysco"] = round(monotonic() - t0_rnf, 3)
+
     # Negative-control mutations (each re-introduces a fixed bug and must fail with rc==2)
     dcache_sv = dcache_rtl / "DitDahA1DataCache.sv"
     dcache_mut = _mutate_first(
@@ -326,6 +343,16 @@ def main() -> int:
     ).replace(
         "assign axi5_awakeup = axi5_awakeup_0;",
         "assign axi5_awakeup_0 = 1'h0;\n  assign axi5_awakeup = axi5_awakeup_0;",
+    )
+    pwr_sysco_mut = _mutate_first(
+        pwr_sysco_rtl / "DitDahA1PowerCtrl.sv",
+        r"assign syscoReq = (_GEN_\d+_layerCapture) & state != 3'h5;",
+        r"assign syscoReq = \1 & state != 3'h3;",
+    )
+    rnf_sysco_mut = _mutate_first(
+        rnf_sysco_rtl / "DitDahA1ChiRnf.sv",
+        r"reqFall_layerCapture & ackFall_layerCapture & syscoReqIn",
+        "reqFall_layerCapture & syscoReqIn",
     )
 
     tasks = [
@@ -462,6 +489,33 @@ def main() -> int:
              tag="chi_snf_port_neg_awakeup", mode="bmc", depth=16, top_only=True,
              clock_signal="clock_clock", reset_signal="reset_reset",
              mutated_files={"DitDahA1ChiSnfAxi5Port.sv": chi_snf_port_mut}, expect_pass=False),
+        # PowerCtrl CHI-E SYSCOREQ/SYSCOACK + Q-Channel proofs & negative control
+        dict(work_dir=out_root / "sby", rtl_dir=pwr_sysco_rtl, top="DitDahA1PowerCtrl",
+             tag="pwr_sysco_prove", mode="prove", depth=6, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=pwr_sysco_rtl, top="DitDahA1PowerCtrl",
+             tag="pwr_sysco_cover", mode="cover", depth=16,
+             include_safety=False, include_cover=True, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=pwr_sysco_rtl, top="DitDahA1PowerCtrl",
+             tag="pwr_sysco_neg_req", mode="bmc", depth=12,
+             mutated_files={"DitDahA1PowerCtrl.sv": pwr_sysco_mut}, expect_pass=False),
+        # CHI-E RN-F SYSCOREQ/SYSCOACK 4-phase & zero-snoop-loss proofs & negative control
+        dict(work_dir=out_root / "sby", rtl_dir=rnf_sysco_rtl, top="DitDahA1ChiRnf",
+             tag="chi_rnf_sysco_prove", mode="prove", depth=6, top_only=True,
+             extra_sv_files=[rnf_sysco_rtl / "formal/DitDahA1ChiRnf_Formal.sv", rnf_sysco_rtl / "formal/layers-DitDahA1ChiRnf-Formal.sv"],
+             extra_slang_flags=["--single-unit"],
+             clock_signal="clock_clock", reset_signal="reset_reset", expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=rnf_sysco_rtl, top="DitDahA1ChiRnf",
+             tag="chi_rnf_sysco_cover", mode="cover", depth=12, top_only=True,
+             extra_sv_files=[rnf_sysco_rtl / "formal/DitDahA1ChiRnf_Formal.sv", rnf_sysco_rtl / "formal/layers-DitDahA1ChiRnf-Formal.sv"],
+             extra_slang_flags=["--single-unit"],
+             clock_signal="clock_clock", reset_signal="reset_reset",
+             include_safety=False, include_cover=True, expect_pass=True),
+        dict(work_dir=out_root / "sby", rtl_dir=rnf_sysco_rtl, top="DitDahA1ChiRnf",
+             tag="chi_rnf_sysco_neg_4phase", mode="bmc", depth=8, top_only=True,
+             extra_sv_files=[rnf_sysco_rtl / "formal/DitDahA1ChiRnf_Formal.sv", rnf_sysco_rtl / "formal/layers-DitDahA1ChiRnf-Formal.sv"],
+             extra_slang_flags=["--single-unit"],
+             clock_signal="clock_clock", reset_signal="reset_reset",
+             mutated_files={"DitDahA1ChiRnf.sv": rnf_sysco_mut}, expect_pass=False),
     ]
 
     results = run_slang_sby_parallel(tasks, max_workers=args.jobs)

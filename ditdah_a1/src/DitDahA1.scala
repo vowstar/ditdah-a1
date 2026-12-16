@@ -28,8 +28,13 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     processorReset: Ref[Reset],
     allSleep: Referable[Bool],
     fabricIdle: Referable[Bool],
-    extraWake: Referable[Bool]
+    extraWake: Referable[Bool],
+    l2FlushReqOut: Option[Wire[Bool]] = None,
+    internalL2FlushDone: Option[Referable[Bool]] = None,
+    syscoReqOut: Option[Wire[Bool]] = None,
+    syscoAckIn: Option[Referable[Bool]] = None
   )(using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): (Option[Referable[Bool]], Option[Referable[Bool]]) =
+    val aonClock = io.clkAlwaysOn.getOrElse(io.clock.clock)
     val eccEvt = Option.when(parameter.enableCacheEcc) {
       val inj = io.eccInject.get
       val flip = inj.flipMask.asBits
@@ -66,6 +71,9 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         io.reriUeRnmi.get.lines := reri.io.ueRnmi.asBits.asUInt
         (Some(reri.io.ceIrq), Some(reri.io.ueRnmi))
       else (None, None)
+    if io.power.isEmpty then
+      l2FlushReqOut.foreach(_ := false.B)
+      syscoReqOut.foreach(_ := true.B)
     io.power.foreach { qport =>
       given ClockScope = ClockScope.posedge(io.clock.clock)
       given ResetScope = ResetScope.syncActiveHigh(processorReset)
@@ -102,14 +110,28 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         ch.rxSActive | ch.rxRsp.flitPend | ch.rxRsp.flitV | ch.rxDat.flitPend | ch.rxDat.flitV
       }.getOrElse(false.B)
       val extChiWake: Referable[Bool] = extChiRnfWake | extChiPeerRnfWake | extChiPeerRniWake | extChiSnfWake
-      pwr.io.clock := io.clock.clock
-      pwr.io.reset := processorReset
-      qport :<>= pwr.io.qchannel
+      pwr.io.clock := aonClock
+      pwr.io.reset := io.reset.reset
+      pwr.io.qchannel.qreqn := qport.qreqn
+      qport.qacceptn := pwr.io.qchannel.qacceptn
+      qport.qdeny := pwr.io.qchannel.qdeny
+      qport.qactive := pwr.io.qchannel.qactive
+      qport.l2FlushReq := pwr.io.qchannel.l2FlushReq
+      qport.quiesceReq := pwr.io.qchannel.quiesceReq
+      qport.clockGateEn := pwr.io.qchannel.clockGateEn
+      pwr.io.qchannel.l2FlushDone := (
+        if parameter.enableChiSysco then internalL2FlushDone.getOrElse(true.B)
+        else internalL2FlushDone.map(_ & qport.l2FlushDone).getOrElse(qport.l2FlushDone)
+      )
+      l2FlushReqOut.foreach(_ := pwr.io.qchannel.l2FlushReq)
+      syscoReqOut.foreach(_ := pwr.io.syscoReq.get)
+      pwr.io.syscoAck.foreach(_ := syscoAckIn.get)
       pwr.io.allHartsSleep := allSleep
       pwr.io.fabricIdle := fabricIdle & mainAxiIdle & mmioAxiIdle & dmaAxiIdle & !extChiWake
-      pwr.io.wakePending := irqWake | seipWake | rnmiWake | extraWake | extChiWake | reriCeIrq.getOrElse(false.B) | reriUeRnmi.getOrElse(false.B)
+      pwr.io.wakePending := irqWake | seipWake | rnmiWake | extraWake | extChiWake |
+        io.systemReset.map(_.req).getOrElse(false.B) | reriCeIrq.getOrElse(false.B) | reriUeRnmi.getOrElse(false.B)
       pwr.io.needL2Flush := (parameter.l2CacheBytes != 0).B
-      pwr.io.dftClockBypass := io.dft.map(_.clockBypass).getOrElse(false.B)
+      pwr.io.dftClockBypass := io.dft.map(d => d.testMode | d.clockBypass).getOrElse(false.B)
     }
     (reriCeIrq, reriUeRnmi)
 
@@ -140,8 +162,14 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
 
   private def architectureChiFabric(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val aonClock = io.clkAlwaysOn.getOrElse(io.clock.clock)
+    val testModeOpt = io.dft.map(_.testMode)
+    val testModeBool = testModeOpt.getOrElse(false.B)
     val fabric = DitDahA1ChiClusterFabric.instantiate(parameter)
-    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then (io.reset.reset, false.B) else
+    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then
+      io.hartHalted.foreach(hh => for h <- 0 until parameter.hartCount do hh(h) := false.B)
+      (io.reset.reset, false.B)
+    else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
       val dm = DitDahA1DebugModule.instantiate(parameter)
@@ -151,34 +179,48 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dtm.io.trstN := pins.trstN
       dtm.io.tms := pins.tms
       dtm.io.tdi := pins.tdi
+      dtm.io.testMode.foreach(_ := io.dft.get.testMode)
+      dtm.io.scanClock.foreach(_ := aonClock)
+      dtm.io.jtagIdcode.foreach(_ := io.jtagIdcode.get)
       pins.tdo := dtm.io.tdo
       pins.tdoEnable := dtm.io.tdoEnable
-      dmiBridge.io.clock := io.clock.clock
+      dmiBridge.io.clock := aonClock
       dmiBridge.io.tck := pins.tck
       dmiBridge.io.reset := io.reset.reset
+      dmiBridge.io.testMode.foreach(_ := io.dft.get.testMode)
       dmiBridge.io.upstream :<>= dtm.io.dmi
-      dm.io.clock := io.clock.clock
-      dm.io.reset := DebugReset.release(io.clock.clock, io.reset.reset)
+      dm.io.clock := aonClock
+      dm.io.reset := DebugReset.release(aonClock, io.reset.reset, testModeOpt)
+      dm.io.extResetHaltReq.foreach(_ := io.resethaltreq.get)
       dm.io.dmi :<>= dmiBridge.io.downstream
       dm.io.memory :<>= fabric.io.debugMemory.get
       dm.io.memoryHart := fabric.io.debugHart.get
       dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
-      requestedReset.value := (io.reset.reset.asBool | io.systemReset.get.req | dm.io.ndmreset).asReset
-      val reset = DebugReset.release(io.clock.clock, requestedReset.value)
+      val rawSysReq = (io.systemReset.get.req | dm.io.ndmreset) & !testModeBool
+      requestedReset.value := (io.reset.reset.asBool | rawSysReq).asReset
+      val reset = DebugReset.release(aonClock, requestedReset.value, testModeOpt)
       dm.io.hartsReset := reset.asBool
       io.systemResetActive.get.active := reset.asBool
       for h <- 0 until parameter.hartCount do
         dm.io.hartsResetVec(h) := reset.asBool | fabric.io.hartResetActive.map(_(h)).getOrElse(false.B)
         fabric.io.debug.get(h).haltReq := dm.io.harts(h).haltReq
+        fabric.io.debug.get(h).resetHaltCause.foreach(_ := dm.io.harts(h).resetHaltCause.get)
         fabric.io.debug.get(h).entryPc := dm.io.harts(h).entryPc
         fabric.io.debug.get(h).exceptionPc := dm.io.harts(h).exceptionPc
         dm.io.harts(h).mode := fabric.io.debug.get(h).mode
         dm.io.harts(h).haltedByReq := fabric.io.debug.get(h).haltedByReq
-      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _)
+        io.hartHalted.foreach(_(h) := fabric.io.debug.get(h).mode)
+      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _) |
+        dm.io.debugWake.getOrElse(false.B) | dmiBridge.io.wake.getOrElse(false.B)
       (reset, haltWake)
     fabric.io.clock := io.clock.clock
+    fabric.io.clkAlwaysOn.foreach(_ := aonClock)
     fabric.io.reset := processorReset
+    fabric.io.clusterIdStrap.foreach(_ := io.clusterId.get)
+    fabric.io.hartIdBase.foreach(_ := io.hartIdBase.get)
+    fabric.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+    fabric.io.mimpid.foreach(_ := io.mimpid.get)
     io.axi.foreach(_ :<>= fabric.io.axi.get)
     io.axi5.foreach(_ :<>= fabric.io.axi5.get)
     io.mmioAxi.foreach(_ :<>= fabric.io.mmioAxi.get)
@@ -195,9 +237,17 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     fabric.io.seip.foreach(_ := io.seip.get.lines)
     fabric.io.resetVector.foreach(_ :<= io.resetVector.get)
     fabric.io.hartReset.foreach(_ :<= io.hartReset.get)
-    fabric.io.dft.foreach(_ :<= io.dft.get)
+    val l2FlushReqWire = Option.when(parameter.enablePowerControl)(Wire(Bool()))
+    l2FlushReqWire.foreach(w => fabric.io.l2FlushReq.get := w)
+    val syscoReqWire = Option.when(parameter.enableChiSysco)(Wire(Bool()))
+    syscoReqWire.foreach(w => fabric.io.syscoReq.get := w)
     val (_, reriUeRnmi) = connectRasAndPower(
-      parameter, io, processorReset, fabric.io.status.sleep, fabric.io.fabricIdle, jtagHaltWake | fabric.io.localWake
+      parameter, io, processorReset, fabric.io.status.sleep, fabric.io.fabricIdle,
+      jtagHaltWake | fabric.io.localWake | fabric.io.sstcWake.getOrElse(false.B),
+      l2FlushReqOut = l2FlushReqWire,
+      internalL2FlushDone = fabric.io.l2FlushDone,
+      syscoReqOut = syscoReqWire,
+      syscoAckIn = fabric.io.syscoAck
     )
     if parameter.enableSmrnmi then
       for h <- 0 until parameter.hartCount do
@@ -207,12 +257,16 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
             fabric.io.rnmi.get(0).pending := io.rnmi.get(0).pending | ue
             fabric.io.rnmi.get(0).cause := io.rnmi.get(0).pending.?(io.rnmi.get(0).cause, 1.U(63))
           }
+    io.criticalErr.foreach(_ := fabric.io.criticalErr.get | reriUeRnmi.getOrElse(false.B))
     io.hartSleep.foreach(_ :<= fabric.io.hartSleep.get)
     io.hwTrace.foreach(_ :<>= fabric.io.hwTrace.get)
     io.status :<= fabric.io.status
 
   private def architectureClusterRing(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val aonClock = io.clkAlwaysOn.getOrElse(io.clock.clock)
+    val testModeOpt = io.dft.map(_.testMode)
+    val testModeBool = testModeOpt.getOrElse(false.B)
     val ring = DitDahA1ClusterRing.instantiate(parameter)
     val bridges = Seq.tabulate(parameter.axiMemPorts) { p =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(if p == 0 then "bridge" else s"bridge_$p")
@@ -220,7 +274,10 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     }
     val bridge = bridges.head
     for br <- bridges.tail do tieOffAuxBridge(parameter, br.io)
-    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then (io.reset.reset, false.B) else
+    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then
+      io.hartHalted.foreach(hh => for h <- 0 until parameter.hartCount do hh(h) := false.B)
+      (io.reset.reset, false.B)
+    else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
       val dm = DitDahA1DebugModule.instantiate(parameter)
@@ -230,36 +287,51 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dtm.io.trstN := pins.trstN
       dtm.io.tms := pins.tms
       dtm.io.tdi := pins.tdi
+      dtm.io.testMode.foreach(_ := io.dft.get.testMode)
+      dtm.io.scanClock.foreach(_ := aonClock)
+      dtm.io.jtagIdcode.foreach(_ := io.jtagIdcode.get)
       pins.tdo := dtm.io.tdo
       pins.tdoEnable := dtm.io.tdoEnable
-      dmiBridge.io.clock := io.clock.clock
+      dmiBridge.io.clock := aonClock
       dmiBridge.io.tck := pins.tck
       dmiBridge.io.reset := io.reset.reset
+      dmiBridge.io.testMode.foreach(_ := io.dft.get.testMode)
       dmiBridge.io.upstream :<>= dtm.io.dmi
-      dm.io.clock := io.clock.clock
-      dm.io.reset := DebugReset.release(io.clock.clock, io.reset.reset)
+      dm.io.clock := aonClock
+      dm.io.reset := DebugReset.release(aonClock, io.reset.reset, testModeOpt)
+      dm.io.extResetHaltReq.foreach(_ := io.resethaltreq.get)
       dm.io.dmi :<>= dmiBridge.io.downstream
       dm.io.memory :<>= bridge.io.debugMemory.get
       dm.io.memoryHart := bridge.io.debugHart.get
       dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
-      requestedReset.value := (io.reset.reset.asBool | io.systemReset.get.req | dm.io.ndmreset).asReset
-      val reset = DebugReset.release(io.clock.clock, requestedReset.value)
+      val rawSysReq = (io.systemReset.get.req | dm.io.ndmreset) & !testModeBool
+      requestedReset.value := (io.reset.reset.asBool | rawSysReq).asReset
+      val reset = DebugReset.release(aonClock, requestedReset.value, testModeOpt)
       dm.io.hartsReset := reset.asBool
       io.systemResetActive.get.active := reset.asBool
       for h <- 0 until parameter.hartCount do
-        dm.io.hartsResetVec(h) := reset.asBool
+        dm.io.hartsResetVec(h) := reset.asBool | ring.io.hartResetActive.map(_(h)).getOrElse(false.B)
         ring.io.debug.get(h).haltReq := dm.io.harts(h).haltReq
+        ring.io.debug.get(h).resetHaltCause.foreach(_ := dm.io.harts(h).resetHaltCause.get)
         ring.io.debug.get(h).entryPc := dm.io.harts(h).entryPc
         ring.io.debug.get(h).exceptionPc := dm.io.harts(h).exceptionPc
         dm.io.harts(h).mode := ring.io.debug.get(h).mode
         dm.io.harts(h).haltedByReq := ring.io.debug.get(h).haltedByReq
-      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _)
+        io.hartHalted.foreach(_(h) := ring.io.debug.get(h).mode)
+      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _) |
+        dm.io.debugWake.getOrElse(false.B) | dmiBridge.io.wake.getOrElse(false.B)
       (reset, haltWake)
     ring.io.clock := io.clock.clock
+    ring.io.clkAlwaysOn.foreach(_ := aonClock)
     ring.io.reset := processorReset
+    ring.io.clusterIdStrap.foreach(_ := io.clusterId.get)
+    ring.io.hartIdBase.foreach(_ := io.hartIdBase.get)
+    ring.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+    ring.io.mimpid.foreach(_ := io.mimpid.get)
     for (br, p) <- bridges.zipWithIndex do
       br.io.clock := io.clock.clock
+      br.io.clkAlwaysOn.foreach(_ := aonClock)
       br.io.reset := processorReset
       if parameter.axiMemPorts == 1 then
         br.io.link :<>= ring.io.mem.get
@@ -294,6 +366,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     }
     ring.io.setSupervisorSoftware.foreach(_ :<= bridge.io.setSupervisorSoftware.get)
     ring.io.resetVector.foreach(_ :<= io.resetVector.get)
+    ring.io.hartReset.foreach(_ :<= io.hartReset.get)
     io.hartSleep.foreach(_ :<= ring.io.hartSleep.get)
     io.hwTrace.foreach(_ :<>= ring.io.hwTrace.get)
     io.status :<= ring.io.status
@@ -302,10 +375,30 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     }.getOrElse(false.B) | bridge.io.setSupervisorSoftware.map { ss =>
       (0 until parameter.hartCount).map[Referable[Bool]](h => ss(h)).reduce(_ | _)
     }.getOrElse(false.B)
-    connectRasAndPower(parameter, io, processorReset, ring.io.status.sleep, ring.io.activeMshrs === 0.U(7), jtagHaltWake | ringLocalWake)
+    val l2FlushReqWire = Option.when(parameter.enablePowerControl)(Wire(Bool()))
+    l2FlushReqWire.foreach(w => ring.io.l2FlushReq.get := w)
+    val ringFabricIdle = ring.io.fabricIdle.getOrElse(ring.io.activeMshrs === 0.U(7))
+    val (_, reriUeRnmi) = connectRasAndPower(
+      parameter, io, processorReset, ring.io.status.sleep, ringFabricIdle,
+      jtagHaltWake | ringLocalWake | ring.io.sstcWake.getOrElse(false.B),
+      l2FlushReqOut = l2FlushReqWire,
+      internalL2FlushDone = ring.io.l2FlushDone
+    )
+    if parameter.enableSmrnmi then
+      for h <- 0 until parameter.hartCount do
+        ring.io.rnmi.get(h) :<= io.rnmi.get(h)
+        if h == 0 then
+          reriUeRnmi.foreach { ue =>
+            ring.io.rnmi.get(0).pending := io.rnmi.get(0).pending | ue
+            ring.io.rnmi.get(0).cause := io.rnmi.get(0).pending.?(io.rnmi.get(0).cause, 1.U(63))
+          }
+    io.criticalErr.foreach(_ := ring.io.criticalErr.get | reriUeRnmi.getOrElse(false.B))
 
   private def architectureSingleCluster(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val aonClock = io.clkAlwaysOn.getOrElse(io.clock.clock)
+    val testModeOpt = io.dft.map(_.testMode)
+    val testModeBool = testModeOpt.getOrElse(false.B)
     val cluster = DitDahA1Cluster.instantiate(parameter)
     val bridges = Seq.tabulate(parameter.axiMemPorts) { p =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(if p == 0 then "bridge" else s"bridge_$p")
@@ -313,7 +406,10 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     }
     val bridge = bridges.head
     for br <- bridges.tail do tieOffAuxBridge(parameter, br.io)
-    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then (io.reset.reset, false.B) else
+    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then
+      io.hartHalted.foreach(hh => for h <- 0 until parameter.hartCount do hh(h) := false.B)
+      (io.reset.reset, false.B)
+    else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val dmiBridge = DitDahA1DmiBridge.instantiate(parameter)
       val dm = DitDahA1DebugModule.instantiate(parameter)
@@ -323,37 +419,52 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dtm.io.trstN := pins.trstN
       dtm.io.tms := pins.tms
       dtm.io.tdi := pins.tdi
+      dtm.io.testMode.foreach(_ := io.dft.get.testMode)
+      dtm.io.scanClock.foreach(_ := aonClock)
+      dtm.io.jtagIdcode.foreach(_ := io.jtagIdcode.get)
       pins.tdo := dtm.io.tdo
       pins.tdoEnable := dtm.io.tdoEnable
-      dmiBridge.io.clock := io.clock.clock
+      dmiBridge.io.clock := aonClock
       dmiBridge.io.tck := pins.tck
       dmiBridge.io.reset := io.reset.reset
+      dmiBridge.io.testMode.foreach(_ := io.dft.get.testMode)
       dmiBridge.io.upstream :<>= dtm.io.dmi
-      dm.io.clock := io.clock.clock
-      dm.io.reset := DebugReset.release(io.clock.clock, io.reset.reset)
+      dm.io.clock := aonClock
+      dm.io.reset := DebugReset.release(aonClock, io.reset.reset, testModeOpt)
+      dm.io.extResetHaltReq.foreach(_ := io.resethaltreq.get)
       dm.io.dmi :<>= dmiBridge.io.downstream
       dm.io.memory :<>= bridge.io.debugMemory.get
       dm.io.memoryHart := bridge.io.debugHart.get
       dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
-      requestedReset.value := (io.reset.reset.asBool | io.systemReset.get.req | dm.io.ndmreset).asReset
-      val reset = DebugReset.release(io.clock.clock, requestedReset.value)
+      val rawSysReq = (io.systemReset.get.req | dm.io.ndmreset) & !testModeBool
+      requestedReset.value := (io.reset.reset.asBool | rawSysReq).asReset
+      val reset = DebugReset.release(aonClock, requestedReset.value, testModeOpt)
       dm.io.hartsReset := reset.asBool
       io.systemResetActive.get.active := reset.asBool
       for h <- 0 until parameter.hartCount do
         dm.io.hartsResetVec(h) := reset.asBool | cluster.io.hartResetActive.map(_(h)).getOrElse(false.B)
         cluster.io.debug.get(h).haltReq := dm.io.harts(h).haltReq
+        cluster.io.debug.get(h).resetHaltCause.foreach(_ := dm.io.harts(h).resetHaltCause.get)
         cluster.io.debug.get(h).entryPc := dm.io.harts(h).entryPc
         cluster.io.debug.get(h).exceptionPc := dm.io.harts(h).exceptionPc
         dm.io.harts(h).mode := cluster.io.debug.get(h).mode
         dm.io.harts(h).haltedByReq := cluster.io.debug.get(h).haltedByReq
-      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _)
+        io.hartHalted.foreach(_(h) := cluster.io.debug.get(h).mode)
+      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _) |
+        dm.io.debugWake.getOrElse(false.B) | dmiBridge.io.wake.getOrElse(false.B)
       (reset, haltWake)
     cluster.io.clock := io.clock.clock
+    cluster.io.clkAlwaysOn.foreach(_ := aonClock)
     cluster.io.reset := processorReset
     cluster.io.clusterId := 0.U(2)
+    cluster.io.clusterIdStrap.foreach(_ := io.clusterId.get)
+    cluster.io.hartIdBase.foreach(_ := io.hartIdBase.get)
+    cluster.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+    cluster.io.mimpid.foreach(_ := io.mimpid.get)
     for br <- bridges do
       br.io.clock := io.clock.clock
+      br.io.clkAlwaysOn.foreach(_ := aonClock)
       br.io.reset := processorReset
     if parameter.enableCoherentDmaPort then
       val dmaBridge = DitDahA1DmaCoherenceBridge.instantiate(parameter)
@@ -398,15 +509,19 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     cluster.io.setSupervisorSoftware.foreach(_ :<= bridge.io.setSupervisorSoftware.get)
     cluster.io.resetVector.foreach(_ :<= io.resetVector.get)
     cluster.io.hartReset.foreach(_ :<= io.hartReset.get)
-    cluster.io.dft.foreach(_ :<= io.dft.get)
     val clusterLocalWake: Referable[Bool] = bridge.io.localInterrupts.map { li =>
       (0 until parameter.hartCount).map[Referable[Bool]](h => li(h).software | li(h).timer).reduce(_ | _)
     }.getOrElse(false.B) | bridge.io.setSupervisorSoftware.map { ss =>
       (0 until parameter.hartCount).map[Referable[Bool]](h => ss(h)).reduce(_ | _)
     }.getOrElse(false.B)
     val clusterFabricIdle = cluster.io.fabricIdle.getOrElse(cluster.io.activeMshrs === 0.U(5))
+    val l2FlushReqWire = Option.when(parameter.enablePowerControl)(Wire(Bool()))
+    l2FlushReqWire.foreach(w => cluster.io.l2FlushReq.get := w)
     val (_, reriUeRnmi) = connectRasAndPower(
-      parameter, io, processorReset, cluster.io.status.sleep, clusterFabricIdle, jtagHaltWake | clusterLocalWake
+      parameter, io, processorReset, cluster.io.status.sleep, clusterFabricIdle,
+      jtagHaltWake | clusterLocalWake | cluster.io.sstcWake.getOrElse(false.B),
+      l2FlushReqOut = l2FlushReqWire,
+      internalL2FlushDone = cluster.io.l2FlushDone
     )
     if parameter.enableSmrnmi then
       for h <- 0 until parameter.hartCount do
@@ -416,12 +531,16 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
             cluster.io.rnmi.get(0).pending := io.rnmi.get(0).pending | ue
             cluster.io.rnmi.get(0).cause := io.rnmi.get(0).pending.?(io.rnmi.get(0).cause, 1.U(63))
           }
+    io.criticalErr.foreach(_ := cluster.io.criticalErr.get | reriUeRnmi.getOrElse(false.B))
     io.hartSleep.foreach(_ :<= cluster.io.hartSleep.get)
     io.hwTrace.foreach(_ :<>= cluster.io.hwTrace.get)
     io.status :<= cluster.io.status
 
   private def architectureLegacy(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
+    val aonClock = io.clkAlwaysOn.getOrElse(io.clock.clock)
+    val testModeOpt = io.dft.map(_.testMode)
+    val testModeBool = testModeOpt.getOrElse(false.B)
     val cores = Seq.tabulate(parameter.hartCount) { hart =>
       given sourcecode.Name.Machine = sourcecode.Name.Machine(s"core_$hart")
       DitDahA1Core.instantiate(parameter)
@@ -430,7 +549,10 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     val hartsResetVec = Option.when(parameter.enableJtag)(Wire(Vec(parameter.hartCount, Bool())))
     val writes = Option.when(parameter.enableA)(Seq.fill(1 + (if parameter.dCacheWriteback then parameter.hartCount else 0))(
       Wire(new MemoryWriteEvent(parameter))))
-    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then (io.reset.reset, false.B) else
+    val (processorReset, jtagHaltWake): (Ref[Reset], Referable[Bool]) = if !parameter.enableJtag then
+      io.hartHalted.foreach(hh => for h <- 0 until parameter.hartCount do hh(h) := false.B)
+      (io.reset.reset, false.B)
+    else
       val dtm = DitDahA1JtagDtm.instantiate(parameter)
       val bridge = DitDahA1DmiBridge.instantiate(parameter)
       val dm = DitDahA1DebugModule.instantiate(parameter)
@@ -440,45 +562,66 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       dtm.io.trstN := pins.trstN
       dtm.io.tms := pins.tms
       dtm.io.tdi := pins.tdi
+      dtm.io.testMode.foreach(_ := io.dft.get.testMode)
+      dtm.io.scanClock.foreach(_ := aonClock)
+      dtm.io.jtagIdcode.foreach(_ := io.jtagIdcode.get)
       pins.tdo := dtm.io.tdo
       pins.tdoEnable := dtm.io.tdoEnable
-      bridge.io.clock := io.clock.clock
+      bridge.io.clock := aonClock
       bridge.io.tck := pins.tck
       bridge.io.reset := io.reset.reset
+      bridge.io.testMode.foreach(_ := io.dft.get.testMode)
       bridge.io.upstream :<>= dtm.io.dmi
-      dm.io.clock := io.clock.clock
-      dm.io.reset := DebugReset.release(io.clock.clock, io.reset.reset)
+      dm.io.clock := aonClock
+      dm.io.reset := DebugReset.release(aonClock, io.reset.reset, testModeOpt)
+      dm.io.extResetHaltReq.foreach(_ := io.resethaltreq.get)
       dm.io.dmi :<>= bridge.io.downstream
       dm.io.memory :<>= fabric.io.debugMemory.get
       dm.io.memoryHart := fabric.io.debugHart.get
       dm.io.sba.foreach(io.sbaAxi.get :<>= _)
       val requestedReset = Wire(new DebugReset.Signal)
-      requestedReset.value := (io.reset.reset.asBool | io.systemReset.get.req | dm.io.ndmreset).asReset
-      val reset = DebugReset.release(io.clock.clock, requestedReset.value)
+      val rawSysReq = (io.systemReset.get.req | dm.io.ndmreset) & !testModeBool
+      requestedReset.value := (io.reset.reset.asBool | rawSysReq).asReset
+      val reset = DebugReset.release(aonClock, requestedReset.value, testModeOpt)
       dm.io.hartsReset := reset.asBool
       dm.io.hartsResetVec :<= hartsResetVec.get
       io.systemResetActive.get.active := reset.asBool
       for (core, hart) <- cores.zipWithIndex do
         core.io.debug.get.haltReq := dm.io.harts(hart).haltReq
+        core.io.debug.get.resetHaltCause.foreach(_ := dm.io.harts(hart).resetHaltCause.get)
         core.io.debug.get.entryPc := dm.io.harts(hart).entryPc
         core.io.debug.get.exceptionPc := dm.io.harts(hart).exceptionPc
         dm.io.harts(hart).mode := core.io.debug.get.mode
         dm.io.harts(hart).haltedByReq := core.io.debug.get.haltedByReq
-      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _)
+        io.hartHalted.foreach(_(hart) := core.io.debug.get.mode)
+      val haltWake = (0 until parameter.hartCount).map[Referable[Bool]](h => dm.io.harts(h).haltReq).reduce(_ | _) |
+        dm.io.debugWake.getOrElse(false.B) | bridge.io.wake.getOrElse(false.B)
       (reset, haltWake)
     val allSleep = cores.map[Referable[Bool]](_.io.status.sleep).reduce(_ & _)
+    val legacySstcWake: Referable[Bool] =
+      if parameter.enableSstc && parameter.enablePowerControl then
+        cores.map[Referable[Bool]](_.io.sstcWake.get).reduce(_ | _)
+      else false.B
     val legacyFabricIdle = Wire(Bool())
     val legacyLocalWake: Referable[Bool] = fabric.io.localInterrupts.map { li =>
       (0 until parameter.hartCount).map[Referable[Bool]](h => li(h).software | li(h).timer).reduce(_ | _)
     }.getOrElse(false.B) | fabric.io.setSupervisorSoftware.map { ss =>
       (0 until parameter.hartCount).map[Referable[Bool]](h => ss(h)).reduce(_ | _)
     }.getOrElse(false.B)
+    val l2FlushReqWire = Option.when(parameter.enablePowerControl && parameter.l2CacheBytes != 0)(Wire(Bool()))
+    val l2FlushDoneWire = Option.when(parameter.enablePowerControl && parameter.l2CacheBytes != 0)(Wire(Bool()))
     val (_, reriUeRnmi) = connectRasAndPower(
-      parameter, io, processorReset, allSleep, legacyFabricIdle, jtagHaltWake | legacyLocalWake
+      parameter, io, processorReset, allSleep, legacyFabricIdle,
+      jtagHaltWake | legacyLocalWake | legacySstcWake,
+      l2FlushReqOut = l2FlushReqWire,
+      internalL2FlushDone = l2FlushDoneWire
     )
+    io.criticalErr.foreach { ce =>
+      ce := cores.map[Referable[Bool]](_.io.criticalErr.get).reduce(_ | _) | reriUeRnmi.getOrElse(false.B)
+    }
     val legacyCacheIdles = scala.collection.mutable.ArrayBuffer[Referable[Bool]]()
     val sharedTime = fabric.io.timeSync.map { sync =>
-      given ClockScope = ClockScope.posedge(io.clock.clock)
+      given ClockScope = ClockScope.posedge(aonClock)
       given ResetScope = ResetScope.syncActiveHigh(processorReset)
       val localTime = RegInit(0.U(64))
       val tick = fabric.io.timeTickOut.getOrElse(io.timeTick.get.tick)
@@ -505,8 +648,13 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         hartRst.value := coreReset.asReset
         core.io.reset := hartRst.value
       else core.io.reset := processorReset
-      core.io.hartId := hart.U(4)
-      core.io.dft.foreach(_ :<= io.dft.get)
+      if parameter.enableBootStraps then
+        val sumHart = (io.hartIdBase.get + hart.U(10)).asBits.bits(9, 0)
+        core.io.hartId := (io.clusterId.get.asBits ## sumHart).asUInt
+      else
+        core.io.hartId := hart.U(4)
+      core.io.rnmiVector.foreach(_ := io.rnmiVector.get)
+      core.io.mimpid.foreach(_ := io.mimpid.get)
       if parameter.enableSmrnmi then
         core.io.rnmi.get :<= io.rnmi.get(hart)
         if hart == 0 then
@@ -593,6 +741,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         else cache.io.probe :<>= fabric.io.probe.get(hart)
         cache.io.writeEvent.foreach(event => writes.get(hart + 1) :<= event)
     fabric.io.clock := io.clock.clock
+    fabric.io.clkAlwaysOn.foreach(_ := aonClock)
     fabric.io.reset := processorReset
     if parameter.localInterruptBase.nonEmpty then fabric.io.timeTick.get := io.timeTick.get.tick
     io.mmioAxi.foreach(_ :<>= fabric.io.mmioAxi.get)
@@ -615,6 +764,8 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       sharedCache.io.reset := processorReset
       sharedCache.io.upstream :<>= mainAxi
       sharedCache.io.maintenance.foreach(_ :<>= maintPort.get)
+      l2FlushReqWire.foreach(w => sharedCache.io.flushReq.get := w)
+      l2FlushDoneWire.foreach(w => w := sharedCache.io.flushDone.get)
       io.axi.get :<>= sharedCache.io.downstream
       sharedCache.io.idle.getOrElse(true.B)
     val allCachesIdle = if legacyCacheIdles.isEmpty then true.B else legacyCacheIdles.reduce(_ & _)

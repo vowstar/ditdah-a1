@@ -36,6 +36,8 @@ class DitDahA1ClusterL2BankIO(parameter: DitDahA1Parameter) extends HWBundle(par
   val link = Aligned(new CoherentLinkPort(parameter.coherentLinkParameter))
   val activeMshrs = Aligned(UInt(3))
   val idle = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
+  val flushReq = Option.when(parameter.enablePowerControl)(Flipped(Bool()))
+  val flushDone = Option.when(parameter.enablePowerControl)(Aligned(Bool()))
   val reservationInvalidate = Option.when(parameter.enableA)(Aligned(Vec(math.min(4, parameter.hartCount), Bool())))
 
 /** 4-way, 4-MSHR non-blocking writeback Cluster L2 bank with exact 4-bit L1 directory,
@@ -749,11 +751,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val validBits = Seq.fill(ways)(RegInit(0.B(sets)))
     val rdValidWays = RegInit(0.B(ways))
     val vbEvictClr = Seq.fill(ways)(Wire(Bits(sets)))
+    val vbFlushClr = Seq.fill(ways)(Wire(Bits(sets)))
     val vbCommitSet = Seq.fill(ways)(Wire(Bits(sets)))
     val vbCommitClr = Seq.fill(ways)(Wire(Bits(sets)))
     val vbSnpClr = Seq.fill(ways)(Wire(Bits(sets)))
     for w <- 0 until ways do
       vbEvictClr(w) := 0.B(sets)
+      vbFlushClr(w) := 0.B(sets)
       vbCommitSet(w) := 0.B(sets)
       vbCommitClr(w) := 0.B(sets)
       vbSnpClr(w) := 0.B(sets)
@@ -913,9 +917,18 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val upRespLockMshr = RegInit(0.U(2))
     val respMshrIdx = upRespLock.?(upRespLockMshr, rawRespMshrIdx)
 
-    // Priority 1: Snoop accept (never waits on REQ/M_WAIT_DOWN; waits <= lineBeats for lkValid/anyCommitWr to prevent RUW!)
-    val acceptSnp = (snpState === 0.U(3)) & io.link.snp.valid & !snpMshrConflict & !lkFastStreaming & !lkValid & !anyCommitWr
-    io.link.snp.ready := (snpState === 0.U(3)) & !snpMshrConflict & !lkFastStreaming & !lkValid & !anyCommitWr
+    // Optional power-down clean-invalidate flush state (blocks upstream only, preserves Priority 1 snoops)
+    val flReq = io.flushReq.getOrElse(false.B)
+    val flState = Option.when(parameter.enablePowerControl)(RegInit(0.U(2))) // 0=Scan, 1=Eval, 2=WaitMshr
+    val flSet = Option.when(parameter.enablePowerControl)(RegInit(0.U(setBits)))
+    val flCapSet = Option.when(parameter.enablePowerControl)(RegInit(0.U(setBits)))
+    val flCapWay = Option.when(parameter.enablePowerControl)(RegInit(0.U(2)))
+    val flDone = Option.when(parameter.enablePowerControl)(RegInit(false.B))
+    val flEval: Referable[Bool] = flState.map(_ === 1.U(2)).getOrElse(false.B)
+
+    // Priority 1: Snoop accept (never waits on REQ/M_WAIT_DOWN; waits <= lineBeats for lkValid/anyCommitWr/flEval to prevent RUW!)
+    val acceptSnp = (snpState === 0.U(3)) & io.link.snp.valid & !snpMshrConflict & !lkFastStreaming & !lkValid & !anyCommitWr & !flEval
+    io.link.snp.ready := (snpState === 0.U(3)) & !snpMshrConflict & !lkFastStreaming & !lkValid & !anyCommitWr & !flEval
 
     // Upstream accept (blocked only if SRAM read port busy or committing validBits to avoid RAW on validBits)
     val upSet = lineSet(io.upReq.bits.mem.address)
@@ -924,9 +937,9 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       (0 until mshrCount).map(m => (mState(m) =/= 0.U(3)) & mOwnsWay(m) & (lineSet(mReq(m).mem.address) === upSet) & (mWay(m) === w.U(2))).reduce(_ | _) |
         (upSnpClaim & (snpWay === w.U(2))))
     val upAllWaysClaimed = upWayClaimed.reduce(_ & _)
-    val sramRdBusyNoSnp = (snpState === 2.U(3)) | (snpState === 6.U(3)) | anyVictimRd | lkFastBeatLoad | anyCommitWr | (snpState === 1.U(3))
+    val sramRdBusyNoSnp = (snpState === 2.U(3)) | (snpState === 6.U(3)) | anyVictimRd | lkFastBeatLoad | anyCommitWr | (snpState === 1.U(3)) | flEval
     val sramRdBusy = acceptSnp | sramRdBusyNoSnp
-    val canAcceptUp = !lkValid & !lkFastStreaming & !sramRdBusy & anyMshrFree & !reqLineHazard & !upAllWaysClaimed
+    val canAcceptUp = !flReq & !lkValid & !lkFastStreaming & !sramRdBusy & anyMshrFree & !reqLineHazard & !upAllWaysClaimed
     io.upReq.ready := canAcceptUp
     val acceptUp = io.upReq.valid & canAcceptUp
 
@@ -956,12 +969,14 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val lkFastRdGrant = lkFastBeatLoad & !acceptSnp & (snpState =/= 2.U(3)) & (snpState =/= 6.U(3)) & !anyVictimRd & !anyCommitWr
 
     // Default SRAM controls
-    tagRdAddr := acceptPf.?(lineSet(pfIssueAddr), upSet)
-    tagRdEn := acceptUp | acceptPf
-    dataRdAddr := link.dataRow(upSet, 0.U(beatBits))
-    dataRdEn := acceptUp
+    val flReadIssue = Wire(Bool()); flReadIssue := false.B
+    val flPickWayW = Wire(UInt(2)); flPickWayW := 0.U(2)
+    tagRdAddr := flReadIssue.?(flSet.getOrElse(0.U(setBits)), acceptPf.?(lineSet(pfIssueAddr), upSet))
+    tagRdEn := acceptUp | acceptPf | flReadIssue
+    dataRdAddr := flReadIssue.?(link.dataRow(flSet.getOrElse(0.U(setBits)), 0.U(beatBits)), link.dataRow(upSet, 0.U(beatBits)))
+    dataRdEn := acceptUp | flReadIssue
     dataRdAllWays := acceptUp
-    dataRdWay := 0.U(2)
+    dataRdWay := flReadIssue.?(flPickWayW, 0.U(2))
 
     tagWrAddr := 0.U(setBits); tagWrData := 0.U(tagBits); tagWrWay := 0.U(2); tagWrEn := false.B
     metaWrAddr := 0.U(setBits); metaWrData := 0.U(metaBits); metaWrWay := 0.U(2); metaWrEn := false.B
@@ -1670,7 +1685,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         when(mFault(m) | (wbRsp & rsp.fault)) {
           mVictimDirty(m) := mVictimDirty(m) | mDirty(m)
           mScSuccess(m) := false.B
-          mState(m) := 4.U(3)
+          when(mAfterWb(m) === 0.U(3)) { mState(m) := 0.U(3) }.otherwise { mState(m) := 4.U(3) }
         }.otherwise {
           mVictimDirty(m) := false.B
           mDirty(m) := false.B
@@ -1966,12 +1981,125 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
       snpNeedL2Write, snpReg, snpLine, dataReads, dataWrEn, dataWrAddr, dataWrWay, dataWrData
     )
 
-    // Atomic single-point validBits update (eliminates multi-writer clobber between evict, commit, and snoop)
+    // Optional power-down clean-invalidate flush FSM
+    if parameter.enablePowerControl then
+      val st = flState.get
+      val curSet = flSet.get
+      val capSet = flCapSet.get
+      val capWay = flCapWay.get
+      val done = flDone.get
+      val anyBankValid = (0 until ways).map(w => validBits(w) =/= 0.B(sets)).reduce(_ | _)
+      val setWayValid = (0 until ways).map(w => (validBits(w).asUInt >> curSet).asBits.bit(0))
+      val setHasValid = setWayValid.reduce(_ | _)
+      val pickWay = setWayValid(0).?(0.U(2), setWayValid(1).?(1.U(2), setWayValid(2).?(2.U(2), 3.U(2))))
+      flPickWayW := pickWay
+      val bankQuiescedForFlush = !balancedReduce(active)(_ | _) & (snpState === 0.U(3)) &
+        !acceptSnp & !acceptUp & !acceptPf & !sramRdBusyNoSnp &
+        !lkValid & !lkFastStreaming & !lkFastCapturing & !victimRdCapture & pfOut.idle
+      when(!flReq) {
+        st := 0.U(2)
+        curSet := 0.U(setBits)
+        done := false.B
+      }.otherwise {
+        when(st === 0.U(2)) {
+          when(!done) {
+            when(!anyBankValid & bankQuiescedForFlush) {
+              done := true.B
+            }.otherwise {
+              when(setHasValid) {
+                when(bankQuiescedForFlush) {
+                  flReadIssue := true.B
+                  capSet := curSet
+                  capWay := pickWay
+                  st := 1.U(2)
+                }
+              }.otherwise {
+                curSet := (curSet === (sets - 1).U(setBits)).?(0.U(setBits), (curSet + 1.U(setBits)).asBits.bits(setBits - 1, 0).asUInt)
+              }
+            }
+          }
+        }.otherwise {
+          when(st === 1.U(2)) {
+            val flTag = Wire(UInt(tagBits)); flTag := tagReads(0)
+            val flMeta = Wire(UInt(metaBits)); flMeta := metaReads(0)
+            val flData0 = Wire(UInt(dataBits)); flData0 := dataReads(0)
+            for w <- 1 until ways do
+              when(capWay === w.U(2)) {
+                flTag := tagReads(w)
+                flMeta := metaReads(w)
+                flData0 := dataReads(w)
+              }
+            val flStillValid = (0 until ways).map(w => (capWay === w.U(2)) & rdValidWays.bit(w)).reduce(_ | _)
+            val flDirty = flMeta.asBits.bit(8)
+            val flL1Dirty = flMeta.asBits.bit(7)
+            val flL1Owner = flMeta.asBits.bits(6, 5).asUInt
+            val flSharers = flMeta.asBits.bits(4, 1)
+            val flOwnerBit = (1.U(4) << flL1Owner).asBits.bits(localHarts - 1, 0)
+            val flAllSharers = flSharers.bits(localHarts - 1, 0) | flL1Dirty.?(flOwnerBit, 0.B(localHarts))
+            val flNeedWb = flDirty | flL1Dirty
+            val flHasSharers = flAllSharers =/= 0.B(localHarts)
+            val flPa = (0.B(64 - parameter.physicalAddressBits) ## flTag.asBits ## capSet.asBits ## io.bankId.asBits ## 0.B(6)).asUInt
+            when(flStillValid) {
+              for w <- 0 until ways do
+                when(capWay === w.U(2)) { vbFlushClr(w) := (1.U(sets) << capSet).asBits.bits(sets - 1, 0) }
+              clearMatchingRes(localHarts, parameter.physicalAddressBits - 1, resValid, resAddr, resInvPulse, flPa)
+              when(flNeedWb | flHasSharers) {
+                mReq(0).mem.address := flPa
+                mReq(0).mem.cacheOperation := 3.U(2)
+                mWay(0) := capWay
+                mOwnsWay(0) := false.B
+                mReleaseOwnsL1(0) := false.B
+                mHit(0) := false.B
+                mVictimDirty(0) := flNeedWb
+                mVictimAddr(0) := flPa
+                mDirty(0) := flDirty
+                mExclusive(0) := flNeedWb
+                mSharers(0) := flSharers
+                mL1Dirty(0) := flL1Dirty
+                mL1Owner(0) := flL1Owner
+                mFault(0) := false.B
+                mWriteDone(0) := true.B
+                mRespDone(0) := true.B
+                mIsPf.foreach(_(0) := false.B)
+                mWaitWbRsp(0) := false.B
+                mWbRspSeen(0) := false.B
+                mNeedCompAck(0) := false.B
+                mSendCompAck(0) := false.B
+                mSnpInv(0) := false.B
+                mProbeNeed(0) := flAllSharers
+                mProbeSent(0) := 0.B(localHarts)
+                mProbeDone(0) := 0.B(localHarts)
+                mProbeInv(0) := true.B
+                mProbeAddr(0) := flPa
+                mAfterWb(0) := 0.U(3)
+                for w <- 0 until wordsPerBeat do
+                  mLine(0)(w) := flData0.asBits.bits(w * 64 + 63, w * 64).asUInt
+                val flNextMshrState =
+                  if lineBeats > 1 then flNeedWb.?(5.U(3), 1.U(3))
+                  else flHasSharers.?(1.U(3), 6.U(3))
+                mState(0) := flNextMshrState
+                mBeat(0) := (flNextMshrState === 5.U(3)).?(1.U(3), 0.U(3))
+                st := 2.U(2)
+              }.otherwise {
+                st := 0.U(2)
+              }
+            }.otherwise {
+              st := 0.U(2)
+            }
+          }.otherwise {
+            when(mState(0) === 0.U(3)) { st := 0.U(2) }
+          }
+        }
+      }
+      io.flushDone.get := done & (st === 0.U(2)) & !balancedReduce(active)(_ | _) & (snpState === 0.U(3))
+
+    // Atomic single-point validBits update (eliminates multi-writer clobber between evict, commit, flush, and snoop)
     for w <- 0 until ways do
-      validBits(w) := (validBits(w) | vbCommitSet(w)) & ~(vbEvictClr(w) | vbCommitClr(w) | vbSnpClr(w))
+      validBits(w) := (validBits(w) | vbCommitSet(w)) & ~(vbEvictClr(w) | vbFlushClr(w) | vbCommitClr(w) | vbSnpClr(w))
 
     io.idle.foreach { idle =>
-      idle := !balancedReduce(active)(_ | _) & (snpState === 0.U(3)) & !lkValid & !lkFastStreaming &
+      val flIdle = flState.map(_ === 0.U(2)).getOrElse(true.B)
+      idle := flIdle & !balancedReduce(active)(_ | _) & (snpState === 0.U(3)) & !lkValid & !lkFastStreaming &
         !lkFastCapturing & !victimRdCapture & pfOut.idle
     }
 
