@@ -687,11 +687,13 @@ verify-sv48-formal:
 	$(call run_dag,sv48-formal,$(SV48_OUTPUT))
 endif
 
-.PHONY: sv48-profile verify-interconnect verify-cluster verify-cluster-ring
+.PHONY: sv48-profile verify-interconnect verify-cluster verify-cluster-ring verify-bus-tla verify-bus-litmus
 sv48-profile:
 	python3 test/sv48.py --formal --profile $(SV48_PROFILE) --output $(SV48_OUTPUT) --jobs $(FORMAL_JOBS)
 
 INTERCONNECT_OUTPUT ?= result/interconnect
+BUS_TLA_OUTPUT ?= result/coherence-bus/tla
+BUS_LITMUS_OUTPUT ?= result/coherence-bus/litmus
 verify-cluster: config check
 	python3 test/cluster.py --output $(INTERCONNECT_OUTPUT)/cluster
 
@@ -702,3 +704,9 @@ verify-interconnect: config check
 	python3 test/interconnect.py --output $(INTERCONNECT_OUTPUT)
 	python3 test/cluster.py --output $(INTERCONNECT_OUTPUT)/cluster
 	python3 test/cluster_ring.py --output $(INTERCONNECT_OUTPUT)/ring
+
+verify-bus-tla: config check
+	python3 test/coherence_bus/tla_trace_replay.py --output $(BUS_TLA_OUTPUT)
+
+verify-bus-litmus: config check
+	python3 test/coherence_bus/litmus_bus_verify.py --output $(BUS_LITMUS_OUTPUT)

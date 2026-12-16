@@ -87,7 +87,7 @@ class SchedulerTest(unittest.TestCase):
         public = sorted({n for line in re.findall(r'^\.PHONY: (.*)$', makefile, re.M) for n in line.split()
                          if not n.startswith('vector-all-') and n != 'sv48-profile'})
         self.assertEqual((len(public), hashlib.sha256('\n'.join(public).encode()).hexdigest()),
-                         (77, '95e9716ec193c940224e514ea81b7a71b8f0d3ed1479309ae3c50771f39ed570'))
+                         (79, 'b181238360c6f49332280376644dff13b5c43f2de06d28c220883d14660dce6d'))
         self.assertIn('verify-vector-all: verify-vector-diff\n', makefile)
         prereqs = makefile.split('verify-signoff: ', 1)[1].splitlines()[0].split()
         rows = commands(self.root / 'prereqs', makefile, *prereqs)
