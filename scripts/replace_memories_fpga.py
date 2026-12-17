@@ -219,7 +219,6 @@ def main() -> int:
         shutil.copy2(config, dst_dir / config.name)
     (dst_dir / "filelist.f").write_text("\n".join(kept_entries) + "\n")
     manifest = {
-        "inputDir": str(src_dir),
         "totalFiles": len(kept_entries),
         "replacedCount": len(replaced),
         "shallowLimit": args.shallow_limit,

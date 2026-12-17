@@ -20,11 +20,11 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0, ZFBFMIN=0
   localparam E=W==16?5:W==32?8:11, S=W-E;
   localparam [W-1:0] NAN=({W{1'b1}} >> 1) ^ ((1 << (S-2))-1);
   localparam [W-1:0] ONE=((1 << (E-1))-1) << (S-1);
-  wire [W-1:0] av=W==16 ? ((FLEN==64 ? a[63:16]!=48'hffffffffffff : a[31:16]!=16'hffff) ? NAN : a[15:0]) :
+  wire [W-1:0] av=W==16 ? ((FLEN==64 ? a[63:16]!=48'hffffffffffff : a[31:16]!=16'hffff) ? NAN : a[W-1:0]) :
                   W==32 && FLEN==64 && a[63:32]!=32'hffffffff ? NAN : a[W-1:0];
-  wire [W-1:0] bv=W==16 ? ((FLEN==64 ? b[63:16]!=48'hffffffffffff : b[31:16]!=16'hffff) ? NAN : b[15:0]) :
+  wire [W-1:0] bv=W==16 ? ((FLEN==64 ? b[63:16]!=48'hffffffffffff : b[31:16]!=16'hffff) ? NAN : b[W-1:0]) :
                   W==32 && FLEN==64 && b[63:32]!=32'hffffffff ? NAN : b[W-1:0];
-  wire [W-1:0] cv=W==16 ? ((FLEN==64 ? c[63:16]!=48'hffffffffffff : c[31:16]!=16'hffff) ? NAN : c[15:0]) :
+  wire [W-1:0] cv=W==16 ? ((FLEN==64 ? c[63:16]!=48'hffffffffffff : c[31:16]!=16'hffff) ? NAN : c[W-1:0]) :
                   W==32 && FLEN==64 && c[63:32]!=32'hffffffff ? NAN : c[W-1:0];
   wire [4:0] operation=instruction[31:27];
   wire fused=instruction[6:0]!=7'h53;
@@ -93,7 +93,7 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0, ZFBFMIN=0
   wire [4:0] convFormatFlags;
   generate if(FLEN==64 && W!=16) begin
     localparam OW=W==32?64:32, OE=OW==32?8:11, OS=OW-OE;
-    wire [OW-1:0] other=W==64 && a[63:32]!=32'hffffffff ? 32'h7fc00000 : a[OW-1:0];
+    wire [OW-1:0] other=W==64 && a[63:32]!=32'hffffffff ? OW'(32'h7fc00000) : a[OW-1:0];
     wire [OW:0] recoded;
     reg [OW:0] convRecoded;
     wire [W:0] converted;
@@ -267,7 +267,7 @@ module DitDahA1FloatFormat #(parameter W=32, FLEN=64, ZFA=0, ZFHMIN=0, ZFBFMIN=0
     if(!fused) case(operation)
       4: begin floating=injected; exceptions=0; end
       5: begin floating=ZFA && instruction[13] && (nanA||nanB)?NAN:instruction[12]?maximum:minimum; exceptions=compareFlags; end
-      20: begin selected=instruction[14:12]==2?equal:instruction[12]?less:less||equal; exceptions=compareFlags; end
+      20: begin selected={63'b0, instruction[14:12]==2 ? equal : instruction[12] ? less : (less || equal)}; exceptions=compareFlags; end
       28: begin selected=instruction[12]?{54'b0,classification}:(ZFHMIN||ZFBFMIN)&&instruction[26:25]==2?{{48{a[15]}},a[15:0]}:W==32?{{32{a[31]}},a[31:0]}:a; exceptions=0; end
       30: begin floating=ZFA&&instruction[24:20]==1?(ZFHMIN&&instruction[26:25]==2?boxHalf(halfImmediateValue(instruction[19:15])):W==16?boxHalf(halfImmediateValue(instruction[19:15])):immediateValue(instruction[19:15])):(ZFHMIN||ZFBFMIN)&&instruction[26:25]==2?boxHalf(a[15:0]):a[W-1:0]; exceptions=0; end
       default: begin end

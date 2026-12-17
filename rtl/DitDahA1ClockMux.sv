@@ -8,6 +8,6 @@ module DitDahA1ClockMux #(
   input  logic sel,
   output logic clkOut
 );
-  wire clk0Effective = INVERT_CLK0 ? ~clk0 : clk0;
+  wire clk0Effective = (INVERT_CLK0 != 0) ? ~clk0 : clk0;
   assign clkOut = sel ? clk1 : clk0Effective;
 endmodule
