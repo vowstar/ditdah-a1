@@ -40,6 +40,7 @@ build-ditdah-a1 --config result/checked.json --output result/rtl
 Pass `--formal-layers` for separated SystemVerilog formal bind files under `result/rtl/formal/`, and `--no-trace` to omit trace binds.
 Replace behavioral `StorageArray` modules via [replace_memories_fpga.py](scripts/replace_memories_fpga.py) before FPGA synthesis (or with target SRAM wrappers for ASIC flows).
 `make rtl` independently generates the default configuration without reading `make config` output.
+Pre-packaged SystemVerilog release profiles and publication workflow are documented in [Release RTL](doc/release.md).
 
 ## Configuration and integration
 

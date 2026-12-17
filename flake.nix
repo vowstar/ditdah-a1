@@ -94,8 +94,13 @@
           "--scala-version" "3.8.4"
           "-O=-experimental"
         ];
+        maven = pkgs.mkMavenRepository { lockFile = "${zaozi}/mtf.lock.json"; };
         runScala = pkgs.writeShellScript "run-ditdah-scala" ''
           set -euo pipefail
+          offlineArgs=()
+          if [ "''${DITDAH_SCALA_OFFLINE:-0}" = "1" ] || [[ "''${COURSIER_REPOSITORIES:-}" == file://* ]]; then
+            offlineArgs=(--power --offline)
+          fi
           if [ "$#" -ge 4 ] && [ "$1" = "--main-class" ] && [ -d "$3" ] && [ "$4" = "--" ]; then
             mainClass="$2"
             srcDir="$3"
@@ -119,7 +124,7 @@
                   rm -rf "$entryDir"
                   mkdir -p "$entryDir/ws"
                   trap 'if [ ! -f "$entryDir/ready" ]; then rm -rf "$entryDir"; fi' EXIT
-                  ${pkgs.scala-cli}/bin/scala-cli compile --print-classpath ${scalaCompileArgs} --workspace "$entryDir/ws" "$srcDir" | ${pkgs.coreutils}/bin/tail -n 1 > "$entryDir/cp.txt"
+                  ${pkgs.scala-cli}/bin/scala-cli compile "''${offlineArgs[@]}" --print-classpath ${scalaCompileArgs} --workspace "$entryDir/ws" "$srcDir" | ${pkgs.coreutils}/bin/tail -n 1 > "$entryDir/cp.txt"
                   test -s "$entryDir/cp.txt"
                   touch "$entryDir/ready"
                 fi
@@ -137,7 +142,7 @@
           if [ -z "$scratch" ] || [ ! -d "$scratch" ] || [ ! -w "$scratch" ]; then scratch="''${TMPDIR:-/tmp}"; fi
           workspace=$(mktemp -d "$scratch/ditdah-scala-XXXXXX")
           trap 'rm -rf "$workspace"' EXIT
-          ${pkgs.scala-cli}/bin/scala-cli run ${scalaArgs} --workspace "$workspace" "$@"
+          ${pkgs.scala-cli}/bin/scala-cli run "''${offlineArgs[@]}" ${scalaArgs} --workspace "$workspace" "$@"
         '';
         configure = pkgs.writeShellScriptBin "configure-ditdah-a1" ''
           exec ${runScala} \
@@ -193,7 +198,7 @@
         configuration = pkgs.runCommand "ditdah-a1-configuration" {
           nativeBuildInputs = [
             pkgs.scala-cli
-            (pkgs.mkMavenRepository { lockFile = "${zaozi}/mtf.lock.json"; })
+            maven
           ];
           JAVA_TOOL_OPTIONS = "--enable-preview";
         } ''
@@ -231,6 +236,21 @@
             MLIR_INSTALL_PATH = pkgs.mlir-install;
             JEXTRACT_INSTALL_PATH = pkgs.jextract;
             JAVA_TOOL_OPTIONS = "--enable-preview -Djextract.decls.per.header=65535";
+          };
+        };
+        devShells.release = pkgs.mkShell {
+          buildInputs = [
+            configure elaborate build maven pkgs.scala-cli pkgs.circt-install pkgs.mlir-install
+            pkgs.verilator pkgs.python313 pkgs.reuse pkgs.git
+          ];
+          env = {
+            DITDAH_JAVA = "${pkgs.jdk25}/bin/java";
+            DITDAH_SCALA_OFFLINE = "1";
+            ZAOZI_JAR = jar;
+            CIRCT_INSTALL_PATH = pkgs.circt-install;
+            MLIR_INSTALL_PATH = pkgs.mlir-install;
+            JAVA_TOOL_OPTIONS = "--enable-preview";
+            PYTHONDONTWRITEBYTECODE = "1";
           };
         };
       }

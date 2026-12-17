@@ -1,0 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+// Scoped Verilator lint waivers for unmodified upstream Berkeley HardFloat sources.
+`verilator_config
+lint_off -rule WIDTHEXPAND -file "DitDahA1FloatLibrary.sv"
+lint_off -rule WIDTHTRUNC -file "DitDahA1FloatLibrary.sv"
+lint_off -rule WIDTHEXPAND -file "*/DitDahA1FloatLibrary.sv"
+lint_off -rule WIDTHTRUNC -file "*/DitDahA1FloatLibrary.sv"
