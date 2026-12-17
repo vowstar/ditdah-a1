@@ -58,16 +58,17 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Run release script unit tests
-        run: python3 -m unittest test.test_release
+        run: python3 test/test_release.py
 
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
 
-      - name: Restore Nix store cache
+      - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
           primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'nix/**') }}
-          save: false
+          save: ${{ github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch }}
+          gc-max-store-size-linux: 14G
 
       - name: Check REUSE license compliance
         run: |
@@ -98,12 +99,11 @@ jobs:
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
 
-      - name: Cache Nix store
+      - name: Restore Nix store cache
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
           primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'nix/**') }}
-          save: ${{ github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && matrix.profile == 'minimal' }}
-          gc-max-store-size-linux: 14G
+          save: false
 
       - name: Build and verify profile archive
         env:
