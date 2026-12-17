@@ -60,13 +60,22 @@ jobs:
       - name: Run release script unit tests
         run: python3 test/test_release.py
 
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = 1
+            cores = 2
 
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
           primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'nix/**') }}
+          restore-prefixes-first-match: release-nix-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch }}
           gc-max-store-size-linux: 14G
 
@@ -98,11 +107,17 @@ jobs:
 
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = 1
+            cores = 2
 
       - name: Restore Nix store cache
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
           primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'nix/**') }}
+          restore-prefixes-first-match: release-nix-${{ runner.os }}-${{ runner.arch }}-
           save: false
 
       - name: Build and verify profile archive
