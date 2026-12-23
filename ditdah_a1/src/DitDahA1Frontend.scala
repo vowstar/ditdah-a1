@@ -302,6 +302,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val carryOutPc = Wire(UInt(64)); carryOutPc := 0.U(64)
     val fetchedEndPc = Wire(UInt(64)); fetchedEndPc := 0.U(64)
     val wideCUnpackedCount = Wire(UInt(packetCountBits)); wideCUnpackedCount := 0.U(packetCountBits)
+    val s2Pkt0 = Option.when(wideC)(Wire(new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
+    val s2Trailing16b = Wire(Bool()); s2Trailing16b := false.B
+    val restoreCarryWire = Wire(Bool()); restoreCarryWire := false.B
     if wideC then
       val pPkt = pipePacket.get
       val parcel = pipeParcel.get
@@ -320,6 +323,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val comp3 = s3 & (validHalfs >= 4.U(3)) & !is32(3)
       val lastIs = (0 until 4).map(k => validHalfs === (k + 1).U(3))
       carryOut := !pPkt.fault & ((0 until 4).map(k => lastIs(k) & starts(k) & is32(k)).reduce(_ | _))
+      s2Trailing16b := (0 until 4).map(k => lastIs(k) & starts(k) & !is32(k)).reduce(_ | _)
       carryOutHalf := (0 until 4).map(k => lastIs(k).?(h(k).asBits, 0.B(16))).reduce(_ | _).asUInt
       val carryOutOff = (validHalfs - 1.U(3)).asBits.bits(1, 0).asUInt
       val pcBlk = pPkt.pc.asBits.bits(63, 3)
@@ -400,6 +404,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       s2Pkts(3).tag := (pPkt.tag + 3.U(8)).asBits.bits(7, 0).asUInt
       s2Pkts(3).instruction := slot3Insn
       s2Pkts(3).length := 2.U(3)
+      s2Pkt0.get :<= s2Pkts(0)
       when(pipeFire) {
         uPackets.get :<= s2Pkts
         uFetchedPc.get := pPkt.pc
@@ -1173,6 +1178,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       }
       val restoreCarry = if useTage then predRestoreCarryOverride
         else returned & !activeFault & !predicted & (fetchShort | headPredTaken)
+      restoreCarryWire := restoreCarry
       when(pipeFire) {
         carryValid.get := !pipePacket.get.fault & !pipePredTaken.get & carryOut
         carryHalf.get := carryOutHalf
@@ -1234,9 +1240,11 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
     if wideC then
       DitDahA1CoreFormal.frontend(
-        parameter, io, returned, flush, stop, activePc, activeFault, uPackets.get(0).tval, uParcelSnap.get,
-        carryValid.get, carryHalf.get, uValid.get, uCarryValidSnap.get, uCarryHalfSnap.get, uCarryPcSnap.get,
-        uCarryOut.get, uCarryOutHalf.get, uCarryOutPc.get, uFetchedEndPc.get,
-        rawUnpackedCount, returnedCount, predicted, incoming,
-        accepted, pc, fbtbPredTaken
+        parameter, io, booted, returned, flush, stop, activePc, activeFault, uParcelSnap.get,
+        carryValid.get, carryHalf.get, carryPc.get, carryTag.get,
+        uValid.get, uCarryValidSnap.get, uCarryHalfSnap.get, uCarryPcSnap.get,
+        uCarryOut.get, uCarryOutHalf.get, uCarryOutPc.get, uCarryOutTag.get, uFetchedEndPc.get,
+        rawUnpackedCount, returnedCount, predicted, headPredTaken, incoming,
+        accepted, pc, fbtbPredTaken,
+        pipeValid.get, pipeFire, pipePacket.get, s2Pkt0.get, carryOut, s2Trailing16b, restoreCarryWire
       )

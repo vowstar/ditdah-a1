@@ -235,12 +235,18 @@ object DitDahA1CoreFormal:
     stateBits: Int,
     state: Referable[UInt],
     enqueued: Referable[Bool],
-    popped: Referable[Bool]
+    popped: Referable[Bool],
+    flush: Referable[Bool],
+    packet: Referable[FetchPacket],
+    second: Option[Referable[Bool]],
+    samePageCand: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
-    if parameter.enableSvpbmt || parameter.fetchWords == 1 then
+    val fastC = parameter.iCacheBytes != 0 && parameter.enableC && parameter.fetchWords == 1
+    val wideC = parameter.fetchWords > 1 && parameter.enableC
+    if parameter.enableSvpbmt || parameter.fetchWords == 1 || wideC then
       DitDahA1Formal.safety(parameter):
         if parameter.enableSvpbmt then
           DitDahA1Formal.assertActive(
@@ -256,19 +262,52 @@ object DitDahA1CoreFormal:
             !(prevNeedEnqueue & (state === 2.U(stateBits))) | prevEnqueued,
             "fetch_no_ghost_cache_owned"
           )
+        if fastC then
+          val sec = second.get
+          val prevFlush = RegInit(false.B)
+          val prevPoppedSecond = RegInit(false.B)
+          prevFlush := flush
+          prevPoppedSecond := popped & sec
+          val faultResponse = state === 3.U(stateBits)
+          val secondTval = (packet.pc + 2.U(64)).asBits.bits(63, 0).asUInt
+          val outSecondTval = (io.output.bits.pc + 2.U(64)).asBits.bits(63, 0).asUInt
+          DitDahA1Formal.assertActive(
+            (!prevFlush | !sec) &
+            (!prevPoppedSecond | !sec) &
+            (!(state === 0.U(stateBits)) | !sec) &
+            (!(faultResponse & packet.fault & sec) | (packet.tval === secondTval)) &
+            (!(io.output.valid & io.output.bits.fault & sec) | (io.output.bits.tval === outSecondTval)) &
+            (!(packet.pc.asBits.bits(11, 2) === 0x3ff.B(10)) | !samePageCand),
+            "fetch_fastc_straddle_invariants"
+          )
+        if wideC then
+          val sec = second.get
+          val parcelOnly = io.parcelMode.get & !sec
+          DitDahA1Formal.assertActive(
+            (!(parcelOnly & (state === 3.U(stateBits)) & packet.fault) | (packet.tval === packet.pc)) &
+            (!(parcelOnly & io.output.valid & io.output.bits.fault) | (io.output.bits.tval === io.output.bits.pc)),
+            "fetch_widec_parcel_fault_tval"
+          )
+      if fastC then
+        DitDahA1Formal.cover(parameter):
+          val sec = second.get
+          DitDahA1Formal.coverActive(popped & sec, "fetch_fastc_cover_second_pop")
+          DitDahA1Formal.coverActive(io.output.valid & io.output.bits.fault & sec, "fetch_fastc_cover_second_fault")
 
   def frontend(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1FrontendIO],
+    booted: Referable[Bool],
     returned: Referable[Bool],
     flush: Referable[Bool],
     stop: Referable[Bool],
     fetchedPc: Referable[UInt],
     fetchedFault: Referable[Bool],
-    fetchedTval: Referable[UInt],
     parcelData: Referable[UInt],
     liveCarryValid: Referable[Bool],
     liveCarryHalf: Referable[UInt],
+    liveCarryPc: Referable[UInt],
+    liveCarryTag: Referable[UInt],
     uValid: Referable[Bool],
     carryValid: Referable[Bool],
     carryHalf: Referable[UInt],
@@ -276,14 +315,23 @@ object DitDahA1CoreFormal:
     carryOut: Referable[Bool],
     carryOutHalf: Referable[UInt],
     carryOutPc: Referable[UInt],
+    carryOutTag: Referable[UInt],
     fetchedEndPc: Referable[UInt],
     rawUnpackedCount: Referable[UInt],
     returnedCount: Referable[UInt],
     predicted: Referable[Bool],
+    headPredTaken: Referable[Bool],
     incoming: Referable[Vec[FetchPacket]],
     accepted: Referable[Bool],
     pc: Referable[UInt],
-    fbtbPredTaken: Referable[Bool]
+    fbtbPredTaken: Referable[Bool],
+    pipeValid: Referable[Bool],
+    pipeFire: Referable[Bool],
+    pipePacket: Referable[FetchPacket],
+    s2Pkt0: Referable[FetchPacket],
+    s2CarryOut: Referable[Bool],
+    s2Trailing16b: Referable[Bool],
+    restoreCarry: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -363,15 +411,95 @@ object DitDahA1CoreFormal:
           ),
           "frontend_rvc_carry_out_valid"
         )
+        val uFetchedCause = Reg(UInt(64))
+        val uFetchedTval = Reg(UInt(64))
+        val uFetchedGuestValue = Option.when(parameter.enableHypervisorMode)(Reg(UInt(62)))
+        val uFetchedImplicitRead = Option.when(parameter.enableHypervisorMode)(Reg(Bool()))
+        val uFetchedGva = Option.when(parameter.enableHypervisorMode)(Reg(Bool()))
+        when(pipeFire) {
+          uFetchedCause := pipePacket.cause
+          uFetchedTval := pipePacket.tval
+          uFetchedGuestValue.foreach(_ := pipePacket.guestValue.get)
+          uFetchedImplicitRead.foreach(_ := pipePacket.implicitRead.get)
+          uFetchedGva.foreach(_ := pipePacket.gva.get)
+        }
+        val hypervisorMatch: Referable[Bool] = if parameter.enableHypervisorMode then
+          (incoming(0).guestValue.get === uFetchedGuestValue.get) &
+          (incoming(0).implicitRead.get === uFetchedImplicitRead.get) &
+          (incoming(0).gva.get === uFetchedGva.get)
+        else true.B
+        DitDahA1Formal.assertActive(
+          !(pipeValid & pipePacket.fault) | (pipePacket.tval === pipePacket.pc),
+          "frontend_rvc_pipe_fault_tval_eq_pc"
+        )
+        DitDahA1Formal.assertActive(
+          !(uValid & fetchedFault) | (
+            incoming(0).fault &
+            (incoming(0).cause === uFetchedCause) &
+            (incoming(0).tval === uFetchedTval) &
+            (incoming(0).tval === fetchedPc) &
+            hypervisorMatch
+          ),
+          "frontend_rvc_u_fault_metadata_preserved"
+        )
         DitDahA1Formal.assertActive(
           !(returned & fetchedFault & carryValid) | (
             incoming(0).fault &
             (incoming(0).pc === carryPc) &
-            (incoming(0).tval === fetchedTval) &
+            (incoming(0).cause === uFetchedCause) &
+            (incoming(0).tval === uFetchedTval) &
+            (incoming(0).tval === (carryPc + 2.U(64)).asBits.bits(63, 0).asUInt) &
+            hypervisorMatch &
             (returnedCount === 1.U)
           ),
           "frontend_rvc_upper_half_fault_priority"
         )
+        val prevP0Fault = RegInit(false.B)
+        prevP0Fault := pipeFire & !restoreCarry & pipePacket.fault & !liveCarryValid
+        DitDahA1Formal.assertActive(
+          (!(pipePacket.fault & !liveCarryValid) | (
+            s2Pkt0.fault &
+            (s2Pkt0.pc === pipePacket.pc) &
+            (s2Pkt0.tval === pipePacket.tval) &
+            (s2Pkt0.cause === pipePacket.cause) &
+            !s2CarryOut
+          )) &
+          (!prevP0Fault | !liveCarryValid),
+          "frontend_rvc_p0_fault_beats_p1"
+        )
+        val prevTrailing16b = RegInit(false.B)
+        prevTrailing16b := pipeFire & !restoreCarry & !pipePacket.fault & s2Trailing16b
+        DitDahA1Formal.assertActive(
+          (!(!pipePacket.fault & s2Trailing16b) | !s2CarryOut) &
+          (!prevTrailing16b | !liveCarryValid),
+          "frontend_rvc_16b_trailing_no_carry"
+        )
+        if parameter.enableBranchPrediction && parameter.branchPredictorEntries >= 64 then
+          val fbtbFalseHit = booted & returned & !flush & !fetchedFault & headPredTaken & !predicted
+          val prevFbtbFalseHit = RegInit(false.B)
+          val prevUCarryOut = RegInit(false.B)
+          val prevUCarryOutHalf = Reg(UInt(16))
+          val prevUCarryOutPc = Reg(UInt(64))
+          val prevUCarryOutTag = Reg(UInt(8))
+          val prevFetchedEndPc = Reg(UInt(64))
+          prevFbtbFalseHit := fbtbFalseHit
+          prevUCarryOut := carryOut
+          prevUCarryOutHalf := carryOutHalf
+          prevUCarryOutPc := carryOutPc
+          prevUCarryOutTag := carryOutTag
+          prevFetchedEndPc := fetchedEndPc
+          DitDahA1Formal.assertActive(
+            !prevFbtbFalseHit | (
+              (liveCarryValid === prevUCarryOut) &
+              (!prevUCarryOut | (
+                (liveCarryHalf === prevUCarryOutHalf) &
+                (liveCarryPc === prevUCarryOutPc) &
+                (liveCarryTag === prevUCarryOutTag)
+              )) &
+              (pc === prevFetchedEndPc)
+            ),
+            "frontend_rvc_fbtb_false_hit_restores_carry"
+          )
         if parameter.enableBranchPrediction then
           val predRet = retOk & predicted
           DitDahA1Formal.assertActive(!predRet | (returnedCount >= 1.U), "frontend_rvc_pred_keeps_branch")

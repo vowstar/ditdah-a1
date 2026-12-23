@@ -406,16 +406,16 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
           packet.gva.foreach(_ := virtualMode.get)
           state := 3.U(stateBits)
         }
-        when(killed | flush) { state := 0.U(stateBits) }
+        when(killed | flush) { state := 0.U(stateBits); if fastC then second.foreach(_ := false.B) }
       }
     if parameter.enableC && !parameter.enableTranslation then
       when(parcelCheck) {
         state := 1.U(stateBits)
         when(!demandPermitted) { packet.instruction := 0.U(32); packet.fault := true.B; packet.cause := 1.U(64); packet.tval := parcelAddress; packet.gva.foreach(_ := virtualMode.get); state := 3.U(stateBits) }
-        when(killed | flush) { state := 0.U(stateBits) }
+        when(killed | flush) { state := 0.U(stateBits); if fastC then second.foreach(_ := false.B) }
       }
     if parameter.enableC && parameter.enableTranslation then
-      when(parcelCheck & (killed | flush)) { state := 0.U(stateBits) }
+      when(parcelCheck & (killed | flush)) { state := 0.U(stateBits); if fastC then second.foreach(_ := false.B) }
     when(enqueued) { state := (if wide then 0 else 2).U(stateBits) }
     if wideC then
       when(popped) {
@@ -443,6 +443,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     if !wide then when(popped) {
       if fastC then
         state := 0.U(stateBits)
+        when(second.get) { second.get := false.B }
         when(cStraddle & !killed & !flush) {
           packet.instruction := (0.B(16) ## response.bits.data.asBits.bits(15, 0)).asUInt
           packet.length := 4.U(3)
@@ -490,8 +491,11 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     }
     if wideUncached then when(io.invalidate.get) { lineValid.get := false.B }
     when(flush & (state =/= 0.U(stateBits))) { killed := true.B }
-    when(flush) { fastPageOk.foreach(_ := false.B) }
-    if !wide then when(prepared & !reqOffered & (killed | flush)) { state := 0.U(stateBits) }
+    when(flush) {
+      fastPageOk.foreach(_ := false.B)
+      if fastC then second.foreach(_ := false.B)
+    }
+    if !wide then when(prepared & !reqOffered & (killed | flush)) { state := 0.U(stateBits); if fastC then second.foreach(_ := false.B) }
     if deferPmp then
       when(prepared & !reqOffered & !killed & !flush & !demandPermitted) {
         if parameter.enableC then packet.instruction := 0.U(32)
@@ -633,4 +637,4 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       }
     }
 
-    DitDahA1CoreFormal.fetch(parameter, io, allowDemand, demandPbmt, cacheEmpty, stateBits, state, enqueued, popped)
+    DitDahA1CoreFormal.fetch(parameter, io, allowDemand, demandPbmt, cacheEmpty, stateBits, state, enqueued, popped, flush, packet, second, samePageCand)
