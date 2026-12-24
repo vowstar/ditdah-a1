@@ -1313,7 +1313,15 @@ def run_dut_rva23(sim_bin: Path, bin_path: Path, trace_path: Path, max_cycles: i
         res = vd.run_cmd(cmd, timeout=180)
     with measure(timing, "check"):
         assert "TOHOST=1 WRITTEN=1" in res.stdout, f"DUT did not pass tohost: {res.stdout}"
-        return [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
+        records: list[dict[str, Any]] = []
+        for line in trace_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            records.append(rec)
+            if any(mt["w"] and mt["a"] == vd.TOHOST_ADDR for mt in rec["mem"]):
+                break
+        return records
 
 
 def vector_elem_bytes(insn: int, vtype: int) -> int:
@@ -2349,12 +2357,62 @@ hs_unmap_g9:
     sret
 
 hs_vu_ecall:
+    li t0, 40
+    beq a7, t0, hs_vu_cnt_s0
+    li t0, 41
+    beq a7, t0, hs_vu_cnt_h0
+    li t0, 42
+    beq a7, t0, hs_vu_cbo_s0
+    li t0, 43
+    beq a7, t0, hs_vu_cbo_h0
+    li t0, 44
+    beq a7, t0, hs_vu_m_zero
     li t0, 99
     bne a7, t0, hs_fail
     # Verify mstatus.VS is also Dirty(3) via M-mode (ecall a7=30) and pass!
     li a7, 30
     ecall
     j hs_fail
+
+hs_vu_cnt_s0:
+    li t0, 7
+    csrw hcounteren, t0
+    csrw scounteren, zero
+    addi t4, t4, 4
+    csrw sepc, t4
+    sret
+
+hs_vu_cnt_h0:
+    csrw hcounteren, zero
+    csrw scounteren, zero
+    addi t4, t4, 4
+    csrw sepc, t4
+    sret
+
+hs_vu_cbo_s0:
+    li t0, (1 << 63) | (1 << 62) | (2 << 32) | 0xf0
+    csrw henvcfg, t0
+    li t0, (2 << 32)
+    csrw senvcfg, t0
+    addi t4, t4, 4
+    csrw sepc, t4
+    sret
+
+hs_vu_cbo_h0:
+    li t0, (1 << 63) | (1 << 62) | (2 << 32)
+    csrw henvcfg, t0
+    li t0, (2 << 32)
+    csrw senvcfg, t0
+    addi t4, t4, 4
+    csrw sepc, t4
+    sret
+
+hs_vu_m_zero:
+    ecall
+    csrr t4, sepc
+    addi t4, t4, 4
+    csrw sepc, t4
+    sret
 
 hs_fail:
     li a7, 98
@@ -2387,6 +2445,8 @@ m_hs_ecall:
     beq a7, t0, m_ms1_hs0
     li t0, 30
     beq a7, t0, m_check_dirty_pass
+    li t0, 44
+    beq a7, t0, m_clear_cnt_cbo
     j m_fail
 
 m_set_mstateen:
@@ -2422,6 +2482,14 @@ m_ms1_hs0:
     li t0, (1 << 63) | (1 << 62)
     csrw mstateen0, t0
     csrw hstateen0, zero
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+
+m_clear_cnt_cbo:
+    csrw mcounteren, zero
+    li t0, 0xf0
+    csrc menvcfg, t0
     addi t4, t4, 4
     csrw mepc, t4
     mret
@@ -2462,6 +2530,79 @@ vu_entry:
     bnez t1, vu_fail
     czero.eqz t2, t0, t1
     fli.s ft0, 0.5
+    # VU counter & CBO trap classification (verified against Spike 1.1.0):
+    # HS-qualified counter/CBO traps raise cause=22; RO-CSR writes and m*=0 raise cause=2.
+    li a0, 0x80025100
+    li a7, 40
+    ecall
+    li s0, 0
+    li s1, 0
+    csrr t2, cycle
+    li t1, 22
+    bne s1, t1, vu_fail
+    bnez s0, vu_fail
+    li s0, 0
+    li s1, 0
+    csrrw t2, cycle, zero
+    li t1, 2
+    bne s0, t1, vu_fail
+    bnez s1, vu_fail
+    li a7, 41
+    ecall
+    li s0, 0
+    li s1, 0
+    csrr t2, cycle
+    li t1, 22
+    bne s1, t1, vu_fail
+    bnez s0, vu_fail
+    li s0, 0
+    li s1, 0
+    csrrw t2, cycle, zero
+    li t1, 2
+    bne s0, t1, vu_fail
+    bnez s1, vu_fail
+    li a7, 42
+    ecall
+    li s0, 0
+    li s1, 0
+    cbo.zero 0(a0)
+    li t1, 22
+    bne s1, t1, vu_fail
+    bnez s0, vu_fail
+    li s0, 0
+    li s1, 0
+    cbo.clean 0(a0)
+    li t1, 22
+    bne s1, t1, vu_fail
+    bnez s0, vu_fail
+    li s0, 0
+    li s1, 0
+    cbo.inval 0(a0)
+    li t1, 22
+    bne s1, t1, vu_fail
+    bnez s0, vu_fail
+    li a7, 43
+    ecall
+    li s0, 0
+    li s1, 0
+    cbo.zero 0(a0)
+    li t1, 22
+    bne s1, t1, vu_fail
+    bnez s0, vu_fail
+    li a7, 44
+    ecall
+    li s0, 0
+    li s1, 0
+    csrr t2, cycle
+    li t1, 2
+    bne s0, t1, vu_fail
+    bnez s1, vu_fail
+    li s0, 0
+    li s1, 0
+    cbo.zero 0(a0)
+    li t1, 2
+    bne s0, t1, vu_fail
+    bnez s1, vu_fail
     # Return to HS-mode via VU ecall (cause=8, medeleg bit 8 -> wait: set medeleg bit 8 too!)
     li a7, 99
     ecall

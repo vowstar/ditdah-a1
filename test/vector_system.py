@@ -226,6 +226,10 @@ _start:
     li s0, 0; vrgatherei16.vv v4, v4, v6;           li t1, 2; bne s0, t1, fail
     li s0, 0; vcompress.vm v4, v4, v1;              li t1, 2; bne s0, t1, fail
     li s0, 0; vcompress.vm v4, v2, v4;              li t1, 2; bne s0, t1, fail
+    # Same-EEW source-source overlap (SEW=16 -> index EEW=16 == data EEW=16) succeeds
+    vsetivli t0, 4, e16, m2, tu, ma
+    li s0, 0; vrgatherei16.vv v8, v16, v16;         bnez s0, fail
+    vsetivli t0, 2, e32, m1, ta, ma
     # Masked vd==v0 traps on normal/carry-in ops, succeeds on mask-producing ops
     li s0, 0; vadd.vv v0, v2, v4, v0.t;             li t1, 2; bne s0, t1, fail
     li s0, 0; vadc.vvm v0, v2, v4, v0;              li t1, 2; bne s0, t1, fail
@@ -279,6 +283,62 @@ _start:
     j pass
 
 pass:
+    la t0, tohost
+    li t1, 1
+    sd t1, 0(t0)
+1:  j 1b
+
+fail:
+    la t0, tohost
+    li t1, 3
+    sd t1, 0(t0)
+2:  j 2b
+
+.align 4
+trap_handler:
+    csrr s0, mcause
+    csrr t4, mepc
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+"""
+
+
+# RVV 1.0 Section 5.2: reading one vector register with two different EEWs is reserved.
+# Sail 0.12 enforces illegal-instruction traps on these encodings while Spike 1.1.0 skips them.
+MIXED_EEW_SOURCE_OVERLAP_ASM = r"""
+.section .text.init
+.globl _start
+_start:
+    la t0, trap_handler
+    csrw mtvec, t0
+    li t0, (1 << 9) | (1 << 13)
+    csrs mstatus, t0
+    csrw fcsr, zero
+
+    # Initialize non-zero source data
+    vsetivli t0, 8, e16, m2, tu, ma
+    vid.v v16
+    vand.vi v16, v16, 7
+    vsetivli t0, 4, e32, m2, tu, ma
+    vid.v v8
+
+    # Different-EEW source-source overlaps must raise mcause=2 (RVV 1.0 Section 5.2)
+    vsetivli t0, 8, e8, m1, tu, ma
+    li s0, 0; vnsrl.wv v2, v16, v16;                li t1, 2; bne s0, t1, fail
+    vsetivli t0, 8, e8, m2, tu, ma
+    li s0, 0; vnclip.wv v2, v16, v18;               li t1, 2; bne s0, t1, fail
+    li s0, 0; vwadd.wv v4, v16, v16;                li t1, 2; bne s0, t1, fail
+    vsetivli t0, 4, e32, m2, tu, ma
+    li s0, 0; vfwadd.wv v16, v8, v8;                li t1, 2; bne s0, t1, fail
+    li s0, 0; vcompress.vm v16, v8, v9;             li t1, 2; bne s0, t1, fail
+    vsetivli t0, 4, e64, m8, tu, ma
+    li s0, 0; vrgatherei16.vv v8, v24, v24;         li t1, 2; bne s0, t1, fail
+
+    # Positive control: same-EEW vrgatherei16.vv at SEW=16 succeeds
+    vsetivli t0, 8, e16, m2, tu, ma
+    li s0, 0; vrgatherei16.vv v8, v16, v16;         bnez s0, fail
+
     la t0, tohost
     li t1, 1
     sd t1, 0(t0)
@@ -1028,6 +1088,40 @@ def run_elf_diff(
     return stats, dut_events, ref_events
 
 
+def run_asm_sail_only(
+    name: str,
+    asm_source: str,
+    sim_bin: Path,
+    meta: dict[str, Any],
+    work_dir: Path,
+    run_sail: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    t_case = monotonic()
+    vlen = meta["vlen"]
+    dlen = meta["dlen"]
+    vlenb = vlen // 8
+    t0 = monotonic()
+    elf_path, bin_path = vd.assemble_elf(asm_source, work_dir)
+    asm_sec = round(monotonic() - t0, 3)
+    t0 = monotonic()
+    dut_ev = vd.run_dut_trace(sim_bin, bin_path, work_dir / "dut_trace.jsonl", max_cycles=400000)
+    sim_sec = round(monotonic() - t0, 3)
+    final_vrf = {f"v{r}": "00" * vlenb for r in range(32)}
+    for ev in dut_ev:
+        for vr, hexv in ev.get("vregs", {}).items():
+            final_vrf[vr] = hexv
+    timing: dict[str, float] = {"assemble": asm_sec, "sim": sim_sec}
+    if run_sail:
+        t0 = monotonic()
+        vd.run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=final_vrf)
+        timing["sail"] = round(monotonic() - t0, 3)
+    sec = round(monotonic() - t_case, 3)
+    stats = {"commits": len(dut_ev), "seconds": sec, "timing": timing}
+    oracle_label = "Sail" if run_sail else "self-check"
+    print(f"[SYS SAIL PASS] {name} VLEN={vlen}/DLEN={dlen}: commits={len(dut_ev)} ({oracle_label}, {sec:.2f}s)")
+    return stats, dut_ev, []
+
+
 def run_asm_diff(
     name: str,
     asm_source: str,
@@ -1431,6 +1525,13 @@ def main() -> None:
                     args.output / f"run_{p}" / "illegal_matrix", run_sail=not args.skip_sail,
                 ),
             ),
+            (
+                f"mixed_eew_overlap_{pname}",
+                lambda p=pname, sb=sim_bin, m=meta: run_asm_sail_only(
+                    f"mixed_eew_overlap_{p}", MIXED_EEW_SOURCE_OVERLAP_ASM, sb, m,
+                    args.output / f"run_{p}" / "mixed_eew_overlap", run_sail=not args.skip_sail,
+                ),
+            ),
         ])
 
     case_out: dict[str, tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]] = {}
@@ -1443,15 +1544,18 @@ def main() -> None:
     case_timing: dict[str, dict[str, Any]] = {}
     for pname, _, _, _ in profiles:
         s_ill = case_out[f"illegal_matrix_{pname}"][0]
+        s_ov = case_out[f"mixed_eew_overlap_{pname}"][0]
         s_ctx = case_out[f"ctxswitch_state_{pname}"][0]
         s_c = case_out[f"gcc_c_intrinsics_{pname}"][0]
         summary[pname] = {
             "illegal_matrix": s_ill["commits"],
+            "mixed_eew_overlap": s_ov["commits"],
             "ctxswitch_state": s_ctx["commits"],
             "gcc_c_intrinsics": s_c["commits"],
         }
         for cname, st in (
             (f"illegal_matrix_{pname}", s_ill),
+            (f"mixed_eew_overlap_{pname}", s_ov),
             (f"ctxswitch_state_{pname}", s_ctx),
             (f"gcc_c_intrinsics_{pname}", s_c),
         ):

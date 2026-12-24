@@ -577,6 +577,18 @@ def generate_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any]:
             f"  assign tr_vrf_awdata_{l} = {lane_sel('vecVrfAuxWriteData', l, 64)};",
         ]
 
+    top_sv = (rtl_dir / "DitDahA1.sv").read_text()
+    has_time_tick = "timeTick_tick" in top_sv
+    irq_conn = (
+        "    .timeTick_tick(1'b0),\n"
+        + "    .meip_lines(interrupts_0_external),\n"
+        if has_time_tick
+        else (
+            "    .meip_lines(interrupts_0_external),\n"
+            + "    .msip_lines(interrupts_0_software),\n"
+            + "    .mtip_lines(interrupts_0_timer),\n"
+        )
+    )
     sv = (
         "module DitDahA1DiffTop (\n"
         + ",\n".join(ports)
@@ -584,9 +596,7 @@ def generate_sv_wrapper(rtl_dir: Path, out_sv: Path) -> dict[str, Any]:
         + "  DitDahA1 dut (\n"
         + "    .clock_clock(clock),\n"
         + "    .reset_reset(reset),\n"
-        + "    .meip_lines(interrupts_0_external),\n"
-        + "    .msip_lines(interrupts_0_software),\n"
-        + "    .mtip_lines(interrupts_0_timer),\n"
+        + irq_conn
         + "    .axi_ar_valid(axi_ar_valid),\n"
         + "    .axi_ar_ready(axi_ar_ready),\n"
         + "    .axi_ar_bits_addr(axi_ar_bits_addr),\n"

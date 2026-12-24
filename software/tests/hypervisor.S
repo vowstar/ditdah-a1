@@ -605,6 +605,8 @@ main:
     mv t5, s4
     machine_service 16
     counter_read 0xc00, 0x1122
+    li s1, 2
+    expect_instruction ((0xc00<<20) | 0x1073)
     counter_read 0xc01
     counter_read 0xc02, 0x3344
 #if DITDAH_HPM_COUNTERS

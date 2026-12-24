@@ -640,6 +640,12 @@ def build_reductions_and_traps_asm(vlen: int) -> str:
         "    vredmaxu.vs v0, v8, v2, v0.t",
         "    vredmin.vs v3, v8, v5",
         "    vwredsum.vs v3, v8, v5",
+        # Same-EEW source-source overlap (SEW=16 -> index EEW=16 == data EEW=16) is legal
+        "    vsetivli t0, 8, e16, m2, tu, ma",
+        "    vid.v v16",
+        "    vand.vi v16, v16, 7",
+        "    vrgatherei16.vv v8, v16, v16",
+        "    vsetivli t0, 4, e32, m2, tu, mu",
         "    la a0, mask_alt",
         "    vle8.v v0, (a0)",
     ]

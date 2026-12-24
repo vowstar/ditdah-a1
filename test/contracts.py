@@ -5836,6 +5836,21 @@ def hypervisor_csr_contract(parameters):
                 if legal:
                     emit('timeValue=2;')
                     read(0xc01, MASK - 2)
+        if parameters.get('enableZicboz') or parameters.get('enableZicbom'):
+            for guest_privilege in (0, 1):
+                for machine, hypervisor, supervisor in ((m, h, s) for m in (0, 1) for h in (0, 1) for s in (0, 1)):
+                    emit('reset = 1; tick(); reset = 0; tick();')
+                    for address, value in ((0x30a, 0xf0 if machine else 0), (0x60a, 0xf0 if hypervisor else 0),
+                                           (0x10a, 0xf0 if supervisor else 0),
+                                           (0x300, (1 << 39) | guest_privilege << 11)):
+                        write(address, value)
+                    ret(False, 0, guest_privilege, True)
+                    legal = int(bool(machine and hypervisor and (guest_privilege or supervisor)))
+                    virtual = int(bool(machine and not legal))
+                    if parameters.get('enableZicboz'):
+                        emit(f'check(zeroLegal == {legal} && zeroVirtual == {virtual}, "Guest CBO zero permission and virtual trap priority");')
+                    if parameters.get('enableZicbom'):
+                        emit(f'check(cleanLegal == {legal} && cleanVirtual == {virtual} && invalidateLegal == {legal} && invalidateVirtual == {virtual}, "Guest CBO management permission and virtual trap priority");')
         if parameters.get('enableSstc'):
             for machine, hypervisor, counter in ((m, h, c) for m in (0, 1) for h in (0, 1) for c in (0, 1)):
                 emit('reset = 1; tick(); reset = 0; tick(); timeValue=100;')
