@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dag_runner import worker_limit  # noqa: E402
 from simulator_cache import compile_sim, rtl_dv_sources  # noqa: E402
 import vector_diff as vd  # noqa: E402
+from vector_rva23_profile import compare_rva23_traces  # noqa: E402
 
 
 def _resolve_jobs(requested: int | None) -> int:
@@ -1099,22 +1100,446 @@ m_fail:
 """
 
 
-def run_spike_trace_isa(elf_path: Path, vlen: int, log_path: Path, extra_isa: str = "") -> list[dict[str, Any]]:
+PMP_CONTAINMENT_SPIKE_ASM = r"""
+.section .text.init
+.option norvc
+.globl _start
+_start:
+    la t0, m_trap_handler
+    csrw mtvec, t0
+    csrw mstatus, zero
+    # Clear PMP entries so Spike/Sail/DUT start identically.
+    csrw pmpcfg0, zero
+    csrw pmpcfg2, zero
+    csrw pmpaddr0, zero
+
+    # Seed RAM regions before enabling PMP.
+    li t0, 0x80042000
+    li t1, 0x1122334455667788
+    sd t1, 0(t0)
+    li t1, 0x99aabbccddeeff00
+    sd t1, 8(t0)
+    li t0, 0x80044000
+    li t1, 0x0102030405060708
+    sd t1, 0(t0)
+    li t1, 0x090a0b0c0d0e0f10
+    sd t1, 8(t0)
+    li t0, 0x80044ff8
+    li t1, 0x1112131415161718
+    sd t1, 0(t0)
+    li t0, 0x80046000
+    li t1, 0x2122232425262728
+    sd t1, 0(t0)
+
+    # Build Sv39 tables at 0x80010000 (L2), 0x80011000 (L1), 0x80012000 (L0).
+    li t0, 0x80010010
+    li t1, ((0x80011000 >> 12) << 10) | 1
+    sd t1, 0(t0)
+    li t0, 0x80011000
+    li t1, ((0x80012000 >> 12) << 10) | 1
+    sd t1, 0(t0)
+    # Identity map code/tohost [0x80000000, 0x80004000) as RWXAD.
+    li t0, 0x80012000
+    li t1, ((0x80000000 >> 12) << 10) | 0xEF
+    sd t1, 0(t0)
+    li t1, ((0x80001000 >> 12) << 10) | 0xEF
+    sd t1, 8(t0)
+    li t1, ((0x80002000 >> 12) << 10) | 0xEF
+    sd t1, 16(t0)
+    li t1, ((0x80003000 >> 12) << 10) | 0xEF
+    sd t1, 24(t0)
+    # Map VA 0x80042000 -> PA 0x80044000 (RWAD), VA 0x80043000 -> PA 0x80046000 (RWAD).
+    li t0, 0x80012000 + (0x42 * 8)
+    li t1, ((0x80044000 >> 12) << 10) | 0xCF
+    sd t1, 0(t0)
+    li t0, 0x80012000 + (0x43 * 8)
+    li t1, ((0x80046000 >> 12) << 10) | 0xCF
+    sd t1, 0(t0)
+
+    # Common catch-all entries: entry14 = 128KiB [0x80000000, 0x80020000) RWX, entry15 = 2MiB deny.
+    li t0, 0x20003fff
+    csrw pmpaddr14, t0
+    li t0, 0x2003ffff
+    csrw pmpaddr15, t0
+    li t0, 0x181f000000000000
+    csrw pmpcfg2, t0
+
+    # --- Case 1: Adjacent NA4 RW entries [0x80042004, 0x80042008) & [0x80042008, 0x8004200C) ---
+    li t0, 0x20010801
+    csrw pmpaddr1, t0
+    li t0, 0x20010802
+    csrw pmpaddr2, t0
+    li t0, 0x00131300
+    csrw pmpcfg0, t0
+
+    la a0, s_case1
+    jal ra, run_in_s
+
+    # Verify 0x80042000..0x8004200F untouched after faulted vse64.v and sd.
+    csrw pmpcfg0, zero
+    li t0, 0x80042000
+    ld t1, 0(t0)
+    li t2, 0x1122334455667788
+    bne t1, t2, m_fail
+    ld t1, 8(t0)
+    li t2, 0x99aabbccddeeff00
+    bne t1, t2, m_fail
+
+    # --- Case 2: E1 = NA4 RW [0x80042004, 0x80042008), E2 = NA4 DENY [0x80042008, 0x8004200C) ---
+    li t0, 0x00101300
+    csrw pmpcfg0, t0
+    la a0, s_case1
+    jal ra, run_in_s
+    csrw pmpcfg0, zero
+    li t0, 0x80042000
+    ld t1, 0(t0)
+    li t2, 0x1122334455667788
+    bne t1, t2, m_fail
+
+    # --- Case 3: Adjacent TOR RW [0x80042000, 0x80042008) & [0x80042008, 0x80042010) ---
+    li t0, 0x20010800
+    csrw pmpaddr0, t0
+    li t0, 0x20010802
+    csrw pmpaddr1, t0
+    li t0, 0x20010804
+    csrw pmpaddr2, t0
+    li t0, 0x000b0b00
+    csrw pmpcfg0, t0
+    la a0, s_case1
+    jal ra, run_in_s
+    csrw pmpcfg0, zero
+    li t0, 0x80042000
+    ld t1, 0(t0)
+    li t2, 0x1122334455667788
+    bne t1, t2, m_fail
+
+    # --- Case 4: Adjacent NAPOT 8B RW [0x80042000, 0x80042008) & [0x80042008, 0x80042010) ---
+    li t0, 0x20010800
+    csrw pmpaddr1, t0
+    li t0, 0x20010802
+    csrw pmpaddr2, t0
+    li t0, 0x001b1b00
+    csrw pmpcfg0, t0
+    la a0, s_case1
+    jal ra, run_in_s
+    csrw pmpcfg0, zero
+    li t0, 0x80042000
+    ld t1, 0(t0)
+    li t2, 0x1122334455667788
+    bne t1, t2, m_fail
+
+    # --- Case 5: Single NAPOT 16B RW [0x80042000, 0x80042010) -> positive control ---
+    li t0, 0x20010801
+    csrw pmpaddr1, t0
+    li t0, 0x00001b00
+    csrw pmpcfg0, t0
+    la a0, s_case_allow
+    jal ra, run_in_s
+    csrw pmpcfg0, zero
+
+    # --- Case 6: Sv39 same-page PA NA4 split + cross-page RW/RW + cross-page RW/DENY ---
+    li t0, (8 << 60) | (0x80010000 >> 12)
+    csrw satp, t0
+    sfence.vma
+
+    # 6a: PA 0x80044004 & 0x80044008 adjacent NA4 RW -> fault at VA 0x80042004
+    li t0, 0x20011001
+    csrw pmpaddr1, t0
+    li t0, 0x20011002
+    csrw pmpaddr2, t0
+    li t0, 0x00131300
+    csrw pmpcfg0, t0
+    la a0, s_case1
+    jal ra, run_in_s
+
+    # 6b: Cross-page VA 0x80042FFC -> PA 0x80044FFC (4K RW) + PA 0x80046000 (4K RW) -> succeeds
+    li t0, 0x200111ff
+    csrw pmpaddr1, t0
+    li t0, 0x200119ff
+    csrw pmpaddr2, t0
+    li t0, 0x001b1b00
+    csrw pmpcfg0, t0
+    la a0, s_case_xpage_allow
+    jal ra, run_in_s
+
+    # 6c: Cross-page VA 0x80042FFC -> PA 0x80044FFC (4K RW) + PA 0x80046000 (4K DENY) -> fault tval=0x80043000
+    li t0, 0x00181b00
+    csrw pmpcfg0, t0
+    la a0, s_case_xpage_deny
+    jal ra, run_in_s
+
+    csrw satp, zero
+    sfence.vma
+    csrw pmpcfg0, zero
+    csrw pmpcfg2, zero
+    j m_pass
+
+run_in_s:
+    mv s9, ra
+    li t0, 0x0a00                       # MPP=S, VS=Initial
+    csrw mstatus, t0
+    csrw mepc, a0
+    mret
+
+# Expects all four accesses at 0x80042004 (vle64, vse64, ld, sd) to fault with tval=0x80042004.
+s_case1:
+    li a1, 0x80042004
+    vsetivli t0, 1, e64, m1, ta, ma
+    vmv.v.i v2, 7
+    li s0, 0; li s1, 0
+    vle64.v v1, (a1)
+    li t0, 5; bne s0, t0, s_fail
+    bne s1, a1, s_fail
+    li s0, 0; li s1, 0
+    vse64.v v2, (a1)
+    li t0, 7; bne s0, t0, s_fail
+    bne s1, a1, s_fail
+    li s0, 0; li s1, 0
+    ld t1, 0(a1)
+    li t0, 5; bne s0, t0, s_fail
+    bne s1, a1, s_fail
+    li s0, 0; li s1, 0
+    li t1, 0x5a5a5a5a5a5a5a5a
+    sd t1, 0(a1)
+    li t0, 7; bne s0, t0, s_fail
+    bne s1, a1, s_fail
+    li a7, 1
+    ecall
+
+s_case_allow:
+    li a1, 0x80042004
+    vsetivli t0, 1, e64, m1, ta, ma
+    li s0, 0
+    vle64.v v1, (a1)
+    bnez s0, s_fail
+    vmv.x.s t1, v1
+    li t2, 0xddeeff0011223344
+    bne t1, t2, s_fail
+    li t3, 0x33445566778899aa
+    vmv.v.x v2, t3
+    vse64.v v2, (a1)
+    bnez s0, s_fail
+    ld t1, 0(a1)
+    bnez s0, s_fail
+    bne t1, t3, s_fail
+    li t4, 0x123456789abcdef0
+    sd t4, 0(a1)
+    bnez s0, s_fail
+    vle64.v v3, (a1)
+    bnez s0, s_fail
+    vmv.x.s t1, v3
+    bne t1, t4, s_fail
+    li a7, 1
+    ecall
+
+s_case_xpage_allow:
+    li a1, 0x80042ffc
+    vsetivli t0, 1, e64, m1, ta, ma
+    li s0, 0
+    vle64.v v4, (a1)
+    bnez s0, s_fail
+    vmv.x.s t1, v4
+    li t2, 0x2526272811121314
+    bne t1, t2, s_fail
+    ld t3, 0(a1)
+    bnez s0, s_fail
+    bne t3, t2, s_fail
+    li t4, 0xa1a2a3a4b1b2b3b4
+    vmv.v.x v5, t4
+    vse64.v v5, (a1)
+    bnez s0, s_fail
+    ld t3, 0(a1)
+    bnez s0, s_fail
+    bne t3, t4, s_fail
+    li a7, 1
+    ecall
+
+s_case_xpage_deny:
+    li a1, 0x80042ffc
+    li a2, 0x80043000
+    vsetivli t0, 1, e64, m1, ta, ma
+    vmv.v.i v6, 5
+    li s0, 0; li s1, 0
+    vle64.v v7, (a1)
+    li t0, 5; bne s0, t0, s_fail
+    bne s1, a2, s_fail
+    li s0, 0; li s1, 0
+    vse64.v v6, (a1)
+    li t0, 7; bne s0, t0, s_fail
+    bne s1, a2, s_fail
+    li s0, 0; li s1, 0
+    ld t1, 0(a1)
+    li t0, 5; bne s0, t0, s_fail
+    bne s1, a2, s_fail
+    li a7, 1
+    ecall
+
+s_fail:
+    li a7, 2
+    ecall
+
+.align 4
+m_trap_handler:
+    csrr t5, mcause
+    li t6, 9                            # S-mode ecall
+    beq t5, t6, handle_s_ecall
+    mv s0, t5
+    csrr s1, mtval
+    csrr t4, mepc
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+
+handle_s_ecall:
+    li t6, 1
+    bne a7, t6, m_fail
+    li t0, 0x1800
+    csrs mstatus, t0                    # Return to M-mode caller
+    csrw mepc, s9
+    mret
+
+m_pass:
+    la t0, tohost
+    li t1, 1
+    sd t1, 0(t0)
+1:  j 1b
+
+m_fail:
+    la t0, tohost
+    li t1, 3
+    sd t1, 0(t0)
+2:  j 2b
+"""
+
+
+PMP_CONTAINMENT_SAIL_ASM = r"""
+.section .text.init
+.option norvc
+.globl _start
+_start:
+    la t0, m_trap_handler
+    csrw mtvec, t0
+    csrw mstatus, zero
+    csrw pmpcfg0, zero
+    csrw pmpcfg2, zero
+    csrw pmpaddr0, zero
+
+    # Seed RAM before PMP.
+    li t0, 0x80042000
+    li t1, 0x1122334455667788
+    sd t1, 0(t0)
+    li t1, 0x99aabbccddeeff00
+    sd t1, 8(t0)
+
+    # entry1 = NA4 [0x80042004, 0x80042008) RW, entry2 = NA4 [0x80042008, 0x8004200C) RW
+    # entry14 = 128KiB code RWX, entry15 = 2MiB deny.
+    li t0, 0x20010801; csrw pmpaddr1, t0
+    li t0, 0x20010802; csrw pmpaddr2, t0
+    li t0, 0x20003fff; csrw pmpaddr14, t0
+    li t0, 0x2003ffff; csrw pmpaddr15, t0
+    li t0, 0x00131300; csrw pmpcfg0, t0
+    li t0, 0x181f000000000000; csrw pmpcfg2, t0
+
+    li t0, 0x0a00
+    csrw mstatus, t0
+    la t0, s_entry
+    csrw mepc, t0
+    mret
+
+s_entry:
+    # EEW=32 and lw/sw at 0x80042006 spanning NA4 entries 1 & 2.
+    li a1, 0x80042006
+    vsetivli t0, 1, e32, m1, ta, ma
+    vmv.v.i v2, 3
+    li s0, 0; li s1, 0; vle32.v v1, (a1); li t0, 5; bne s0, t0, s_fail; bne s1, a1, s_fail
+    li s0, 0; li s1, 0; vse32.v v2, (a1); li t0, 7; bne s0, t0, s_fail; bne s1, a1, s_fail
+    li s0, 0; li s1, 0; lw t1, 0(a1);     li t0, 5; bne s0, t0, s_fail; bne s1, a1, s_fail
+    li s0, 0; li s1, 0; sw t0, 0(a1);     li t0, 7; bne s0, t0, s_fail; bne s1, a1, s_fail
+
+    # EEW=16 and lh/sh at 0x80042007 spanning NA4 entries 1 & 2.
+    li a1, 0x80042007
+    vsetivli t0, 1, e16, m1, ta, ma
+    li s0, 0; li s1, 0; vle16.v v1, (a1); li t0, 5; bne s0, t0, s_fail; bne s1, a1, s_fail
+    li s0, 0; li s1, 0; vse16.v v2, (a1); li t0, 7; bne s0, t0, s_fail; bne s1, a1, s_fail
+    li s0, 0; li s1, 0; lh t1, 0(a1);     li t0, 5; bne s0, t0, s_fail; bne s1, a1, s_fail
+    li s0, 0; li s1, 0; sh t0, 0(a1);     li t0, 7; bne s0, t0, s_fail; bne s1, a1, s_fail
+
+    # EEW=16 inside single NA4 entry 1 at 0x80042005 -> succeeds!
+    li a1, 0x80042005
+    li s0, 0; vle16.v v3, (a1); bnez s0, s_fail
+    vmv.x.s t1, v3
+    li t2, 0x2233
+    bne t1, t2, s_fail
+    li s0, 0; lh t1, 0(a1); bnez s0, s_fail
+    bne t1, t2, s_fail
+
+    li a7, 1
+    ecall
+
+s_fail:
+    li a7, 2
+    ecall
+
+.align 4
+m_trap_handler:
+    csrr t5, mcause
+    li t6, 9
+    beq t5, t6, handle_s_ecall
+    mv s0, t5
+    csrr s1, mtval
+    csrr t4, mepc
+    addi t4, t4, 4
+    csrw mepc, t4
+    mret
+
+handle_s_ecall:
+    li t6, 1
+    bne a7, t6, m_fail
+    li t0, 0x1800
+    csrs mstatus, t0
+    la t0, m_verify
+    csrw mepc, t0
+    mret
+
+m_verify:
+    csrw pmpcfg0, zero
+    li t0, 0x80042000
+    ld t1, 0(t0)
+    li t2, 0x1122334455667788
+    bne t1, t2, m_fail
+    ld t1, 8(t0)
+    li t2, 0x99aabbccddeeff00
+    bne t1, t2, m_fail
+    la t0, tohost
+    li t1, 1
+    sd t1, 0(t0)
+1:  j 1b
+
+m_fail:
+    la t0, tohost
+    li t1, 3
+    sd t1, 0(t0)
+2:  j 2b
+"""
+
+
+def run_spike_trace_isa(
+    elf_path: Path, vlen: int, log_path: Path, extra_isa: str = "", misaligned: bool = False
+) -> list[dict[str, Any]]:
     spike = vd.find_tool("spike", "SPIKE", "/nix/store/*-spike-*/bin/spike")
     isa = f"rv64imafdv{extra_isa}_zba_zbb_zbs_zicond_zvl{vlen}b_zvfhmin_zvbb_zvkt"
-    vd.run_cmd(
-        [
-            spike,
-            f"--isa={isa}",
-            f"--pc=0x{vd.RAM_BASE:x}",
-            f"-m0x{vd.RAM_BASE:x}:0x{vd.RAM_SIZE:x}",
-            "-l",
-            "--log-commits",
-            f"--log={log_path}",
-            str(elf_path),
-        ],
-        timeout=180,
-    )
+    cmd = [
+        spike,
+        *(["--misaligned"] if misaligned else []),
+        f"--isa={isa}",
+        f"--pc=0x{vd.RAM_BASE:x}",
+        f"-m0x{vd.RAM_BASE:x}:0x{vd.RAM_SIZE:x}",
+        "-l",
+        "--log-commits",
+        f"--log={log_path}",
+        str(elf_path),
+    ]
+    vd.run_cmd(cmd, timeout=180)
     return vd.parse_spike_log(log_path, vlen)
 
 
@@ -1161,6 +1586,8 @@ def run_elf_diff(
     run_sail: bool = True,
     extra_isa: str = "",
     max_cycles: int = 800000,
+    misaligned: bool = False,
+    sail_extra_cfg: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     t_case = monotonic()
     vlen = meta["vlen"]
@@ -1172,16 +1599,29 @@ def run_elf_diff(
     timing["sim"] = round(monotonic() - t0, 3)
 
     t0 = monotonic()
-    ref_events = run_spike_trace_isa(elf_path, vlen, work_dir / "spike.log", extra_isa=extra_isa)
+    ref_events = run_spike_trace_isa(
+        elf_path, vlen, work_dir / "spike.log", extra_isa=extra_isa, misaligned=misaligned
+    )
     timing["spike"] = round(monotonic() - t0, 3)
 
     t0 = monotonic()
-    stats = vd.compare_traces(dut_events, ref_events, vlen=vlen, agnostic_policy="undisturbed")
+    if misaligned:
+        stats = compare_rva23_traces(dut_events, ref_events, vlen=vlen)
+        vlenb = vlen // 8
+        final_vrf = {f"v{r}": "00" * vlenb for r in range(32)}
+        for ev in dut_events:
+            for vr, hexv in ev.get("vregs", {}).items():
+                final_vrf[vr] = hexv
+        stats["final_vrf"] = final_vrf
+    else:
+        stats = vd.compare_traces(dut_events, ref_events, vlen=vlen, agnostic_policy="undisturbed")
     timing["diff_check"] = round(monotonic() - t0, 3)
 
     if run_sail:
         t0 = monotonic()
-        vd.run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=stats["final_vrf"])
+        vd.run_sail_check(
+            elf_path, vlen, work_dir / "sail", expected_final_vrf=stats["final_vrf"], extra_cfg=sail_extra_cfg
+        )
         timing["sail"] = round(monotonic() - t0, 3)
 
     sec = round(monotonic() - t_case, 3)
@@ -1203,6 +1643,7 @@ def run_asm_sail_only(
     meta: dict[str, Any],
     work_dir: Path,
     run_sail: bool = True,
+    sail_extra_cfg: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     t_case = monotonic()
     vlen = meta["vlen"]
@@ -1221,7 +1662,7 @@ def run_asm_sail_only(
     timing: dict[str, float] = {"assemble": asm_sec, "sim": sim_sec}
     if run_sail:
         t0 = monotonic()
-        vd.run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=final_vrf)
+        vd.run_sail_check(elf_path, vlen, work_dir / "sail", expected_final_vrf=final_vrf, extra_cfg=sail_extra_cfg)
         timing["sail"] = round(monotonic() - t0, 3)
     sec = round(monotonic() - t_case, 3)
     stats = {"commits": len(dut_ev), "seconds": sec, "timing": timing}
@@ -1238,12 +1679,15 @@ def run_asm_diff(
     work_dir: Path,
     run_sail: bool = True,
     extra_isa: str = "",
+    misaligned: bool = False,
+    sail_extra_cfg: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     t0 = monotonic()
     elf_path, bin_path = vd.assemble_elf(asm_source, work_dir)
     asm_sec = round(monotonic() - t0, 3)
     stats, dut_ev, ref_ev = run_elf_diff(
-        name, elf_path, bin_path, sim_bin, meta, work_dir, run_sail=run_sail, extra_isa=extra_isa,
+        name, elf_path, bin_path, sim_bin, meta, work_dir,
+        run_sail=run_sail, extra_isa=extra_isa, misaligned=misaligned, sail_extra_cfg=sail_extra_cfg,
     )
     stats["timing"]["assemble"] = asm_sec
     stats["seconds"] = round(stats["seconds"] + asm_sec, 3)
@@ -1548,7 +1992,7 @@ def main() -> None:
             "enableZimop": False, "enableZcb": False, "enableZcmop": False, "enableZfa": False,
             "enableZfhmin": True, "floatingPointBits": 64, "enableUserMode": True,
             "enableSupervisorMode": True, "enableHypervisorMode": True, "enableInterrupts": True,
-            "enableCounters": False, "virtualAddressBits": 39, "tlbEntries": 4,
+            "enableMisaligned": True, "enableCounters": False, "virtualAddressBits": 39, "tlbEntries": 4,
             "iTlbEntries": 4, "dTlbEntries": 4, "asidBits": 4,
             "enableVector": True, "vectorVlen": 512, "vectorDlen": 512,
             "vectorQueueEntries": 8, "vectorMemBits": 256,
@@ -1608,13 +2052,32 @@ def main() -> None:
     # Schedule heaviest cases first across one shared pool.
     case_jobs: list[tuple[str, Any]] = []
     if sim_h_pair is not None:
-        case_jobs.append((
-            "hypervisor_vector_512_512",
-            lambda: run_asm_diff(
-                "hypervisor_vector_512_512", HYPERVISOR_VECTOR_ASM, sim_h_pair[0], sim_h_pair[1],
-                args.output / "run_512_512_h", run_sail=False, extra_isa="h",
+        sail_pmp_cfg = {"memory": {"misaligned": {"allowed_within_exp": 12}}}
+        case_jobs.extend([
+            (
+                "hypervisor_vector_512_512",
+                lambda: run_asm_diff(
+                    "hypervisor_vector_512_512", HYPERVISOR_VECTOR_ASM, sim_h_pair[0], sim_h_pair[1],
+                    args.output / "run_512_512_h", run_sail=False, extra_isa="h",
+                ),
             ),
-        ))
+            (
+                "pmp_containment_spike_512_512",
+                lambda: run_asm_diff(
+                    "pmp_containment_spike_512_512", PMP_CONTAINMENT_SPIKE_ASM, sim_h_pair[0], sim_h_pair[1],
+                    args.output / "run_512_512_h" / "pmp_containment_spike",
+                    run_sail=not args.skip_sail, extra_isa="h", misaligned=True, sail_extra_cfg=sail_pmp_cfg,
+                ),
+            ),
+            (
+                "pmp_containment_sail_512_512",
+                lambda: run_asm_sail_only(
+                    "pmp_containment_sail_512_512", PMP_CONTAINMENT_SAIL_ASM, sim_h_pair[0], sim_h_pair[1],
+                    args.output / "run_512_512_h" / "pmp_containment_sail",
+                    run_sail=not args.skip_sail, sail_extra_cfg=sail_pmp_cfg,
+                ),
+            ),
+        ])
     for pname in ("512_512", "128_64"):
         sim_bin, meta = sim_map[pname]
         case_jobs.extend([
@@ -1673,10 +2136,17 @@ def main() -> None:
     h_ref: list[dict[str, Any]] | None = None
     if sim_h_pair is not None:
         s_h, h_dut, h_ref = case_out["hypervisor_vector_512_512"]
+        s_pmp_sp = case_out["pmp_containment_spike_512_512"][0]
+        s_pmp_sa = case_out["pmp_containment_sail_512_512"][0]
         summary["hypervisor_512_512"] = s_h["commits"]
-        case_timing["hypervisor_vector_512_512"] = {
-            "commits": s_h["commits"], "seconds": s_h["seconds"], "timing": s_h["timing"],
-        }
+        summary["pmp_containment_spike_512_512"] = s_pmp_sp["commits"]
+        summary["pmp_containment_sail_512_512"] = s_pmp_sa["commits"]
+        for cname, st in (
+            ("hypervisor_vector_512_512", s_h),
+            ("pmp_containment_spike_512_512", s_pmp_sp),
+            ("pmp_containment_sail_512_512", s_pmp_sa),
+        ):
+            case_timing[cname] = {"commits": st["commits"], "seconds": st["seconds"], "timing": st["timing"]}
 
     _, dut_ill_512, ref_ill_512 = case_out["illegal_matrix_512_512"]
     t0 = monotonic()

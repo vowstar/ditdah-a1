@@ -1320,12 +1320,18 @@ def parse_spike_log(log_path: Path, vlen: int) -> list[dict[str, Any]]:
     return events
 
 
-def run_sail_check(elf_path: Path, vlen: int, work_dir: Path, expected_final_vrf: dict[str, str] | None = None) -> None:
+def run_sail_check(
+    elf_path: Path,
+    vlen: int,
+    work_dir: Path,
+    expected_final_vrf: dict[str, str] | None = None,
+    extra_cfg: dict[str, Any] | None = None,
+) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     sail = find_tool("sail_riscv_sim", "SAIL_RISCV_SIM", "/nix/store/*-sail-riscv-*/bin/sail_riscv_sim")
     vlen_exp = int(math.log2(vlen))
     vlenb = vlen // 8
-    cfg = {
+    cfg: dict[str, Any] = {
         "extensions": {
             "V": {"support_level": "Full", "vlen_exp": vlen_exp, "elen_exp": 6},
             "Zvfhmin": {"supported": True},
@@ -1333,6 +1339,8 @@ def run_sail_check(elf_path: Path, vlen: int, work_dir: Path, expected_final_vrf
             "Zvkt": {"supported": True},
         }
     }
+    if extra_cfg:
+        cfg.update(extra_cfg)
     cfg_path = work_dir / f"sail_vlen_{vlen}.json"
     trace_path = work_dir / f"sail_vlen_{vlen}.trace"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")

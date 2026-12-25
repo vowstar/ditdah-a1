@@ -235,7 +235,10 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       ((demandPbmt === 0.U(2)) & !executeRead & demandLoad & !demandStore & !demandAtomic & !split & (if parameter.enableTranslation then true.B else !inputSplit) & (demandSize <= 3.U(3)) &
         DitDahA1Memory.dataCacheable(parameter, (demandAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)) | storeLineCandidate
     else false.B
-    val initialSize = if lineRefill then lineCandidate.?(6.U(3), refillCandidate.?(3.U(3), demandSize)) else demandSize
+    val (scalarCrossesPage, splitPmpSize) = computeSplitPmp(
+      parameter, split, block, offset, offsetBits, currentSize, serviceSize, demandSize, demandAddress
+    )
+    val initialSize = if lineRefill then lineCandidate.?(6.U(3), refillCandidate.?(3.U(3), splitPmpSize)) else splitPmpSize
     val initialAddress = if lineRefill then lineCandidate.?(
       (demandAddress.asBits.bits(63, 6) ## 0.B(6)).asUInt,
       refillCandidate.?((demandAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, demandAddress)) else demandAddress
@@ -244,23 +247,11 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val blockPermissions = Option.when(cacheBlocks && parameter.pmpEntries != 0)(Reg(UInt(3)))
     val pmpPermissions = Wire(UInt(3))
     pmpPermissions := 7.U(3)
-    val pmpPermitted = if parameter.pmpEntries == 0 then true.B else
-      val pmp = DitDahA1Pmp.instantiate(parameter)
-      pmp.io.state :<= io.pmp.get
-      pmp.io.address := checkedAddress
-      pmp.io.size := checkedSize
-      pmp.io.pageSize.foreach(_ := 0.U(3))
-      pmp.io.write := !refilling & demandStore
-      pmp.io.fetch := false.B
-      pmp.io.alignedAccess.foreach(_ := false.B)
-      pmp.io.executeRead.foreach(_ := executeRead)
-      pmp.io.atomic := !refilling & !exact & demandLoad & demandStore
-      pmp.io.management.foreach(_ := demandManagement)
-      pmp.io.privilege := (if parameter.enableTranslation then privilege.get
-        else if checkRefill || fragments then (refilling | exact | preparing).?(privilege.get, io.privilege) else io.privilege)
-      pmp.io.permissions.foreach(pmpPermissions := _)
-      DitDahA1CoreFormal.lsuPmp(parameter, io.pmp.get, checkedAddress, checkedSize, pmp.io.privilege, pmp.io.allowed)
-      pmp.io.allowed
+    val pmpPermitted = wirePmp(
+      parameter, io, state, stateBits, checkRefill, fragments, refilling, exact, preparing,
+      split, block, offset, offsetBits, currentSize, demandAddress, checkedAddress, checkedSize,
+      demandStore, demandLoad, demandAtomic, demandManagement, executeRead, privilege, pmpPermissions, scalarCrossesPage
+    )
     val debugging = if parameter.enableTranslation then debugOrigin.getOrElse(false.B)
       else if checkRefill || fragments then (refilling | exact | preparing).?(debugOrigin.getOrElse(false.B), io.debugMode.getOrElse(false.B))
       else io.debugMode.getOrElse(false.B)
@@ -912,3 +903,90 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         sbEnqFire, sbCoalesceFire, sbDrainFire, ldDw, ldReqMask, fwdMask, fwdData,
         currentAtomic, block, curDevice, curPbmt
       )
+
+  private def computeSplitPmp(
+    parameter: DitDahA1Parameter,
+    split: Referable[Bool],
+    block: Referable[Bool],
+    offset: Option[Reg[UInt]],
+    offsetBits: Int,
+    currentSize: Referable[UInt],
+    serviceSize: Referable[UInt],
+    demandSize: Referable[UInt],
+    demandAddress: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt]) =
+    if !parameter.enableMisaligned then (false.B, demandSize)
+    else
+      val crosses =
+        ((currentSize === 1.U(3)) & (demandAddress.asBits.bits(11, 0) === 0xfff.B(12))) |
+          ((currentSize === 2.U(3)) & (demandAddress.asBits.bits(11, 2) === 0x3ff.B(10)) & (demandAddress.asBits.bits(1, 0) =/= 0.B(2))) |
+          ((currentSize === 3.U(3)) & (demandAddress.asBits.bits(11, 3) === 0x1ff.B(9)) & (demandAddress.asBits.bits(2, 0) =/= 0.B(3)))
+      val page0WordSpan = (currentSize === 3.U(3)) & (demandAddress.asBits.bits(11, 2) === 0x3fe.B(10))
+      val page1DoubleWord = (currentSize === 3.U(3)) & (offset.get <= 3.U(offsetBits))
+      val atStart = offset.get === 0.U(offsetBits)
+      val atNextPage = !atStart & (demandAddress.asBits.bits(11, 0) === 0.B(12))
+      val sz = (split & !block).?(
+        atStart.?(crosses.?(page0WordSpan.?(2.U(3), serviceSize), currentSize),
+          atNextPage.?(page1DoubleWord.?(3.U(3), serviceSize), serviceSize)),
+        demandSize
+      )
+      (crosses, sz)
+
+  private def wirePmp(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1LsuIO],
+    state: Reg[UInt],
+    stateBits: Int,
+    checkRefill: Boolean,
+    fragments: Boolean,
+    refilling: Referable[Bool],
+    exact: Referable[Bool],
+    preparing: Referable[Bool],
+    split: Referable[Bool],
+    block: Referable[Bool],
+    offset: Option[Reg[UInt]],
+    offsetBits: Int,
+    currentSize: Referable[UInt],
+    demandAddress: Referable[UInt],
+    checkedAddress: Referable[UInt],
+    checkedSize: Referable[UInt],
+    demandStore: Referable[Bool],
+    demandLoad: Referable[Bool],
+    demandAtomic: Referable[Bool],
+    demandManagement: Referable[Bool],
+    executeRead: Referable[Bool],
+    privilege: Option[Reg[UInt]],
+    pmpPermissions: Wire[UInt],
+    scalarCrossesPage: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Referable[Bool] =
+    if parameter.pmpEntries == 0 then true.B
+    else
+      val pmp = DitDahA1Pmp.instantiate(parameter)
+      pmp.io.state :<= io.pmp.get
+      pmp.io.address := checkedAddress
+      pmp.io.size := checkedSize
+      pmp.io.pageSize.foreach(_ := 0.U(3))
+      pmp.io.write := !refilling & demandStore
+      pmp.io.fetch := false.B
+      pmp.io.alignedAccess.foreach(_ := false.B)
+      pmp.io.executeRead.foreach(_ := executeRead)
+      pmp.io.atomic := !refilling & !exact & demandAtomic & demandLoad & demandStore
+      pmp.io.management.foreach(_ := demandManagement)
+      pmp.io.privilege := (if parameter.enableTranslation then privilege.get
+        else if checkRefill || fragments then (refilling | exact | preparing).?(privilege.get, io.privilege) else io.privilege)
+      pmp.io.permissions.foreach(pmpPermissions := _)
+      DitDahA1CoreFormal.lsuPmp(parameter, io.pmp.get, checkedAddress, checkedSize, pmp.io.privilege, pmp.io.allowed)
+      if parameter.enableMisaligned then
+        val splitPmpActive = if parameter.enableTranslation then
+          (state === 5.U(stateBits)) & io.translation.get.response.valid & !io.translation.get.response.bits.fault
+        else preparing
+        DitDahA1CoreFormal.lsuMisalignedPmp(
+          parameter, io.pmp.get, split & !block, splitPmpActive,
+          offset.get, offsetBits, currentSize, demandAddress, checkedAddress, checkedSize,
+          pmp.io.alignedAccess.getOrElse(false.B), pmp.io.write, executeRead,
+          pmp.io.privilege, pmp.io.allowed, scalarCrossesPage
+        )
+      pmp.io.allowed

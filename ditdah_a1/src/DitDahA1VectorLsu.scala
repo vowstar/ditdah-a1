@@ -809,45 +809,12 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     permReq :<= io.slowMem.request.bits
     permReq.size := inWidePerm.?(3.U(3), slowSize)
     permReq.mask := (inWidePerm & reqBuf.isStore).?(0xff.U(8), slowMask)
-    pmp.foreach { unit =>
-      // PMA checks alignment on the original address. Aligned accesses of up
-      // to four bytes occupy one PMP word, while eight bytes occupy two.
-      val pa = lsuPa.asBits
-      unit.io.address := (pa.bits(63, 3) ## (!pmpDoubleWord & pa.bit(2)).asBits ## 0.B(2)).asUInt
-      unit.io.size := (0.B(1) ## pmpDoubleWord.asBits ## pmpDoubleWord.asBits).asUInt
-      unit.io.write := reqBuf.isStore
-      unit.io.privilege := reqBuf.privilege
-    }
-    lineRefill.foreach { grant =>
-      val base = (lsuPa.asBits.bits(63, 6) ## 0.B(6)).asUInt
-      when(state === sSlowPermResult) {
-        pmp.foreach { unit =>
-          unit.io.address := base
-          unit.io.size := 6.U(3)
-          unit.io.write := false.B
-        }
-        grant := !reqBuf.isStore & !isFrag & (lsuPbmt.getOrElse(0.U(2)) === 0.U(2)) &
-          DitDahA1Memory.dataCacheable(parameter, base, 64) & (if refillEntries.isDefined then true.B else pmp.map(_.io.allowed).getOrElse(true.B))
-      }
-    }
-    val pmpOk = pmp.flatMap(_.io.vectorEntries).map { encoded =>
-      val q = Reg(Bits(3 + 2 * parameter.pmpEntries))
-      q := encoded
-      vectorAllowed(q)
-    }.getOrElse {
-      val q = Reg(Bool())
-      q := pmp.map(_.io.allowed).getOrElse(true.B)
-      q
-    }
-    val upperOk = if parameter.physicalAddressBits < 64 then
-      permReq.address.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
-    else true.B
-    val pmaOk = DitDahA1Memory.permitted(parameter, permReq)
-    val isDev = DitDahA1Memory.device(parameter, permReq.address, lsuPbmt.getOrElse(0.U(2)))
-    val localPermOk = Reg(Bool())
-    localPermOk := upperOk & pmaOk & !(inWidePerm & (isDev | (lsuPbmt.getOrElse(0.U(2)) =/= 0.U(2)) |
-      !DitDahA1Memory.dataCacheable(parameter, permReq.address, 8)))
-    val permOk = pmpOk & localPermOk
+    val (pmpOk, permOk) = wireVectorPmpAndPerm(
+      parameter, io, pmp, lineRefill, refillEntries, permReq, inWidePerm,
+      state, sSlowPerm, sSlowPermResult, sRecordFault,
+      isFrag, fragChecking, subByte, effDataEew, lsuPa, lsuVa, fragBaseRawVa, lsuPbmt,
+      pmpDoubleWord, reqBuf, translationCurrent
+    )
     val pageBase = (lsuPa.asBits.bits(63, 12) ## 0.B(12)).asUInt
     val pageRegion = parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device && r.size >= 4096)
       .map(r => (pageBase >= r.base.U(64)) & (pageBase <= (r.base + r.size - 4096).U(64)) &
@@ -1492,6 +1459,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         when(io.translation.get.response.valid) {
           when(flushed) {
             flushed := false.B
+            clearFragCheck()
             go(sIdle)
           }.otherwise {
             val r = io.translation.get.response.bits
@@ -2325,6 +2293,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         when(io.translation.get.response.valid) {
           when(flushed) {
             flushed := false.B
+            clearFragCheck()
             go(sIdle)
           }.otherwise {
             val r = io.translation.get.response.bits
@@ -2416,6 +2385,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       when(readVrfValid) {
         when(flushed) {
           flushed := false.B
+          clearFragCheck()
           go(sIdle)
         }.otherwise {
           lsuData := readVrfData
@@ -2923,6 +2893,115 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive, fastLaunchGo,
       elemActive, wideBasePa
     )
+
+  private def vectorPmpAllowed(parameter: DitDahA1Parameter, q: Referable[Bits])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val entries = (0 until parameter.pmpEntries).map(i => (q.bit(2 * i + 4), q.bit(2 * i + 3)))
+    def select(grants: Seq[(Referable[Bool], Referable[Bool])]): (Referable[Bool], Referable[Bool]) =
+      if grants.size == 1 then grants.head
+      else select(grants.grouped(2).map { pair =>
+        val (a, x) = pair.head
+        val (b, y) = pair.last
+        (a | b, a.?(x, y))
+      }.toSeq)
+    val (hit, grant) = select(entries)
+    q.bit(0) & (q.bit(2) & hit).?(grant, q.bit(1))
+
+  private def wireVectorPmpAndPerm(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1VectorLsuIO],
+    pmp: Option[Instance[DitDahA1PmpIO, DitDahA1UnitProbe]],
+    lineRefill: Option[Reg[Bool]],
+    refillEntries: Option[Referable[Bool]],
+    permReq: Wire[MemoryRequest],
+    inWidePerm: Referable[Bool],
+    state: Reg[UInt],
+    sSlowPerm: Referable[UInt],
+    sSlowPermResult: Referable[UInt],
+    sRecordFault: Referable[UInt],
+    isFrag: Referable[Bool],
+    fragChecking: Reg[Bool],
+    subByte: Reg[UInt],
+    effDataEew: Reg[UInt],
+    lsuPa: Reg[UInt],
+    lsuVa: Reg[UInt],
+    fragBaseRawVa: Reg[UInt],
+    lsuPbmt: Option[Reg[UInt]],
+    pmpDoubleWord: Reg[Bool],
+    reqBuf: Reg[VectorLsuReq],
+    translationCurrent: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): (Referable[Bool], Referable[Bool]) =
+    val fragCrossesPage =
+      ((effDataEew === 1.U(2)) & (lsuPa.asBits.bits(11, 0) === 0xfff.B(12))) |
+        ((effDataEew === 2.U(2)) & (lsuPa.asBits.bits(11, 2) === 0x3ff.B(10)) & (lsuPa.asBits.bits(1, 0) =/= 0.B(2))) |
+        ((effDataEew === 3.U(2)) & (lsuPa.asBits.bits(11, 3) === 0x1ff.B(9)) & (lsuPa.asBits.bits(2, 0) =/= 0.B(3)))
+    val fragPage0WordSpan = (effDataEew === 3.U(2)) & (lsuPa.asBits.bits(11, 2) === 0x3fe.B(10))
+    val fragPage1DoubleWord = (effDataEew === 3.U(2)) & (subByte <= 3.U(3))
+    val elemPmpSize = (0.B(1) ## effDataEew.asBits).asUInt
+    val fragPmpSize = (subByte === 0.U(3)).?(
+      fragCrossesPage.?(fragPage0WordSpan.?(2.U(3), 0.U(3)), elemPmpSize),
+      (lsuPa.asBits.bits(11, 0) === 0.B(12)).?(fragPage1DoubleWord.?(3.U(3), 0.U(3)), 0.U(3))
+    )
+    pmp.foreach { unit =>
+      val pa = lsuPa.asBits
+      val alignedAddr = (pa.bits(63, 3) ## (!pmpDoubleWord & pa.bit(2)).asBits ## 0.B(2)).asUInt
+      val alignedSize = (0.B(1) ## pmpDoubleWord.asBits ## pmpDoubleWord.asBits).asUInt
+      val useFragSpan = !inWidePerm & isFrag
+      unit.io.address := useFragSpan.?(lsuPa, alignedAddr)
+      unit.io.size := useFragSpan.?(fragPmpSize, alignedSize)
+      unit.io.alignedAccess.foreach(_ := !useFragSpan)
+      unit.io.write := reqBuf.isStore
+      unit.io.privilege := reqBuf.privilege
+    }
+    lineRefill.foreach { grant =>
+      val base = (lsuPa.asBits.bits(63, 6) ## 0.B(6)).asUInt
+      when(state === sSlowPermResult) {
+        pmp.foreach { unit =>
+          unit.io.address := base
+          unit.io.size := 6.U(3)
+          unit.io.alignedAccess.foreach(_ := true.B)
+          unit.io.write := false.B
+        }
+        grant := !reqBuf.isStore & !isFrag & (lsuPbmt.getOrElse(0.U(2)) === 0.U(2)) &
+          DitDahA1Memory.dataCacheable(parameter, base, 64) & (if refillEntries.isDefined then true.B else pmp.map(_.io.allowed).getOrElse(true.B))
+      }
+    }
+    val pmpOk = pmp.flatMap(_.io.vectorEntries).map { encoded =>
+      val q = Reg(Bits(3 + 2 * parameter.pmpEntries))
+      q := encoded
+      vectorPmpAllowed(parameter, q)
+    }.getOrElse {
+      val q = Reg(Bool())
+      q := pmp.map(_.io.allowed).getOrElse(true.B)
+      q
+    }
+    val upperOk = if parameter.physicalAddressBits < 64 then
+      permReq.address.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
+    else true.B
+    val pmaOk = DitDahA1Memory.permitted(parameter, permReq)
+    val isDev = DitDahA1Memory.device(parameter, permReq.address, lsuPbmt.getOrElse(0.U(2)))
+    val localPermOk = Reg(Bool())
+    localPermOk := upperOk & pmaOk & !(inWidePerm & (isDev | (lsuPbmt.getOrElse(0.U(2)) =/= 0.U(2)) |
+      !DitDahA1Memory.dataCacheable(parameter, permReq.address, 8)))
+    val permOk = pmpOk & localPermOk
+    pmp.foreach { unit =>
+      val maskedBaseVa = DitDahA1Memory.maskedAddress(
+        parameter, fragBaseRawVa,
+        reqBuf.pointerMask.getOrElse(false.B),
+        reqBuf.virtualPointers.getOrElse(false.B)
+      )
+      DitDahA1VectorFormal.vectorLsuPmp(
+        parameter, io, unit.io.address, unit.io.size,
+        unit.io.alignedAccess.getOrElse(false.B), unit.io.allowed,
+        pmpOk, permOk, state, sSlowPerm, sSlowPermResult, sRecordFault,
+        isFrag, fragChecking, subByte, effDataEew, lsuPa, lsuVa, maskedBaseVa,
+        fragCrossesPage, fragPage0WordSpan, fragPage1DoubleWord,
+        reqBuf.isStore, reqBuf.privilege, translationCurrent
+      )
+    }
+    (pmpOk, permOk)
 
   private def wireFlushAndFormal(
     parameter: DitDahA1Parameter,

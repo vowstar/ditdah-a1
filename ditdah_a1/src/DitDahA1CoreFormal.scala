@@ -831,6 +831,79 @@ object DitDahA1CoreFormal:
           )
     }
 
+  def assumePmpMetadata(
+    parameter: DitDahA1Parameter,
+    pmpState: Referable[PmpState],
+    prefix: String
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    if parameter.pmpEntries > 0 then
+      val wb = parameter.physicalAddressBits - 2
+      DitDahA1Formal.assume(parameter):
+        val expectedNapot = (0 until parameter.pmpEntries).reverse.map { i =>
+          val cfgI = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
+          val addrI = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb)
+          DitDahA1Pmp.napotCmpMask(0.B(1) ## addrI, cfgI.bit(3))
+        }.reduce(_ ## _).asUInt
+        val expectedTorNe = (0 until parameter.pmpEntries).reverse.map { i =>
+          val addrI = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb).asUInt
+          val ne = if i == 0 then addrI =/= 0.U(wb) else
+            pmpState.address.asBits.bits(i * wb - 1, (i - 1) * wb).asUInt < addrI
+          ne.asBits
+        }.reduce(_ ## _).asUInt
+        val expectedAnyActive = (0 until parameter.pmpEntries).map { i =>
+          val cfgI = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
+          cfgI.bit(7) | (cfgI.bits(4, 3) =/= 0.B(2))
+        }.reduce(_ | _)
+        DitDahA1Formal.assumeActive(pmpState.napotMask === expectedNapot, s"${prefix}_assume_napot_mask")
+        DitDahA1Formal.assumeActive(pmpState.torNonempty === expectedTorNe, s"${prefix}_assume_tor_nonempty")
+        DitDahA1Formal.assumeActive(pmpState.anyActive === expectedAnyActive, s"${prefix}_assume_any_active")
+
+  def specPmpAllowed(
+    parameter: DitDahA1Parameter,
+    pmpState: Referable[PmpState],
+    address: Referable[UInt],
+    size: Referable[UInt],
+    isWrite: Referable[Bool],
+    privilege: Referable[UInt],
+    executeRead: Option[Referable[Bool]] = None
+  )(using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[Bool], Referable[UInt], Referable[UInt]) =
+    val wb = parameter.physicalAddressBits - 2
+    val bytesMinus1 = ((1.U(4) << size.asBits.bits(1, 0).asUInt).asBits.bits(3, 0).asUInt - 1.U(4)).asBits.bits(2, 0)
+    val endAddr = ((0.B(1) ## address.asBits).asUInt + (0.B(62) ## bytesMinus1).asUInt).asBits.bits(64, 0).asUInt
+    val fits = (size <= 3.U(3)) & (endAddr < (BigInt(1) << parameter.physicalAddressBits).U(65))
+    val startW = address.asBits.bits(parameter.physicalAddressBits - 1, 2).asUInt
+    val lastW = endAddr.asBits.bits(parameter.physicalAddressBits - 1, 2).asUInt
+    val isM = if parameter.enableUserMode then privilege === 3.U(2) else true.B
+    val execRd = executeRead.getOrElse(false.B)
+    val decisions = (0 until parameter.pmpEntries).map { i =>
+      val cfg = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
+      val aMode = cfg.bits(4, 3)
+      val pt = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb).asUInt
+      val prevPt = if i == 0 then 0.U(wb) else pmpState.address.asBits.bits(i * wb - 1, (i - 1) * wb).asUInt
+      val torNe = if i == 0 then pt =/= 0.U(wb) else prevPt < pt
+      val torHit = (aMode === 1.B(2)) & torNe & (startW < pt) & (lastW >= prevPt)
+      val torFull = (startW >= prevPt) & (lastW < pt)
+      val na4Hit = (aMode === 2.B(2)) & (startW <= pt) & (lastW >= pt)
+      val na4Full = (startW === pt) & (lastW === pt)
+      val m = pmpState.napotMask.asBits.bits((i + 1) * (wb + 1) - 2, i * (wb + 1))
+      val napotLo = (pt.asBits & m).asUInt
+      val napotHi = (pt.asBits | ~m).asUInt
+      val napotHit = (aMode === 3.B(2)) & (startW <= napotHi) & (lastW >= napotLo)
+      val napotFull = (startW >= napotLo) & (lastW <= napotHi)
+      val hit = torHit | na4Hit | napotHit
+      val full = (aMode === 1.B(2)).?(torFull, (aMode === 2.B(2)).?(na4Full, napotFull))
+      val perm = execRd.?(cfg.bit(0) & cfg.bit(2), isWrite.?(cfg.bit(1), cfg.bit(0)))
+      val grant = full & ((isM & !cfg.bit(7)) | perm)
+      (hit, grant)
+    }
+    val allowed = decisions.foldRight[Referable[Bool]](isM) { case ((hit, grant), fallback) =>
+      hit.?(grant, fallback)
+    }
+    (fits, fits & allowed, startW, lastW)
+
   def lsuPmp(
     parameter: DitDahA1Parameter,
     pmpState: Referable[PmpState],
@@ -859,26 +932,7 @@ object DitDahA1CoreFormal:
       val fits = (checkedSize <= 3.U(3)) & (endExclusive <= (BigInt(1) << parameter.physicalAddressBits).U(66))
       val e0NapotAll = (cfg0.bits(4, 3) === 3.B(2)) & (addr0 === allOnesWord)
       val eLastNapotAll = (cfgLast.bits(4, 3) === 3.B(2)) & (addrLast === allOnesWord)
-      DitDahA1Formal.assume(parameter):
-        val maskWidth = wb + 1
-        val expectedNapot = (0 until parameter.pmpEntries).reverse.map { i =>
-          val cfgI = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
-          val addrI = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb)
-          DitDahA1Pmp.napotCmpMask(0.B(1) ## addrI, cfgI.bit(3))
-        }.reduce(_ ## _).asUInt
-        val expectedTorNe = (0 until parameter.pmpEntries).reverse.map { i =>
-          val addrI = pmpState.address.asBits.bits((i + 1) * wb - 1, i * wb).asUInt
-          val ne = if i == 0 then addrI =/= 0.U(wb) else
-            pmpState.address.asBits.bits(i * wb - 1, (i - 1) * wb).asUInt < addrI
-          ne.asBits
-        }.reduce(_ ## _).asUInt
-        val expectedAnyActive = (0 until parameter.pmpEntries).map { i =>
-          val cfgI = pmpState.config.asBits.bits(i * 8 + 7, i * 8)
-          cfgI.bit(7) | (cfgI.bits(4, 3) =/= 0.B(2))
-        }.reduce(_ | _)
-        DitDahA1Formal.assumeActive(pmpState.napotMask === expectedNapot, s"${label}_assume_napot_mask")
-        DitDahA1Formal.assumeActive(pmpState.torNonempty === expectedTorNe, s"${label}_assume_tor_nonempty")
-        DitDahA1Formal.assumeActive(pmpState.anyActive === expectedAnyActive, s"${label}_assume_any_active")
+      assumePmpMetadata(parameter, pmpState, label)
       DitDahA1Formal.safety(parameter):
         DitDahA1Formal.assertActive(
           !(e0NapotAll & cfg0.bit(7) & (cfg0.bits(2, 0) === 7.B(3)) & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & fits) | pmpAllowed,
@@ -905,6 +959,85 @@ object DitDahA1CoreFormal:
         DitDahA1Formal.coverActive(
           lowerOff & eLastNapotAll & cfgLast.bit(7) & (cfgLast.bits(2, 0) === 0.B(3)) & !pmpAllowed,
           s"${label}_cover_entry${last}_locked_deny"
+        )
+
+  def lsuMisalignedPmp(
+    parameter: DitDahA1Parameter,
+    pmpState: Referable[PmpState],
+    isMisalignedSplit: Referable[Bool],
+    pmpCheckActive: Referable[Bool],
+    offset: Referable[UInt],
+    offsetBits: Int,
+    currentSize: Referable[UInt],
+    demandAddress: Referable[UInt],
+    checkedAddress: Referable[UInt],
+    checkedSize: Referable[UInt],
+    alignedAccess: Referable[Bool],
+    isWrite: Referable[Bool],
+    executeRead: Referable[Bool],
+    privilege: Referable[UInt],
+    pmpAllowed: Referable[Bool],
+    crossesPage: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    if parameter.pmpEntries >= 2 && parameter.enableMisaligned then
+      val wb = parameter.physicalAddressBits - 2
+      val atStart = offset === 0.U(offsetBits)
+      val atNextPage = !atStart & (demandAddress.asBits.bits(11, 0) === 0.B(12))
+      val samePageStart = pmpCheckActive & isMisalignedSplit & atStart & !crossesPage & (currentSize <= 3.U(3))
+      val crossPage0Span = pmpCheckActive & isMisalignedSplit & atStart & crossesPage &
+        (currentSize === 3.U(3)) & (demandAddress.asBits.bits(11, 2) === 0x3fe.B(10))
+      val crossPage1Dw = pmpCheckActive & isMisalignedSplit & atNextPage &
+        (currentSize === 3.U(3)) & (offset <= 3.U(offsetBits))
+      val (fits, specAllowed, startW, lastW) = specPmpAllowed(
+        parameter, pmpState, demandAddress, currentSize, isWrite, privilege, Some(executeRead)
+      )
+      val cfg0 = pmpState.config.asBits.bits(7, 0)
+      val cfg1 = pmpState.config.asBits.bits(15, 8)
+      val addr0 = pmpState.address.asBits.bits(wb - 1, 0).asUInt
+      val addr1 = pmpState.address.asBits.bits(2 * wb - 1, wb).asUInt
+      val adjNa4Rw = (cfg0.bits(4, 3) === 2.B(2)) & (cfg0.bits(1, 0) === 3.B(2)) &
+        (cfg1.bits(4, 3) === 2.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+        (startW =/= lastW) & (addr0 === startW) & (addr1 === lastW)
+      DitDahA1Formal.safety(parameter):
+        DitDahA1Formal.assertActive(
+          !samePageStart | ((checkedAddress === demandAddress) & (checkedSize === currentSize) & !alignedAccess),
+          "lsu_pmp_misaligned_same_page_span_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !crossPage0Span | ((checkedAddress === demandAddress) & (checkedSize === 2.U(3)) & !alignedAccess),
+          "lsu_pmp_misaligned_cross_page0_span_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !crossPage1Dw | ((checkedAddress === demandAddress) & (checkedSize === 3.U(3)) & !alignedAccess),
+          "lsu_pmp_misaligned_cross_page1_span_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !(samePageStart & fits) | (pmpAllowed === specAllowed),
+          "lsu_pmp_misaligned_same_page_matches_spec"
+        )
+        DitDahA1Formal.assertActive(
+          !(samePageStart & fits & adjNa4Rw) | !pmpAllowed,
+          "lsu_pmp_misaligned_split_na4_denied"
+        )
+      DitDahA1Formal.cover(parameter):
+        DitDahA1Formal.coverActive(
+          samePageStart & fits & adjNa4Rw & !isWrite & (currentSize === 3.U(3)) & !pmpAllowed,
+          "lsu_cover_pmp_misaligned_na4_split_denied_ld"
+        )
+        DitDahA1Formal.coverActive(
+          samePageStart & fits & adjNa4Rw & isWrite & (currentSize === 3.U(3)) & !pmpAllowed,
+          "lsu_cover_pmp_misaligned_na4_split_denied_sd"
+        )
+        DitDahA1Formal.coverActive(
+          samePageStart & fits & (startW =/= lastW) & pmpAllowed,
+          "lsu_cover_pmp_misaligned_same_page_allowed"
+        )
+        DitDahA1Formal.coverActive(
+          crossPage1Dw & fits,
+          "lsu_cover_pmp_misaligned_cross_page_p1"
         )
 
   def readQueue(

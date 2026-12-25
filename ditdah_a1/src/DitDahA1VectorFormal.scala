@@ -639,6 +639,132 @@ object DitDahA1VectorFormal:
     DitDahA1Formal.liveness(parameter):
       DitDahA1Formal.assertEventually(!io.req.ready, io.req.ready, "vlsu_live_returns_idle")
 
+  def vectorLsuPmp(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1VectorLsuIO],
+    pmpAddr: Referable[UInt],
+    pmpSize: Referable[UInt],
+    pmpAlignedAccess: Referable[Bool],
+    pmpAllowed: Referable[Bool],
+    pmpOk: Referable[Bool],
+    permOk: Referable[Bool],
+    state: Referable[UInt],
+    sSlowPerm: Referable[UInt],
+    sSlowPermResult: Referable[UInt],
+    sRecordFault: Referable[UInt],
+    isFrag: Referable[Bool],
+    fragChecking: Referable[Bool],
+    subByte: Referable[UInt],
+    effDataEew: Referable[UInt],
+    lsuPa: Referable[UInt],
+    lsuVa: Referable[UInt],
+    maskedBaseVa: Referable[UInt],
+    fragCrossesPage: Referable[Bool],
+    fragPage0WordSpan: Referable[Bool],
+    fragPage1DoubleWord: Referable[Bool],
+    isStore: Referable[Bool],
+    privilege: Referable[UInt],
+    translationCurrent: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    if parameter.pmpEntries >= 2 && parameter.enableMisaligned then
+      val pmpState = io.pmp.get
+      val wb = parameter.physicalAddressBits - 2
+      val inSlowPerm = state === sSlowPerm
+      val inSlowPermRes = state === sSlowPermResult
+      val elemSize = (0.B(1) ## effDataEew.asBits).asUInt
+      val samePageStart = inSlowPerm & isFrag & (subByte === 0.U(3)) & !fragCrossesPage
+      val crossPage0Start = inSlowPerm & isFrag & (subByte === 0.U(3)) & fragCrossesPage
+      val crossPage1Start = inSlowPerm & isFrag & (subByte =/= 0.U(3)) & (lsuPa.asBits.bits(11, 0) === 0.B(12))
+      val (fits, specAllowed, startW, lastW) = DitDahA1CoreFormal.specPmpAllowed(
+        parameter, pmpState, lsuPa, elemSize, isStore, privilege
+      )
+      val cfg0 = pmpState.config.asBits.bits(7, 0)
+      val cfg1 = pmpState.config.asBits.bits(15, 8)
+      val addr0 = pmpState.address.asBits.bits(wb - 1, 0).asUInt
+      val addr1 = pmpState.address.asBits.bits(2 * wb - 1, wb).asUInt
+      val adjNa4Rw = (cfg0.bits(4, 3) === 2.B(2)) & (cfg0.bits(1, 0) === 3.B(2)) &
+        (cfg1.bits(4, 3) === 2.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+        (startW =/= lastW) & (addr0 === startW) & (addr1 === lastW)
+
+      DitDahA1CoreFormal.assumePmpMetadata(parameter, pmpState, "vlsu_pmp")
+
+      DitDahA1Formal.safety(parameter):
+        val prevSamePageSpecDeny = RegInit(false.B)
+        val prevSamePageSpecAllow = RegInit(false.B)
+        val prevFragDenyToFault = RegInit(false.B)
+        prevSamePageSpecDeny := samePageStart & fits & !specAllowed & !io.flush
+        prevSamePageSpecAllow := samePageStart & fits & specAllowed & !io.flush
+        prevFragDenyToFault := inSlowPermRes & isFrag & fragChecking & !permOk & translationCurrent & !io.flush
+        DitDahA1Formal.assertActive(
+          !samePageStart | ((pmpAddr === lsuPa) & (pmpSize === elemSize) & !pmpAlignedAccess),
+          "vlsu_pmp_frag_same_page_span_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !crossPage0Start | ((pmpAddr === lsuPa) & (pmpSize === fragPage0WordSpan.?(2.U(3), 0.U(3))) & !pmpAlignedAccess),
+          "vlsu_pmp_frag_cross_page0_span_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !crossPage1Start | ((pmpAddr === lsuPa) & (pmpSize === fragPage1DoubleWord.?(3.U(3), 0.U(3))) & !pmpAlignedAccess),
+          "vlsu_pmp_frag_cross_page1_span_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !(samePageStart & fits) | (pmpAllowed === specAllowed),
+          "vlsu_pmp_frag_same_page_matches_spec"
+        )
+        DitDahA1Formal.assertActive(
+          !(prevSamePageSpecDeny & inSlowPermRes) | (!pmpOk & !permOk),
+          "vlsu_pmp_frag_spec_deny_latches_pmp_ok_false"
+        )
+        DitDahA1Formal.assertActive(
+          !(prevSamePageSpecAllow & inSlowPermRes) | pmpOk,
+          "vlsu_pmp_frag_spec_allow_latches_pmp_ok_true"
+        )
+        DitDahA1Formal.assertActive(
+          !(inSlowPermRes & isFrag & fragChecking & !permOk) | !io.slowMem.request.valid,
+          "vlsu_pmp_frag_deny_blocks_slow_mem"
+        )
+        DitDahA1Formal.assertActive(
+          !prevFragDenyToFault | (state === sRecordFault),
+          "vlsu_pmp_frag_deny_enters_record_fault"
+        )
+        DitDahA1Formal.assertActive(
+          !(isFrag & fragChecking & (subByte === 0.U(3))) | (lsuVa === maskedBaseVa),
+          "vlsu_pmp_frag_same_page_fault_tval_base"
+        )
+
+      DitDahA1Formal.cover(parameter):
+        val prevAdjNa4E64 = RegInit(false.B)
+        val prevAdjNa4E32 = RegInit(false.B)
+        val prevAdjNa4E16 = RegInit(false.B)
+        val prevSameAllow = RegInit(false.B)
+        prevAdjNa4E64 := samePageStart & fits & adjNa4Rw & (effDataEew === 3.U(2)) & !io.flush
+        prevAdjNa4E32 := samePageStart & fits & adjNa4Rw & (effDataEew === 2.U(2)) & !io.flush
+        prevAdjNa4E16 := samePageStart & fits & adjNa4Rw & (effDataEew === 1.U(2)) & !io.flush
+        prevSameAllow := samePageStart & fits & (startW =/= lastW) & specAllowed & !io.flush
+        DitDahA1Formal.coverActive(
+          prevAdjNa4E64 & inSlowPermRes & !pmpOk,
+          "vlsu_cover_pmp_frag_na4_split_denied_e64"
+        )
+        DitDahA1Formal.coverActive(
+          prevAdjNa4E32 & inSlowPermRes & !pmpOk,
+          "vlsu_cover_pmp_frag_na4_split_denied_e32"
+        )
+        DitDahA1Formal.coverActive(
+          prevAdjNa4E16 & inSlowPermRes & !pmpOk,
+          "vlsu_cover_pmp_frag_na4_split_denied_e16"
+        )
+        DitDahA1Formal.coverActive(
+          prevSameAllow & inSlowPermRes & pmpOk,
+          "vlsu_cover_pmp_frag_same_page_allowed"
+        )
+        DitDahA1Formal.coverActive(
+          crossPage1Start & fragPage1DoubleWord & (pmpSize === 3.U(3)),
+          "vlsu_cover_pmp_frag_cross_page_p1_checked"
+        )
+
   def vectorVrf(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1VectorVrfIO]

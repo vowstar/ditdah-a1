@@ -736,7 +736,7 @@ class Model:
                          svpbmt=self._enable_svpbmt, pbmte=bool(self.csrs.get(0x30a, 0) & (1 << 62)),
                          svnapot=self._enable_svnapot)
 
-    def access(self, address, size, kind, data=0, fragment=False):
+    def access(self, address, size, kind, data=0, fragment=False, pmp_size=None):
         if kind != 'fetch':
             address = self.masked_address(address)
         virtual = address
@@ -745,23 +745,33 @@ class Model:
         if address % size:
             if self._enable_misaligned and kind in ('read', 'write'):
                 result = 0
+                crosses_page = ((address & 0xfff) + size) > 0x1000
                 for offset, length in fragment_ranges(address, size):
-                    result |= self.access((address + offset) & MASK, length, kind,
-                                          data >> (8 * offset), fragment=True) << (8 * offset)
+                    frag_addr = (address + offset) & MASK
+                    if offset == 0 and not crosses_page:
+                        frag_pmp = size
+                    elif offset == 0 and crosses_page:
+                        frag_pmp = 4 if (size == 8 and ((frag_addr >> 2) & 0x3ff) == 0x3fe) else length
+                    elif offset != 0 and (frag_addr & 0xfff) == 0:
+                        frag_pmp = 8 if (size == 8 and offset <= 3) else length
+                    else:
+                        frag_pmp = length
+                    result |= self.access(frag_addr, length, kind,
+                                          data >> (8 * offset), fragment=True, pmp_size=frag_pmp) << (8 * offset)
                 return result
             raise Fault({'fetch': 0, 'read': 4, 'write': 6, 'atomic': 6}[permission_kind], address,
                         gva=self.virtual_mode if kind == 'fetch' else self.data_virtual_mode())
         try:
             guest = self.guest_memory()
             address = self.translate(address, 'execute' if guest and guest[0] == 'execute' else permission_kind)
-            return self.physical_access(virtual, address, size, kind, data, fragment)
+            return self.physical_access(virtual, address, size, kind, data, fragment, pmp_size=pmp_size)
         except Fault as error:
             error.gva = self.virtual_mode if kind == 'fetch' else self.data_virtual_mode()
             if kind == 'fetch':
                 self.local_fetch_faults.add(self.order)
             raise
 
-    def physical_access(self, virtual, address, size, kind, data=0, fragment=False):
+    def physical_access(self, virtual, address, size, kind, data=0, fragment=False, pmp_size=None):
         permission_kind = {2: 'read', 3: 'write'}.get(self.atomic_operation, 'atomic') if kind == 'atomic' else kind
         cause = {'fetch': 1, 'read': 5, 'write': 7, 'atomic': 7, 'management': 7}[permission_kind]
         execute_read = kind == 'read' and self.guest_memory() and self.guest_memory()[0] == 'execute'
@@ -774,7 +784,8 @@ class Model:
             self.sc_eligible = self.reservation_candidate == (address, size)
         if self._pmp_entries:
             configs, addrs = self.pmp_snapshot()
-            if not pmp_allowed(configs, addrs, address, size, 'execute' if execute_read else permission_kind,
+            if not pmp_allowed(configs, addrs, address, size if pmp_size is None else pmp_size,
+                               'execute' if execute_read else permission_kind,
                                self._pa_bits, self.privilege if kind == 'fetch' else self.data_privilege()):
                 if kind == 'fetch':
                     self.local_fetch_faults.add(self.order)
