@@ -870,7 +870,6 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       cVm | intMaskDestReg | (cVd =/= 0.U(5)),
       !(intWidReg & !intWideVs2Reg & intNeedsVs2Reg & (cVs2 === cVd)),
       !(intWidReg & intNeedsVs1Reg & (cVs1 === cVd)),
-      !(intWideVdReg & (vs2HighVd | (intNeedsVs1Reg & vs1HighVd))),
       !(intNarReg & lmulGe1 & (cVd === ((cVs2 + nRegs5).asBits.bits(4, 0).asUInt))),
       !(intMaskDestReg & lmulGt1 & (cVd > cVs2) & (vd6 < vs2End6)),
       !(intMaskDestReg & intNeedsVs1Reg & lmulGt1 & (cVd > cVs1) & (vd6 < vs1End6))
@@ -888,7 +887,6 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       !fpRdVs1Reg | fpIsRed | vs1AlL,
       !(fpRdVs1Reg & maskVs1), !(fpRdVs2Reg & maskVs2),
       !(fpWideVs2Reg & fpRdVs1Reg & mixedVs), !(fpWidenRedReg & vs1InVs2),
-      !(fpWidReg & fpRdVdReg & (vs2HighVd | (fpRdVs1Reg & vs1HighVd))),
       !(!cVm & !fpWrMaskReg & !fpIsRed & (cVd === 0.U(5))),
       !(fpIsSl1U & (cVd === cVs2)),
       !(fpWidReg & !fpWideVs2Reg & fpRdVs2Reg & lmulGe1.?((vs2_6 >= vd6) & (vs2_6 < vdEnd6), cVs2 === cVd)),
@@ -935,7 +933,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val lsuVs2End = (vs2_7 + (0.B(3) ## d0LsuIdxEmulRegs.asBits).asUInt).asBits.bits(6, 0).asUInt
     val lsuCommonOk = balancedAnd(Seq(
       !cOldVill, !lsuMew, d0LsuEmulEncOk, d0LsuTotDataRegs <= 8.U(7),
-      regGroupAligned2(cVd, lsuEmulLog2Reg), lsuVdEnd <= 32.U(7), cVm | (cVd =/= 0.U(5))))
+      regGroupAligned2(cVd, lsuEmulLog2Reg), lsuVdEnd <= 32.U(7), lsuIsStoreReg | cVm | (cVd =/= 0.U(5))))
     val idxOverlaps = (vd7 < lsuVs2End) & (vs2_7 < lsuVdEnd)
     val idxOvLegal = !idxOverlaps | (lsuIsStoreReg & (cSew === d0LsuEncEew)) | (!lsuIsStoreReg &
       (lsuNfReg === 0.U(3)) & (
@@ -958,7 +956,16 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val fpOnReservedFrm = d0FpIsOpcode & (disp.csr.frm >= 5.U(3))
     DitDahA1VectorFormal.vectorTopDecodeLegality(
       parameter, d1Valid, idxEmulLt1Ov, indexedLegal, lsuLegal,
-      vlrOnVill, vmv1rOnVill, permLegal, fpOnReservedFrm, fpLegal
+      vlrOnVill, vmv1rOnVill, permLegal, fpOnReservedFrm, fpLegal,
+      intLegal, d0IntValid, cOldVill, d0VstartZero, d0WideEmulOk,
+      intWideVdReg, intNeedsVs1Reg, intNeedsVs2Reg,
+      vdAlW, vs2AlL, vs1AlL, maskVs1, maskVs2, cVm, cVd, cVs1, cVs2,
+      d0FpHitSew, disp.csr.fpEnabled, disp.csr.frm, cOldLmul,
+      fpWidReg, fpRdVdReg, fpRdVs1Reg, vdAlWFp,
+      lmulGe1, vd6, vdEnd6, vs1_6, vs2_6, vs1HighVd, vs2HighVd,
+      d0LsuIsOp, d0LsuIsUnitNorm, lsuFofReg, lsuStrideS2Reg,
+      lsuWholeReg, lsuMaskMemReg, lsuIsStoreReg, lsuMew,
+      d0LsuEmulEncOk, d0LsuTotDataRegs, lsuEmulLog2Reg, lsuVdEnd
     )
     val isBf16Cvt = d0FpIsOpcode & ((fpOpReg === VectorFpOp.CvtBf16W.U(6)) | (fpOpReg === VectorFpOp.CvtBf16N.U(6)))
     val isBf16Wma = d0FpIsOpcode & (fpOpReg === VectorFpOp.WmaccBf16.U(6))
@@ -1930,6 +1937,10 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       io.commit.bits :<= commitSlots.ref(commitHeadTag)
 
       val commitOutFire = io.commit.valid & io.commit.ready
+      DitDahA1VectorFormal.vectorTopDispatchAssume(
+        parameter, io.dispatch.valid, io.dispatch.ready, io.dispatch.bits.tag,
+        io.commit.valid, io.commit.ready, io.flush
+      )
       when(commitOutFire) {
         when(io.commit.bits.fault) { faulted := true.B }
         if qDepth > 1 then commitHeadTag := (commitHeadTag + 1.U(qIdxBits)).asBits.bits(qIdxBits - 1, 0).asUInt

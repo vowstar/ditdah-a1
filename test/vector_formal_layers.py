@@ -81,7 +81,9 @@ def _mutate_first(path: Path, pattern: str, repl: str) -> str:
     return new_text
 
 
-def _extract_anyseq_stub(path: Path, module_names: list[str]) -> str:
+def _extract_anyseq_stub(
+    path: Path, module_names: list[str], *, preserve_req_tag: bool = False
+) -> str:
     """Extract port-compatible over-approximation stubs driving every output with (* anyseq *)."""
     text = path.read_text()
     stubs: list[str] = []
@@ -93,6 +95,7 @@ def _extract_anyseq_stub(path: Path, module_names: list[str]) -> str:
         direction = ""
         width = ""
         body_lines: list[str] = []
+        tag_width = ""
         for raw_item in port_list.split(","):
             item = re.sub(r"//.*", "", raw_item).strip()
             if not item:
@@ -110,9 +113,21 @@ def _extract_anyseq_stub(path: Path, module_names: list[str]) -> str:
                     width = nm.group(1)
                 port_name = nm.group(2)
             if direction == "output":
+                if preserve_req_tag and port_name == "resp_bits_tag":
+                    tag_width = f"{width} " if width else ""
+                    continue
                 w_decl = f"{width} " if width else ""
-                body_lines.append(f"  (* anyseq *) reg {w_decl}any_{port_name};")
+                body_lines.append(f"  (* anyseq, keep *) wire {w_decl}any_{port_name};")
                 body_lines.append(f"  assign {port_name} = any_{port_name};")
+        if preserve_req_tag:
+            body_lines.extend([
+                f"  reg {tag_width}f_latched_tag;",
+                "  always @(posedge clock) begin",
+                "    if (reset) f_latched_tag <= '0;",
+                "    else if (req_valid && req_ready && !flush) f_latched_tag <= req_bits_tag;",
+                "  end",
+                "  assign resp_bits_tag = f_latched_tag;",
+            ])
         stubs.append(header + "\n".join(body_lines) + "\nendmodule\n")
     return "\n".join(stubs)
 
@@ -147,10 +162,10 @@ def main() -> int:
             vtop_rtl / "DitDahA1VectorInt.sv", ["DitDahA1VectorInt"]
         ),
         "DitDahA1VectorPerm.sv": _extract_anyseq_stub(
-            vtop_rtl / "DitDahA1VectorPerm.sv", ["DitDahA1VectorPerm"]
+            vtop_rtl / "DitDahA1VectorPerm.sv", ["DitDahA1VectorPerm"], preserve_req_tag=True
         ),
         "DitDahA1VectorLsu.sv": _extract_anyseq_stub(
-            vtop_rtl / "DitDahA1VectorLsu.sv", ["DitDahA1VectorLsu"]
+            vtop_rtl / "DitDahA1VectorLsu.sv", ["DitDahA1VectorLsu"], preserve_req_tag=True
         ),
         "vrf_l_8x8.sv": _extract_anyseq_stub(
             vtop_rtl / "vrf_l_8x8.sv", ["vrf_l_8x8"]
@@ -173,12 +188,12 @@ def main() -> int:
     )
     vtop_mut_vmvr_vill = _mutate_first(
         vtop_sv,
-        r"(wire\s+permLegal_layerCapture\s*=\s*d1PermMatched)\s*&\s*~c1OldVill_layerCapture",
+        r"(wire\s+permLegal_layerCapture\s*=\s*\n?\s*d1PermMatched)\s*&\s*(?:~c1OldVill_layerCapture|fpLegal_layerCapture_\d+)",
         r"\g<1>",
     )
     vtop_mut_fp_frm5 = _mutate_first(
         vtop_sv,
-        r"(d1FpHitSew\s*&\s*d1Disp_csr_fpEnabled\s*&\s*~c1OldVill_layerCapture)\s*&\s*d1Disp_csr_frm < 3'h5",
+        r"(evalLegality_layerCapture\s*&\s*fpLegal_layerCapture_\d+|d1FpHitSew\s*&\s*d1Disp_csr_fpEnabled\s*&\s*~c1OldVill_layerCapture)\s*&\s*(?:d1Disp_csr_frm < 3'h5|fpLegal_layerCapture_\d+)",
         r"\g<1>",
     )
     vtop_mut_perm_grant = _mutate_first(

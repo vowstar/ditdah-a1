@@ -208,6 +208,93 @@ _start:
     li s0, 0; vwadd.vv v2, v3, v4;                  bnez s0, fail
     li s0, 0; vfwadd.vv v2, v2, v4;                 li t1, 2; bne s0, t1, fail
     li s0, 0; vfwadd.vv v2, v3, v4;                 bnez s0, fail
+    # Widening MAC (RVV 1.0 Section 5.2): upper-half overlap (vs==vd+LMUL) is legal,
+    # lower-half overlap (vs==vd) traps; verified bit-exact against Spike and Sail.
+    vsetivli t0, 4, e16, m1, tu, ma
+    vid.v v8
+    vadd.vi v8, v8, 3
+    vadd.vi v9, v8, 5
+    vadd.vi v10, v8, 9
+    li s0, 0; vwmacc.vv v8, v8, v10;                li t1, 2; bne s0, t1, fail
+    li s0, 0; vwmacc.vv v8, v10, v8;                li t1, 2; bne s0, t1, fail
+    li s0, 0; vwmacc.vv v8, v9, v10;                bnez s0, fail
+    li s0, 0; vwmaccu.vv v8, v10, v9;               bnez s0, fail
+    li s0, 0; vwmaccsu.vv v8, v9, v9;               bnez s0, fail
+    li t3, 7
+    li s0, 0; vwmaccus.vx v8, t3, v9;               bnez s0, fail
+    vsetivli t0, 8, e8, m1, tu, ma
+    vid.v v8
+    vadd.vi v9, v8, 11
+    vadd.vi v10, v8, 13
+    li s0, 0; vwmacc.vv v8, v9, v10;                bnez s0, fail
+    li s0, 0; vwmacc.vv v8, v10, v9;                bnez s0, fail
+    li s0, 0; vwmacc.vv v8, v9, v9;                 bnez s0, fail
+    vsetivli t0, 8, e16, m2, tu, ma
+    vid.v v8
+    vadd.vi v10, v8, 7
+    vadd.vi v12, v8, 15
+    li s0, 0; vwmacc.vv v8, v8, v12;                li t1, 2; bne s0, t1, fail
+    li s0, 0; vwmacc.vv v8, v12, v8;                li t1, 2; bne s0, t1, fail
+    li s0, 0; vwmacc.vv v8, v10, v12;               bnez s0, fail
+    li s0, 0; vwmacc.vv v8, v12, v10;               bnez s0, fail
+    li s0, 0; vwmacc.vv v8, v10, v10;               bnez s0, fail
+    vsetivli t0, 16, e16, m4, tu, ma
+    vid.v v8
+    vadd.vi v12, v8, 5
+    vadd.vi v16, v8, 11
+    li s0, 0; vwmacc.vv v8, v12, v16;               bnez s0, fail
+    li s0, 0; vwmacc.vv v8, v16, v12;               bnez s0, fail
+    li s0, 0; vwmacc.vv v8, v12, v12;               bnez s0, fail
+    # FP widening MAC (e32 -> e64) across m1, m2, m4
+    vsetivli t0, 4, e32, m1, tu, ma
+    vid.v v12
+    vadd.vi v12, v12, 1
+    vfcvt.f.x.v v9, v12
+    vadd.vi v12, v12, 3
+    vfcvt.f.x.v v10, v12
+    vsetivli t0, 4, e64, m2, tu, ma
+    vid.v v12
+    vadd.vi v12, v12, 2
+    vfcvt.f.x.v v8, v12
+    vsetivli t0, 4, e32, m1, tu, ma
+    li s0, 0; vfwmacc.vv v8, v8, v10;               li t1, 2; bne s0, t1, fail
+    li s0, 0; vfwmacc.vv v8, v10, v8;               li t1, 2; bne s0, t1, fail
+    li s0, 0; vfwmacc.vv v8, v9, v10;               bnez s0, fail
+    li s0, 0; vfwnmacc.vv v8, v10, v9;              bnez s0, fail
+    li s0, 0; vfwmsac.vv v8, v9, v9;                bnez s0, fail
+    li s0, 0; vfwnmsac.vv v8, v9, v9;               bnez s0, fail
+    vsetivli t0, 8, e32, m2, tu, ma
+    vid.v v16
+    vadd.vi v16, v16, 1
+    vfcvt.f.x.v v10, v16
+    vadd.vi v16, v16, 4
+    vfcvt.f.x.v v12, v16
+    vsetivli t0, 8, e64, m4, tu, ma
+    vid.v v16
+    vadd.vi v16, v16, 3
+    vfcvt.f.x.v v8, v16
+    vsetivli t0, 8, e32, m2, tu, ma
+    li s0, 0; vfwmacc.vv v8, v8, v12;               li t1, 2; bne s0, t1, fail
+    li s0, 0; vfwmacc.vv v8, v12, v8;               li t1, 2; bne s0, t1, fail
+    li s0, 0; vfwmacc.vv v8, v10, v12;              bnez s0, fail
+    li s0, 0; vfwmacc.vv v8, v12, v10;              bnez s0, fail
+    li s0, 0; vfwmacc.vv v8, v10, v10;              bnez s0, fail
+    vsetivli t0, 16, e32, m4, tu, ma
+    vid.v v20
+    vadd.vi v20, v20, 1
+    vfcvt.f.x.v v12, v20
+    vadd.vi v20, v20, 5
+    vfcvt.f.x.v v16, v20
+    vsetivli t0, 16, e64, m8, tu, ma
+    vid.v v24
+    vadd.vi v24, v24, 2
+    vfcvt.f.x.v v8, v24
+    vsetivli t0, 16, e32, m4, tu, ma
+    li s0, 0; vfwmacc.vv v8, v12, v16;              bnez s0, fail
+    li s0, 0; vfwmacc.vv v8, v16, v12;              bnez s0, fail
+    li s0, 0; vfwmacc.vv v8, v12, v12;              bnez s0, fail
+    # Restore e32, m1
+    vsetivli t0, 2, e32, m1, ta, ma
     # Widening at fractional LMUL (mf2): any overlap traps
     vsetivli t0, 2, e32, mf2, ta, ma
     li s0, 0; vwadd.vv v2, v2, v4;                  li t1, 2; bne s0, t1, fail
@@ -236,6 +323,27 @@ _start:
     li s0, 0; vfadd.vv v0, v2, v4, v0.t;            li t1, 2; bne s0, t1, fail
     li s0, 0; vmseq.vv v0, v2, v4, v0.t;            bnez s0, fail
     li s0, 0; vmadc.vvm v0, v2, v4, v0;             bnez s0, fail
+    # RVV 1.0 Section 5.3: masked vector stores with vs3=v0 succeed and write exact memory;
+    # masked vector loads into vd=v0 trap mcause=2 (verified against Spike and Sail).
+    vsetivli t0, 8, e8, m1, ta, ma
+    li t3, 0x5a
+    vmv.v.x v0, t3
+    li t3, 0x3c
+    vmv.v.x v1, t3
+    sd zero, 0(a0)
+    sd zero, 8(a0)
+    li s0, 0; vle8.v v0, (a0), v0.t;                li t1, 2; bne s0, t1, fail
+    li s0, 0; vle32.v v0, (a0), v0.t;               li t1, 2; bne s0, t1, fail
+    li s0, 0; vlseg2e8.v v0, (a0), v0.t;            li t1, 2; bne s0, t1, fail
+    li s0, 0; vse8.v v0, (a0), v0.t;                bnez s0, fail
+    ld t2, 0(a0)
+    li t3, 0x005a005a5a005a00
+    bne t2, t3, fail
+    sd zero, 0(a0)
+    sd zero, 8(a0)
+    li s0, 0; vsseg2e8.v v0, (a0), v0.t;            bnez s0, fail
+    vsetivli t0, 2, e32, m1, ta, ma
+    li s0, 0; vse32.v v0, (a0), v0.t;               bnez s0, fail
     # Segment emul * nf > 8 and unaligned segment vd
     vsetivli t0, 2, e32, m4, ta, ma
     li s0, 0; vlseg3e32.v v4, (a0);                 li t1, 2; bne s0, t1, fail

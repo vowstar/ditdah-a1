@@ -293,6 +293,11 @@ object DitDahA1CoreFormal:
           val sec = second.get
           DitDahA1Formal.coverActive(popped & sec, "fetch_fastc_cover_second_pop")
           DitDahA1Formal.coverActive(io.output.valid & io.output.bits.fault & sec, "fetch_fastc_cover_second_fault")
+          DitDahA1Formal.coverActive(flush & sec, "fetch_fastc_cover_flush_with_second")
+      if wideC then
+        DitDahA1Formal.cover(parameter):
+          val parcelOnly = io.parcelMode.get & !second.get
+          DitDahA1Formal.coverActive(parcelOnly & io.output.valid & io.output.bits.fault, "fetch_widec_cover_parcel_fault")
 
   def frontend(
     parameter: DitDahA1Parameter,
@@ -338,17 +343,27 @@ object DitDahA1CoreFormal:
   ): Unit =
     if parameter.enableC && parameter.fetchWords > 1 then
       val words = parameter.frontendMaxPackets
-      if parameter.enableTranslation && parameter.fastFetchLocal then
+      if parameter.enableTranslation then
         DitDahA1Formal.assume(parameter):
           val t = io.translation.get
+          val pendingXlatOff = RegInit(0.U(12))
+          val xlatReqFire = t.request.valid & t.request.ready
+          when(xlatReqFire) { pendingXlatOff := t.request.bits.address.asBits.bits(11, 0).asUInt }
+          val expectedOff = xlatReqFire.?(t.request.bits.address.asBits.bits(11, 0).asUInt, pendingXlatOff)
           DitDahA1Formal.assumeActive(
-            flush | (t.request.ready === io.translationLocalReady.get),
-            "frontend_assume_trans_local_ready"
+            !(t.response.valid & !t.response.bits.fault) |
+              (t.response.bits.address.asBits.bits(11, 0).asUInt === expectedOff),
+            "frontend_assume_trans_preserves_page_offset"
           )
-          DitDahA1Formal.assumeActive(
-            flush | !t.request.valid | (t.response.valid === io.translationLocalResponseValid.get),
-            "frontend_assume_trans_local_resp"
-          )
+          if parameter.fastFetchLocal then
+            DitDahA1Formal.assumeActive(
+              flush | (t.request.ready === io.translationLocalReady.get),
+              "frontend_assume_trans_local_ready"
+            )
+            DitDahA1Formal.assumeActive(
+              flush | !t.request.valid | (t.response.valid === io.translationLocalResponseValid.get),
+              "frontend_assume_trans_local_resp"
+            )
       DitDahA1Formal.safety(parameter):
         val prevFlush = RegInit(false.B)
         val prevPredStop = RegInit(false.B)
@@ -558,11 +573,140 @@ object DitDahA1CoreFormal:
     stimeExpiredReg: Option[Referable[Bool]],
     virtualTimer: Referable[Bool],
     vstimeExpiredReg: Option[Referable[Bool]],
-    hvip: Option[Referable[UInt]]
+    hvip: Option[Referable[UInt]],
+    mideleg: Option[Referable[UInt]] = None
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
+    if parameter.enableSupervisorMode && parameter.enableHypervisorMode then
+      mideleg.foreach { mid =>
+        DitDahA1Formal.safety(parameter):
+          val midBits = mid.asBits
+          val justReset = RegInit(true.B)
+          justReset := false.B
+          val prevWriteZeroSgei = RegInit(false.B)
+          prevWriteZeroSgei := io.write & (writeAddress === 0x303.U(12)) & !io.writeData.asBits.bit(12)
+          DitDahA1Formal.assertActive(midBits.bit(12), "csr_mideleg_sgei_hardwired")
+          DitDahA1Formal.assertActive(
+            (midBits.bits(13, 0) & 0x1444.B(14)) === 0x1444.B(14),
+            "csr_mideleg_hv_bits_hardwired"
+          )
+          DitDahA1Formal.assertActive(
+            !justReset | (mid === 0x1444.U(64)),
+            "csr_mideleg_reset_value"
+          )
+          DitDahA1Formal.assertActive(
+            !prevWriteZeroSgei | midBits.bit(12),
+            "csr_mideleg_sgei_survives_write_zero"
+          )
+          DitDahA1Formal.assertActive(
+            !(readAddress === 0x303.U(12)) | ((io.readData.asBits.bits(13, 0) & 0x1444.B(14)) === 0x1444.B(14)),
+            "csr_mideleg_read_sgei_one"
+          )
+          DitDahA1Formal.assertActive(
+            (io.privilege === 0.U(2)) | (io.privilege === 1.U(2)) | (io.privilege === 3.U(2)),
+            "csr_hv_privilege_legal"
+          )
+          DitDahA1Formal.assertActive(
+            !io.virtualMode.get | (io.privilege =/= 3.U(2)),
+            "csr_hv_no_virtual_machine"
+          )
+          DitDahA1Formal.assertActive(
+            !(readAddress === 0x602.U(12)) | ((io.readData.asBits & (~0xcb1ff.B(64))) === 0.B(64)),
+            "csr_hv_hedeleg_read_warl"
+          )
+          DitDahA1Formal.assertActive(
+            !(readAddress === 0x603.U(12)) | ((io.readData.asBits & (~0x444.B(64))) === 0.B(64)),
+            "csr_hv_hideleg_read_warl"
+          )
+        DitDahA1Formal.cover(parameter):
+          val justReset = RegInit(true.B)
+          justReset := false.B
+          val prevWriteZeroSgei = RegInit(false.B)
+          prevWriteZeroSgei := io.write & (writeAddress === 0x303.U(12)) & !io.writeData.asBits.bit(12)
+          DitDahA1Formal.coverActive(
+            justReset & (readAddress === 0x303.U(12)) & io.readData.asBits.bit(12),
+            "csr_cover_mideleg_sgei_reset_read"
+          )
+          DitDahA1Formal.coverActive(
+            prevWriteZeroSgei & (readAddress === 0x303.U(12)) & io.readData.asBits.bit(12),
+            "csr_cover_mideleg_sgei_after_write_zero"
+          )
+          DitDahA1Formal.coverActive(
+            io.write & (writeAddress === 0x303.U(12)) & (io.writeData === 0.U(64)),
+            "csr_cover_mideleg_write_all_zero"
+          )
+          DitDahA1Formal.coverActive(
+            io.virtualMode.get & (io.privilege === 1.U(2)),
+            "csr_cover_hv_virtual_supervisor"
+          )
+      }
+    if parameter.enableVector then
+      DitDahA1Formal.safety(parameter):
+        val vport = io.vector.get
+        val vMode = io.virtualMode.getOrElse(false.B)
+        val isMstatusRead = (io.readAddress === 0x300.U(12)) & (io.privilege === 3.U(2)) & !vMode
+        val isVecCsr = (io.readAddress === 0x008.U(12)) | (io.readAddress === 0x009.U(12)) |
+          (io.readAddress === 0x00a.U(12)) | (io.readAddress === 0x00f.U(12)) |
+          (io.readAddress === 0xc20.U(12)) | (io.readAddress === 0xc21.U(12)) |
+          (io.readAddress === 0xc22.U(12))
+        val isRoVecWrite = io.write & !(vport.update.valid & vport.update.writeVtypeVl) &
+          ((writeAddress === 0xc20.U(12)) | (writeAddress === 0xc21.U(12)) | (writeAddress === 0xc22.U(12)))
+        val prevRoVecWrite = RegInit(false.B)
+        val prevVl = RegInit(0.U(parameter.vectorVlBits))
+        val prevVtype = RegInit((BigInt(1) << 63).U(64))
+        prevRoVecWrite := isRoVecWrite
+        prevVl := vport.view.vl
+        prevVtype := vport.view.vtype
+        DitDahA1Formal.assertActive(
+          vport.view.vlenb === parameter.vectorVlenBytes.U(16),
+          "csr_vec_vlenb_const"
+        )
+        DitDahA1Formal.assertActive(
+          !(isMstatusRead & (io.readData.asBits.bits(10, 9) === 0.B(2))) | !vport.view.vectorEnabled,
+          "csr_vec_mstatus_vs_off_disables"
+        )
+        DitDahA1Formal.assertActive(
+          !isMstatusRead | (io.readData.asBits.bit(63) ===
+            ((io.readData.asBits.bits(14, 13) === 3.B(2)) | (io.readData.asBits.bits(10, 9) === 3.B(2)))),
+          "csr_vec_mstatus_sd_exact"
+        )
+        if parameter.enableHypervisorMode then
+          val isVsstatusRead = (io.readAddress === 0x200.U(12)) & (io.privilege === 3.U(2)) & !vMode
+          DitDahA1Formal.assertActive(
+            !isVsstatusRead | (io.readData.asBits.bit(63) ===
+              ((io.readData.asBits.bits(14, 13) === 3.B(2)) | (io.readData.asBits.bits(10, 9) === 3.B(2)))),
+            "csr_vec_vsstatus_sd_exact"
+          )
+        DitDahA1Formal.assertActive(
+          !(isVecCsr & !vport.view.vectorEnabled) | !io.legal,
+          "csr_vec_disabled_rejects_vec_csrs"
+        )
+        DitDahA1Formal.assertActive(
+          !prevRoVecWrite | ((vport.view.vl === prevVl) & (vport.view.vtype === prevVtype)),
+          "csr_vec_ro_write_preserves_vl_vtype"
+        )
+      DitDahA1Formal.cover(parameter):
+        val vport = io.vector.get
+        val vMode = io.virtualMode.getOrElse(false.B)
+        val isRoVecWrite = io.write & !(vport.update.valid & vport.update.writeVtypeVl) &
+          ((writeAddress === 0xc20.U(12)) | (writeAddress === 0xc21.U(12)) | (writeAddress === 0xc22.U(12)))
+        val prevRoVecWrite = RegInit(false.B)
+        prevRoVecWrite := isRoVecWrite
+        DitDahA1Formal.coverActive(
+          (io.readAddress === 0x300.U(12)) & (io.privilege === 3.U(2)) & !vMode &
+            io.readData.asBits.bit(63) & (io.readData.asBits.bits(10, 9) === 3.B(2)),
+          "csr_cover_vec_mstatus_sd_vs_dirty"
+        )
+        DitDahA1Formal.coverActive(
+          (io.readAddress === 0xc20.U(12)) & !vport.view.vectorEnabled & !io.legal,
+          "csr_cover_vec_disabled_illegal"
+        )
+        DitDahA1Formal.coverActive(
+          prevRoVecWrite & vport.view.vectorEnabled,
+          "csr_cover_vec_ro_write_ignored"
+        )
     if parameter.enableInterrupts && parameter.enableSupervisorMode && parameter.enableSstc then
       val stimeReg = stimeExpiredReg.get
       val stceEn = stce.get

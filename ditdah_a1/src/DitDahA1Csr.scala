@@ -1134,7 +1134,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       irqPendingWire, readAddress, writeAddress,
       stce, hstce, guestTimerEnabled,
       stimeExpiredWire, stimeExpiredRegWire,
-      virtualTimerWire, vstimeExpiredRegWire, hvip
+      virtualTimerWire, vstimeExpiredRegWire, hvip,
+      mideleg
     )
     DitDahA1RasFormal.smrnmiCsr(
       parameter, io, nmieReg.getOrElse(true.B), mnppReg.getOrElse(3.U(2)), mnpvReg.getOrElse(false.B),

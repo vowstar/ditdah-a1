@@ -1224,6 +1224,26 @@ def build_core_e2e_program():
         expected_qwords.append((RES_BASE + slot * 8, sum((exp_m2[4 * w + k] << (16 * k)) for k in range(4)), f"vfmacc.h.m2.w{w}"))
         slot += 1
 
+    # vfwmaccbf16.vv v16, v17, v17 (legal upper-half overlap vs1==vs2==vd+LMUL -> exact FP32 result, no trap!)
+    emit(enc_vsetivli(0, 8, 0xD1))  # e32, m2 to load v16..v17 = acc_w
+    emit(enc_i(0x220, 27, 0, 10, 0x13)); emit(enc_vle(16, 10, 6))
+    emit(enc_vsetivli(0, 8, 0xC8))  # e16, m1
+    emit(enc_i(0, 0, 0, 20, 0x13))  # x20 = 0 (trap cause)
+    set_frm(0)
+    emit(enc_v(0x3B, 1, 17, 17, 1, 16))  # vfwmaccbf16.vv v16, v17, v17
+    store_res(20, slot, 0, "legal_bf16_wma_upper_overlap_no_trap"); slot += 1
+    emit(enc_vsetivli(0, 8, 0xD1))  # e32, m2 to store v16..v17
+    emit(enc_i(slot * 8, 29, 0, 11, 0x13)); emit(enc_vse(16, 11, 6))
+    v17_bf = [(acc_w[4 + (i // 2)] >> (16 * (i % 2))) & 0xFFFF for i in range(8)]
+    exp_wma_ov = []
+    for i in range(8):
+        s32, _ = fp_convert(FMT_BF16, FMT_FP32, v17_bf[i], 0)
+        r32, _ = fp_fma(FMT_FP32, s32, s32, acc_w[i], 0)
+        exp_wma_ov.append(r32)
+    for w in range(4):
+        expected_qwords.append((RES_BASE + slot * 8, (exp_wma_ov[2 * w + 1] << 32) | exp_wma_ov[2 * w], f"vfwmaccbf16.vv.upper_ov.w{w}"))
+        slot += 1
+
     # --- 5. Negative-control illegal-instruction trap checks (each MUST trap with mcause == 2) ---
     # 5a. vfwcvtbf16.f.f.v at SEW=32
     emit(enc_vsetivli(0, 4, 0xD0))        # e32, m1
@@ -1240,6 +1260,11 @@ def build_core_e2e_program():
     emit(enc_i(0, 0, 0, 20, 0x13))
     emit(enc_v(0x3B, 0, 2, 3, 1, 0))      # vm=0, vd=v0 -> illegal
     store_res(20, slot, 2, "illegal_bf16_wma_masked_v0_trap"); slot += 1
+    # 5c2. vfwmaccbf16.vv with lower-half overlap vs1==vd (illegal)
+    emit(enc_vsetivli(0, 4, 0xC8))        # e16, m1
+    emit(enc_i(0, 0, 0, 20, 0x13))
+    emit(enc_v(0x3B, 1, 9, 16, 1, 16))    # vs1=16 == vd=16 -> illegal
+    store_res(20, slot, 2, "illegal_bf16_wma_lower_overlap_trap"); slot += 1
     # 5d. Vector FP op with reserved dynamic frm=5
     set_frm(5)
     emit(enc_i(0, 0, 0, 20, 0x13))

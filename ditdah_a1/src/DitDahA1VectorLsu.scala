@@ -219,7 +219,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val vdNoWrap = vdEnd <= 32.U(7)
     val vdAligned = regGroupAligned(vd, dataEmulLog2)
     val vs2Aligned = regGroupAligned(vs2, emulEncLog2)
-    val maskNoOverlap = vm | (vd =/= 0.U(5))
+    val maskNoOverlap = isStore | vm | (vd =/= 0.U(5))
 
     val vs2End = ((0.B(2) ## vs2.asBits).asUInt + (0.B(3) ## idxEmulRegs.asBits).asUInt).asBits.bits(6, 0).asUInt
     val vdExt = (0.B(2) ## vd.asBits).asUInt
@@ -2920,7 +2920,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       flushed, fragChecking, laActive, fastRespBypass, reqBuf, respBuf,
       fastLdValid, fastStValid, fastBurstActive, fastSplitRem, fastSplitHitReady, fastSplitHit,
       fastLaunchPending, splitBeat1Sent, splitRdSent, splitRdGot, splitDraining,
-      vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive, fastLaunchGo
+      vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive, fastLaunchGo,
+      elemActive, wideBasePa
     )
 
   private def wireFlushAndFormal(
@@ -2974,7 +2975,9 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     vtlbRoStoreHit: Referable[Bool],
     vtlbCrossPrivHit: Referable[Bool],
     vtlbRefillOk: Referable[Bool],
-    fastLaunchGo: Referable[Bool]
+    fastLaunchGo: Referable[Bool],
+    elemActive: Referable[Bool],
+    wideBasePa: Referable[UInt]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -3037,5 +3040,6 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       wStreamLastFire, reqBuf.isStore, respBuf.setVsDirty, groupRead.getOrElse(false.B),
       anyFastTlbValid, splitDraining,
       vtlbFlush, anyVtlbValid, vtlbPageHit, vtlbRoStoreHit, vtlbCrossPrivHit, vtlbRefillOk,
-      fastLaunchGo, anyFastSplitValid
+      fastLaunchGo, anyFastSplitValid,
+      state, reqBuf, elemActive, flushed, wideBeatFault, wideBasePa
     )

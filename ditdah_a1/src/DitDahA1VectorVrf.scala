@@ -133,3 +133,5 @@ object DitDahA1VectorVrf extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       lanePort.v0Mask := v0Bytes(l % vlenBytes)
 
     io.v0Full := v0Bytes.reverse.map(_.asBits).reduce(_ ## _).asUInt
+
+    DitDahA1VectorFormal.vectorVrf(parameter, io)
