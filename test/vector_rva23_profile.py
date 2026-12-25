@@ -1809,6 +1809,22 @@ _start:
     li t0, 0x0f
     csrw pmpcfg0, t0
 
+    # Verify mideleg read-only-1 bits under H-ext (SGEI/VSEI/VSTI/VSSI = 0x1444)
+    csrr t0, mideleg
+    li t1, 0x1444
+    bne t0, t1, m_fail
+    csrw mideleg, zero
+    csrr t0, mideleg
+    bne t0, t1, m_fail
+    li t0, -1
+    csrw mideleg, t0
+    csrr t0, mideleg
+    li t2, 0x3666
+    bne t0, t2, m_fail
+    csrw mideleg, zero
+    csrr t0, mideleg
+    bne t0, t1, m_fail
+
     # Delegate VU ecall (8), VS ecall (10), guest page faults (20,21,23), virtual instruction (22) to HS-mode
     # Keep illegal instruction (2) in M-mode so M-mode distinguishes cause=2 vs HS-mode cause=22!
     li t0, (1 << 8) | (1 << 10) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23)

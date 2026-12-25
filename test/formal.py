@@ -5307,7 +5307,7 @@ def hypervisor_csr_case(parameters, source):
       assert(privilege==0 || privilege==1 || privilege==3);
       assert(status[12:11]!=2 && (!virtualMode || privilege!=3));
       assert((vsstatus & ~64'hc0122)==0 && (hedeleg & ~64'hcb1ff)==0 && (hideleg & ~64'h444)==0);
-      assert((mideleg & 64'h444)==64'h444);
+      assert((mideleg & 64'h1444)==64'h1444);
       assert(dataPrivilege==(privilege==3 && status[17] ? status[12:11] : privilege));
       assert(dataVirtualMode==(virtualMode || (privilege==3 && status[17] && status[12:11]!=3 && status[39])));
       assert(guestPrivilege==(hstatus[8] ? 1 : 0));

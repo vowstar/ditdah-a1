@@ -580,7 +580,7 @@ class Model:
             self.csrs.update({address: 0 for address in (0x200, 0x204, 0x205, 0x240, 0x241, 0x242, 0x243, 0x244,
                 0x280, 0x600, 0x602, 0x603, 0x604, 0x605, 0x606, 0x607, 0x60a, 0x643, 0x644, 0x645, 0x64a, 0x680, 0xe12, 0x34a, 0x34b,
                 *range(0x10c, 0x110), *range(0x30c, 0x310), *range(0x60c, 0x610))})
-            self.csrs[0x303] = 0x444
+            self.csrs[0x303] = 0x1444
         self.csrs[0x300] = 2 << 32 if self._enable_u else 0x1800
         if self._enable_s:
             self.csrs[0x300] |= 2 << 34
@@ -1011,7 +1011,7 @@ class Model:
             mask = (3 << 32) | 0x122 | (0xc0000 if self._paged_va else 0) | ((1 << 19) if self._enable_ssnpm else 0)
             return (csrs[0x300] & mask) | (self.fp_state << 13) | ((1 << 63) if self.fp_state == 3 else 0)
         if address in (0x104, 0x144):
-            return self.read_csr(address + 0x200) & csrs[0x303] & (~0x444 if self._enable_h else MASK)
+            return self.read_csr(address + 0x200) & csrs[0x303] & (~0x1444 if self._enable_h else MASK)
         if address in (0x604, 0x644):
             return self.read_csr(address - 0x300) & 0x444
         if address in (0x204, 0x244):
@@ -1124,7 +1124,7 @@ class Model:
         elif address in (0x302, 0x303):
             self.csrs[address] = value & (((0xb3ff if self.config.get('virtualAddressBits') in (39, 48) else 0x3ff) | (0xf00400 if self.config.get('enableHypervisorMode') else 0)) if address == 0x302 else 0x222 | (0x2000 if self.config.get('hpmCounters') else 0))
             if address == 0x303 and self.config.get('enableHypervisorMode'):
-                self.csrs[address] |= 0x444
+                self.csrs[address] |= 0x1444
         elif address == 0x680:
             mode = value >> 60
             root = value & ((1 << (self.config['physicalAddressBits'] - 12)) - 1) & ~3
@@ -1140,7 +1140,7 @@ class Model:
         elif address == 0x304 and self.config.get('enableInterrupts', False):
             self.csrs[address] = value & ((0xaaa if self.config.get('enableSupervisorMode') else 0x888) | (0x444 if self.config.get('enableHypervisorMode') else 0) | (0x2000 if self.config.get('hpmCounters') else 0))
         elif address == 0x104:
-            mask = self.csrs[0x303] & (~0x444 if self.config.get('enableHypervisorMode') else MASK)
+            mask = self.csrs[0x303] & (~0x1444 if self.config.get('enableHypervisorMode') else MASK)
             self.csrs[0x304] = (self.csrs[0x304] & ~mask) | (value & mask)
         elif address in (0x204, 0x604):
             mask = self.csrs[0x603] if address == 0x204 else 0x444

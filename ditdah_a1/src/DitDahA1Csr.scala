@@ -567,7 +567,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         when(readAddress === address.U(12)) { io.readData := value.?(0x3000.U(64), 0.U(64)); implementedLegal := true.B }
         when(io.write & (writeAddress === address.U(12))) { value := io.writeData === 0x3000.U(64) }
     val medeleg = Option.when(parameter.enableSupervisorMode)(RegInit(0.U(64)))
-    val mideleg = Option.when(parameter.enableSupervisorMode)(RegInit((if parameter.enableHypervisorMode then 0x444 else 0).U(64)))
+    val mideleg = Option.when(parameter.enableSupervisorMode)(RegInit((if parameter.enableHypervisorMode then 0x1444 else 0).U(64)))
     val stvec = Option.when(parameter.enableSupervisorMode)(RegInit(0.U(64)))
     val sscratch = Option.when(parameter.enableSupervisorMode)(RegInit(0.U(64)))
     val sepc = Option.when(parameter.enableSupervisorMode)(RegInit(0.U(64)))
@@ -707,7 +707,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       }
       Seq((0x302, medeleg.get, (if parameter.enableTranslation then 0xb3ff else 0x3ff) | (if parameter.enableHypervisorMode then 0xf00400 else 0)),
           (0x303, mideleg.get, 0x222 | (if parameter.hpmCounters > 0 then 0x2000 else 0))).foreach { case (address, register, mask) =>
-        val fixed = if address == 0x303 && parameter.enableHypervisorMode then 0x444 else 0
+        val fixed = if address == 0x303 && parameter.enableHypervisorMode then 0x1444 else 0
         when(readAddress === address.U(12)) { io.readData := (register.asBits | fixed.B(64)).asUInt; implementedLegal := true.B }
         when(io.write & (writeAddress === address.U(12))) { register := ((io.writeData.asBits & mask.B(64)) | fixed.B(64)).asUInt }
       }
@@ -937,7 +937,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       vstimeExpiredRegWire.foreach(_ := vstimeExpiredReg.get)
       val pendingRmw = (pending.bits(13, 10) ## mipSwSeipWire.asBits ## pending.bits(8, 0)).asUInt
       val mask = if parameter.enableSupervisorMode then mideleg.get.asBits.bits(13, 0) else 0.B(14)
-      val supervisorCsrMask = mask & (if parameter.enableHypervisorMode then 0x3bbb.B(14) else 0x3fff.B(14))
+      val supervisorCsrMask = mask & (if parameter.enableHypervisorMode then 0x2bbb.B(14) else 0x3fff.B(14))
       val active = enables.asBits & irqPending
       val machinePending = active & (mask ^ 0x3fff.B(14))
       val guestMask = hideleg.getOrElse(0.U(64)).asBits.bits(13, 0)

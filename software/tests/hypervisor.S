@@ -402,8 +402,24 @@ main:
     csrc mstatus, t0
     li t0, (0x70b524 | (DITDAH_SSNPM * 0x800080))
     csrw medeleg, t0
-    li t0, 0x444
+    csrr t0, mideleg
+    li t1, 0x1444
+    bne t0, t1, .Lfail
+    csrw mideleg, zero
+    csrr t0, mideleg
+    bne t0, t1, .Lfail
+    li t0, -1
     csrw mideleg, t0
+    csrr t0, mideleg
+#if DITDAH_HPM_COUNTERS
+    li t2, 0x3666
+#else
+    li t2, 0x1666
+#endif
+    bne t0, t2, .Lfail
+    csrw mideleg, zero
+    csrr t0, mideleg
+    bne t0, t1, .Lfail
     li t0, 256
     csrw 0x602, t0
     li t0, 93
