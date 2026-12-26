@@ -574,7 +574,9 @@ object DitDahA1CoreFormal:
     virtualTimer: Referable[Bool],
     vstimeExpiredReg: Option[Referable[Bool]],
     hvip: Option[Referable[UInt]],
-    mideleg: Option[Referable[UInt]] = None
+    mideleg: Option[Referable[UInt]] = None,
+    satp: Option[Referable[UInt]] = None,
+    vsatp: Option[Referable[UInt]] = None
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -752,13 +754,129 @@ object DitDahA1CoreFormal:
     hgatp.foreach { h =>
       val sv48 = parameter.virtualAddressBits == 48
       DitDahA1Formal.safety(parameter):
+        val wMode = io.writeData.asBits.bits(63, 60)
+        val wSupported = (wMode === 8.B(4)) | (if sv48 then (wMode === 9.B(4)) else false.B)
+        val wUnsupported = (wMode =/= 0.B(4)) & !wSupported
         val mode = h.asBits.bits(63, 60)
         val legalMode = (mode === 0.B(4)) | (mode === 8.B(4)) | (if sv48 then (mode === 9.B(4)) else false.B)
+        val prevHgatp = RegInit(0.U(64))
+        val prevUnsupportedWr = RegInit(false.B)
+        val prevBareWr = RegInit(false.B)
+        prevHgatp := h
+        prevUnsupportedWr := io.write & (writeAddress === 0x680.U(12)) & wUnsupported
+        prevBareWr := io.write & (writeAddress === 0x680.U(12)) & (wMode === 0.B(4))
         DitDahA1Formal.assertActive(legalMode, "csr_hgatp_legal_mode")
         DitDahA1Formal.assertActive((mode =/= 0.B(4)) | (h === 0.U(64)), "csr_hgatp_bare_zero")
         DitDahA1Formal.assertActive(h.asBits.bits(59, 44) === 0.B(16), "csr_hgatp_vmid_zero")
         DitDahA1Formal.assertActive(h.asBits.bits(1, 0) === 0.B(2), "csr_hgatp_16k_aligned")
+        DitDahA1Formal.assertActive(!prevUnsupportedWr | (h === prevHgatp), "csr_hgatp_unsupported_mode_no_effect")
+        DitDahA1Formal.assertActive(!prevBareWr | (h === 0.U(64)), "csr_hgatp_bare_write_clears")
+      DitDahA1Formal.cover(parameter):
+        val wMode = io.writeData.asBits.bits(63, 60)
+        val wSupported = (wMode === 8.B(4)) | (if sv48 then (wMode === 9.B(4)) else false.B)
+        val wUnsupported = (wMode =/= 0.B(4)) & !wSupported
+        val prevHgatp = RegInit(0.U(64))
+        val prevUnsupportedWr = RegInit(false.B)
+        prevHgatp := h
+        prevUnsupportedWr := io.write & (writeAddress === 0x680.U(12)) & wUnsupported
+        DitDahA1Formal.coverActive(
+          prevUnsupportedWr & (prevHgatp === 0.U(64)) & (h === 0.U(64)),
+          "csr_cover_hgatp_unsupported_from_bare"
+        )
+        DitDahA1Formal.coverActive(
+          prevUnsupportedWr & (prevHgatp.asBits.bits(63, 60) =/= 0.B(4)) & (h === prevHgatp),
+          "csr_cover_hgatp_unsupported_from_paged"
+        )
     }
+    if parameter.enableTranslation then
+      val sv48 = parameter.virtualAddressBits == 48
+      satp.foreach { s =>
+        DitDahA1Formal.safety(parameter):
+          val wMode = io.writeData.asBits.bits(63, 60)
+          val wSupported = (wMode === 8.B(4)) | (if sv48 then (wMode === 9.B(4)) else false.B)
+          val wUnsupported = (wMode =/= 0.B(4)) & !wSupported
+          val sMode = s.asBits.bits(63, 60)
+          val legalMode = (sMode === 0.B(4)) | (sMode === 8.B(4)) | (if sv48 then (sMode === 9.B(4)) else false.B)
+          val prevSatp = RegInit(0.U(64))
+          val prevUnsupportedWr = RegInit(false.B)
+          prevSatp := s
+          prevUnsupportedWr := io.write & (writeAddress === 0x180.U(12)) & wUnsupported
+          DitDahA1Formal.assertActive(legalMode, "csr_satp_legal_mode")
+          DitDahA1Formal.assertActive((sMode =/= 0.B(4)) | (s === 0.U(64)), "csr_satp_bare_zero")
+          DitDahA1Formal.assertActive(!prevUnsupportedWr | (s === prevSatp), "csr_satp_unsupported_mode_no_effect")
+        DitDahA1Formal.cover(parameter):
+          val wMode = io.writeData.asBits.bits(63, 60)
+          val wSupported = (wMode === 8.B(4)) | (if sv48 then (wMode === 9.B(4)) else false.B)
+          val wUnsupported = (wMode =/= 0.B(4)) & !wSupported
+          val prevSatp = RegInit(0.U(64))
+          val prevUnsupportedWr = RegInit(false.B)
+          prevSatp := s
+          prevUnsupportedWr := io.write & (writeAddress === 0x180.U(12)) & wUnsupported
+          DitDahA1Formal.coverActive(
+            prevUnsupportedWr & (prevSatp.asBits.bits(63, 60) =/= 0.B(4)) & (s === prevSatp),
+            "csr_cover_satp_unsupported_from_paged"
+          )
+      }
+      vsatp.foreach { vs =>
+        DitDahA1Formal.safety(parameter):
+          val wMode = io.writeData.asBits.bits(63, 60)
+          val wSupported = (wMode === 8.B(4)) | (if sv48 then (wMode === 9.B(4)) else false.B)
+          val wUnsupported = (wMode =/= 0.B(4)) & !wSupported
+          val vsMode = vs.asBits.bits(63, 60)
+          val legalMode = (vsMode === 0.B(4)) | (vsMode === 8.B(4)) | (if sv48 then (vsMode === 9.B(4)) else false.B)
+          val prevVsatp = RegInit(0.U(64))
+          val prevDirectUnsupportedWr = RegInit(false.B)
+          val prevVirtualUnsupportedWr = RegInit(false.B)
+          val prevBareWr = RegInit(false.B)
+          val vMode = io.virtualMode.get
+          prevVsatp := vs
+          prevDirectUnsupportedWr := io.write & !vMode & (io.writeAddress === 0x280.U(12)) & wUnsupported
+          prevVirtualUnsupportedWr := io.write & vMode & (io.writeAddress === 0x180.U(12)) & wUnsupported
+          prevBareWr := io.write & (writeAddress === 0x280.U(12)) & (wMode === 0.B(4))
+          DitDahA1Formal.assertActive(legalMode, "csr_vsatp_legal_mode")
+          DitDahA1Formal.assertActive((vsMode =/= 0.B(4)) | (vs === 0.U(64)), "csr_vsatp_bare_zero")
+          if parameter.asidBits < 16 then
+            DitDahA1Formal.assertActive(
+              vs.asBits.bits(59, 44 + parameter.asidBits) === 0.B(16 - parameter.asidBits),
+              "csr_vsatp_asid_warl"
+            )
+          DitDahA1Formal.assertActive(
+            !prevDirectUnsupportedWr | (vs === prevVsatp),
+            "csr_vsatp_direct_unsupported_mode_no_effect"
+          )
+          DitDahA1Formal.assertActive(
+            !prevVirtualUnsupportedWr | (vs === prevVsatp),
+            "csr_vsatp_virtual_unsupported_mode_no_effect"
+          )
+          DitDahA1Formal.assertActive(!prevBareWr | (vs === 0.U(64)), "csr_vsatp_bare_write_clears")
+        DitDahA1Formal.cover(parameter):
+          val wMode = io.writeData.asBits.bits(63, 60)
+          val wSupported = (wMode === 8.B(4)) | (if sv48 then (wMode === 9.B(4)) else false.B)
+          val wUnsupported = (wMode =/= 0.B(4)) & !wSupported
+          val prevVsatp = RegInit(0.U(64))
+          val prevDirectUnsupportedWr = RegInit(false.B)
+          val prevVirtualUnsupportedWr = RegInit(false.B)
+          val vMode = io.virtualMode.get
+          prevVsatp := vs
+          prevDirectUnsupportedWr := io.write & !vMode & (io.writeAddress === 0x280.U(12)) & wUnsupported
+          prevVirtualUnsupportedWr := io.write & vMode & (io.writeAddress === 0x180.U(12)) & wUnsupported
+          DitDahA1Formal.coverActive(
+            prevDirectUnsupportedWr & (prevVsatp === 0.U(64)) & (vs === 0.U(64)),
+            "csr_cover_vsatp_direct_unsupported_from_bare"
+          )
+          DitDahA1Formal.coverActive(
+            prevDirectUnsupportedWr & (prevVsatp.asBits.bits(63, 60) =/= 0.B(4)) & (vs === prevVsatp),
+            "csr_cover_vsatp_direct_unsupported_from_paged"
+          )
+          DitDahA1Formal.coverActive(
+            prevVirtualUnsupportedWr & (prevVsatp === 0.U(64)) & (vs === 0.U(64)),
+            "csr_cover_vsatp_virtual_unsupported_from_bare"
+          )
+          DitDahA1Formal.coverActive(
+            prevVirtualUnsupportedWr & (prevVsatp.asBits.bits(63, 60) =/= 0.B(4)) & (vs === prevVsatp),
+            "csr_cover_vsatp_virtual_unsupported_from_paged"
+          )
+      }
     if parameter.enableSupervisorExternalInterrupt || parameter.enableAclintSswi then
       DitDahA1Formal.safety(parameter):
         io.supervisorExternal.foreach { hwSeip =>

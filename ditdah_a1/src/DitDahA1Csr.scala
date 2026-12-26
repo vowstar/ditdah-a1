@@ -325,9 +325,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val sv48 = parameter.virtualAddressBits == 48
     val rootMode = io.writeData.asBits.bits(63, 60)
     val supportedMode = if sv48 then rootMode.bits(3, 1) === 4.B(3) else rootMode === 8.B(4)
+    val storedRootMode = if sv48 then 4.B(3) ## rootMode.bit(0).asBits else 8.B(4)
     val ppnMask = (BigInt(1) << (parameter.physicalAddressBits - 12)) - 1
-    def legalRootMode(register: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
-      if sv48 then 4.B(3) ## supportedMode.?(rootMode.bit(0), register.asBits.bit(60)).asBits else 8.B(4)
     if parameter.enableHypervisorMode then
       when(readAddress === 0x60a.U(12)) {
         io.readData := (guestTimerEnabled.asBits ## (hpbmte.getOrElse(false.B) & pbmte.getOrElse(false.B)).asBits ##
@@ -338,7 +337,8 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(readAddress === 0x680.U(12)) { io.readData := hgatp.get; implementedLegal := true.B }
       when(io.write & (writeAddress === 0x680.U(12))) {
         val ppn = io.writeData.asBits.bits(43, 0) & (ppnMask & ~BigInt(3)).B(44)
-        hgatp.get := (rootMode === 0.B(4)).?(0.U(64), (legalRootMode(hgatp.get) ## 0.B(16) ## ppn).asUInt)
+        when(rootMode === 0.B(4)) { hgatp.get := 0.U(64) }
+        when(supportedMode) { hgatp.get := (storedRootMode ## 0.B(16) ## ppn).asUInt }
       }
       hpbmte.foreach { value =>
         when(io.write & (writeAddress === 0x60a.U(12))) { value := io.writeData.asBits.bit(62) & pbmte.get }
@@ -718,14 +718,13 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         for (address, register) <- Seq(0x180 -> satp.get) ++ vsatp.map(0x280 -> _) do
           when(readAddress === address.U(12)) { io.readData := register; implementedLegal := true.B }
           when(io.write & (writeAddress === address.U(12))) {
-            val directVsatp = (address == 0x280).B & !virtualMode & (io.writeAddress === 0x280.U(12))
             val ppn = io.writeData.asBits.bits(43, 0)
             val legalPpn = if address == 0x280 then ppn else ppn & ppnMask.B(44)
             when(rootMode === 0.B(4)) { register := 0.U(64) }
-            when(supportedMode | (directVsatp & (rootMode =/= 0.B(4)))) {
+            when(supportedMode) {
               val asid = if parameter.asidBits == 0 then 0.B(16) else
                 0.B(16 - parameter.asidBits) ## io.writeData.asBits.bits(43 + parameter.asidBits, 44)
-              register := (legalRootMode(register) ## asid ## legalPpn).asUInt
+              register := (storedRootMode ## asid ## legalPpn).asUInt
             }
           }
       when(io.sret) {
@@ -1135,7 +1134,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       stce, hstce, guestTimerEnabled,
       stimeExpiredWire, stimeExpiredRegWire,
       virtualTimerWire, vstimeExpiredRegWire, hvip,
-      mideleg
+      mideleg, satp, vsatp
     )
     DitDahA1RasFormal.smrnmiCsr(
       parameter, io, nmieReg.getOrElse(true.B), mnppReg.getOrElse(3.U(2)), mnpvReg.getOrElse(false.B),

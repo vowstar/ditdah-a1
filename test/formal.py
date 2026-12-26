@@ -5400,11 +5400,7 @@ def hypervisor_csr_case(parameters, source):
     for address, name in ((0x180, 'satp'), (0x280, 'vsatp'), (0x680, 'hgatp')):
         ppn_mask = host_ppn & ~3 if name == 'hgatp' else (host_ppn | (((1 << parameters.get('asidBits', 0)) - 1) << 44) if name == 'satp' else asid_ppn)
         mask = (15 << 60) | ppn_mask
-        if name == 'satp':
-            unsupported = f'translationState_{name}'
-        else:
-            unsupported = (f"(virtualMode ? translationState_{name} : ((translationState_{name} & 64'hf000000000000000) | (writeData & 64'h{ppn_mask:x})))"
-                           if name == 'vsatp' else f"((translationState_{name} & 64'hf000000000000000) | (writeData & 64'h{ppn_mask:x}))")
+        unsupported = f'translationState_{name}'
         body += f"""
   wire [63:0] hc_next_{name} = !write || hc_write_address != 12'h{address:x} ? translationState_{name} :
     writeData[63:60] == 0 ? 0 : paged_mode(writeData[63:60]) ? writeData & 64'h{mask:x} : {unsupported};
