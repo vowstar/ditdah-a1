@@ -694,6 +694,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
           case None =>
             fabric.io.data(hart) :<>= core.io.data
         core.io.snoopAlert.foreach { s => s.valid := false.B; s.lineAddr := 0.U(58) }
+        core.io.viptMiss.foreach(_ := false.B)
       else
         val cache =
           given sourcecode.Name.Machine = sourcecode.Name.Machine(s"data_cache_$hart")
@@ -726,6 +727,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         cache.io.idle.foreach(legacyCacheIdles += _)
         core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
         core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
+        core.io.viptMiss.foreach(_ := cache.io.viptMiss.get)
         fabric.io.data(hart) :<>= cache.io.downstream
         fabric.io.wb.foreach(_(hart) :<>= cache.io.wb.get)
         if parameter.dCacheWriteback && parameter.hartCount > 1 then

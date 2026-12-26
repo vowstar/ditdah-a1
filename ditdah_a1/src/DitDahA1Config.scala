@@ -109,6 +109,8 @@ object DitDahA1Config:
         "axiWriteSlots" -> parameter.axiWriteSlots,
         "enableCoherentDmaPort" -> parameter.enableCoherentDmaPort,
         "dmaMaxOutstanding" -> parameter.dmaMaxOutstanding,
+        "enableL1IPrefetch" -> parameter.enableL1IPrefetch,
+        "enableL1DPrefetch" -> parameter.enableL1DPrefetch,
         "enableL2Prefetch" -> parameter.enableL2Prefetch,
         "triggerCount" -> parameter.triggerCount,
         "enableDebugSba" -> parameter.enableDebugSba,

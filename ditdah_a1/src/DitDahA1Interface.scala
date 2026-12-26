@@ -45,6 +45,11 @@ class MemoryRequest(parameter: DitDahA1Parameter) extends Bundle:
   val atomicOperation = Aligned(UInt(5))
   val scEligible = Aligned(Bool())
   val refillSize = Aligned(UInt(3))
+class LmbWriteback extends Bundle:
+  val valid = Aligned(Bool())
+  val rd = Aligned(UInt(5))
+  val data = Aligned(UInt(64))
+  val fault = Aligned(Bool())
 class MemoryResponse(dataBits: Int = 64, countBits: Int = 0) extends Bundle:
   val data = Aligned(UInt(dataBits))
   val fault = Aligned(Bool())
@@ -432,6 +437,7 @@ class ViptHintPort extends Bundle:
 class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
   val viptHint = Option.when(parameter.enableViptFast)(Aligned(new ViptHintPort))
+  val viptMiss = Option.when(parameter.hasScoreboardLmb && parameter.enableViptFast)(Flipped(Bool()))
   val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
@@ -505,6 +511,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
   val viptHint = Option.when(parameter.enableViptFast)(Aligned(new ViptHintPort))
+  val viptMiss = Option.when(parameter.hasScoreboardLmb && parameter.enableViptFast)(Flipped(Bool()))
   val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val idle = Option.when(parameter.enableSvpbmt)(Aligned(Bool()))

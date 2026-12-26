@@ -3469,8 +3469,13 @@ def line_read_contract(parameters):
     repeat (3) begin
       check(!r_ready && ports_{port}_response_valid && !ports_{port}_response_bits_fault, "Known RID waits for prior fragments without poisoning"); tick();
     end
-    ports_{port}_response_ready = 1; repeat ({slices}) tick(); ports_{port}_response_ready = 0;
-    while (!r_ready) tick(); tick(); r_valid = 0;
+    begin bit beat_taken = 0;
+      ports_{port}_response_ready = 1;
+      repeat ({slices}) begin #1; if (r_ready) beat_taken = 1; tick(); end
+      ports_{port}_response_ready = 0; #1;
+      if (!beat_taken) begin while (!r_ready) tick(); tick(); end
+      r_valid = 0;
+    end
 '''
         body += f'''    ports_{port}_response_ready = 1;
     repeat ({slices}) begin check(ports_{port}_response_valid && !ports_{port}_response_bits_fault, "Backpressured line completes"); tick(); end
@@ -6927,7 +6932,7 @@ def hypervisor_translation_context_contract(parameters):
 
 def hypervisor_lsu_contract(parameters):
     body = ''
-    concurrent = parameters.get('loadQueueEntries', 1) == 2
+    concurrent = parameters.get('loadQueueEntries', 1) >= 2
     for word, size in ((0x6430c373, 1), (0x6830c373, 2)):
         for region in parameters['memoryRegions']:
             if int(region['size']) < 8192 or region['device']:
@@ -7497,13 +7502,13 @@ def verify(rtl, directory, modules=None):
         assert 'fpWrite' not in emitted_source('DitDahA1Backend') and 'fcsr' not in emitted_source('DitDahA1Csr'), 'Disabled floating state was emitted'
     want = (lambda n: n in modules) if modules else (lambda _n: True)
     suites = (('DitDahA1Fetch', (burst_fetch_contract(parameters) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters)) if cached else FETCH + (protection_contract(True) if enabled else '') if want('DitDahA1Fetch') and parameters.get('virtualAddressBits') not in (39, 48) and not parameters.get('enableC') else ''),
-                       ('DitDahA1Lsu', (lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
+                       ('DitDahA1Lsu', (lsu_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) >= 2 else
                         LSU.replace('SPLIT_ENABLED', str(int(parameters.get('enableMisaligned', False)))) + (lsu_reservation_contract(parameters) if parameters.get('enableA', True) else '') + (protection_contract(False) if enabled else '') + lsu_refill_contract(parameters)) if want('DitDahA1Lsu') and parameters.get('virtualAddressBits') not in (39, 48) else ''),
                        ('DitDahA1MulDiv', muldiv_contract(parameters) if want('DitDahA1MulDiv') and parameters.get('enableM', True) else ''),
                        ('DitDahA1Frontend', ((burst_fetch_contract(parameters, True) if parameters.get('enableBurstRefill') else cached_fetch_contract(parameters, True)) if cached else frontend_contract(parameters)) if want('DitDahA1Frontend') and parameters.get('virtualAddressBits') not in (39, 48) and not parameters.get('enableC') and parameters['issueWidth'] == 1 else ''),
                        ('DitDahA1Decode', decode_contract(parameters, directory) if want('DitDahA1Decode') else ''),
                        ('DitDahA1Execute', (execute_contract(parameters) + (hypervisor_execute_contract(parameters) if parameters.get('enableHypervisorMode') else '')) if want('DitDahA1Execute') else ''),
-                       ('DitDahA1Backend', (backend_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else
+                       ('DitDahA1Backend', (backend_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) >= 2 else
                         backend_contract(parameters) + backend_fence_contract() + (backend_protection_contract() if enabled else '') +
                         (backend_interrupt_contract() if parameters['enableInterrupts'] else '')) if want('DitDahA1Backend') and parameters.get('virtualAddressBits') not in (39, 48) else ''),
                        ('DitDahA1MemoryArbiter', arbiter_contract(parameters) if want('DitDahA1MemoryArbiter') else ''),
@@ -7523,7 +7528,7 @@ def verify(rtl, directory, modules=None):
     if parameters.get('localInterruptBase'):
         suites += (('DitDahA1LocalInterrupts', local_interrupt_contract(parameters) if want('DitDahA1LocalInterrupts') else ''),)
     if parameters.get('dCacheBytes'):
-        suites += (('DitDahA1DataCache', (data_cache_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) == 2 else data_cache_contract(parameters)) if want('DitDahA1DataCache') else ''),
+        suites += (('DitDahA1DataCache', (data_cache_queue_contract(parameters) if parameters.get('loadQueueEntries', 1) >= 2 else data_cache_contract(parameters)) if want('DitDahA1DataCache') else ''),
                    ('DitDahA1Coherence', coherence_contract(parameters) if want('DitDahA1Coherence') else ''))
     if manifest['implementation'].get('l2CacheBytes'):
         suites += (('DitDahA1SharedCache', shared_cache_contract(parameters) if want('DitDahA1SharedCache') else ''),)

@@ -535,8 +535,8 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): PrefetchOutputs =
     val ways = 4
     val mshrCount = 4
-    val pfEntries = 8
-    val pfQEntries = 4
+    val pfEntries = 16
+    val pfQEntries = 8
     val paHi = parameter.physicalAddressBits - 1
 
     def lineSet(addr: Referable[UInt])(using Block): Referable[UInt] = addr.asBits.bits(setBits + 7, 8).asUInt
@@ -549,7 +549,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val pfLastIdx = Seq.fill(pfEntries)(RegInit(0.U(4)))
     val pfStride = Seq.fill(pfEntries)(RegInit(0.U(5)))
     val pfConf = Seq.fill(pfEntries)(RegInit(0.U(2)))
-    val pfReplPtr = RegInit(0.U(3))
+    val pfReplPtr = RegInit(0.U(4))
 
     val pfQValid = Seq.fill(pfQEntries)(RegInit(false.B))
     val pfQAddr = Seq.fill(pfQEntries)(RegInit(0.U(64)))
@@ -594,13 +594,13 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     // Selection depends solely on registered MSHR/pfQ state; idle gate ensures !upReq, !snp, !lkValid
     val pfQReadyVec = (0 until pfQEntries).map(q => pfQValid(q) & !pfQInFlightMshr(q))
     val pfQAnyReady = pfQReadyVec.reduce(_ | _)
-    val pfQSelIdx = pfQReadyVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (v, i)) => v.?(i.U(2), p)
+    val pfQSelIdx = pfQReadyVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(3)) {
+      case (p, (v, i)) => v.?(i.U(3), p)
     }
     val pfSelAddr = Wire(UInt(64)); pfSelAddr := pfQAddr(0)
     val pfSelSrcPage = Wire(UInt(52)); pfSelSrcPage := pfQSrcPage(0)
     for q <- 1 until pfQEntries do
-      when(pfQSelIdx === q.U(2)) { pfSelAddr := pfQAddr(q); pfSelSrcPage := pfQSrcPage(q) }
+      when(pfQSelIdx === q.U(3)) { pfSelAddr := pfQAddr(q); pfSelSrcPage := pfQSrcPage(q) }
 
     // activeCount < 2 & snpState == 0 guarantees <= 1 of 4 ways claimed (zero way-exhaustion possible)
     val canAcceptPf = !io.upReq.valid & !lkValid & !lkFastStreaming & !sramRdBusy &
@@ -610,7 +610,7 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
 
     when(acceptPf) {
       for q <- 0 until pfQEntries do
-        when(pfQSelIdx === q.U(2)) { pfQValid(q) := false.B }
+        when(pfQSelIdx === q.U(3)) { pfQValid(q) := false.B }
     }
 
     val trainPmaOk = pfTrainValid & DitDahA1Memory.dataCacheable(parameter, pfTrainAddr, 64)
@@ -670,14 +670,14 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
         }
       }.otherwise {
         for e <- 0 until pfEntries do
-          when(pfReplPtr === e.U(3)) {
+          when(pfReplPtr === e.U(4)) {
             pfValid(e) := true.B
             pfPage(e) := trainPage
             pfLastIdx(e) := trainIdx
             pfStride(e) := 0.U(5)
             pfConf(e) := 0.U(2)
           }
-        pfReplPtr := (pfReplPtr + 1.U(3)).asBits.bits(2, 0).asUInt
+        pfReplPtr := (pfReplPtr + 1.U(4)).asBits.bits(3, 0).asUInt
       }
     }
 
@@ -688,15 +688,15 @@ object DitDahA1ClusterL2Bank extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     val pushDupQ = (0 until pfQEntries).map(q => pfQValid(q) & lineMatches(pfQAddr(q), rawPushAddr)).reduce(_ | _)
     val pushFreeVec = (0 until pfQEntries).map(q => !pfQValid(q))
     val pushAnyFree = pushFreeVec.reduce(_ | _)
-    val pushSlot = pushFreeVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(2)) {
-      case (p, (f, i)) => f.?(i.U(2), p)
+    val pushSlot = pushFreeVec.zipWithIndex.reverse.foldLeft[Referable[UInt]](0.U(3)) {
+      case (p, (f, i)) => f.?(i.U(3), p)
     }
     val pushPmaOk = DitDahA1Memory.dataCacheable(parameter, rawPushAddr, 64)
     val doPush = rawPushV & pushPmaOk & pushAnyFree & !pushDupQ & !addrInFlight(rawPushAddr)
 
     when(doPush) {
       for q <- 0 until pfQEntries do
-        when(pushSlot === q.U(2)) {
+        when(pushSlot === q.U(3)) {
           pfQValid(q) := true.B
           pfQAddr(q) := rawPushAddr
           pfQSrcPage(q) := rawPushPage

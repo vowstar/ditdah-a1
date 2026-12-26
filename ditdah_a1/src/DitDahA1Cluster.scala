@@ -209,6 +209,7 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           cache.io.viptHint.foreach(_ :<= core.io.viptHint.get)
       core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
       core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
+      core.io.viptMiss.foreach(_ := cache.io.viptMiss.get)
       xbar.io.data(h) :<>= cache.io.downstream
       cache.io.probe :<>= xbar.io.probe(h)
 

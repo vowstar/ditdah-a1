@@ -23,6 +23,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     backend.io.hartId := io.hartId
     io.earlyLoad.foreach(_ :<>= backend.io.earlyLoad.get)
     io.viptHint.foreach(_ :<= backend.io.viptHint.get)
+    io.viptMiss.foreach(m => backend.io.viptMiss.get := m)
     io.snoopAlert.foreach(s => backend.io.snoopAlert.get :<= s)
     io.reservation.foreach(_ :<>= backend.io.reservation.get)
     backend.io.timeValue.foreach(_ := io.timeValue.get)

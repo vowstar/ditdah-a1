@@ -55,7 +55,12 @@ object DitDahA1CoreFormal:
     wbbHead: Option[Referable[UInt]] = None,
     wbbCount: Option[Referable[UInt]] = None,
     wbbInFlight: Option[Referable[Bool]] = None,
-    wbbCopyFinish: Option[Referable[Bool]] = None
+    wbbCopyFinish: Option[Referable[Bool]] = None,
+    isPrefetch: Option[Referable[Bool]] = None,
+    coalValid: Option[Seq[Referable[Bool]]] = None,
+    coalTag: Option[Seq[Referable[UInt]]] = None,
+    coalReady: Option[Seq[Referable[Bool]]] = None,
+    coalRespTake: Option[Referable[Bool]] = None
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -143,20 +148,34 @@ object DitDahA1CoreFormal:
         val wh = wbbHead.get
         val wc = wbbCount.get
         val wif = wbbInFlight.get
-        val wPop = ((0.B(1) ## wv(0).asBits).asUInt + (0.B(1) ## wv(1).asBits).asUInt).asBits.bits(1, 0).asUInt
-        DitDahA1Formal.assertActive(wc <= 2.U(2), "dcache_wbb_count_bounded")
+        val wbbN = wv.size
+        val wbbBits = Integer.numberOfTrailingZeros(wbbN)
+        val wbbCntBits = wbbBits + 1
+        val wPop = wv.map(v => (0.B(wbbCntBits - 1) ## v.asBits).asUInt)
+          .reduce((a, b) => (a + b).asBits.bits(wbbCntBits - 1, 0).asUInt)
+        DitDahA1Formal.assertActive(wc <= wbbN.U(wbbCntBits), "dcache_wbb_count_bounded")
         DitDahA1Formal.assertActive(wPop === wc, "dcache_wbb_valid_matches_count")
-        val headV = (wh === 0.U(1)).?(wv(0), wv(1))
+        val headV = (0 until wbbN).map(k => (wh === k.U(wbbBits)) & wv(k)).reduce(_ | _)
         DitDahA1Formal.assertActive(!wif | headV, "dcache_wbb_inflight_head_valid")
         val reqLine = activeRequest.address.asBits.bits(parameter.physicalAddressBits - 1, 6).asUInt
-        val reqHitWbb = (wv(0) & (wa(0) === reqLine)) | (wv(1) & (wa(1) === reqLine))
+        val reqHitWbb = (0 until wbbN).map(k => wv(k) & (wa(k) === reqLine)).reduce(_ | _)
         DitDahA1Formal.assertActive(!((state === 1.U(3)) & reqHitWbb), "dcache_wbb_no_state1_line_alias")
         io.wb.foreach { wbPort =>
           val wbPay = wbPort.request.bits.address.asBits ## wbPort.request.bits.mask.asBits ## wbPort.request.bits.data.asBits
           DitDahA1Formal.assertDecoupledStable(wbPort.request.valid, wbPort.request.ready, wbPay, wbPay.width, "dcache_wbb_req_stable")
         }
       }
-    if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate || wbbValid.nonEmpty then
+      isPrefetch.foreach { pf =>
+        val coalTake = coalRespTake.getOrElse(false.B)
+        DitDahA1Formal.assertActive(!(pf & io.upstream.response.valid & !coalTake), "dcache_pf_never_emits_up_resp")
+      }
+      coalValid.foreach { cv =>
+        val ct = coalTag.get
+        for c <- cv.indices do
+          for d <- (c + 1) until cv.size do
+            DitDahA1Formal.assertActive(!(cv(c) & cv(d)) | (ct(c) =/= ct(d)), s"dcache_coal_distinct_tag_${c}_$d")
+      }
+    if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate || wbbValid.nonEmpty || isPrefetch.nonEmpty || coalValid.nonEmpty then
       DitDahA1Formal.cover(parameter):
         if parkedValidVec.nonEmpty then
           DitDahA1Formal.coverActive(parkedValidVec.foldLeft[Referable[Bool]](false.B)(_ | _) & hitResponse, "dcache_cover_hit_under_miss")
@@ -171,6 +190,12 @@ object DitDahA1CoreFormal:
             wbbCopyFinish.foreach(f => DitDahA1Formal.coverActive(f, "dcache_cover_wbb_push"))
             io.wb.foreach(wp => DitDahA1Formal.coverActive(wp.request.valid & wp.request.ready, "dcache_cover_wbb_req_fire"))
           }
+        isPrefetch.foreach { pf =>
+          DitDahA1Formal.coverActive(pf & (state === 3.U(3)), "dcache_cover_prefetch_inflight")
+        }
+        coalRespTake.foreach { ct =>
+          DitDahA1Formal.coverActive(ct & io.upstream.response.ready, "dcache_cover_coal_resp_fire")
+        }
 
     io.probe.clean.foreach { clean =>
       val wayWords = words / ways
@@ -582,9 +607,12 @@ object DitDahA1CoreFormal:
     virtualTimer: Referable[Bool],
     vstimeExpiredReg: Option[Referable[Bool]],
     hvip: Option[Referable[UInt]],
+    status: Referable[UInt],
     mideleg: Option[Referable[UInt]] = None,
     satp: Option[Referable[UInt]] = None,
-    vsatp: Option[Referable[UInt]] = None
+    vsatp: Option[Referable[UInt]] = None,
+    hedeleg: Option[Referable[UInt]] = None,
+    hideleg: Option[Referable[UInt]] = None
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -621,6 +649,13 @@ object DitDahA1CoreFormal:
           DitDahA1Formal.assertActive(
             !io.virtualMode.get | (io.privilege =/= 3.U(2)),
             "csr_hv_no_virtual_machine"
+          )
+          DitDahA1Formal.assertActive(status.asBits.bits(12, 11) =/= 2.B(2), "csr_hv_mpp_legal")
+          hedeleg.foreach(reg =>
+            DitDahA1Formal.assertActive((reg.asBits & (~0xcb1ff.B(64))) === 0.B(64), "csr_hv_hedeleg_warl")
+          )
+          hideleg.foreach(reg =>
+            DitDahA1Formal.assertActive((reg.asBits & (~0x444.B(64))) === 0.B(64), "csr_hv_hideleg_warl")
           )
           DitDahA1Formal.assertActive(
             !(readAddress === 0x602.U(12)) | ((io.readData.asBits & (~0xcb1ff.B(64))) === 0.B(64)),

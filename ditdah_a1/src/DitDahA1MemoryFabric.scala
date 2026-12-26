@@ -68,8 +68,9 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
         ) do
           val mmPort = mmioArb.io.ports(mmIdx)
           val mmPending = RegInit(false.B)
-          val ramInflight = RegInit(0.U(2))
-          val ramPending = ramInflight =/= 0.U(2)
+          val ramCntBits = if parameter.resolvedFabricReadSlots > 3 then 4 else 2
+          val ramInflight = RegInit(0.U(ramCntBits))
+          val ramPending = ramInflight =/= 0.U(ramCntBits)
           val req = extPort.request.bits
           val isPhysDev = DitDahA1Memory.physicalDevice(parameter, req.address)
           val isDbg = DitDahA1Memory.debugWindow(parameter, req.address, 0.U(3))
@@ -87,8 +88,8 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
           when(mmPort.response.valid & mmPort.response.ready & mmPort.response.bits.last) { mmPending := false.B }
           val ramReqFire = ramPort.request.valid & ramPort.request.ready
           val ramRespFire = ramPort.response.valid & ramPort.response.ready & ramPort.response.bits.last
-          when(ramReqFire & !ramRespFire) { ramInflight := (ramInflight + 1.U(2)).asBits.bits(1, 0).asUInt }
-          when(!ramReqFire & ramRespFire) { ramInflight := (ramInflight - 1.U(2)).asBits.bits(1, 0).asUInt }
+          when(ramReqFire & !ramRespFire) { ramInflight := (ramInflight + 1.U(ramCntBits)).asBits.bits(ramCntBits - 1, 0).asUInt }
+          when(!ramReqFire & ramRespFire) { ramInflight := (ramInflight - 1.U(ramCntBits)).asBits.bits(ramCntBits - 1, 0).asUInt }
           extPort.response.valid := mmPending.?(mmPort.response.valid, ramPort.response.valid)
           extPort.response.bits :<= ramPort.response.bits
           when(mmPending) { extPort.response.bits :<= mmPort.response.bits }

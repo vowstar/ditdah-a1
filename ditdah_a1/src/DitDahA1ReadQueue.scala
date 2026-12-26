@@ -48,17 +48,30 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val waiting = state.map(s => (s === 3.U(3)) | (if parameter.enableLineRefill then s === 6.U(3) else false.B))
     val inflight = (0 until depth).map(n => waiting(n) |
       terminal.map(t => (state(n) === 5.U(3)) & !t(n)).getOrElse(false.B))
+    val allowMultiLine = parameter.loadQueueEntries > 2 || parameter.dCacheMshrs > 2
+    val dataPortCap = if parameter.loadQueueEntries == 2 && parameter.dCacheMshrs <= 2 then 2
+      else if depth > 2 && parameter.hartCount == 1 && parameter.enableBurstRefill then
+        math.min(depth - 1, math.max(parameter.loadQueueEntries, parameter.dCacheMshrs))
+      else math.min(depth, math.max(parameter.loadQueueEntries, parameter.dCacheMshrs))
+    val cntBits = 32 - Integer.numberOfLeadingZeros(depth)
     val available = (0 until count).map { i =>
       val owned = (0 until depth).map(n => !free(n) & (owner(n) === i.U(ownerBits)))
-      val multiBeatLineBlock = if parameter.enableLineRefill && parameter.axiDataBits < 512 then
+      val multiBeatLineBlock = if parameter.enableLineRefill && parameter.axiDataBits < 512 && !allowMultiLine then
         val portHasLine = (0 until depth).map(n => owned(n) & line(n)).reduce(_ | _)
         portHasLine & DitDahA1Axi.lineRead(parameter, io.ports(i).request.bits)
       else false.B
       if parameter.loadQueueEntries == 1 || i % 2 == 0 then !owned.reduce(_ | _)
-      else !(0 until depth).flatMap(n => (n + 1 until depth).map(m => owned(n) & owned(m)))
-        .foldLeft[Referable[Bool]](false.B)(_ | _) &
-        !(0 until depth).map(n => owned(n) & (request(n).tag === io.ports(i).request.bits.tag)).reduce(_ | _) &
-        !multiBeatLineBlock
+      else
+        val underCap = if dataPortCap == 2 then
+          !(0 until depth).flatMap(n => (n + 1 until depth).map(m => owned(n) & owned(m)))
+            .foldLeft[Referable[Bool]](false.B)(_ | _)
+        else
+          val ownedCnt = owned.map(b => (0.B(cntBits - 1) ## b.asBits).asUInt)
+            .reduce((a, b) => (a + b).asBits.bits(cntBits - 1, 0).asUInt)
+          ownedCnt < dataPortCap.U(cntBits)
+        underCap &
+          !(0 until depth).map(n => owned(n) & (request(n).tag === io.ports(i).request.bits.tag)).reduce(_ | _) &
+          !multiBeatLineBlock
     }
     val valid = (0 until count).map(i => io.ports(i).request.valid & available(i))
     val selected = DitDahA1MemoryArbiter.select(valid, next)

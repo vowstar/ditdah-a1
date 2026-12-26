@@ -30,15 +30,16 @@ object DitDahA1RegisterFile:
     outputs
 
 class DitDahA1GprIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
+  private val writePorts = parameter.issueWidth + (if parameter.hasScoreboardLmb then 1 else 0)
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
   val raddr1 = Flipped(Vec(parameter.issueWidth, UInt(5)))
   val raddr2 = Flipped(Vec(parameter.issueWidth, UInt(5)))
   val rdata1 = Aligned(Vec(parameter.issueWidth, UInt(64)))
   val rdata2 = Aligned(Vec(parameter.issueWidth, UInt(64)))
-  val we = Flipped(Vec(parameter.issueWidth, Bool()))
-  val waddr = Flipped(Vec(parameter.issueWidth, UInt(5)))
-  val wdata = Flipped(Vec(parameter.issueWidth, UInt(64)))
+  val we = Flipped(Vec(writePorts, Bool()))
+  val waddr = Flipped(Vec(writePorts, UInt(5)))
+  val wdata = Flipped(Vec(writePorts, UInt(64)))
 
 @generator
 object DitDahA1Gpr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1GprIO, DitDahA1UnitProbe]:
@@ -47,9 +48,10 @@ object DitDahA1Gpr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val io = summon[Interface[DitDahA1GprIO]]
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
+    val writePorts = parameter.issueWidth + (if parameter.hasScoreboardLmb then 1 else 0)
     val values = DitDahA1RegisterFile(64, true,
       (0 until parameter.issueWidth).flatMap(n => Seq(io.raddr1(n), io.raddr2(n))),
-      (0 until parameter.issueWidth).map(n => (io.we(n), io.waddr(n), io.wdata(n))))
+      (0 until writePorts).map(n => (io.we(n), io.waddr(n), io.wdata(n))))
     for lane <- 0 until parameter.issueWidth do
       io.rdata1(lane) := values(2 * lane)
       io.rdata2(lane) := values(2 * lane + 1)

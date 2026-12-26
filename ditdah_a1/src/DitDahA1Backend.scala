@@ -171,6 +171,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       decodedCount: Referable[UInt], decodedPackets: Referable[Vec[DecodedPacket]],
       issues: Seq[Instance[DitDahA1IssueIO, DitDahA1UnitProbe]], gpr: Instance[DitDahA1GprIO, DitDahA1UnitProbe],
       destinations: Seq[(Referable[Bool], Referable[UInt], Referable[Bool], Referable[UInt])],
+      lmbBusyMask: Referable[UInt],
+      wawBlockMask: Referable[UInt],
       floatingOperands: Option[Seq[Referable[UInt]]],
       older: Referable[Bool], allowSerialOverlap: Referable[Bool], available: Referable[Bool], rawAvailable: Referable[Bool],
       forceSingle: Referable[Bool], robScalarOnly: Referable[Bool],
@@ -294,9 +296,16 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       unit.io.input.bits :<= packet
       gpr.io.raddr1(lane) := unit.io.raddr1
       gpr.io.raddr2(lane) := unit.io.raddr2
-      val (operand1, blocked1) = resolve(unit.io.raddr1, gpr.io.rdata1(lane))
-      val (operand2, blocked2) = resolve(unit.io.raddr2, gpr.io.rdata2(lane))
-      val blocked = blocked1 | blocked2 | (packet.serializing & older & !(if lane == 0 then allowSerialOverlap else false.B))
+      val (operand1, rawBlocked1) = resolve(unit.io.raddr1, gpr.io.rdata1(lane))
+      val (operand2, rawBlocked2) = resolve(unit.io.raddr2, gpr.io.rdata2(lane))
+      val lmbBusy1 = if parameter.hasScoreboardLmb then packet.usesRs1 & (lmbBusyMask >> packet.rs1).asBits.bit(0) else false.B
+      val lmbBusy2 = if parameter.hasScoreboardLmb then packet.usesRs2 & (lmbBusyMask >> packet.rs2).asBits.bit(0) else false.B
+      val lmbWaw = if parameter.hasScoreboardLmb then
+        packet.writesRd & !packet.fpWrite.getOrElse(false.B) & (wawBlockMask >> packet.rd).asBits.bit(0)
+      else false.B
+      val blocked1 = rawBlocked1 | lmbBusy1
+      val blocked2 = rawBlocked2 | lmbBusy2
+      val blocked = blocked1 | blocked2 | lmbWaw | (packet.serializing & older & !(if lane == 0 then allowSerialOverlap else false.B))
       def conflictWith(prev: Int): Referable[Bool] =
         val writer = decodedPackets(prev)
         writer.writesRd & (writer.rd =/= 0.U(5)) &
@@ -361,10 +370,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       val lane0Fn2 = if parameter.enableC then decodedPackets(0).functionCode.get.asBits.bit(2) else decodedPackets(0).instruction.instruction.asBits.bit(14)
       val lane0FastEx = !decodedPackets(0).floating.getOrElse(false.B) & !decodedPackets(0).vector.getOrElse(false.B) &
         !(parameter.enableM.B & (decodedPackets(0).operation === DitDahA1Isa.Arithmetic.U(DitDahA1Isa.operationBits)) & lane0Fn2)
-      val dep1ExLoad = enableLoadLate.B & packet.usesRs1 & exLoadValid & (packet.rs1 === exLoadRd) & blocked1
-      val dep2ExLoad = enableLoadLate.B & packet.usesRs2 & exLoadValid & (packet.rs2 === exLoadRd) & blocked2
+      val dep1ExLoad = enableLoadLate.B & packet.usesRs1 & exLoadValid & (packet.rs1 === exLoadRd) & rawBlocked1 & !lmbBusy1
+      val dep2ExLoad = enableLoadLate.B & packet.usesRs2 & exLoadValid & (packet.rs2 === exLoadRd) & rawBlocked2 & !lmbBusy2
       val depAnyExLoad = dep1ExLoad | dep2ExLoad
-      val nonLoadBlocked = (blocked1 & !dep1ExLoad) | (blocked2 & !dep2ExLoad) |
+      val nonLoadBlocked = (blocked1 & !dep1ExLoad) | (blocked2 & !dep2ExLoad) | lmbWaw |
         (packet.serializing & older & !(if lane == 0 then allowSerialOverlap else false.B))
       val prevLdLate = (0 until lane).map(issueLdLateLanes).foldLeft[Referable[Bool]](false.B)(_ | _)
       val isCondBrHere = !packet.instruction.fault & !packet.serializing & brAligned &
@@ -879,7 +888,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       when(!(active & expired & traceStall)) {
         elapsed := waitStall.?((elapsed + 1.U(6)).asBits.bits(5, 0).asUInt, 0.U(6))
       }
-    commit.io.input.valid := commitValid & !takeInterrupt & !waitStall & !traceStall
+    val lmbFaultWait = if parameter.hasScoreboardLmb then !lsu.io.lmbEmpty.get & commitPacket.instruction.fault else false.B
+    commit.io.input.valid := commitValid & !takeInterrupt & !waitStall & !traceStall & !lmbFaultWait
     commit.io.input.bits :<= commitPacket
     when(waitFault) {
       commit.io.input.bits.instruction.fault := true.B
@@ -1041,6 +1051,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       gpr.io.we(lane) := (lane.U < retireCount) & retirement(lane).rdWrite
       gpr.io.waddr(lane) := retirement(lane).rd
       gpr.io.wdata(lane) := retirement(lane).value
+    if parameter.hasScoreboardLmb then
+      gpr.io.we(parameter.issueWidth) := lsu.io.lmbWb.get.valid
+      gpr.io.waddr(parameter.issueWidth) := lsu.io.lmbWb.get.rd
+      gpr.io.wdata(parameter.issueWidth) := lsu.io.lmbWb.get.data
     csr.io.write := retired & retire.bits.csrWrite
     csr.io.writeAddress := retire.bits.csrAddress
     csr.io.writeData := retire.bits.csrData
@@ -1101,7 +1115,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           v.io.wideMem.response.bits.tag := 0.U(8)
     }
     if !parameter.enableVector then io.data :<>= lsu.io.memory
-    else if parameter.loadQueueEntries == 2 then DitDahA1MemoryArbiter.scalarVector(lsu.io.memory, vector.get.io.slowMem, io.data)
+    else if parameter.loadQueueEntries >= 2 then DitDahA1MemoryArbiter.scalarVector(lsu.io.memory, vector.get.io.slowMem, io.data)
     else DitDahA1MemoryArbiter.arbitrate(parameter, Seq(lsu.io.memory, vector.get.io.slowMem), io.data)
   private def connectTranslationMaintenance(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       retire: Referable[Decoupled[ResultPacket]], retired: Referable[Bool])
@@ -1153,13 +1167,17 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       robDests: Seq[(Referable[Bool], Referable[UInt], Referable[Bool], Referable[UInt])])
       (using Arena, Context, Block, InstanceContext): Seq[(Referable[Bool], Referable[UInt], Referable[Bool], Referable[UInt])] =
     val width = parameter.issueWidth
-    (0 until width).map { lane =>
+    val lmbWbDest = if parameter.hasScoreboardLmb then
+      Seq((lsu.io.lmbWb.get.valid, lsu.io.lmbWb.get.rd, true.B, lsu.io.lmbWb.get.data))
+    else Seq.empty
+    val lmbDet = lsu.io.lmbDetached.getOrElse(false.B)
+    lmbWbDest ++ (0 until width).map { lane =>
       val packet = commitPackets(lane)
       ((lane.U < commitCount) & packet.rdWrite, packet.rd, !packet.instruction.fault, packet.value)
     } ++ (0 until width).map { lane =>
       val packet = memoryPackets(lane)
       val isMemLane = if lane == 0 then !memoryLane1Mem & !memoryLane2Mem else if lane == 1 then memoryLane1Mem else if lane == 2 then memoryLane2Mem else false.B
-      val laneReady = (!isMemLane | (if concurrent then !memoryPending | lsu.io.output.valid else !memoryCompletion | (memoryPending & lsu.io.output.valid))) &
+      val laneReady = (!isMemLane | (if concurrent then !memoryPending | (lsu.io.output.valid & !lmbDet) else !memoryCompletion | (memoryPending & lsu.io.output.valid))) &
         !(isMemLane.?(completion.instruction.fault, packet.instruction.fault))
       val laneVal = isMemLane.?(completion.value, packet.value)
       ((lane.U < memoryCount) & packet.rdWrite, packet.rd, laneReady, laneVal)
@@ -1207,7 +1225,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       issLoadLate: Option[Reg[Bool]],
       resLateValid: Option[Reg[Bool]], resLateLane: Option[Reg[UInt]], resLateProd1: Option[Reg[Bool]],
       resLateKind: Option[Reg[UInt]], resLateSrc1: Option[Reg[Bool]], resLateSrc2: Option[Reg[Bool]],
-      resLoadLate: Option[Reg[Bool]], resLoadWait: Option[Reg[Bool]], resLateExtProd: Option[Reg[UInt]],
+      resLoadLate: Option[Reg[Bool]], resLoadWait: Option[Reg[Bool]],
+      resLoadWaitLmb: Option[Reg[Bool]], resLoadWaitRd: Option[Reg[UInt]], resLateExtProd: Option[Reg[UInt]],
       resLateOp: Option[Reg[UInt]], resLateImm: Option[Reg[UInt]], resLateFn: Option[Reg[UInt]], resLateExCtrl: Option[Reg[UInt]],
       resLateOp1: Option[Reg[UInt]],
       resLateOp2: Option[Reg[UInt]], resLatePredPc: Option[Reg[UInt]], resLatePredHist: Option[Reg[UInt]],
@@ -1282,16 +1301,38 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       resLateValid.foreach(_ := false.B)
       resLoadLate.foreach(_ := false.B)
       resLoadWait.foreach(_ := false.B)
+      resLoadWaitLmb.foreach(_ := false.B)
       if concurrent then
         when(appendToExtra) { extraCount.get := resultCount; extraPackets.get :<= resultOutPackets; extraPending.get := memoryOperation }
           .otherwise { memoryCount := resultCount; memoryPackets :<= resultOutPackets }
       else { memoryCount := resultCount; memoryPackets :<= resultOutPackets }
     }
     if enableLoadLate then
-      when(resLoadWait.get & memoryPending & lsu.io.output.valid) {
-        resLateExtProd.get := completion.value
-        resLoadWait.get := false.B
-      }
+      if parameter.hasScoreboardLmb then
+        when(resLoadWait.get) {
+          when(resLoadWaitLmb.get) {
+            when(lsu.io.lmbWb.get.valid & (lsu.io.lmbWb.get.rd === resLoadWaitRd.get)) {
+              resLateExtProd.get := lsu.io.lmbWb.get.data
+              resLoadWait.get := false.B
+              resLoadWaitLmb.get := false.B
+            }
+          }.otherwise {
+            when(memoryPending & lsu.io.output.valid) {
+              when(lsu.io.lmbDetached.get) {
+                resLoadWaitLmb.get := true.B
+                resLoadWaitRd.get := memoryActiveMem.rd
+              }.otherwise {
+                resLateExtProd.get := completion.value
+                resLoadWait.get := false.B
+              }
+            }
+          }
+        }
+      else
+        when(resLoadWait.get & memoryPending & lsu.io.output.valid) {
+          resLateExtProd.get := completion.value
+          resLoadWait.get := false.B
+        }
     val memoryFreeForExec = !resultValid &
       ((memoryCount === 0.U) | (memoryAdvance & !extraValid & !laneMemFault & !memoryFault)) &
       !(if parameter.enableVector then vecCommitConsume else false.B)
@@ -1347,8 +1388,12 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
               val keepLoadLate = keepLate & issLoadLate.get
               resLoadLate.get := keepLoadLate
               val ldInResultNow = resultValid
-              val ldDoneHere = !ldInResultNow & ((memoryPending & lsu.io.output.valid) | (!memoryPending & (memoryCount =/= 0.U)))
+              val lmbDetNow = lsu.io.lmbDetached.getOrElse(false.B)
+              val ldDetachedHere = !ldInResultNow & memoryPending & lsu.io.output.valid & lmbDetNow
+              val ldDoneHere = !ldInResultNow & ((memoryPending & lsu.io.output.valid & !lmbDetNow) | (!memoryPending & (memoryCount =/= 0.U)))
               resLoadWait.get := keepLoadLate & !ldDoneHere
+              resLoadWaitLmb.foreach(_ := keepLoadLate & ldDetachedHere)
+              resLoadWaitRd.foreach(r => when(keepLoadLate & ldDetachedHere) { r := memoryActiveMem.rd })
               when(keepLoadLate & ldDoneHere) {
                 resLateExtProd.get := memoryPending.?(completion.value, memoryActiveMem.value)
               }
@@ -1439,6 +1484,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       resLateValid.foreach(_ := false.B)
       resLoadLate.foreach(_ := false.B)
       resLoadWait.foreach(_ := false.B)
+      resLoadWaitLmb.foreach(_ := false.B)
       memoryCount := 0.U
       memorySplitFault.foreach(_ := false.B)
       commitCount := 0.U
@@ -1712,7 +1758,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       (resultValid & csrInstruction(resultPacket.instruction.instruction)) |
       (memoryValid & csrInstruction(memoryPacket.instruction.instruction)) | commitCsr
     val memoryPending = RegInit(false.B)
-    val concurrent = parameter.loadQueueEntries == 2
+    val concurrent = parameter.loadQueueEntries >= 2
     val extraCount = Option.when(concurrent)(RegInit(0.U(countBits)))
     val extraPackets = Option.when(concurrent)(Reg(Vec(width, new ResultPacket(parameter))))
     val extraPending = Option.when(concurrent)(RegInit(false.B))
@@ -1737,6 +1783,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val resLateSrc2 = Option.when(enableLate)(Reg(Bool()))
     val resLoadLate = Option.when(enableLoadLate)(RegInit(false.B))
     val resLoadWait = Option.when(enableLoadLate)(RegInit(false.B))
+    val resLoadWaitLmb = Option.when(enableLoadLate && parameter.hasScoreboardLmb)(RegInit(false.B))
+    val resLoadWaitRd = Option.when(enableLoadLate && parameter.hasScoreboardLmb)(Reg(UInt(5)))
     val resLateExtProd = Option.when(enableLoadLate)(Reg(UInt(64)))
     val resLateOp = Option.when(enableLate)(Reg(UInt(DitDahA1Isa.operationBits)))
     val resLateImm = Option.when(enableLate)(Reg(UInt(64)))
@@ -1793,13 +1841,15 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val haltReq = io.debug.map(_.haltReq).getOrElse(false.B)
     val traceStall = io.hwTrace.map(_.stall).getOrElse(false.B)
     val stopDispatch = if parameter.enableJtag then !debugging & (haltReq | debugBreakPending.get | debugTriggerPending.getOrElse(false.B) | stepIssued.get) else false.B
+    val lmbEmpty = lsu.io.lmbEmpty.getOrElse(true.B)
+    val lmbBusyMask = lsu.io.lmbBusyMask.getOrElse(0.U(32))
     val enterDebug = if parameter.enableJtag then bootedOk & stopDispatch & !issuedValid & !resultValid & !memoryValid &
       !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
-      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get & vectorIdle else false.B
+      !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & lsu.io.idle.get & vectorIdle & lmbEmpty else false.B
     io.idle.foreach(_ := (instructionCount === 0.U) & !decodedValid & !issuedValid & !resultValid &
       !memoryValid & !commitValid & !extraValid & !executePending.getOrElse(false.B) & !resultMulPending.getOrElse(false.B) &
       !issLateValid.getOrElse(false.B) & !resLateValid.getOrElse(false.B) & vectorIdle & !sleeping & !stopDispatch &
-      lsu.io.storeBufferEmpty.getOrElse(true.B))
+      lsu.io.storeBufferEmpty.getOrElse(true.B) & lmbEmpty)
     io.debug.foreach { debug =>
       debug.mode := debugging
       debug.haltedByReq := csr.io.debug.get.cause === 3.U(3)
@@ -1807,6 +1857,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     execute.io.debugMode.foreach(_ := debugging)
     lsu.io.debugMode.foreach(_ := debugging)
     lsu.io.snoopAlert.foreach(_ :<= io.snoopAlert.get)
+    lsu.io.viptMiss.foreach(_ := io.viptMiss.get)
     val sbEmpty = lsu.io.storeBufferEmpty.getOrElse(true.B)
     connectExecuteAndLsu(parameter, io, execute, csr, lsu, gpr, mulDiv, fpu, vector, issuedPacket, commitCsr, commitPacket)
     val checkPacket = if parameter.triggerCount > 0 && parameter.enableSsnpm then
@@ -1846,7 +1897,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         (if concurrent then extraValid & extraPackets.get(0).vector.get else false.B) |
         (commitValid & commitPacket.vector.get)
     else false.B
-    val takeAnyInterrupt = interruptEligible & !traceStall & !memoryPending & vectorIdle & !vecInPipe & sbEmpty &
+    val takeAnyInterrupt = interruptEligible & !traceStall & !memoryPending & vectorIdle & !vecInPipe & sbEmpty & lmbEmpty &
       (if concurrent then !extraValid & !(memoryValid & (memoryPacket.load | memoryPacket.store | memoryLane1Mem | memoryLane2Mem))
        else !memorySplitFault.getOrElse(false.B)) &
       !(commitValid & (commitPacket.load | commitPacket.store | commitLane1Mem | commitLane2Mem | commitPacket.instruction.fault))
@@ -1912,6 +1963,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       val target = Wire(new ResultPacket(parameter))
       val completed = lsu.io.output.bits
       target :<= original
+      target.rdWrite := original.rdWrite & !lsu.io.lmbDetached.getOrElse(false.B)
       target.value := completed.value
       target.address := completed.address
       target.instruction.fault := completed.instruction.fault
@@ -2047,7 +2099,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         memoryLane1Mem, memoryLane2Mem, memoryActiveMem, completion,
         extraValid, commitValid, retired, commitPacket, vecCommitConsume, vecQEmpty,
         redirect, lateRedirect, interruptEligible, triggersActive)
-    val older = issuedValid | resultValid | memoryValid | commitValid | !vecQEmpty | !sbEmpty
+    val older = issuedValid | resultValid | memoryValid | commitValid | !vecQEmpty | !sbEmpty | !lmbEmpty
     val independentFma = computeIndependentFma(parameter, decodedPackets(0), extraValid, memoryPending,
       issuedCount, issuedPacket, resultCount, resultPacket, memoryCount, memoryPacket, commitCount, commitPacket)
     // Back-to-back vector ops with stable VL and vstart stream into the vector queue.
@@ -2056,7 +2108,26 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       vecEnqueue, robScalarEnqueue, vecCanPipeAfter, vecCommitConsume, vecCommitResults(0),
       resultValid, memoryValid, memorySafeScalar, extraValid, commitValid, commitPacket, commitSafeScalar, retired,
       interruptEligible, stepping, debugging)
-    val allowSerialOverlap = (independentFma | vectorOverlap) & sbEmpty
+    val allowSerialOverlap = (independentFma | vectorOverlap) & sbEmpty & lmbEmpty
+    val wawBlockMask: Referable[UInt] = if !parameter.hasScoreboardLmb then 0.U(32) else lmbBusyMask
+    if parameter.hasScoreboardLmb then
+      val youngerWrites = (0 until width).map { l =>
+        val d = decodedPackets(l)
+        ((l.U < decodedCount) & d.writesRd & !d.fpWrite.getOrElse(false.B) & !d.instruction.fault, d.rd)
+      } ++ (0 until width).map { l =>
+        val d = issuedPackets(l).decoded
+        ((l.U < issuedCount) & d.writesRd & !d.fpWrite.getOrElse(false.B) & !d.instruction.fault, d.rd)
+      } ++ (0 until width).map { l =>
+        val p = resultPackets(l)
+        ((l.U < resultCount) & p.rdWrite & !p.fpWrite.getOrElse(false.B) & !p.instruction.fault, p.rd)
+      } ++ (0 until width).map { l =>
+        val p = extraPackets.get(l)
+        ((l.U < extraCount.get) & p.rdWrite & !p.fpWrite.getOrElse(false.B) & !p.instruction.fault, p.rd)
+      }
+      val pipeWriteMask = ((1 until 32).reverse.map { r =>
+        youngerWrites.map { case (v, rd) => v & (rd === r.U(5)) }.reduce(_ | _).asBits
+      }.reduce(_ ## _) ## 0.B(1)).asUInt
+      lsu.io.lmbBlockMask.get := pipeWriteMask
     val csrBlocked = csrInFlight & !(vectorOverlap & commitSafeScalar & !issuedValid & !resultValid & !memoryValid)
     val executionAvailable = !executePending.getOrElse(false.B) | (executed & allowSerialOverlap)
     val rawAvailable = (!issuedValid | executed | vecEnqueue) & !vecBlockScalar & !csrBlocked & executionAvailable & !sleeping & !stopDispatch &
@@ -2070,7 +2141,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       issueL2Late, issueL2LateProd1, issueL2LateKind, issueL2LateSrc1, issueL2LateSrc2,
       issueLdLateLanes, issueLdLateKinds, issueLdLateSrc1s, issueLdLateSrc2s) =
       connectIssueStage(parameter, enableLate, enableLoadLate, exLoadValid, exLoadRd, decodedCount, decodedPackets, issues, gpr,
-        destinations, floatingOperands, older, allowSerialOverlap, available, rawAvailable, forceSingle, robScalarOnly, flushYounger, sleeping, stepping, debugging, triggersActive)
+        destinations, lmbBusyMask, wawBlockMask, floatingOperands, older, allowSerialOverlap, available, rawAvailable, forceSingle, robScalarOnly, flushYounger, sleeping, stepping, debugging, triggersActive)
     val issued = issueCount =/= 0.U
     val rawIssued = rawIssueCount =/= 0.U
     val (earlyLoadFired, earlyLoadLane, earlyLoadAddr) = computeEarlyLoad(parameter, io, csr, gpr,
@@ -2120,7 +2191,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       resultCount, resultPackets, resultOutPackets, resultMulPending, resultMulLane,
       issLateValid, issLateLane, issLateProd1, issLateKind, issLateSrc1, issLateSrc2, issLoadLate,
       resLateValid, resLateLane, resLateProd1, resLateKind, resLateSrc1, resLateSrc2,
-      resLoadLate, resLoadWait, resLateExtProd,
+      resLoadLate, resLoadWait, resLoadWaitLmb, resLoadWaitRd, resLateExtProd,
       resLateOp, resLateImm, resLateFn, resLateExCtrl, resLateOp1, resLateOp2,
       resLatePredPc, resLatePredHist, resLateRasSp, resLateRasCnt,
       issEarlyValid, issEarlyLane, issEarlyAddr,

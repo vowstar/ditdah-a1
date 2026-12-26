@@ -164,7 +164,7 @@ object DitDahA1ParameterCheck:
     assert(DitDahA1Config.parameter(ujson.Obj("hartCount" -> 4, "fabricReadSlots" -> ujson.Null)).resolvedFabricReadSlots == 2)
     rtl.copy(fabricReadSlots = Some(0)).validateFabric()
     rejects { rtl.copy(fabricReadSlots = Some(-1)); () }
-    rejects { rtl.copy(fabricReadSlots = Some(5)); () }
+    rejects { rtl.copy(fabricReadSlots = Some(9)); () }
     rtl.copy(fabricReadSlots = Some(1)).validateFabric()
     rtl.copy(fabricReadSlots = Some(2)).validateFabric()
     rejects { rtl.copy(fabricReadSlots = Some(3)).validateFabric() }
@@ -179,14 +179,16 @@ object DitDahA1ParameterCheck:
       selected.validateRtl()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
       assert(DitDahA1Config.document(selected)("implementation")("enableMisaligned").bool == enabled)
-    for entries <- Seq(1, 2) do
-      val selected = rtl.copy(loadQueueEntries = entries, fabricReadSlots = Some(entries + 1))
+    for entries <- Seq(1, 2, 4, 6, 8) do
+      val selected = rtl.copy(loadQueueEntries = entries, fabricReadSlots = Some(math.min(8, entries + 1)))
       selected.validateRtl()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(selected)) == selected)
       assert(selected.backendCapacity == (6 + entries) * selected.issueWidth)
       assert(DitDahA1Config.document(selected)("implementation")("loadQueueEntries").num == entries)
     rejects { rtl.copy(loadQueueEntries = 0); () }
     rejects { rtl.copy(loadQueueEntries = 3); () }
+    rejects { rtl.copy(loadQueueEntries = 5); () }
+    rejects { rtl.copy(loadQueueEntries = 9); () }
     rejects { rtl.copy(loadQueueEntries = 2, fabricReadSlots = Some(4)).validateFabric() }
     rejects { rtl.copy(hartCount = 2, fabricReadSlots = Some(0)).validateFabric() }
     rtl.copy(fabricReadSlots = Some(4)).validateCore()
@@ -356,6 +358,12 @@ object DitDahA1ParameterCheck:
     rtl.copy(dCacheWays = 2).validateFrontend()
     rtl.copy(dCacheWays = 2).validateBackend()
     rtl.copy(dCacheWays = 2).validateFabric()
+    checkCachesAndPrefetch(rtl)
+    checkVectorAndCluster(baseline, rtl, debugWindow, device)
+    checkExternalChiAndAxi5(baseline, rtl, device)
+    println("Configuration contracts passed")
+
+  private def checkCachesAndPrefetch(rtl: DitDahA1Parameter): Unit =
     // Store buffer, write-allocate, L1D MSHRs, and 2-way L1I contracts
     for sb <- Seq(0, 4, 8) do
       val selected = rtl.copy(storeBufferEntries = sb)
@@ -370,7 +378,7 @@ object DitDahA1ParameterCheck:
       assert(DitDahA1Config.document(selected)("implementation")("iCacheWays").num == ways)
     for ways <- Seq(0, 3, 4) do rejects { rtl.copy(iCacheWays = ways); () }
     rejects { rtl.copy(iCacheWays = 2).validateFrontend() }
-    for mshrs <- Seq(1, 2, 4) do
+    for mshrs <- Seq(1, 2, 4, 6, 8) do
       val selected = rtl.copy(dCacheBytes = 8192, dCacheWays = 4, dCacheWriteback = true,
         dCacheWriteAllocate = true, dCacheMshrs = mshrs, storeBufferEntries = 4)
       selected.validateRtl()
@@ -378,7 +386,17 @@ object DitDahA1ParameterCheck:
       assert(DitDahA1Config.document(selected)("implementation")("dCacheMshrs").num == mshrs)
       assert(DitDahA1Config.document(selected)("implementation")("dCacheWriteAllocate").bool)
       assert(!selected.enableEarlyLoad)
-    for mshrs <- Seq(0, 3, 5, 8) do rejects { rtl.copy(dCacheMshrs = mshrs); () }
+    for mshrs <- Seq(0, 3, 5, 7, 9) do rejects { rtl.copy(dCacheMshrs = mshrs); () }
+    rejects { rtl.copy(enableL1IPrefetch = true).validateFrontend() }
+    rejects { rtl.copy(iCacheBytes = 8192, enableL1IPrefetch = true).validateFrontend() }
+    rtl.copy(iCacheBytes = 8192, enableBurstRefill = true, enableL1IPrefetch = true).validateRtl()
+    rejects { rtl.copy(enableL1DPrefetch = true).validateDataCache() }
+    rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true, dCacheRefillBytes = 64, dCacheMshrs = 2, enableL1DPrefetch = true).validateDataCache() }
+    val l1PfCfg = rtl.copy(iCacheBytes = 8192, enableBurstRefill = true, enableL1IPrefetch = true,
+      dCacheBytes = 8192, dCacheWays = 4, dCacheWriteback = true, dCacheWriteAllocate = true,
+      dCacheRefillBytes = 64, dCacheMshrs = 6, loadQueueEntries = 6, enableL1DPrefetch = true)
+    l1PfCfg.validateRtl()
+    assert(DitDahA1Config.parameter(DitDahA1Config.document(l1PfCfg)) == l1PfCfg)
     rejects { rtl.copy(dCacheMshrs = 2).validateDataCache() }
     rejects { rtl.copy(dCacheWriteAllocate = true).validateDataCache() }
     rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteAllocate = true).validateDataCache() }
@@ -394,9 +412,6 @@ object DitDahA1ParameterCheck:
     rejects { rtl.copy(memoryRegions = Seq.empty).validateRtl() }
     rejects { rtl.copy(memoryRegions = Seq(MemoryRegion(executable = false))).validateRtl() }
     rejects { rtl.copy(memoryRegions = Seq(MemoryRegion(base = (BigInt(1) << 56) - 8, size = 16))); () }
-    checkVectorAndCluster(baseline, rtl, debugWindow, device)
-    checkExternalChiAndAxi5(baseline, rtl, device)
-    println("Configuration contracts passed")
 
   private def checkVectorAndCluster(
     baseline: DitDahA1Parameter,

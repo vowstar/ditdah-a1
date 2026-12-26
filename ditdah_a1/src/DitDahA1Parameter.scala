@@ -50,6 +50,8 @@ case class DitDahA1Parameter(
   axiWriteSlots: Int = 1,
   enableCoherentDmaPort: Boolean = false,
   dmaMaxOutstanding: Int = 1,
+  enableL1IPrefetch: Boolean = false,
+  enableL1DPrefetch: Boolean = false,
   enableL2Prefetch: Boolean = false,
   pmpEntries: Int = 16,
   issueWidth: Int = 1,
@@ -137,7 +139,7 @@ case class DitDahA1Parameter(
     require(base >= 0 && (base & 4095) == 0 && base + 4096 <= (BigInt(1) << physicalAddressBits), "Debug window must be a physical aligned page")
     require(memoryRegions.forall(r => base + 4096 <= r.base || base >= r.base + r.size), "Debug window must not overlap ordinary memory")
   }
-  require(fabricReadSlots.forall(n => n >= 0 && n <= 4), "fabricReadSlots must be between zero and four")
+  require(fabricReadSlots.forall(n => n >= 0 && n <= 8), "fabricReadSlots must be between zero and eight")
   require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
   require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must select Bare, Sv39 or Sv48")
   require(Set(0, 2, 4).contains(tlbEntries), "tlbEntries must be zero, two or four")
@@ -152,8 +154,8 @@ case class DitDahA1Parameter(
   require(dCacheBytes == 0 || (powerOfTwo(dCacheBytes) && dCacheBytes >= 8192 && dCacheBytes <= 65536), "dCacheBytes must be a power of two between 8192 and 65536")
   require(Set(1, 2, 4).contains(dCacheWays), "dCacheWays must be one, two or four")
   require(Set(8, 64).contains(dCacheRefillBytes), "dCacheRefillBytes must be eight or sixty-four")
-  require(Set(1, 2, 4).contains(dCacheMshrs), "dCacheMshrs must be one, two or four")
-  require(dCacheWritebackBufferEntries.forall(n => n == 0 || n == 2), "dCacheWritebackBufferEntries must be zero or two")
+  require(Set(1, 2, 4, 6, 8).contains(dCacheMshrs), "dCacheMshrs must be one, two, four, six or eight")
+  require(dCacheWritebackBufferEntries.forall(n => n == 0 || n == 2 || n == 4), "dCacheWritebackBufferEntries must be zero, two or four")
   require(Set(0, 4, 8).contains(storeBufferEntries), "storeBufferEntries must be zero, four or eight")
   require(l2CacheBytes == 0 || (powerOfTwo(l2CacheBytes) && l2CacheBytes >= 131072 && l2CacheBytes <= 8388608), "l2CacheBytes must be zero or a power of two between 131072 and 8388608")
   require(l3CacheBytes == 0 || (powerOfTwo(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 4194304), "l3CacheBytes must be zero or a power of two between 524288 and 4194304")
@@ -180,7 +182,7 @@ case class DitDahA1Parameter(
   require(Set(1, 2, 4).contains(dmaMaxOutstanding), "dmaMaxOutstanding must be 1, 2, or 4")
   require(Set(0, 16, 32, 64).contains(pmpEntries), "pmpEntries must be 0, 16, 32 or 64")
 
-  require(Set(1, 2).contains(loadQueueEntries), "loadQueueEntries must be one or two")
+  require(Set(1, 2, 4, 6, 8).contains(loadQueueEntries), "loadQueueEntries must be one, two, four, six or eight")
   require(hpmCounters >= 0 && hpmCounters <= 29, "hpmCounters must be between zero and 29")
   require(Set(0, 32, 64).contains(floatingPointBits), "floatingPointBits must be zero, 32 or 64")
   require(!(enableZcb || enableZcmop) || enableC, "Compressed extensions require C")
@@ -219,6 +221,7 @@ case class DitDahA1Parameter(
     validateProtection()
     validatePrediction()
     require(!enableBurstRefill || iCacheBytes != 0, "Burst refill requires an instruction cache")
+    require(!enableL1IPrefetch || (iCacheBytes != 0 && enableBurstRefill), "L1I prefetch requires an instruction cache with burst refill")
     require(iCacheBytes != 0 || iCacheWays == 1, "Instruction cache associativity requires an instruction cache")
     require((resetVector & (if enableC then 1 else 3)) == 0, "Frontend resetVector must satisfy IALIGN")
     require(!enableSmrnmi || (rnmiVector & (if enableC then 1 else 3)) == 0, "rnmiVector must satisfy IALIGN")
@@ -277,12 +280,14 @@ case class DitDahA1Parameter(
 
   def resolvedFabricReadSlots: Int = fabricReadSlots.getOrElse(
     if hartCount > 1 then 2
-    else if dCacheWriteback && (loadQueueEntries > 1 || dCacheMshrs > 1) then math.min(4, math.max(loadQueueEntries, dCacheMshrs) + 1)
+    else if dCacheWriteback && (loadQueueEntries > 1 || dCacheMshrs > 1) then math.min(8, math.max(loadQueueEntries, dCacheMshrs) + 1)
     else 0
   )
 
   def resolvedWritebackBufferEntries: Int = dCacheWritebackBufferEntries.getOrElse(
-    if dCacheBytes != 0 && dCacheWriteback && enableDataBurstRefill && dCacheWriteAllocate && !clusterInterconnect then 2 else 0
+    if dCacheBytes != 0 && dCacheWriteback && enableDataBurstRefill && dCacheWriteAllocate && !clusterInterconnect then
+      if dCacheMshrs >= 4 then 4 else 2
+    else 0
   )
 
   def hasWritebackBuffer: Boolean = resolvedWritebackBufferEntries > 0
@@ -291,6 +296,8 @@ case class DitDahA1Parameter(
     require(dCacheBytes != 0 || dCacheWays == 1, "Associativity requires a data cache")
     require(dCacheBytes != 0 || dCacheMshrs == 1, "Multiple MSHRs require a data cache")
     require(!dCacheWriteAllocate || (dCacheBytes != 0 && dCacheWriteback), "Write-allocate requires a writeback data cache")
+    require(!enableL1DPrefetch || (dCacheBytes != 0 && dCacheWriteback && enableDataBurstRefill && dCacheMshrs >= 4),
+      "L1D prefetch requires a writeback 64-byte line data cache with at least four MSHRs")
     require(dCacheWritebackBufferEntries.forall(_ == 0) || (dCacheBytes != 0 && dCacheWriteback && enableDataBurstRefill && !clusterInterconnect),
       "Writeback buffer requires a legacy 64-byte writeback data cache")
 
@@ -379,7 +386,8 @@ case class DitDahA1Parameter(
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
   def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && storeBufferEntries == 0 && dCacheMshrs == 1 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
-  def enableViptFast: Boolean = dCacheBytes != 0 && loadQueueEntries == 2 && !enableEarlyLoad
+  def enableViptFast: Boolean = dCacheBytes != 0 && loadQueueEntries >= 2 && !enableEarlyLoad
+  def hasScoreboardLmb: Boolean = loadQueueEntries > 2 && !enableTrace && !enableHwTrace && !enableEarlyLoad
 
   val xlen: Int = 64
   val vectorElen: Int = 64
@@ -526,6 +534,8 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "axiWriteSlots" -> writeJs(p.axiWriteSlots),
       "enableCoherentDmaPort" -> writeJs(p.enableCoherentDmaPort),
       "dmaMaxOutstanding" -> writeJs(p.dmaMaxOutstanding),
+      "enableL1IPrefetch" -> writeJs(p.enableL1IPrefetch),
+      "enableL1DPrefetch" -> writeJs(p.enableL1DPrefetch),
       "enableL2Prefetch" -> writeJs(p.enableL2Prefetch),
       "pmpEntries" -> writeJs(p.pmpEntries),
       "issueWidth" -> writeJs(p.issueWidth),
@@ -653,6 +663,8 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         axiWriteSlots = get("axiWriteSlots", d.axiWriteSlots),
         enableCoherentDmaPort = get("enableCoherentDmaPort", d.enableCoherentDmaPort),
         dmaMaxOutstanding = get("dmaMaxOutstanding", d.dmaMaxOutstanding),
+        enableL1IPrefetch = get("enableL1IPrefetch", d.enableL1IPrefetch),
+        enableL1DPrefetch = get("enableL1DPrefetch", d.enableL1DPrefetch),
         enableL2Prefetch = get("enableL2Prefetch", d.enableL2Prefetch),
         pmpEntries = get("pmpEntries", d.pmpEntries),
         issueWidth = get("issueWidth", d.issueWidth),
