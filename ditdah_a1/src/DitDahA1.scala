@@ -721,6 +721,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
         core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
         core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
         fabric.io.data(hart) :<>= cache.io.downstream
+        fabric.io.wb.foreach(_(hart) :<>= cache.io.wb.get)
         if parameter.dCacheWriteback && parameter.hartCount > 1 then
           given ClockScope = ClockScope.posedge(io.clock.clock)
           given ResetScope = ResetScope.syncActiveHigh(processorReset)

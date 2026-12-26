@@ -71,6 +71,7 @@ object DitDahA1Config:
         "iCacheWays" -> (if parameter.iCacheBytes != 0 then parameter.iCacheWays else 0),
         "dCacheWays" -> (if parameter.dCacheBytes != 0 then parameter.dCacheWays else 0),
         "dCacheWriteAllocate" -> (parameter.dCacheBytes != 0 && parameter.dCacheWriteAllocate),
+        "dCacheWritebackBufferEntries" -> parameter.resolvedWritebackBufferEntries,
         "dCacheMshrs" -> (if parameter.dCacheBytes != 0 then parameter.dCacheMshrs else 0),
         "enableMisaligned" -> parameter.enableMisaligned,
         "enableBranchPrediction" -> parameter.enableBranchPrediction,

@@ -6889,7 +6889,7 @@ def coherence_case(parameters):
                                 for r in parameters['memoryRegions'] if r.get('dataCacheable') and r['readable'] and not r['device'])
     wb = int(bool(parameters.get('dCacheWriteback')))
     completion_witness = 'cc_synthetic && !cc_fault && cc_retried' if wb else f'cc_coherent && !cc_synthetic && cc_owner == {count-1} && !cc_needed[{count-1}] && !upstream_response_bits_fault'
-    targets = vector([f'(upstream_request_bits_cacheOperation == 2 && {wb} ? hartId == {h} : upstream_request_bits_cacheOperation == 1 && {wb} ? hartId != {h} : {wb} || upstream_request_bits_atomic || hartId != {h})' for h in range(count)])
+    targets = vector([f'(upstream_request_bits_cacheOperation == 2 && {wb} ? hartId == {h} : upstream_request_bits_cacheOperation == 1 && {wb} ? hartId != {h} : ({wb} && (upstream_request_bits_fetch || upstream_request_bits_write || upstream_request_bits_atomic)) || upstream_request_bits_atomic || hartId != {h})' for h in range(count)])
     sent = vector([f'(probe_{h}_request_valid && probe_{h}_request_ready)' for h in range(count)])
     done = vector([f'(probe_{h}_response_valid && probe_{h}_response_ready && probe_{h}_response_bits_last)' for h in range(count)])
     dirty = vector([f'(cc_needed[{h}] && cc_issued[{h}] && !cc_done[{h}] && probe_{h}_response_valid && probe_{h}_response_bits_mask != 0)' for h in range(count)])
@@ -6964,7 +6964,7 @@ def coherence_case(parameters):
         cc_writeback <= 1; cc_writeback_owner <= cc_choice; cc_poisoned <= 0;
       end
       if (cc_writeback) begin
-        assert(cc_owned && cc_coherent && !cc_accepted && cc_writeback_owner == {'0' if count == 1 else 'selected'});
+        assert(cc_owned && cc_coherent && !cc_accepted && {'cc_writeback_owner == 0' if count == 1 else f"selected == ({count}'d1 << cc_writeback_owner)"});
         assert(fault == cc_poisoned);
         assert(cc_writeback_owner < {count} && cc_dirty[cc_writeback_owner] && cc_frame_mask != 0);
       end
@@ -7326,7 +7326,7 @@ def fabric_case(parameters):
         device = ' || '.join(f"({req}_bits_address >= 64'h{int(r['base']):x} && {req}_bits_address < 64'h{int(r['base'])+int(r['size']):x})"
                             for r in parameters['memoryRegions'] if r['device']) or "1'b0"
         coherent = ' || '.join(f"({req}_bits_address >= 64'h{int(r['base']):x} && {req}_bits_address < 64'h{int(r['base'])+int(r['size']):x})"
-                               for r in parameters['memoryRegions'] if r.get('dataCacheable') and r['readable'] and not r['device']) if parameters.get('dCacheWriteback') else "1'b0"
+                               for r in parameters['memoryRegions'] if r.get('dataCacheable') and r['readable'] and not r['device']) if (parameters.get('dCacheWriteback') and (parameters['hartCount'] > 1 or i % 2 == 0)) else "1'b0"
         body += f'''
   wire [{depth-1}:0] fabric_port_{i} = {{ {', '.join(f'(fabric_live[{n}] && fabric_owner[{n}] == {i})' for n in reversed(range(depth)))} }};
   wire [{depth-1}:0] fabric_match_{i} = {{ {', '.join(f'(fabric_live[{n}] && fabric_owner[{n}] == {i} && fabric_tags[{n}] == {resp}_bits_tag)' for n in reversed(range(depth)))} }};
@@ -8700,10 +8700,10 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 for way in (0, 1))
             way_ports = [instance_ports(original, memory, instance)[0][1] for memory, instance, _ in cache_memories]
             selected = (re.search(r'&\s*(\w+)\s*$', way_ports[1]['W0_en']) or re.search(r'&\s*(\w+)\s*$', way_ports[3]['W0_en']))[1]
-            collision = re.search(r'wire\s+(\w+)\s*=\s*invalidating\s*&', original)[1]
+            collision = re.search(r'wire\s+(\w+)\s*=\s*(?:mshrInvalidating|invalidating)\s*&', original)[1]
             body = body.replace('WAYS_SELECTED', selected).replace('WAYS_COLLISION', collision)
             if manifest['parameters'].get('dCacheWriteback'):
-                probe_select = re.search(r'clearing\s*&\s*(\w+)\s*$', way_ports[-1]['W0_en'])[1]
+                probe_select = re.search(r'(?:clearingDirty|clearing)\s*&\s*(\w+)\s*$', way_ports[-1]['W0_en'])[1]
                 body = body.replace('WAYS_PROBE_SELECTED', probe_select)
         if unit == 'DataCache' and name != 'DataCacheAssociativity':
             capacity = manifest['parameters']['dCacheBytes']

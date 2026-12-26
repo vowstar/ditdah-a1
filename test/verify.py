@@ -502,7 +502,8 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
       {identity}
       $display("WRITEBACK_REQUEST %016h %016h %02h %02h %01h %01h", {unit}.downstream_request_bits_address,
         {unit}.downstream_request_bits_data, {unit}.downstream_request_bits_mask,
-        {unit}.downstream_request_bits_tag, {unit}.downstream_request_bits_privileged, {unit + '.selected' if harts > 1 else "4'h0"});
+        {unit}.downstream_request_bits_tag, {unit}.downstream_request_bits_privileged,
+        {"(" + " ".join(f"{unit}.selected[{h}] ? 4'h{h:x} :" for h in range(harts)) + " 4'h0)" if harts > 1 else "4'h0"});
     end
     if ({unit}.state == 3 && {unit}.downstream_response_valid && {unit}.downstream_response_ready) begin
       if (!writeback_pending) $fatal(1, "Unowned physical writeback reply");

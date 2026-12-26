@@ -54,6 +54,13 @@ class MemoryResponse(dataBits: Int = 64, countBits: Int = 0) extends Bundle:
 class MemoryPort(parameter: DitDahA1Parameter) extends Bundle:
   val request = Aligned(new Decoupled(new MemoryRequest(parameter)))
   val response = Flipped(new Decoupled(new MemoryResponse))
+class WritebackBurstRequest extends Bundle:
+  val address = Aligned(UInt(64))
+  val data = Aligned(UInt(512))
+  val mask = Aligned(UInt(64))
+class WritebackBurstPort extends Bundle:
+  val request = Aligned(new Decoupled(new WritebackBurstRequest))
+  val response = Flipped(new Decoupled(Bool()))
 class MemoryWriteEvent(parameter: DitDahA1Parameter) extends Bundle:
   val valid = Aligned(Bool())
   val address = Aligned(UInt(64))
@@ -473,6 +480,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
   val instruction = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
   val fetchLine = Option.when(parameter.wideUncachedFetch)(Aligned(UInt(512)))
   val data = Flipped(Vec(parameter.hartCount, new MemoryPort(parameter)))
+  val wb = Option.when(parameter.hasWritebackBuffer)(Flipped(Vec(parameter.hartCount, new WritebackBurstPort)))
   val wideMem = Option.when(parameter.hasNativeVectorMemory)(Flipped(Vec(parameter.hartCount, new VectorWideMemPort(parameter))))
   val axi = Aligned(new AxiBundle(parameter.axiParameter))
   val mmioAxi = Option.when(parameter.enableSplitMmioAxi)(Aligned(new AxiBundle(parameter.axiParameter)))

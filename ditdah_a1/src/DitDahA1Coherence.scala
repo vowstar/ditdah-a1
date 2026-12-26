@@ -71,9 +71,10 @@ object DitDahA1Coherence extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       (base.bits(63, 12) ## offset ## 0.B(6)).asUInt
     }.getOrElse((base.bits(63, 6) ## 0.B(6)).asUInt)
     val invalidate = request.write | release | request.atomic | maintenance | burst
+    val selfReadMiss = !request.fetch & !request.write & !request.atomic & !request.wide.getOrElse(false.B) & (request.cacheOperation === 0.U(2))
     val targets = (0 until parameter.hartCount).reverse.map { hart =>
       val owner = io.hartId === hart.U(4)
-      (maintenance | (if parameter.dCacheWriteback then release.?(owner, (!acquire | !owner))
+      (maintenance | (if parameter.dCacheWriteback then release.?(owner, ((!acquire & !selfReadMiss) | !owner))
         else request.atomic | request.wide.getOrElse(false.B) | !owner)).asBits
     }.reduce(_ ## _)
     val cleanTransfer = io.probe(0).clean.map(clean => clean & !savedAny & request.wide.get & !request.atomic &

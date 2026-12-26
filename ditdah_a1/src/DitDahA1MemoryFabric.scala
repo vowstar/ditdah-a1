@@ -198,10 +198,13 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       queue.io.clock := io.clock
       queue.io.reset := io.reset
       val ports = (0 until 2 * parameter.hartCount).map(i => if i % 2 == 0 then effInstruction(i / 2) else effData(i / 2))
-      val ordinary = ports.map { port =>
+      val ordinary = ports.zipWithIndex.map { (port, idx) =>
         val request = port.request.bits
         val device = DitDahA1Memory.device(parameter, request.address, request.pbmt.getOrElse(0.U(2)))
-        val coherent = if parameter.dCacheWriteback then DitDahA1Memory.dataCacheable(parameter, request.address, 1) else false.B
+        val coherent = if parameter.dCacheWriteback then
+          if parameter.hartCount == 1 && (idx % 2 == 1) then false.B
+          else DitDahA1Memory.dataCacheable(parameter, request.address, 1)
+        else false.B
         val debug = DitDahA1Memory.debugWindow(parameter, request.address, 0.U(3))
         val local = if parameter.enableSvpbmt then DitDahA1Memory.localInterruptWindow(parameter, request.address) else false.B
         (request.cacheOperation === 0.U(2)) & !request.write & !request.atomic &
@@ -346,6 +349,118 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       axi.io.memory.response.ready := port.response.ready & !responseLocal
       localInterrupts.io.memory.response.ready := port.response.ready & responseLocal
     io.axi :<>= axi.io.axi
+    val wbIdle = io.wb.map { wbPorts =>
+      given ClockScope = ClockScope.posedge(io.clock)
+      given ResetScope = ResetScope.syncActiveHigh(io.reset)
+      val wbBeats = 512 / parameter.axiDataBits
+      val wbBeatBits = math.max(1, Integer.numberOfTrailingZeros(wbBeats))
+      val wbSize = Integer.numberOfTrailingZeros(parameter.axiDataBits / 8)
+      val wbStrbBits = parameter.axiDataBits / 8
+      val wbOwnerBits = math.max(1, 32 - Integer.numberOfLeadingZeros(math.max(1, parameter.hartCount - 1)))
+      val wbState = RegInit(0.U(2))
+      val wbOwner = RegInit(0.U(wbOwnerBits))
+      val wbRr = RegInit(0.U(wbOwnerBits))
+      val wbAddr = Reg(UInt(64))
+      val wbData = Reg(UInt(512))
+      val wbMask = Reg(UInt(64))
+      val wbBeat = RegInit(0.U(wbBeatBits))
+      val wbAwDone = RegInit(false.B)
+      val wbWDone = RegInit(false.B)
+      val wbFault = RegInit(false.B)
+      val axiWrOwned = RegInit(false.B)
+      val wbBusOwned = (wbState === 1.U(2)) | (wbState === 2.U(2))
+      val wbReqValids = (0 until parameter.hartCount).map[Referable[Bool]](h => wbPorts(h).request.valid)
+      val wbAnyReq = wbReqValids.reduce(_ | _)
+      val wbSel = if parameter.hartCount == 1 then 0.U(wbOwnerBits) else DitDahA1MemoryArbiter.select(wbReqValids, wbRr)
+      val wbAccept = (wbState === 0.U(2)) & wbAnyReq & !axiWrOwned & !axi.io.axi.aw.valid & !axi.io.axi.w.valid
+      for h <- 0 until parameter.hartCount do
+        wbPorts(h).request.ready := wbAccept & (wbSel === h.U(wbOwnerBits))
+        wbPorts(h).response.valid := (wbState === 3.U(2)) & (wbOwner === h.U(wbOwnerBits))
+        wbPorts(h).response.bits := wbFault
+      val wbSelAddr = Wire(UInt(64)); wbSelAddr := wbPorts(0).request.bits.address
+      val wbSelData = Wire(UInt(512)); wbSelData := wbPorts(0).request.bits.data
+      val wbSelMask = Wire(UInt(64)); wbSelMask := wbPorts(0).request.bits.mask
+      for h <- 1 until parameter.hartCount do
+        when(wbSel === h.U(wbOwnerBits)) {
+          wbSelAddr := wbPorts(h).request.bits.address
+          wbSelData := wbPorts(h).request.bits.data
+          wbSelMask := wbPorts(h).request.bits.mask
+        }
+      when(wbAccept) {
+        wbOwner := wbSel
+        wbAddr := wbSelAddr
+        wbData := wbSelData
+        wbMask := wbSelMask
+        wbBeat := 0.U(wbBeatBits)
+        wbAwDone := false.B
+        wbWDone := false.B
+        wbFault := false.B
+        wbState := 1.U(2)
+      }
+      val wbBeatData = Wire(UInt(parameter.axiDataBits))
+      val wbBeatStrb = Wire(UInt(wbStrbBits))
+      wbBeatData := wbData.asBits.bits(parameter.axiDataBits - 1, 0).asUInt
+      wbBeatStrb := wbMask.asBits.bits(wbStrbBits - 1, 0).asUInt
+      for b <- 1 until wbBeats do
+        when(wbBeat === b.U(wbBeatBits)) {
+          wbBeatData := wbData.asBits.bits((b + 1) * parameter.axiDataBits - 1, b * parameter.axiDataBits).asUInt
+          wbBeatStrb := wbMask.asBits.bits((b + 1) * wbStrbBits - 1, b * wbStrbBits).asUInt
+        }
+      val wbAxiId = if parameter.hartCount == 1 then 0.U(parameter.axiIdBits) else
+        (if parameter.axiIdBits >= wbOwnerBits then (0.B(parameter.axiIdBits - wbOwnerBits) ## wbOwner.asBits).asUInt
+         else wbOwner.asBits.bits(parameter.axiIdBits - 1, 0).asUInt)
+      val wbLastBeat = if wbBeats == 1 then true.B else wbBeat === (wbBeats - 1).U(wbBeatBits)
+      val wbAwValid = (wbState === 1.U(2)) & !wbAwDone
+      val wbWValid = (wbState === 1.U(2)) & !wbWDone
+      val wbBReady = wbState === 2.U(2)
+      when(wbBusOwned) {
+        io.axi.aw.valid := wbAwValid
+        io.axi.aw.bits.addr := wbAddr.asBits.bits(parameter.physicalAddressBits - 1, 0).asUInt
+        io.axi.aw.bits.id := wbAxiId
+        io.axi.aw.bits.len := (wbBeats - 1).U(8)
+        io.axi.aw.bits.size := wbSize.U(3)
+        io.axi.aw.bits.burst := 1.U(2)
+        io.axi.aw.bits.lock := false.B
+        io.axi.aw.bits.cache := (if parameter.l2CacheBytes != 0 || parameter.enableAxiWriteCombine then
+          (if parameter.enableAxiWriteCombine then 7.U(4) else 6.U(4)) else 0.U(4))
+        io.axi.aw.bits.prot := 1.U(3)
+        io.axi.aw.bits.qos := 0.U(4)
+        io.axi.aw.bits.region.foreach(_ := 0.U(parameter.axiParameter.regionBits))
+        io.axi.w.valid := wbWValid
+        io.axi.w.bits.data := wbBeatData
+        io.axi.w.bits.strb := wbBeatStrb
+        io.axi.w.bits.last := wbLastBeat
+        io.axi.b.ready := wbBReady
+        axi.io.axi.aw.ready := false.B
+        axi.io.axi.w.ready := false.B
+        axi.io.axi.b.valid := false.B
+      }
+      val axiWrFire = !wbBusOwned & ((axi.io.axi.aw.valid & io.axi.aw.ready) | (axi.io.axi.w.valid & io.axi.w.ready))
+      val axiBFire = !wbBusOwned & io.axi.b.valid & axi.io.axi.b.ready
+      when(axiWrFire) { axiWrOwned := true.B }
+      when(axiBFire) { axiWrOwned := false.B }
+      val wbAwFire = wbBusOwned & wbAwValid & io.axi.aw.ready
+      val wbWFire = wbBusOwned & wbWValid & io.axi.w.ready
+      val wbWLastFire = wbWFire & wbLastBeat
+      when(wbAwFire) { wbAwDone := true.B }
+      when(wbWFire) {
+        when(wbLastBeat) { wbWDone := true.B }
+          .otherwise { wbBeat := (wbBeat + 1.U(wbBeatBits)).asBits.bits(wbBeatBits - 1, 0).asUInt }
+      }
+      when((wbState === 1.U(2)) & (wbAwDone | wbAwFire) & (wbWDone | wbWLastFire)) { wbState := 2.U(2) }
+      when(wbBusOwned & wbBReady & io.axi.b.valid) {
+        wbFault := (io.axi.b.bits.resp =/= 0.U(2)) | (io.axi.b.bits.id =/= wbAxiId)
+        wbState := 3.U(2)
+      }
+      val wbRespReady = (0 until parameter.hartCount).map[Referable[Bool]](h => (wbOwner === h.U(wbOwnerBits)) & wbPorts(h).response.ready).reduce(_ | _)
+      when((wbState === 3.U(2)) & wbRespReady) {
+        wbState := 0.U(2)
+        if parameter.hartCount > 1 then
+          wbRr := (wbOwner === (parameter.hartCount - 1).U(wbOwnerBits)).?(0.U(wbOwnerBits),
+            (wbOwner + 1.U(wbOwnerBits)).asBits.bits(wbOwnerBits - 1, 0).asUInt)
+      }
+      (wbState === 0.U(2)) & !wbAnyReq
+    }.getOrElse(true.B)
     readers.foreach { queue =>
       io.axi.ar.valid := exclusive.?(axi.io.axi.ar.valid, queue.io.ar.valid)
       when(!exclusive) { io.axi.ar.bits :<= queue.io.ar.bits }
@@ -380,7 +495,7 @@ object DitDahA1MemoryFabric extends Generator[DitDahA1Parameter, DitDahA1UnitLay
       }.getOrElse(true.B)
       val mainAxiIdle = DitDahA1PowerCtrl.axiIdle(io.axi)
       val mmioAxiIdle = io.mmioAxi.map(DitDahA1PowerCtrl.axiIdle).getOrElse(true.B)
-      fabricIdleOut := instIdle & dataIdle & wideIdle & mainAxiIdle & mmioAxiIdle
+      fabricIdleOut := instIdle & dataIdle & wideIdle & wbIdle & mainAxiIdle & mmioAxiIdle
     }
 
     {

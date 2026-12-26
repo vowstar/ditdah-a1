@@ -520,6 +520,42 @@ _start:
     li a0, 42
     bne s4, t4, fail
 
+    # --- Test 6: 6-way dirty set thrash through 2-entry burst WBB + immediate re-read ---
+    # 8KiB 4-way L1D -> way stride 0x800. Write 6 lines mapping to set 1 (0x40040 + k*0x800),
+    # forcing >= 2 dirty evictions into WBB, then immediately re-read all 6 lines (WBB hazard).
+    li s0, 0x00040040
+    li t5, 6
+    li t6, 0
+5:
+    slli t0, t6, 11        # k * 0x800
+    add t1, s0, t0
+    addi t2, t6, 0x10
+    sd t2, 0(t1)
+    addi t2, t2, 0x100
+    sd t2, 24(t1)
+    addi t2, t2, 0x200
+    sd t2, 56(t1)
+    addi t6, t6, 1
+    blt t6, t5, 5b
+
+    li s4, 0
+    li t6, 0
+6:
+    slli t0, t6, 11
+    add t1, s0, t0
+    ld t2, 0(t1)
+    add s4, s4, t2
+    ld t2, 24(t1)
+    add s4, s4, t2
+    ld t2, 56(t1)
+    add s4, s4, t2
+    addi t6, t6, 1
+    blt t6, t5, 6b
+    # Per k in 0..5: (k+16) + (k+272) + (k+784) = 3*k + 1072 -> sum = 3*15 + 6*1072 = 6477
+    li t4, 6477
+    li a0, 43
+    bne s4, t4, fail
+
     # PASS! Write magic at offset +56 (last word of 64B line) so cbo.flush writes payload first!
     sd zero, 8(s10)
     fence w, w

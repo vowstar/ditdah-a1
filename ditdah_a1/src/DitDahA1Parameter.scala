@@ -22,6 +22,7 @@ case class DitDahA1Parameter(
   dCacheRefillBytes: Int = 8,
   dCacheWriteback: Boolean = false,
   dCacheWriteAllocate: Boolean = false,
+  dCacheWritebackBufferEntries: Option[Int] = None,
   dCacheMshrs: Int = 1,
   storeBufferEntries: Int = 0,
   l2CacheBytes: Int = 262144,
@@ -152,6 +153,7 @@ case class DitDahA1Parameter(
   require(Set(1, 2, 4).contains(dCacheWays), "dCacheWays must be one, two or four")
   require(Set(8, 64).contains(dCacheRefillBytes), "dCacheRefillBytes must be eight or sixty-four")
   require(Set(1, 2, 4).contains(dCacheMshrs), "dCacheMshrs must be one, two or four")
+  require(dCacheWritebackBufferEntries.forall(n => n == 0 || n == 2), "dCacheWritebackBufferEntries must be zero or two")
   require(Set(0, 4, 8).contains(storeBufferEntries), "storeBufferEntries must be zero, four or eight")
   require(l2CacheBytes == 0 || (powerOfTwo(l2CacheBytes) && l2CacheBytes >= 131072 && l2CacheBytes <= 8388608), "l2CacheBytes must be zero or a power of two between 131072 and 8388608")
   require(l3CacheBytes == 0 || (powerOfTwo(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 4194304), "l3CacheBytes must be zero or a power of two between 524288 and 4194304")
@@ -273,12 +275,24 @@ case class DitDahA1Parameter(
     require(executableVector(resetVector), "Reset vector must be in executable memory")
     require(!enableSmrnmi || executableVector(rnmiVector), "RNMI vector must be in executable memory")
 
-  def resolvedFabricReadSlots: Int = fabricReadSlots.getOrElse(if hartCount > 1 then 2 else 0)
+  def resolvedFabricReadSlots: Int = fabricReadSlots.getOrElse(
+    if hartCount > 1 then 2
+    else if dCacheWriteback && (loadQueueEntries > 1 || dCacheMshrs > 1) then math.min(4, math.max(loadQueueEntries, dCacheMshrs) + 1)
+    else 0
+  )
+
+  def resolvedWritebackBufferEntries: Int = dCacheWritebackBufferEntries.getOrElse(
+    if dCacheBytes != 0 && dCacheWriteback && enableDataBurstRefill && dCacheWriteAllocate && !clusterInterconnect then 2 else 0
+  )
+
+  def hasWritebackBuffer: Boolean = resolvedWritebackBufferEntries > 0
 
   def validateDataCache(): Unit =
     require(dCacheBytes != 0 || dCacheWays == 1, "Associativity requires a data cache")
     require(dCacheBytes != 0 || dCacheMshrs == 1, "Multiple MSHRs require a data cache")
     require(!dCacheWriteAllocate || (dCacheBytes != 0 && dCacheWriteback), "Write-allocate requires a writeback data cache")
+    require(dCacheWritebackBufferEntries.forall(_ == 0) || (dCacheBytes != 0 && dCacheWriteback && enableDataBurstRefill && !clusterInterconnect),
+      "Writeback buffer requires a legacy 64-byte writeback data cache")
 
   def validateSharedCache(): Unit =
     if clusterInterconnect then
@@ -480,6 +494,7 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "dCacheRefillBytes" -> writeJs(p.dCacheRefillBytes),
       "dCacheWriteback" -> writeJs(p.dCacheWriteback),
       "dCacheWriteAllocate" -> writeJs(p.dCacheWriteAllocate),
+      "dCacheWritebackBufferEntries" -> writeOpt(p.dCacheWritebackBufferEntries),
       "dCacheMshrs" -> writeJs(p.dCacheMshrs),
       "storeBufferEntries" -> writeJs(p.storeBufferEntries),
       "l2CacheBytes" -> writeJs(p.l2CacheBytes),
@@ -606,6 +621,7 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         dCacheRefillBytes = get("dCacheRefillBytes", d.dCacheRefillBytes),
         dCacheWriteback = get("dCacheWriteback", d.dCacheWriteback),
         dCacheWriteAllocate = get("dCacheWriteAllocate", d.dCacheWriteAllocate),
+        dCacheWritebackBufferEntries = o.get("dCacheWritebackBufferEntries").map(readOpt[Int]).getOrElse(d.dCacheWritebackBufferEntries),
         dCacheMshrs = get("dCacheMshrs", d.dCacheMshrs),
         storeBufferEntries = get("storeBufferEntries", d.storeBufferEntries),
         l2CacheBytes = get("l2CacheBytes", d.l2CacheBytes),

@@ -49,7 +49,13 @@ object DitDahA1CoreFormal:
     switchSignal: Option[Referable[Bool]],
     restoreSignal: Option[Referable[Bool]],
     matchSelVec: Seq[Referable[Bool]],
-    firstSelVec: Seq[Referable[Bool]]
+    firstSelVec: Seq[Referable[Bool]],
+    wbbValid: Option[Seq[Referable[Bool]]] = None,
+    wbbAddr: Option[Seq[Referable[UInt]]] = None,
+    wbbHead: Option[Referable[UInt]] = None,
+    wbbCount: Option[Referable[UInt]] = None,
+    wbbInFlight: Option[Referable[Bool]] = None,
+    wbbCopyFinish: Option[Referable[Bool]] = None
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -132,7 +138,25 @@ object DitDahA1CoreFormal:
       prevDownBits := downBits
       DitDahA1Formal.assertActive(!prevDownStall | io.downstream.request.valid, "dcache_down_req_valid_stable")
       DitDahA1Formal.assertActive(!prevDownStall | (downBits === prevDownBits), "dcache_down_req_bits_stable")
-    if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate then
+      wbbValid.foreach { wv =>
+        val wa = wbbAddr.get
+        val wh = wbbHead.get
+        val wc = wbbCount.get
+        val wif = wbbInFlight.get
+        val wPop = ((0.B(1) ## wv(0).asBits).asUInt + (0.B(1) ## wv(1).asBits).asUInt).asBits.bits(1, 0).asUInt
+        DitDahA1Formal.assertActive(wc <= 2.U(2), "dcache_wbb_count_bounded")
+        DitDahA1Formal.assertActive(wPop === wc, "dcache_wbb_valid_matches_count")
+        val headV = (wh === 0.U(1)).?(wv(0), wv(1))
+        DitDahA1Formal.assertActive(!wif | headV, "dcache_wbb_inflight_head_valid")
+        val reqLine = activeRequest.address.asBits.bits(parameter.physicalAddressBits - 1, 6).asUInt
+        val reqHitWbb = (wv(0) & (wa(0) === reqLine)) | (wv(1) & (wa(1) === reqLine))
+        DitDahA1Formal.assertActive(!((state === 1.U(3)) & reqHitWbb), "dcache_wbb_no_state1_line_alias")
+        io.wb.foreach { wbPort =>
+          val wbPay = wbPort.request.bits.address.asBits ## wbPort.request.bits.mask.asBits ## wbPort.request.bits.data.asBits
+          DitDahA1Formal.assertDecoupledStable(wbPort.request.valid, wbPort.request.ready, wbPay, wbPay.width, "dcache_wbb_req_stable")
+        }
+      }
+    if parkedValidVec.nonEmpty || parameter.dCacheWriteAllocate || wbbValid.nonEmpty then
       DitDahA1Formal.cover(parameter):
         if parkedValidVec.nonEmpty then
           DitDahA1Formal.coverActive(parkedValidVec.foldLeft[Referable[Bool]](false.B)(_ | _) & hitResponse, "dcache_cover_hit_under_miss")
@@ -142,6 +166,11 @@ object DitDahA1CoreFormal:
           DitDahA1Formal.coverActive(probeMissCov, "dcache_cover_probe_miss_invalidates_mshr")
         if parameter.dCacheWriteAllocate then
           DitDahA1Formal.coverActive(storeCommitEvent, "dcache_cover_write_allocate_commit")
+        if parameter.dCacheWays == 1 then
+          wbbValid.foreach { _ =>
+            wbbCopyFinish.foreach(f => DitDahA1Formal.coverActive(f, "dcache_cover_wbb_push"))
+            io.wb.foreach(wp => DitDahA1Formal.coverActive(wp.request.valid & wp.request.ready, "dcache_cover_wbb_req_fire"))
+          }
 
     io.probe.clean.foreach { clean =>
       val wayWords = words / ways
@@ -1391,18 +1420,21 @@ object DitDahA1CoreFormal:
           val newer = c._1 & (!a._1 | (c._2 > a._2))
           (a._1 | c._1, newer.?(c._2, a._2), newer.?(c._3, a._3))
         }
-        val requested = stlfFire & ldReqMask.asBits.bit(b)
+        val requested = (stlfFire | (demandFire & stlfPartialHit & fwdMask.asBits.bit(b))) & ldReqMask.asBits.bit(b)
         DitDahA1Formal.assertActive(!requested | found, s"lsu_stlf_byte_${b}_has_sb_source")
         DitDahA1Formal.assertActive(!requested | (fwdData.asBits.bits(8 * b + 7, 8 * b) === data),
           s"lsu_stlf_byte_${b}_youngest_data")
 
-      // Drain-before-AMO / LR-SC / cbo / Device / NC / partial-STLF invariants.
+      // Drain-before-AMO / LR-SC / cbo / Device / NC and full-vs-partial STLF invariants.
       val orderedDemand = demandFire & (currentAtomic | block | curDevice | (curPbmt =/= 0.U(2)))
       DitDahA1Formal.assertActive(!orderedDemand | sbEmpty, "lsu_sb_drained_before_ordered_op")
       val loadDemand = demandFire & !io.memory.request.bits.write & !io.memory.request.bits.atomic & (io.memory.request.bits.cacheOperation === 0.U(2))
       val lockedLoad = demandLocked & !io.memory.request.bits.write & !io.memory.request.bits.atomic & (io.memory.request.bits.cacheOperation === 0.U(2))
-      DitDahA1Formal.assertActive(!lockedLoad | ((fwdMask.asBits & ldReqMask.asBits).asUInt === 0.U(8)), "lsu_sb_locked_load_no_overlap")
-      DitDahA1Formal.assertActive(!loadDemand | ((fwdMask.asBits & ldReqMask.asBits).asUInt === 0.U(8)), "lsu_sb_no_stlf_overlap_on_mem_load")
+      val fullStlfHit = (fwdMask.asBits & ldReqMask.asBits).asUInt === ldReqMask
+      DitDahA1Formal.assertActive(!(lockedLoad & (ldReqMask =/= 0.U(8))) | !fullStlfHit, "lsu_sb_locked_load_no_full_stlf")
+      DitDahA1Formal.assertActive(!(loadDemand & (ldReqMask =/= 0.U(8))) | !fullStlfHit, "lsu_sb_no_full_stlf_on_mem_load")
+      DitDahA1Formal.assertActive(!(loadDemand & stlfPartialHit) | (!currentAtomic & !block & !curDevice & (curPbmt === 0.U(2))),
+        "lsu_sb_partial_stlf_ordinary_only")
 
       // External snoop address match forces SB drain priority over new unlocked demand requests.
       DitDahA1Formal.assertActive(
@@ -1423,6 +1455,7 @@ object DitDahA1CoreFormal:
       DitDahA1Formal.coverActive(sbCoalesceFire, "lsu_cover_sb_coalesce")
       DitDahA1Formal.coverActive(stlfFire, "lsu_cover_stlf_full_hit")
       DitDahA1Formal.coverActive(stlfPartialHit, "lsu_cover_stlf_partial_overlap")
+      DitDahA1Formal.coverActive(demandFire & stlfPartialHit, "lsu_cover_stlf_partial_merge_fire")
       DitDahA1Formal.coverActive(sbSnoopDrain & sbDrainFire, "lsu_cover_sb_snoop_drain")
 
   def backend(

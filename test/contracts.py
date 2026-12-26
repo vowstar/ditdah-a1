@@ -3133,7 +3133,8 @@ def coherence_contract(parameters):
         cases += ((3, 0, 0, 1),)
     for operation, write, atomic, privileged in cases:
         writer = count - 1
-        targets = ([writer] if operation == 2 else [h for h in range(count) if operation != 1 or h != writer]) if writeback else (
+        self_read_miss = operation == 0 and not write and not atomic
+        targets = ([writer] if operation == 2 else [h for h in range(count) if (operation != 1 and not self_read_miss) or h != writer]) if writeback else (
             [h for h in range(count) if atomic or h != writer] if write else [])
         if operation == 3:
             targets = list(range(count))
@@ -3224,7 +3225,7 @@ def coherence_contract(parameters):
         body += f'''    @(negedge clock);
     hartId = {count - 1}; upstream_request_bits_address = 64'h{base:x}; upstream_request_bits_tag = 41;
     upstream_request_bits_size = 3; upstream_request_bits_mask = 0;
-    upstream_request_bits_cacheOperation = 0; upstream_request_bits_write = 0;
+    upstream_request_bits_cacheOperation = 0; upstream_request_bits_write = 0; upstream_request_bits_fetch = 1;
     upstream_request_bits_atomic = 0; upstream_request_bits_atomicOperation = 0;
     upstream_request_bits_data = 0; upstream_request_bits_privileged = 1;
     upstream_request_valid = 1; downstream_request_ready = 0; tick();
@@ -3282,7 +3283,7 @@ def coherence_contract(parameters):
     downstream_response_bits_fault = 0; downstream_response_bits_last = 1; downstream_response_valid = 1;
     while (!upstream_response_valid) tick();
     check(!upstream_response_bits_fault && upstream_response_bits_tag == 42 && upstream_response_bits_data == 64'h55, "Recovered request completes cleanly");
-    upstream_response_ready = 1; tick(); upstream_response_ready = 0; downstream_response_valid = 0;
+    upstream_response_ready = 1; tick(); upstream_response_ready = 0; downstream_response_valid = 0; upstream_request_bits_fetch = 0;
 '''
     address = int(next(r['base'] for r in parameters['memoryRegions'] if r['readable'] and not r.get('dataCacheable')))
     for operation in (1, 2, 3):
@@ -3653,8 +3654,7 @@ def coherent_fabric_contract(parameters):
     body = ''
     for operation, address, write, physical in ((1, base, 1, False), (2, base & ~63, 0, False),
                                                  (3, base, 0, False), (0, base, 0, True), (0, uncached, 0, True)):
-        targets = (1 if operation == 2 else ((1 << count) - 2) if operation == 1 else
-                   (1 << count) - 1 if address == base and operation == 0 else 0)
+        targets = (1 if operation == 2 else ((1 << count) - 2) if operation == 1 or (address == base and operation == 0) else 0)
         body += f'''    begin
       reg [{count-1}:0] seen, pending;
       seen = 0; pending = 0;
