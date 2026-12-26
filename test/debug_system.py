@@ -233,7 +233,7 @@ async def remote_bitbang(dut, listener, allow_fast=True):
     jtag_tdi = dut.jtag_tdi
     jtag_tdo = dut.jtag_tdo
     jtag_trst = dut.jtag_trstN
-    system_reset = dut.systemReset_req
+    system_reset = dut.systemReset_req if hasattr(dut, 'systemReset_req') else dut.systemReset
     try:
         while connection is None:
             try:
@@ -411,16 +411,19 @@ async def tool_debug(dut, root, config):
             'if $pc != 0x808 || $a0 != 7', 'quit 1', 'end']
         cached_peers = config['hartCount'] if config['iCacheBytes'] and config['hartCount'] > 1 else 0
         if cached_peers:
-            checks = ['set scheduler-locking on']
+            # Park peers on the probe's self-loop so only the tested hart can hit ebreak.
+            checks = []
             for hart in range(cached_peers):
                 checks += [f'thread {hart+1}', 'set $pc = 0x800', 'stepi', 'stepi',
-                           'if $pc != 0x808 || $a0 != 7', 'quit 1', 'end']
+                           f'if $_thread != {hart+1} || $pc != 0x808 || $a0 != 7', 'quit 1', 'end',
+                           'set $pc = 0x80c']
             checks += ['thread 1', 'set {unsigned int}0x804 = 0x00b50513']
             for hart in range(cached_peers):
                 checks += [f'thread {hart+1}', 'set $pc = 0x800', 'continue',
-                           'if $pc != 0x808 || $a0 != 11', 'quit 1', 'end']
+                           f'if $_thread != {hart+1} || $pc != 0x808 || $a0 != 11', 'quit 1', 'end',
+                           'set $pc = 0x80c']
             checks += ['thread 1', 'set {unsigned int}0x804 = 0x00750513',
-                       'set scheduler-locking step', 'echo ALL_CACHED_HARTS_REFETCHED\\n']
+                       'echo ALL_CACHED_HARTS_REFETCHED\\n']
             position = script.index('info threads')
             script[position:position] = checks
         position = script.index('info threads')

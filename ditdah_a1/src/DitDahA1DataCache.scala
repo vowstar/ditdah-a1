@@ -1761,7 +1761,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val dataWrAddr = commitDrain.?(commitWord.getOrElse(writeWord), writeWord)
     val dataWrEnPerWay = (0 until ways).map { w =>
       (filling & (if ways == 1 then true.B else selectedWay === w.U(wayBits))) |
-        (commitDrain & (if ways == 1 then true.B else commitWay.get === w.U(wayBits)))
+        (commitDrain & commitWay.map(_ === w.U(wayBits)).getOrElse(true.B))
     }
     val dataWriteVal = commitDrain.?(commitData.getOrElse(data),
       storeUpdating.?(storeData, (waSingleLineMerge | waSingleWordMerge).?(waMergedData, down.response.bits.data)))

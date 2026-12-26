@@ -132,7 +132,9 @@ def main():
         if p.startswith('dmi_'):
             bindings.append(f'.{p}({p})')
     for hart in range(args.harts):
-        for field, signal in [('mode', 'debug_mode'), ('haltReq', 'halt_req'), ('entryPc', 'debug_entry'), ('exceptionPc', 'debug_exception')]:
+        bindings.append(f'.hartsResetVec_{hart}(core_reset)')
+        for field, signal in [('mode', 'debug_mode'), ('haltedByReq', 'halted_by_req'),
+                              ('haltReq', 'halt_req'), ('entryPc', 'debug_entry'), ('exceptionPc', 'debug_exception')]:
             bindings.append(f'.harts_{hart}_{field}({signal}[{hart}])')
     declaration = 'DitDahA1DebugModule dm(' + ',\n'.join(bindings) + ');\n'
     bindings = ['.clock(clock)', '.reset(core_reset)', '.hartId(owner)', '`PORT(downstream, shared)']

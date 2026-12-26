@@ -128,18 +128,22 @@ def check(name, log, steps, trigger):
     text = log.read_text()
     assert 'PASS\n' in text
     values = {int(a, 16): int(v, 16) for a, v in re.findall(r'^DEBUG_VALUE (\w+) (\w+)$', text, re.M)}
-    events = [(int(c), int(n), int(pc, 16)) for c, n, pc in re.findall(r'^DEBUG_ENTER (\d+) (\d+) (\w+)$', text, re.M)]
-    assert events and len(events) == (steps + 1 if steps else 3 if name == 'priority' else 2 if name == 'breakpoint' else 1), (name, events)
+    events = [(int(c), int(n), int(pc, 16), int(req)) for c, n, pc, req in
+              re.findall(r'^DEBUG_ENTER (\d+) (\d+) (\w+) ([01])$', text, re.M)]
+    breakpoint = name in ('breakpoint', 'priority')
+    assert text.count('DEBUG_BREAK_WITH_HALT') == int(name == 'priority'), name
+    assert len(events) == 1 + steps + int(breakpoint), (name, events)
     assert values[0x3018] == len(events) + int(name == 'exception'), (name, values[0x3018], events)
-    for index, (_, retired, expected_pc) in enumerate(events):
+    for index, (_, retired, expected_pc, halted_by_req) in enumerate(events):
         pc, dcsr, cause, epc = (values[0x3100 + index * 32 + offset] for offset in (0, 8, 16, 24))
-        expected_cause = 3 if name == 'priority' and index == 1 else 1 if name in ('breakpoint', 'priority') and index else 4 if index else 3
+        expected_cause = 3 if not index else 1 if breakpoint else 4
+        assert halted_by_req == (expected_cause == 3), (name, index, halted_by_req)
         assert (dcsr >> 6) & 7 == expected_cause, (name, index, hex(dcsr))
         assert dcsr >> 28 == 4 and not dcsr & (1 << 11), (name, hex(dcsr))
         assert pc == expected_pc, (name, index, hex(pc), hex(expected_pc))
         if index and steps:
             assert retired - events[index - 1][1] == 1, (name, events)
-        if name in ('breakpoint', 'priority'):
+        if breakpoint:
             assert cause == epc == 0, (name, cause, epc)
     traces = [[int(v, 16) for v in line.split()[1:]] for line in text.splitlines() if line.startswith('TRACE ')]
     assert all(not 0x1000 <= record[1] < 0x2000 for record in traces), name
@@ -199,9 +203,10 @@ def _run_negative_control(output, config, kind, case, compile_jobs):
     image.write_text('@0\n' + '\n'.join(f'{p.memory.get(i, 0):02x}' for i in range(0x4000)) + '\n')
     log = work / 'run.log'
     sim_started = time.monotonic()
+    seed = 6 if kind == 'step' else 17
     with log.open('w') as stream:
         result = subprocess.run([binary, f'+IMAGE={image.resolve()}', '+BASE=0', f'+STOP={p.stop:x}',
-                                 '+SEED=17', f'+DEBUG_TRIGGER={trigger}'], stdout=stream, stderr=subprocess.STDOUT,
+                                 f'+SEED={seed}', f'+DEBUG_TRIGGER={trigger}'], stdout=stream, stderr=subprocess.STDOUT,
                                 timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
     sim_seconds = time.monotonic() - sim_started
     text = log.read_text()
@@ -212,7 +217,7 @@ def _run_negative_control(output, config, kind, case, compile_jobs):
         assert result.returncode == 0 and 'PASS\n' in text and len(events) >= 2
         assert any(b - a > 1 for a, b in zip(events, events[1:])), events
     total = time.monotonic() - started
-    return dict(mutation=kind, case=case, expectedFailure=True, seconds=round(total, 4),
+    return dict(mutation=kind, case=case, seed=seed, expectedFailure=True, seconds=round(total, 4),
                 timing=dict(compile=round(compile_seconds, 4), sim=round(sim_seconds, 4), total=round(total, 4)))
 
 
@@ -347,7 +352,8 @@ def main():
         p, steps, trigger = program(name)
         image = output / (name + '.hex')
         image.write_text('@0\n' + '\n'.join(f'{p.memory.get(i, 0):02x}' for i in range(0x4000)) + '\n')
-        for seed in (1, 17, 2026):
+        seeds = (1, 17, 2026, 6) if name == 'step_multiply' else (1, 17, 2026)
+        for seed in seeds:
             schedules.append((name, image, p.stop, steps, trigger, seed))
     if workers > 1 and len(schedules) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(schedules))) as pool:

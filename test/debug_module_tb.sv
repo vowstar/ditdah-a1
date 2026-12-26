@@ -7,7 +7,7 @@ module debug_module_tb;
   logic clock = 0, reset = 1;
   always #5 clock = !clock;
   wire ndmreset, core_reset = reset || ndmreset;
-  wire halt_req[HARTS], debug_mode[HARTS];
+  wire halt_req[HARTS], debug_mode[HARTS], halted_by_req[HARTS];
   wire [63:0] debug_entry[HARTS], debug_exception[HARTS];
   memory_port client[2*HARTS](), shared(), debug_memory(), ram();
   wire [3:0] owner;
@@ -28,7 +28,8 @@ module debug_module_tb;
   for (genvar n = 0; n < HARTS; n++) begin: harts
     DitDahA1Core core(.clock(clock), .reset(core_reset), .hartId(4'(n)),
       .debug_haltReq(halt_req[n]), .debug_entryPc(debug_entry[n]), .debug_exceptionPc(debug_exception[n]),
-      .debug_mode(debug_mode[n]), `PORT(instruction, client[2*n]), `PORT(data, client[2*n+1]),
+      .debug_mode(debug_mode[n]), .debug_haltedByReq(halted_by_req[n]),
+      `PORT(instruction, client[2*n]), `PORT(data, client[2*n+1]),
       .status_trap(), .status_busy(), .status_sleep());
   end
   wire selected = shared.request.address >= 'h10000 && shared.request.address < 'h11000;

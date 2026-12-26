@@ -432,7 +432,7 @@ def main():
         config = json.loads(Path('software/platform.json').read_text())
         config.update(hartCount=16, virtualAddressBits=39, enableSupervisorMode=True, enableUserMode=True,
             enableA=True, issueWidth=3, loadQueueEntries=2, fabricReadSlots=2, iCacheBytes=8192,
-            dCacheBytes=8192, dCacheWays=2, dCacheRefillBytes=64, dCacheWriteback=True,
+            dCacheBytes=8192, dCacheWays=2, dCacheRefillBytes=64, dCacheWriteback=False,
             l2CacheBytes=131072, tlbEntries=4, iTlbEntries=4, dTlbEntries=2, asidBits=4)
         (root / 'input.json').write_text(json.dumps(config)+'\n')
         if args.rtl is None:

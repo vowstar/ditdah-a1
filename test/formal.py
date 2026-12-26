@@ -167,8 +167,10 @@ FETCH = r'''
 def debug_module_case(parameters):
     count, base = parameters['hartCount'], int(parameters['debugBase'])
     owner = 'owner' if count > 1 else '0'
-    selected_halt = ' || '.join(f'(selected == {n} && harts_{n}_mode)' if count > 1 else 'harts_0_mode' for n in range(count))
-    state = '{data, busy, started, error, command, autoexec' + (', selected, owner}' if count > 1 else '}')
+    def hart_signal(index, signal):
+        return ' || '.join(f'({index} == {n} && {signal.format(n)})' for n in range(count))
+    selected = 'selected' if count > 1 else '0'
+    state = '{data, command, autoexec' + (', selected, owner}' if count > 1 else '}')
     body = f'''
   reg q_past = 0, q_dmi = 0, q_memory = 0;
   reg [1:0] q_status;
@@ -181,6 +183,14 @@ def debug_module_case(parameters):
   wire q_memory_in = memory_request_valid && memory_request_ready;
   wire q_memory_out = memory_response_valid && memory_response_ready;
   wire q_control_clear = q_dmi_in && dmi_request_bits_op == 2 && dmi_request_bits_address == 'h10 && !dmi_request_bits_data[0];
+  wire q_selected_halted = {hart_signal(selected, 'harts_{}_mode')};
+  wire q_selected_reset = {hart_signal(selected, 'hartsResetVec_{}')};
+  wire q_owner_reset = hartsReset || {hart_signal(owner, 'hartsResetVec_{}')};
+  wire q_owner_halted = {hart_signal(owner, 'harts_{}_mode')};
+  wire q_owner_requested = {hart_signal(owner, 'harts_{}_haltedByReq')};
+  wire q_abort = busy && (q_owner_reset || (quickState == 1 && q_owner_halted && !q_owner_requested));
+  wire q_resume = quickState == 3 && !q_owner_halted;
+  wire q_increment = completing && !error && command[31:24] == 0 && command[19];
   wire q_forbidden = !memory_request_bits_debug || memoryHart >= {count} || memory_request_bits_address < 64'h{base:x} ||
     memory_request_bits_address >= 64'h{base+4096:x} || memory_request_bits_atomic || memory_request_bits_cacheOperation != 0 ||
     (memory_request_bits_address >= 64'h{base+0x1a0:x} && memory_request_bits_address < 64'h{base+0x1a8:x} && (!busy || memoryHart != {owner}));
@@ -200,11 +210,16 @@ def debug_module_case(parameters):
       if (dmi_response_valid && q_past && $past(q_dmi_in && dmi_request_bits_op == 1 &&
           (dmi_request_bits_address == 4 || dmi_request_bits_address == 'h18)))
         assert(dmi_response_bits_data == q_read_data);
-      if (q_past && $past(!reset && active && busy && !hartsReset && !q_control_clear))
-        assert($stable({{command, autoexec}}));
+      if (q_past && $past(!reset && active && busy && !hartsReset && !q_control_clear)) begin
+        assert($stable(autoexec));
+        if ($past(q_increment))
+          assert(command == {{$past(command[31:16]), $past(command[15:0]) + 16'd1}});
+        else assert($stable(command));
+        cover($past(q_increment));
+      end
       if (q_past && $past(!reset && active && !busy && !hartsReset && !error && autoexec &&
           q_dmi_in && (dmi_request_bits_op == 1 || dmi_request_bits_op == 2) && dmi_request_bits_address == 4 &&
-          command == 'h40000 && ({selected_halt})) && !hartsReset) begin
+          command == 'h40000 && q_selected_halted && !q_selected_reset) && !hartsReset) begin
         assert(busy && !started);
         cover(busy);
       end
@@ -236,8 +251,12 @@ def debug_module_case(parameters):
           assert($stable({{memory_response_bits_data, memory_response_bits_fault, memory_response_bits_tag}}));
         end
       end
-      if (q_past && $past(!reset && !hartsReset && active && !q_dmi_in && q_memory_in && q_forbidden))
+      if (q_past && $past(!reset && !hartsReset && active && !q_dmi_in && q_memory_in && q_forbidden)) begin
         assert($stable({state}));
+        if ($past(q_abort)) assert(!busy && !started && error == 4);
+        else if ($past(q_resume)) assert(!busy && !started && $stable(error));
+        else assert($stable({{busy, started, error}}));
+      end
       cover(dmi_response_valid && !dmi_response_ready && !active);
       cover(memory_response_valid && q_denied && !memory_response_ready && !hartsReset);
     end
@@ -246,6 +265,7 @@ def debug_module_case(parameters):
     if count > 1:
         body += '''  always @(posedge clock) if (q_past && $past(!reset && active && busy && !hartsReset && !q_control_clear))
     assert($stable({selected, owner}));\n'''
+    body = re.sub(r'\$stable\(([^()]+)\)', r'(\1 == $past(\1))', body)
     return ('DebugModule', body, 'assign memory_response_bits_tag = tag;', "assign memory_response_bits_tag = 8'h0;")
 
 def compressed_fetch_case(source, parameters):
@@ -3883,7 +3903,10 @@ def word_cases(parameters):
       cover(memory_request_valid && word_atomic && word_operation == 3 && !word_pair);
       cover(output_valid && word_atomic && word_operation == 2 && !word_fault && word_reservation);
       cover(output_valid && word_atomic && word_operation == 3 && word_fault && !word_sent);
-      if (reservation_invalidate) word_reservation <= 0;
+      if (reservation_invalidate) begin
+        word_reservation <= 0;
+        if (!memory_request_valid) word_pair <= 0;
+      end
       cover(word_begin && reservation_invalidate);
       cover(input_valid && input_ready && input_bits_atomic && input_bits_store && !input_bits_load && !input_bits_instruction_fault && word_aligned &&
         input_bits_instruction_instruction[31:27] == 3 && input_bits_instruction_instruction[6:0] == 7'h2f &&
@@ -8821,7 +8844,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
         assert(valid[q_owner] == q_reserved);
         if (q_reserved) assert(address[q_owner] == q_base && size[q_owner] == q_size && q_size <= 3 && (q_base & ((32'd1 << q_size)-1)) == 0);
         q_reserved <= (q_new ? q_lr_legal : q_reserved) &&
-            !(write_fire && q_lock && q_write_id == q_owner) && !(write_effect && write_ram && q_overlap);
+            !(write_fire && q_lock && q_write_id == q_owner && !q_new) && !(write_effect && write_ram && q_overlap);
         if (q_new) begin q_base <= axi_ar_bits_addr; q_size <= axi_ar_bits_size; end
         if (q_aw) begin
           q_address <= axi_aw_bits_addr; q_amount <= axi_aw_bits_size; q_lock <= axi_aw_bits_lock; q_check_b <= 0;
@@ -9376,7 +9399,7 @@ endmodule''', 1)
                        ('mutation-byte-mask', "(write_strobe & 8'(((32'd1 << (1 << size[id]))-1) << address[id][2:0])) != 0", "1'b1"),
                        ('mutation-peer', 'if (axi_ar_valid && axi_ar_ready && axi_ar_bits_lock) begin', "if (axi_ar_valid && axi_ar_ready && axi_ar_bits_lock) begin valid <= '0;"),
                        ('mutation-invalidation', 'if (write_effect && write_ram && axi_ar_valid && axi_ar_ready && axi_ar_bits_lock &&', "if (1'b0 && write_effect && write_ram && axi_ar_valid && axi_ar_ready && axi_ar_bits_lock &&"),
-                       ('mutation-resurrection', 'if (write_fire && write_exclusive) valid[write_id] <= 0;', 'if (axi_r_valid && axi_r_ready && read_exclusive) valid[read_id] <= 1; if (write_fire && write_exclusive) valid[write_id] <= 0;')]
+                       ('mutation-resurrection', 'if (write_fire && write_exclusive &&\n', 'if (axi_r_valid && axi_r_ready && read_exclusive) valid[read_id] <= 1;\n        if (write_fire && write_exclusive &&\n')]
         if name == 'LsuFragments':
             original = sources[module + '.sv']
             tval = re.search(r'packet_instruction_tval <= splitting \?[^;]+;', original).group()
@@ -9506,6 +9529,7 @@ endmodule''', 1)
             checks.append(('mutation-reset', 'assign dmi_response_valid = replyValid;', 'assign dmi_response_valid = replyValid & active;'))
             autoexec = re.search(r'autoexec <=\s*[^;]*dmi_request_bits_data\[0\][^;]*;', sources[module + '.sv']).group()
             checks.append(('mutation-autoexec', autoexec, "autoexec <= 1'h0;"))
+            checks.append(('mutation-postincrement', "command[15:0] + 16'h1", "command[15:0] + 16'h2"))
         if name == 'DmiBridge':
             completion = re.search(r'if \([^()]+\) begin\s+ack <= requestSync;', sources[module + '.sv']).group()
             checks.append(('mutation-early', completion, completion.replace('if (', 'if (accepted | ', 1)))
@@ -9991,7 +10015,7 @@ endmodule''', 1)
                        ('mutation-pair', pair, "scEligible <= 1'h0;"),
                        ('mutation-alias', pair, f"scEligible <= input_bits_atomic & input_bits_instruction_instruction[31:27] == 3 & reserved & input_bits_address[{manifest['parameters']['physicalAddressBits']-1}:2] == reservedWord & input_bits_memorySize == (reservedDoubleword ? 3 : 2) & ~reservation_invalidate;"),
                        ('mutation-lr-fault', update, update.replace('memory_response_bits_fault', "1'h0")),
-                       ('mutation-reservation-capture', pair, pair.replace('~reservation_invalidate', "1'h1")),
+                       ('mutation-reservation-capture', pair, pair.replace('reservation_invalidate', "1'h0")),
                        ('mutation-reservation-loss', update, update.replace('~reservation_invalidate', "1'h1")),
                        ('mutation-reservation-reply', update, update[:-1]+" | (memory_response_valid & memory_response_ready & packet_atomic & packet_instruction_instruction[31:27] == 2 & ~memory_response_bits_fault & memory_response_bits_last & memory_response_bits_tag == packet_instruction_tag & ~reservation_invalidate);")]
             if manifest['parameters'].get('virtualAddressBits') in (39, 48):
@@ -11646,6 +11670,10 @@ endmodule''', 1)
             task_files = reachable_sources({filename: (work / filename).read_text() for filename in files}, top)
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''
             model_defines = '-D RISCV_FORMAL_XLEN=64 -D RISCV_FORMAL_ILEN=32 ' if name == 'RvfiExecute' else ''
+            if name == 'DebugModule':
+                read_command = f"read_slang --top {top} {' '.join(task_files)}"
+            else:
+                read_command = f"""read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', 'DmiBridge', 'MulDiv', 'RvfiExecute', 'ZktControl', 'FloatingFpu', 'FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'CsrBackend', 'PipelineBackend', 'LsuFragments', 'LsuContext', 'DataCacheAssociativity', 'MemoryFabric') or name == 'DebugCsr' and manifest['parameters'].get('enableHypervisorMode') else ''}{' '.join(task_files)}"""
             config = f'''[options]
 mode {task}
 depth {depth}
@@ -11654,7 +11682,7 @@ vcd off
 {multiclock}{witness_option}[engines]
 {engine}
 [script]
-read -formal -sv {model_defines}{'-noautowire ' if name in ('TranslationCore', 'DebugModule', 'DmiBridge', 'MulDiv', 'RvfiExecute', 'ZktControl', 'FloatingFpu', 'FloatingBackend', 'CounterCsr', 'CounterBackend', 'HypervisorCsr', 'HypervisorBackend', 'HypervisorTranslation', 'CsrBackend', 'PipelineBackend', 'LsuFragments', 'LsuContext', 'DataCacheAssociativity', 'MemoryFabric') or name == 'DebugCsr' and manifest['parameters'].get('enableHypervisorMode') else ''}{' '.join(task_files)}
+{read_command}
 {preparation}
 [files]
 ''' + '\n'.join(task_files) + '\n'

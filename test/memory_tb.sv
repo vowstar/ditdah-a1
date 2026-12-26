@@ -10,7 +10,7 @@ module memory_tb;
   memory_port core_port[2](), physical_port[2]();
   logic status_trap, status_busy, status_sleep;
 `ifdef ENABLE_DEBUG
-  logic debug_halt_req, debug_mode;
+  logic debug_halt_req, debug_mode, debug_halted_by_req;
 `endif
 `ifdef ENABLE_A
   wire [63:0] reservation_address;
@@ -28,6 +28,7 @@ module memory_tb;
 `ifdef ENABLE_DEBUG
     .debug_haltReq(debug_halt_req), .debug_entryPc(base_address + 64'h1000),
     .debug_exceptionPc(base_address + 64'h1800), .debug_mode(debug_mode),
+    .debug_haltedByReq(debug_halted_by_req),
 `endif
 `ifdef ENABLE_INTERRUPTS
     .interrupts_software(irq_levels[0]), .interrupts_timer(irq_levels[1]), .interrupts_external(irq_levels[2]),

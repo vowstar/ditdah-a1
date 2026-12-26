@@ -6174,13 +6174,16 @@ def counter_csr_contract(parameters):
         machine(); write(0x304, 0); write(0x14d, MASK)
     if parameters.get('enableJtag'):
         body += "    debug_enter=1;debug_pc='h100;debug_cause=3;tick();debug_enter=0;\n"
-        write(0x7b0, (3 << 9) | 3); read(0x7b0, 0, mask=3 << 9)
-        write(0x320, frozen & ~1); write(0xb00, 100)
-        body += '    repeat(3) tick();\n'
-        write(0x320, frozen); read(0xb00, 104)
-        body += "    timeValue=64'h8000000000000002;\n"
-        read(0xc01, (1 << 63) + 2)
-        write(0x320, frozen & ~4); write(0xb02, 100); pulse(width); read(0xb02, 100 + width)
+        for stop in (0, 1, 2, 3):
+            body += '    timeValue=17; tick();\n'
+            write(0x7b0, (stop << 9) | 3); read(0x7b0, stop << 9, mask=3 << 9)
+            write(0x320, frozen & ~1); write(0xb00, 100)
+            body += '    repeat(3) tick();\n'
+            write(0x320, frozen); read(0xb00, 100 if stop & 2 else 104)
+            body += "    timeValue=64'h8000000000000002;\n"
+            read(0xc01, 17 if stop & 1 else (1 << 63) + 2)
+            write(0x320, frozen & ~4); write(0xb02, 100); pulse(width)
+            read(0xb02, 100 if stop & 2 else 100 + width)
         body += '    debug_dret=1;tick();debug_dret=0;\n'
     return body
 
@@ -6989,29 +6992,32 @@ def hypervisor_lsu_contract(parameters):
     output_ready=1; tick(); output_ready=0;
 '''
     if parameters.get('enableMisaligned') and parameters['pmpEntries']:
-        physical_base = next((int(r['base']) + 0x1103) & -4 for r in parameters['memoryRegions']
-                             if r['readable'] and r['executable'] and not r['device'] and int(r['size']) >= 8192)
-        body += f'''    reset=1; tick(); reset=0; tick(); privilege=1; virtualMode=1; storeAllowed=1;
+        base = next(int(r['base']) for r in parameters['memoryRegions']
+                    if r['readable'] and r['executable'] and not r['device'] and int(r['size']) >= 8192)
+        page = (base + 0x1003) & -4096
+        for va, pa, fault_offset in ((0x40000101, page + 0x101, 0), (0x40000ffd, page - 3, 3)):
+            body += f'''    reset=1; tick(); reset=0; tick(); privilege=1; virtualMode=1; storeAllowed=1;
     input_bits_instruction_instruction='h6830c373; input_bits_instruction_fault=0; input_bits_load=1; input_bits_store=0; input_bits_atomic=0;
-    input_bits_address='h40000101; input_bits_memorySize=2; input_bits_unsignedLoad=1; input_bits_instruction_tag=37;
-    pmp_config='h15; pmp_address='h{physical_base >> 2:x}; translation_request_ready=0; translation_response_valid=0; input_valid=1;
+    input_bits_address='h{va:x}; input_bits_memorySize=2; input_bits_unsignedLoad=1; input_bits_instruction_tag=37;
+    pmp_config='h15; pmp_address='h{pa >> 2:x}; translation_request_ready=0; translation_response_valid=0; input_valid=1;
     #1; while(!input_ready) tick(); tick(); input_valid=0;
 '''
-        for offset, size in ((0,0),(1,1),(3,0)):
-            physical = physical_base + 1 + offset
-            body += f'''    while(!translation_request_valid) tick();
-    check(translation_request_bits_executeRead && !translation_request_bits_fetch && translation_request_bits_address=='h{0x40000101+offset:x}, "Each execute-read fragment retains its access class");
+            for offset, size in ((0,0),(1,1),(3,0)):
+                physical = pa + offset
+                body += f'''    while(!translation_request_valid) tick();
+    check(translation_request_bits_executeRead && !translation_request_bits_fetch && translation_request_bits_address=='h{va + offset:x}, "Each execute-read fragment retains its access class");
     translation_request_ready=1; tick(); translation_request_ready=0; translation_response_bits_address='h{physical:x};
     translation_response_bits_fault=0; translation_response_bits_cause=0; translation_response_valid=1; tick(); translation_response_valid=0;
 '''
-            if offset != 3:
+                if offset == fault_offset:
+                    break
                 body += f'''    while(!memory_request_valid) begin check(!output_valid,"Authorized execute-read fragment completes"); tick(); end
     check(memory_request_bits_address=='h{physical:x} && memory_request_bits_size=={size} && !memory_request_bits_fetch,"Exact execute-read fragment");
     memory_request_ready=1; tick(); memory_request_ready=0; memory_response_bits_fault=0; memory_response_bits_tag={0 if concurrent else 37};
     memory_response_bits_data='h807f; memory_response_bits_last=1; memory_response_valid=1; tick(); memory_response_valid=0;
 '''
-        body += '''    while(!output_valid) begin check(!memory_request_valid,"Denied fragment cannot issue physical memory"); tick(); end
-    check(output_bits_instruction_fault && output_bits_instruction_cause==5 && output_bits_instruction_tval=='h40000104 &&
+            body += f'''    while(!output_valid) begin check(!memory_request_valid,"Denied fragment cannot issue physical memory"); tick(); end
+    check(output_bits_instruction_fault && output_bits_instruction_cause==5 && output_bits_instruction_tval=='h{va + fault_offset:x} &&
       output_bits_instruction_gva && output_bits_instruction_guestValue==0,"Fragment protection fault retains precise guest effective address");
     output_ready=1; tick(); output_ready=0;
 '''

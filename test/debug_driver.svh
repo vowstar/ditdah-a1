@@ -45,10 +45,12 @@ always @(posedge clock) if (!reset) begin
     debug_retirements++;
     debug_next_pc = traces[0][lane].traceNextPc;
   end
+  if (dut.backend.csr.debug_enter && dut.backend.debugBreakPending && debug_halt_req)
+    $display("DEBUG_BREAK_WITH_HALT");
   if (debug_mode && !debug_previous_mode) begin
     if (core_pending[1] || service[1].pending) $fatal(1, "Debug entry before accepted data drain");
     debug_entries++;
-    $display("DEBUG_ENTER %0d %0d %016h", cycles, debug_retirements, debug_next_pc);
+    $display("DEBUG_ENTER %0d %0d %016h %0b", cycles, debug_retirements, debug_next_pc, debug_halted_by_req);
   end
   if (!debug_mode && debug_previous_mode) $display("DEBUG_EXIT %0d", cycles);
   debug_previous_mode <= debug_mode;
