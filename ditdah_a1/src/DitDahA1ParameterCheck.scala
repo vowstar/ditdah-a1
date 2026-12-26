@@ -235,18 +235,27 @@ object DitDahA1ParameterCheck:
       cached.validateCore()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
       assert(DitDahA1Config.document(cached)("implementation")("tlbEntries").num == entries)
-    for instruction <- Seq(0, 2, 4, 8, 16); data <- Seq(0, 2, 4, 8, 16); shared <- Seq(0, 2, 4); l2 <- Seq(0, 16, 32); asid <- Seq(0, 4, 9) do
+    for instruction <- Seq(0, 2, 4, 8, 16); data <- Seq(0, 2, 4, 8, 16); shared <- Seq(0, 2, 4); l2 <- Seq(0, 16, 32, 512, 1024); asid <- Seq(0, 4, 9) do
       val cached = paged.copy(iTlbEntries = instruction, dTlbEntries = data, tlbEntries = shared, l2TlbEntries = l2, asidBits = asid)
       cached.validateCore()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
       assert(DitDahA1Config.document(cached)("implementation")("l2TlbEntries").num == l2)
+    for pwc <- Seq(0, 16, 32); l2 <- Seq(0, 32, 512, 1024) do
+      val cached = paged.copy(iTlbEntries = 8, dTlbEntries = 8, l2TlbEntries = l2, pwcEntries = pwc, asidBits = 9)
+      cached.validateCore()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
+      assert(DitDahA1Config.document(cached)("implementation")("pwcEntries").num == pwc)
     rejects { paged.copy(iTlbEntries = 1); () }
     rejects { paged.copy(dTlbEntries = 32); () }
     rejects { paged.copy(l2TlbEntries = 8); () }
     rejects { paged.copy(l2TlbEntries = 64); () }
+    rejects { paged.copy(pwcEntries = 8); () }
+    rejects { paged.copy(pwcEntries = 64); () }
     rejects { supervisor.copy(iTlbEntries = 2).validateCore() }
     rejects { supervisor.copy(dTlbEntries = 2).validateCore() }
     rejects { supervisor.copy(l2TlbEntries = 16).validateCore() }
+    rejects { supervisor.copy(l2TlbEntries = 512).validateCore() }
+    rejects { supervisor.copy(pwcEntries = 16).validateCore() }
     rejects { paged.copy(asidBits = 2); () }
     rejects { paged.copy(asidBits = 16); () }
     rejects { supervisor.copy(asidBits = 4).validateCore() }
@@ -479,13 +488,22 @@ object DitDahA1ParameterCheck:
     assert(DitDahA1Config.parameter(DitDahA1Config.document(l3Cfg)) == l3Cfg)
     rtl.copy(hartCount = 5, dCacheBytes = 8192, dCacheWriteback = true,
       clusterInterconnect = true, l3CacheBytes = 524288).validateRtl()
+    for harts <- Seq(1, 4); l3 <- Seq(524288, 1048576, 2097152, 4194304); mp <- Seq(1, 2, 4) do
+      val scL3 = rtl.copy(hartCount = harts, dCacheBytes = 8192, dCacheWriteback = true,
+        clusterInterconnect = true, l2CacheBytes = 262144, l3CacheBytes = l3, axiMemPorts = mp)
+      scL3.validateRtl()
+      assert(DitDahA1Config.parameter(DitDahA1Config.document(scL3)) == scL3)
+      assert(DitDahA1Config.document(scL3)("implementation")("l3CacheBytes").num == l3)
+    rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
+      clusterInterconnect = true, l2CacheBytes = 262144, l3CacheBytes = 1048576,
+      enableCoherentDmaPort = true, axiMemPorts = 1).validateRtl()
     rejects { rtl.copy(coherentDataBits = 64); () }
     rejects { rtl.copy(coherentDataBits = 512); () }
     rejects { rtl.copy(l3CacheBytes = 524288).validateRtl() }
     rejects { rtl.copy(clusterInterconnect = true).validateRtl() }
     rejects { rtl.copy(dCacheBytes = 8192, clusterInterconnect = true).validateRtl() }
     rejects { rtl.copy(hartCount = 4, dCacheBytes = 8192, dCacheWriteback = true,
-      clusterInterconnect = true, l3CacheBytes = 524288).validateRtl() }
+      clusterInterconnect = true, l3CacheBytes = 524288, enableCoherentDmaPort = true, axiMemPorts = 2).validateRtl() }
     rejects { rtl.copy(dCacheBytes = 8192, dCacheWriteback = true,
       clusterInterconnect = true, l2CacheBytes = 1048576).validateRtl() }
     rejects { rtl.copy(l3CacheBytes = 262144); () }

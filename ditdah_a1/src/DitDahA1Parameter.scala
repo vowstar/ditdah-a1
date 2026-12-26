@@ -14,6 +14,7 @@ case class DitDahA1Parameter(
   iTlbEntries: Int = 0,
   dTlbEntries: Int = 0,
   l2TlbEntries: Int = 0,
+  pwcEntries: Int = 0,
   asidBits: Int = 0,
   iCacheBytes: Int = 32768,
   iCacheWays: Int = 1,
@@ -145,7 +146,8 @@ case class DitDahA1Parameter(
   require(Set(0, 2, 4).contains(tlbEntries), "tlbEntries must be zero, two or four")
   require(Set(0, 2, 4, 8, 16).contains(iTlbEntries), "iTlbEntries must be zero, two, four, eight or sixteen")
   require(Set(0, 2, 4, 8, 16).contains(dTlbEntries), "dTlbEntries must be zero, two, four, eight or sixteen")
-  require(Set(0, 16, 32).contains(l2TlbEntries), "l2TlbEntries must be zero, sixteen or thirty-two")
+  require(Set(0, 16, 32, 512, 1024).contains(l2TlbEntries), "l2TlbEntries must be zero, 16, 32, 512, or 1024")
+  require(Set(0, 16, 32).contains(pwcEntries), "pwcEntries must be zero, 16, or 32")
   require(Set(0, 4, 9).contains(asidBits), "asidBits must be zero, four or nine")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits), "resetVector must fit the physical address space")
   require((resetVector & 1) == 0, "resetVector must be halfword aligned")
@@ -307,10 +309,10 @@ case class DitDahA1Parameter(
       require(!enableAxiWriteCombine, "AXI write combining is unsupported with clusterInterconnect")
       require(l2CacheBytes == 0 || Set(131072, 262144, 524288).contains(l2CacheBytes),
         "Cluster L2 supports zero, 131072, 262144, or 524288 bytes per cluster")
-      require(l3CacheBytes == 0 || Set(524288, 1048576, 2097152).contains(l3CacheBytes),
-        "Cluster L3 supports zero, 524288, 1048576, or 2097152 total bytes")
-      require(l3CacheBytes == 0 || clusterCount >= 2,
-        "Cluster L3 requires at least two clusters")
+      require(l3CacheBytes == 0 || Set(524288, 1048576, 2097152, 4194304).contains(l3CacheBytes),
+        "Cluster L3 supports zero, 524288, 1048576, 2097152, or 4194304 total bytes")
+      require(!(clusterCount == 1 && l3CacheBytes != 0 && enableCoherentDmaPort && axiMemPorts > 1),
+        "Single-cluster L3 with coherent DMA requires axiMemPorts == 1")
       val maxMemPorts = if clusterCount == 2 then 2 else 4
       require(axiMemPorts <= maxMemPorts,
         "axiMemPorts must divide the cluster bank or home-node count")
@@ -381,8 +383,8 @@ case class DitDahA1Parameter(
     }
   def enableDebugMemory: Boolean = enableJtag && debugBase.nonEmpty
   def atomicTranslationEntries: Int = if enableTranslation && enableA && dTlbEntries == 0 then 1 else 0
-  def preciseTranslationMaintenance: Boolean = hasTranslationCache && (asidBits != 0 || iTlbEntries != 0 || dTlbEntries != 0 || l2TlbEntries != 0 || atomicTranslationEntries != 0)
-  def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || l2TlbEntries != 0 || atomicTranslationEntries != 0
+  def preciseTranslationMaintenance: Boolean = hasTranslationCache && (asidBits != 0 || iTlbEntries != 0 || dTlbEntries != 0 || l2TlbEntries != 0 || pwcEntries != 0 || atomicTranslationEntries != 0)
+  def hasTranslationCache: Boolean = tlbEntries != 0 || iTlbEntries != 0 || dTlbEntries != 0 || l2TlbEntries != 0 || pwcEntries != 0 || atomicTranslationEntries != 0
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
   def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && storeBufferEntries == 0 && dCacheMshrs == 1 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
@@ -498,6 +500,7 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
       "iTlbEntries" -> writeJs(p.iTlbEntries),
       "dTlbEntries" -> writeJs(p.dTlbEntries),
       "l2TlbEntries" -> writeJs(p.l2TlbEntries),
+      "pwcEntries" -> writeJs(p.pwcEntries),
       "asidBits" -> writeJs(p.asidBits),
       "iCacheBytes" -> writeJs(p.iCacheBytes),
       "iCacheWays" -> writeJs(p.iCacheWays),
@@ -627,6 +630,7 @@ given upickle.default.ReadWriter[DitDahA1Parameter] =
         iTlbEntries = get("iTlbEntries", d.iTlbEntries),
         dTlbEntries = get("dTlbEntries", d.dTlbEntries),
         l2TlbEntries = get("l2TlbEntries", d.l2TlbEntries),
+        pwcEntries = get("pwcEntries", d.pwcEntries),
         asidBits = get("asidBits", d.asidBits),
         iCacheBytes = get("iCacheBytes", d.iCacheBytes),
         iCacheWays = get("iCacheWays", d.iCacheWays),

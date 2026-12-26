@@ -466,7 +466,92 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
       br.io.clock := io.clock.clock
       br.io.clkAlwaysOn.foreach(_ := aonClock)
       br.io.reset := processorReset
-    if parameter.enableCoherentDmaPort then
+    val l3HomeNodes = if parameter.l3CacheBytes > 0 then
+      Seq.tabulate(parameter.axiMemPorts) { p =>
+        given sourcecode.Name.Machine = sourcecode.Name.Machine(if p == 0 then "hn_0" else s"hn_$p")
+        val hn = DitDahA1HomeNode.instantiate(parameter)
+        hn.io.clock := io.clock.clock
+        hn.io.reset := processorReset
+        hn.io.hnId := p.U(2)
+        hn
+      }
+    else Seq.empty
+    if parameter.l3CacheBytes > 0 then
+      if parameter.enableCoherentDmaPort then
+        given ClockScope = ClockScope.posedge(io.clock.clock)
+        given ResetScope = ResetScope.syncActiveHigh(processorReset)
+        val lp = parameter.coherentLinkParameter
+        val dmaBridge = DitDahA1DmaCoherenceBridge.instantiate(parameter)
+        dmaBridge.io.clock := io.clock.clock
+        dmaBridge.io.reset := processorReset
+        dmaBridge.io.dmaAxi :<>= io.dmaAxi.get
+        val clLink = cluster.io.link.get
+        val dma = dmaBridge.io.link
+        val rn = l3HomeNodes.head.io.rn
+        val cReq = clLink.req
+        val dReq = dma.req
+        val rLock = RegInit(false.B)
+        val rLockDma = RegInit(false.B)
+        val rRr = RegInit(false.B)
+        val rSelDma = rLock.?(rLockDma, (cReq.valid & dReq.valid).?(rRr, dReq.valid))
+        val rAny = rLock.?(rLockDma.?(dReq.valid, cReq.valid), cReq.valid | dReq.valid)
+        rn.req.valid := rAny
+        rn.req.bits :<= cReq.bits
+        when(rSelDma) { rn.req.bits :<= dReq.bits }
+        cReq.ready := rAny & !rSelDma & rn.req.ready
+        dReq.ready := rAny & rSelDma & rn.req.ready
+        when(rAny) {
+          when(rn.req.ready) { rLock := false.B; rRr := !rSelDma }
+            .otherwise { rLock := true.B; rLockDma := rSelDma }
+        }
+        val cDat = clLink.datOut
+        val dDat = dma.datOut
+        val dLock = RegInit(false.B)
+        val dLockDma = RegInit(false.B)
+        val dRr = RegInit(false.B)
+        val dSelDma = dLock.?(dLockDma, (cDat.valid & dDat.valid).?(dRr, dDat.valid))
+        val dAny = dLock.?(dLockDma.?(dDat.valid, cDat.valid), cDat.valid | dDat.valid)
+        rn.datOut.valid := dAny
+        rn.datOut.bits :<= cDat.bits
+        when(dSelDma) { rn.datOut.bits :<= dDat.bits }
+        cDat.ready := dAny & !dSelDma & rn.datOut.ready
+        dDat.ready := dAny & dSelDma & rn.datOut.ready
+        when(dAny) {
+          when(rn.datOut.ready) {
+            when(rn.datOut.bits.last) { dLock := false.B; dRr := !dSelDma }
+              .otherwise { dLock := true.B; dLockDma := dSelDma }
+          }.otherwise {
+            dLock := true.B
+            dLockDma := dSelDma
+          }
+        }
+        clLink.snp :<>= rn.snp
+        rn.rspOut :<>= clLink.rspOut
+        dma.snp.valid := false.B
+        dma.snp.bits.opcode := 0.U(3); dma.snp.bits.addr := 0.U(64)
+        dma.snp.bits.txnId := 0.U(lp.txnIdBits); dma.snp.bits.srcId := 0.U(lp.nodeIdBits)
+        dma.snp.bits.dstId := 0.U(lp.nodeIdBits); dma.snp.bits.fwdId := 0.U(lp.nodeIdBits)
+        dma.snp.bits.retToSrc := false.B; dma.snp.bits.invalidate := false.B
+        dma.rspOut.ready := true.B
+        val datToDma = rn.datIn.bits.dstId.asBits.bit(3)
+        clLink.datIn.valid := rn.datIn.valid & !datToDma
+        clLink.datIn.bits :<= rn.datIn.bits
+        dma.datIn.valid := rn.datIn.valid & datToDma
+        dma.datIn.bits :<= rn.datIn.bits
+        rn.datIn.ready := datToDma.?(dma.datIn.ready, clLink.datIn.ready)
+        val rspToDma = rn.rspIn.bits.dstId.asBits.bit(3)
+        clLink.rspIn.valid := rn.rspIn.valid & !rspToDma
+        clLink.rspIn.bits :<= rn.rspIn.bits
+        dma.rspIn.valid := rn.rspIn.valid & rspToDma
+        dma.rspIn.bits :<= rn.rspIn.bits
+        rn.rspIn.ready := rspToDma.?(dma.rspIn.ready, clLink.rspIn.ready)
+        bridges(0).io.link :<>= l3HomeNodes.head.io.mem
+      else
+        for p <- 0 until parameter.axiMemPorts do
+          if parameter.axiMemPorts == 1 then l3HomeNodes(0).io.rn :<>= cluster.io.link.get
+          else l3HomeNodes(p).io.rn :<>= cluster.io.memLinks.get(p)
+          bridges(p).io.link :<>= l3HomeNodes(p).io.mem
+    else if parameter.enableCoherentDmaPort then
       val dmaBridge = DitDahA1DmaCoherenceBridge.instantiate(parameter)
       val dmaCoord = DitDahA1SingleClusterDmaCoord.instantiate(parameter)
       dmaBridge.io.clock := io.clock.clock
@@ -514,7 +599,9 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     }.getOrElse(false.B) | bridge.io.setSupervisorSoftware.map { ss =>
       (0 until parameter.hartCount).map[Referable[Bool]](h => ss(h)).reduce(_ | _)
     }.getOrElse(false.B)
-    val clusterFabricIdle = cluster.io.fabricIdle.getOrElse(cluster.io.activeMshrs === 0.U(5))
+    val l3Idle: Referable[Bool] = if l3HomeNodes.isEmpty then true.B
+      else l3HomeNodes.map[Referable[Bool]](_.io.activeMshrs === 0.U(3)).reduce(_ & _)
+    val clusterFabricIdle = cluster.io.fabricIdle.getOrElse(cluster.io.activeMshrs === 0.U(5)) & l3Idle
     val l2FlushReqWire = Option.when(parameter.enablePowerControl)(Wire(Bool()))
     l2FlushReqWire.foreach(w => cluster.io.l2FlushReq.get := w)
     val (_, reriUeRnmi) = connectRasAndPower(

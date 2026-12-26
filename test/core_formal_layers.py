@@ -293,8 +293,8 @@ def main() -> int:
     )
     muldiv_mut = _mutate_first(
         muldiv_rtl / "DitDahA1MulDiv.sv",
-        r"mulSum\[127:64\] \+ mulCarry\[127:64\] \+ 64'h1",
-        "mulSum[127:64] + mulCarry[127:64]",
+        r"wire\s+gBit0_1\s*=\s*gBit0_0 \| p0_1\[0\];",
+        "wire             gBit0_1 = gBit0_0;",
     )
     bm_mut = _mutate_first(
         bm_rtl / "DitDahA1BitManipUnit.sv",

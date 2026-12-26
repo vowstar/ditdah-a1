@@ -6,6 +6,7 @@ import me.jiuyang.zaozi.*
 import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
+import org.llvm.mlir.scalalib.capi.ir.Block
 
 class DitDahA1MulDivIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
@@ -28,36 +29,194 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     val functionCode = Reg(UInt(3))
     val wordOperation = Reg(Bool())
     val negateResult = Reg(Bool())
+    val divPhase = RegInit(0.U(2))
+    val divA = Reg(UInt(64))
+    val divSum = Reg(UInt(72))
+    val divCarry = Reg(UInt(72))
+    val divQ = Reg(UInt(64))
+    val divQm = Reg(UInt(64))
+    val divLzB = Reg(UInt(6))
     val mulSum = Reg(UInt(128))
     val mulCarry = Reg(UInt(128))
     val mulStage2 = busy & !functionCode.asBits.bit(2)
-    // Second cycle: 64-bit carry-select CPA (parallel lo64 + hi64+0 / hi64+1) for half the delay of a 128-bit adder.
-    val loSum65 = ((0.B(1) ## mulSum.asBits.bits(63, 0)).asUInt + (0.B(1) ## mulCarry.asBits.bits(63, 0)).asUInt).asBits
-    val mulProdLo = loSum65.bits(63, 0)
-    val loCarry = loSum65.bit(64)
-    val hi0 = (mulSum.asBits.bits(127, 64).asUInt + mulCarry.asBits.bits(127, 64).asUInt).asBits.bits(63, 0)
-    val hi1 = (mulSum.asBits.bits(127, 64).asUInt + mulCarry.asBits.bits(127, 64).asUInt + 1.U(64)).asBits.bits(63, 0)
+    def prefixAdd(a: Referable[Bits], b: Referable[Bits], cin: Referable[Bool], width: Int)(using Block): (Referable[Bits], Referable[Bool]) =
+      val p0 = a ^ b
+      val g0 = a & b
+      val gBit0 = (g0.bit(0) | (p0.bit(0) & cin)).asBits
+      var g: Referable[Bits] = if width > 1 then g0.bits(width - 1, 1) ## gBit0 else gBit0
+      var p: Referable[Bits] = p0
+      var step = 1
+      while step < width do
+        val gShift = g.bits(width - 1 - step, 0) ## 0.B(step)
+        val pShift = p.bits(width - 1 - step, 0) ## 0.B(step)
+        g = g | (p & gShift)
+        p = p & pShift
+        step = step * 2
+      val carries = if width > 1 then g.bits(width - 2, 0) ## cin.asBits else cin.asBits
+      (p0 ^ carries, g.bit(width - 1))
+
+    // Second cycle: parallel-prefix 64-bit carry-select CPA (lo64 + hi64+0 / hi64+1).
+    val (mulProdLo, loCarry) = prefixAdd(mulSum.asBits.bits(63, 0), mulCarry.asBits.bits(63, 0), false.B, 64)
+    val (hi0, _) = prefixAdd(mulSum.asBits.bits(127, 64), mulCarry.asBits.bits(127, 64), false.B, 64)
+    val (hi1, _) = prefixAdd(mulSum.asBits.bits(127, 64), mulCarry.asBits.bits(127, 64), true.B, 64)
     val mulProdHi = loCarry.?(hi1, hi0)
     val mulProd = (mulProdHi ## mulProdLo).asUInt
     io.output.valid := valid | mulStage2
     io.input.ready := (!busy & !valid) | (io.output.valid & io.output.ready)
-    val activeWork = mulStage2.?(mulProd, work)
-    val quotient = activeWork.asBits.bits(63, 0).asUInt
-    val remainder = activeWork.asBits.bits(127, 64).asUInt
-    val divided = functionCode.asBits.bit(1).?(remainder, quotient)
-    val corrected = negateResult.?((0.U(64) - divided).asBits.bits(63, 0).asUInt, divided)
-    val value = functionCode.asBits.bit(2).?(corrected, (functionCode === 0.U(3)).?(quotient, remainder))
+    val mulOut = (functionCode === 0.U(3)).?(mulProdLo.asUInt, mulProdHi.asUInt)
+    val workLo = work.asBits.bits(63, 0).asUInt
+    val workHi = work.asBits.bits(127, 64).asUInt
+    val divided = functionCode.asBits.bit(1).?(workHi, workLo)
+    val (negDivided, _) = prefixAdd(0.B(64), ~divided.asBits, true.B, 64)
+    val corrected = negateResult.?(negDivided.asUInt, divided)
+    val heldOut = functionCode.asBits.bit(2).?(corrected, (functionCode === 0.U(3)).?(workLo, workHi))
+    val value = mulStage2.?(mulOut, heldOut)
     io.output.bits := wordOperation.?((value.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## value.asBits.bits(31, 0)).asUInt, value)
+
+    def clzTree(bits: Referable[Bits], width: Int)(using Block): (Referable[Bool], Referable[Bits]) =
+      if width == 2 then
+        val hi = bits.bit(1)
+        val lo = bits.bit(0)
+        (!(hi | lo), (!hi).asBits)
+      else
+        val half = width / 2
+        val (hiZero, hiCnt) = clzTree(bits.bits(width - 1, half), half)
+        val (loZero, loCnt) = clzTree(bits.bits(half - 1, 0), half)
+        (hiZero & loZero, hiZero.?(1.B(1) ## loCnt, 0.B(1) ## hiCnt))
+
+    def s7(v: Int)(using Block): Referable[UInt] = ((v & 0x7f) ^ 0x40).U(7)
+    val qdsTable = Seq(
+      (12, 3, -5, -13),
+      (14, 4, -6, -15),
+      (15, 4, -6, -16),
+      (16, 5, -6, -18),
+      (18, 6, -7, -20),
+      (19, 6, -7, -21),
+      (21, 6, -8, -22),
+      (23, 7, -9, -24)
+    )
+    def pickThresh(k: Referable[UInt], col: Int)(using Block): Referable[UInt] =
+      qdsTable.zipWithIndex.tail.foldLeft[Referable[UInt]](s7(qdsTable.head.productElement(col).asInstanceOf[Int])) {
+        case (acc, (row, idx)) => (k === idx.U(3)).?(s7(row.productElement(col).asInstanceOf[Int]), acc)
+      }
+
+    val dScaled = (0.B(3) ## factor.asBits ## 0.B(5)).asUInt
+    val dScaled2 = (0.B(2) ## factor.asBits ## 0.B(6)).asUInt
+    val dKey = factor.asBits.bits(62, 60).asUInt
+    val thrM2 = pickThresh(dKey, 0)
+    val thrM1 = pickThresh(dKey, 1)
+    val thrM0 = pickThresh(dKey, 2)
+    val thrMm1 = pickThresh(dKey, 3)
+
+    def srt4Step(
+      s: Referable[UInt],
+      c: Referable[UInt],
+      qCur: Referable[UInt],
+      qmCur: Referable[UInt]
+    )(using Block): (Referable[UInt], Referable[UInt], Referable[UInt], Referable[UInt]) =
+      val yRaw = (s.asBits.bits(69, 63).asUInt + c.asBits.bits(69, 63).asUInt).asBits.bits(6, 0)
+      val yBias = ((!yRaw.bit(6)).asBits ## yRaw.bits(5, 0)).asUInt
+      val isP2 = yBias >= thrM2
+      val isP1 = !isP2 & (yBias >= thrM1)
+      val isZero = !isP2 & !isP1 & (yBias >= thrM0)
+      val isM1 = !isP2 & !isP1 & !isZero & (yBias >= thrMm1)
+      val isM2 = !isP2 & !isP1 & !isZero & !isM1
+      val s4 = s.asBits.bits(69, 0) ## 0.B(2)
+      val c4 = c.asBits.bits(69, 0) ## 0.B(2)
+      val addend = isP2.?(~dScaled2.asBits, isP1.?(~dScaled.asBits, isM1.?(dScaled.asBits, isM2.?(dScaled2.asBits, 0.B(72)))))
+      val cin = isP2 | isP1
+      val ns = isZero.?(s4, s4 ^ c4 ^ addend)
+      val maj = (s4 & c4) | (s4 & addend) | (c4 & addend)
+      val nc = isZero.?(c4, maj.bits(70, 0) ## cin.asBits)
+      val qShift = qCur.asBits.bits(61, 0)
+      val qmShift = qmCur.asBits.bits(61, 0)
+      val nextQ = isP2.?(qShift ## 2.B(2), isP1.?(qShift ## 1.B(2),
+        isZero.?(qShift ## 0.B(2), isM1.?(qmShift ## 3.B(2), qmShift ## 2.B(2))))).asUInt
+      val nextQm = isP2.?(qShift ## 1.B(2), isP1.?(qShift ## 0.B(2),
+        isZero.?(qmShift ## 3.B(2), isM1.?(qmShift ## 2.B(2), qmShift ## 1.B(2))))).asUInt
+      (ns.asUInt, nc.asUInt, nextQ, nextQm)
+
     when(valid & io.output.ready) { valid := false.B }
     when(busy) {
       when(functionCode.asBits.bit(2)) {
-        val trial = work.asBits.bits(127, 63).asUInt
-        val divisor = (0.B(1) ## factor.asBits).asUInt
-        val subtract = trial >= divisor
-        val nextRemainder = subtract.?((trial - divisor).asBits.bits(63, 0), trial.asBits.bits(63, 0))
-        work := (nextRemainder ## work.asBits.bits(62, 0) ## subtract.asBits).asUInt
-        remaining := (remaining - 1.U(6)).asBits.bits(5, 0).asUInt
-        when(remaining === 0.U(6)) { busy := false.B; valid := true.B }
+        when(divPhase === 1.U(2)) {
+          val (_, lzABits) = clzTree(divA.asBits, 64)
+          val (_, lzBBits) = clzTree(factor.asBits, 64)
+          val lzA = lzABits.asUInt
+          val lzB = lzBBits.asUInt
+          val bIsZero = factor === 0.U(64)
+          val bIsOne = factor === 1.U(64)
+          val (_, aGeB) = prefixAdd(divA.asBits, ~factor.asBits, true.B, 64)
+          val aLtB = !aGeB
+          when(bIsZero) {
+            work := (divA.asBits ## BigInt("ffffffffffffffff", 16).B(64)).asUInt
+            busy := false.B
+            valid := true.B
+            divPhase := 0.U(2)
+          }.otherwise {
+            when(bIsOne) {
+              work := (0.B(64) ## divA.asBits).asUInt
+              busy := false.B
+              valid := true.B
+              divPhase := 0.U(2)
+            }.otherwise {
+              when(aLtB) {
+                work := (divA.asBits ## 0.B(64)).asUInt
+                busy := false.B
+                valid := true.B
+                divPhase := 0.U(2)
+              }.otherwise {
+                val diff = (lzB - lzA).asBits.bits(5, 0).asUInt
+                val diffPlus1 = (diff + 1.U(6)).asBits.bits(5, 0).asUInt
+                val itersMinus1 = (0.B(2) ## diffPlus1.asBits.bits(5, 2)).asUInt
+                val aNorm = (divA << lzA).asBits.bits(63, 0)
+                val dNorm = (factor << lzB).asBits.bits(63, 0).asUInt
+                val dMod = diff.asBits.bits(1, 0).asUInt
+                val initSum = (dMod === 0.U(2)).?(0.B(7) ## aNorm ## 0.B(1),
+                  (dMod === 1.U(2)).?(0.B(6) ## aNorm ## 0.B(2),
+                    (dMod === 2.U(2)).?(0.B(5) ## aNorm ## 0.B(3),
+                      0.B(8) ## aNorm))).asUInt
+                factor := dNorm
+                divLzB := lzB
+                divSum := initSum
+                divCarry := 0.U(72)
+                divQ := 0.U(64)
+                divQm := 0.U(64)
+                remaining := itersMinus1
+                divPhase := 2.U(2)
+              }
+            }
+          }
+        }.otherwise {
+          when(divPhase === 2.U(2)) {
+            val (s1, c1, q1, qm1) = srt4Step(divSum, divCarry, divQ, divQm)
+            val (s2, c2, q2, qm2) = srt4Step(s1, c1, q1, qm1)
+            divSum := s2
+            divCarry := c2
+            divQ := q2
+            divQm := qm2
+            when(remaining === 0.U(6)) {
+              divPhase := 3.U(2)
+            }.otherwise {
+              remaining := (remaining - 1.U(6)).asBits.bits(5, 0).asUInt
+            }
+          }.otherwise {
+            // Final 72-bit parallel-prefix CPA in parallel with +dScaled fixup CPA, then unscale by divLzB.
+            val (remRaw, _) = prefixAdd(divSum.asBits, divCarry.asBits, false.B, 72)
+            val fixS = divSum.asBits ^ divCarry.asBits ^ dScaled.asBits
+            val fixMaj = (divSum.asBits & divCarry.asBits) | (divSum.asBits & dScaled.asBits) | (divCarry.asBits & dScaled.asBits)
+            val fixC = fixMaj.bits(70, 0) ## 0.B(1)
+            val (remPlusD, _) = prefixAdd(fixS, fixC, false.B, 72)
+            val remNeg = remRaw.bit(71)
+            val remSel = remNeg.?(remPlusD, remRaw).bits(68, 5).asUInt
+            val remFinal = (remSel >> divLzB).asBits.bits(63, 0)
+            val qFinal = remNeg.?(divQm, divQ).asBits
+            work := (remFinal ## qFinal).asUInt
+            busy := false.B
+            valid := true.B
+            divPhase := 0.U(2)
+          }
+        }
       }.otherwise {
         busy := false.B
         when(!io.output.ready) {
@@ -80,8 +239,10 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
       val b = operands(1)
       val negativeA = signed & a.asBits.bit(63)
       val negativeB = signed & b.asBits.bit(63)
-      val absoluteA = negativeA.?((0.U(64) - a).asBits.bits(63, 0).asUInt, a)
-      val absoluteB = negativeB.?((0.U(64) - b).asBits.bits(63, 0).asUInt, b)
+      val (negA, _) = prefixAdd(0.B(64), ~a.asBits, true.B, 64)
+      val (negB, _) = prefixAdd(0.B(64), ~b.asBits, true.B, 64)
+      val absoluteA = negativeA.?(negA.asUInt, a)
+      val absoluteB = negativeB.?(negB.asUInt, b)
       val rawA = io.input.bits.operand1
       val rawB = io.input.bits.operand2
       val signedA = ((function === 1.U(3)) | (function === 2.U(3))) & rawA.asBits.bit(63)
@@ -138,16 +299,17 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         rows = nxt.toSeq
       mulSum := rows(0).asUInt
       mulCarry := rows(1).asUInt
+      divA := absoluteA
       factor := absoluteB
-      remaining := word.?(31.U(6), 63.U(6))
-      work := (0.B(64) ## word.?((absoluteA.asBits.bits(31, 0) ## 0.B(32)).asUInt, absoluteA).asBits).asUInt
+      remaining := word.?(7.U(6), 15.U(6))
+      divPhase := division.?(1.U(2), 0.U(2))
       functionCode := function
       wordOperation := word
       negateResult := function.asBits.bit(1).?(negativeA, (negativeA ^ negativeB) & (b =/= 0.U(64)))
       busy := true.B
     }
 
-    // Embedded Formal/{Safety,Cover} layer for Booth/Wallace multiply + restoring divider.
+    // Embedded Formal/{Safety,Cover} layer for Booth/Wallace multiply + Radix-16 SRT divider.
     DitDahA1Formal.safety(parameter):
       DitDahA1Formal.assertActive(!(busy & valid), "muldiv_busy_valid_mutex")
       DitDahA1Formal.assertActive(io.output.valid === (valid | mulStage2), "muldiv_output_valid_exact")
@@ -156,7 +318,20 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
         "muldiv_input_ready_exact"
       )
       DitDahA1Formal.assertActive(
-        !(busy & functionCode.asBits.bit(2) & wordOperation) | (remaining <= 31.U(6)),
+        !(busy & functionCode.asBits.bit(2)) | (divPhase =/= 0.U(2)),
+        "muldiv_div_phase_active"
+      )
+      DitDahA1Formal.assertActive(
+        !(busy & functionCode.asBits.bit(2) & wordOperation & (divPhase === 1.U(2))) |
+          (divA.asBits.bits(63, 32) === 0.B(32)),
+        "muldiv_word_div_operand_bounded"
+      )
+      DitDahA1Formal.assertActive(
+        !(busy & functionCode.asBits.bit(2)) | (remaining <= 15.U(6)),
+        "muldiv_div_remaining_bounded"
+      )
+      DitDahA1Formal.assertActive(
+        !(busy & functionCode.asBits.bit(2) & wordOperation) | (remaining <= 7.U(6)),
         "muldiv_word_div_remaining_bounded"
       )
       DitDahA1Formal.assertActive(

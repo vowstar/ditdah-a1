@@ -24,6 +24,17 @@ class TranslationEntry(asidBits: Int, hypervisor: Boolean, fastExec: Boolean, fa
   val gLevel = Option.when(hypervisor)(Aligned(UInt(2)))
   val ignore = Option.when(hypervisor)(Aligned(Bits(4)))
 
+class PwcEntry(asidBits: Int, hypervisor: Boolean, sv48: Boolean, vpnBits: Int) extends Bundle:
+  val rootPpn = Aligned(UInt(44))
+  val asid = Option.when(asidBits != 0)(Aligned(UInt(asidBits)))
+  val sv48Mode = Option.when(sv48)(Aligned(Bool()))
+  val guest = Option.when(hypervisor)(Aligned(Bool()))
+  val gStage = Option.when(hypervisor)(Aligned(Bool()))
+  val level = Aligned(UInt(2))
+  val vpnPrefix = Aligned(UInt(vpnBits - 9))
+  val nextPpn = Aligned(UInt(44))
+  val global = Aligned(Bool())
+
 class DitDahA1TranslationIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
@@ -92,7 +103,11 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val instructionTlb = Option.when(parameter.iTlbEntries != 0)(Reg(Vec(parameter.iTlbEntries, new TranslationEntry(localAsidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))))
     val dataTlb = Option.when(parameter.dTlbEntries != 0)(Reg(Vec(parameter.dTlbEntries, new TranslationEntry(localAsidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))))
     val atomicTlb = Option.when(parameter.atomicTranslationEntries != 0)(Reg(Vec(1, new TranslationEntry(localAsidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))))
-    val stlb = Option.when(parameter.l2TlbEntries != 0)(Reg(Vec(parameter.l2TlbEntries, new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))))
+    val sramStlb = parameter.l2TlbEntries >= 512
+    val camStlb = parameter.l2TlbEntries > 0 && !sramStlb
+    val hasStlb = parameter.l2TlbEntries > 0
+    val hasPwc = parameter.pwcEntries > 0
+    val stlb = Option.when(camStlb)(Reg(Vec(parameter.l2TlbEntries, new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))))
     val capacities = Seq(parameter.tlbEntries, parameter.iTlbEntries, parameter.dTlbEntries, parameter.atomicTranslationEntries) ++ Option.when(stlb.isDefined)(parameter.l2TlbEntries)
     val banks = Seq(tlb, instructionTlb, dataTlb, atomicTlb) ++ Option.when(stlb.isDefined)(stlb)
     val instructionValid = Option.when(instructionTlb.isDefined)(RegInit(0.B(parameter.iTlbEntries)))
@@ -105,8 +120,46 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val valid = Seq(tlbValid, instructionValid, dataValid, atomicValid) ++ Option.when(stlb.isDefined)(stlbValid)
     val positions = Seq(replacement, instructionReplacement, dataReplacement, None) ++ Option.when(stlb.isDefined)(stlbReplacement)
     val stlbHitVec = Option.when(stlb.isDefined)(RegInit(0.B(parameter.l2TlbEntries)))
-    val stlbWalkGPaged = Option.when(parameter.enableHypervisorMode && stlb.isDefined)(RegInit(false.B))
-    val stlbWalkRootFault = Option.when(parameter.enableHypervisorMode && stlb.isDefined)(RegInit(false.B))
+    val stlbWalkGPaged = Option.when(parameter.enableHypervisorMode && hasStlb)(RegInit(false.B))
+    val stlbWalkRootFault = Option.when(parameter.enableHypervisorMode && hasStlb)(RegInit(false.B))
+    val stlbWays = 4
+    val stlbSets = if sramStlb then parameter.l2TlbEntries / stlbWays else 2
+    val stlbSetBits = Integer.numberOfTrailingZeros(stlbSets)
+    val stlbTagBits = vpnBits - stlbSetBits
+    val stlbEntryBits = stlbTagBits + 64 + parameter.asidBits + (if fastExec then 1 else 0) + (if fastData then 2 else 0) + (if parameter.enableHypervisorMode then 69 else 0)
+    val stlbRdAddr = Option.when(sramStlb)(Wire(UInt(stlbSetBits)))
+    val stlbRdEn = Option.when(sramStlb)(Wire(Bool()))
+    val stlbWrAddr = Option.when(sramStlb)(Wire(UInt(stlbSetBits)))
+    val stlbWrData = Option.when(sramStlb)(Wire(UInt(stlbEntryBits)))
+    val stlbWrWay = Option.when(sramStlb)(Wire(UInt(2)))
+    val stlbWrEn = Option.when(sramStlb)(Wire(Bool()))
+    stlbRdAddr.foreach(_ := 0.U(stlbSetBits))
+    stlbRdEn.foreach(_ := false.B)
+    stlbWrAddr.foreach(_ := 0.U(stlbSetBits))
+    stlbWrData.foreach(_ := 0.U(stlbEntryBits))
+    stlbWrWay.foreach(_ := 0.U(2))
+    stlbWrEn.foreach(_ := false.B)
+    val stlbSramReads = Option.when(sramStlb)(Seq.tabulate(stlbWays) { w =>
+      StorageArray(s"stlb_w$w", stlbSets, stlbEntryBits, stlbRdAddr.get, stlbWrAddr.get, stlbWrData.get,
+        stlbWrEn.get & (stlbWrWay.get === w.U(2)), stlbRdEn.get, io.clock)
+    })
+    val stlbSramValid = Option.when(sramStlb)(Seq.fill(stlbWays)(RegInit(0.B(stlbSets))))
+    val stlbSramGlobal = Option.when(sramStlb)(Seq.fill(stlbWays)(RegInit(0.B(stlbSets))))
+    val stlbSramRepl = Option.when(sramStlb)(RegInit(0.U(2)))
+    val stlbRdSet = Option.when(sramStlb)(RegInit(0.U(stlbSetBits)))
+    val stlbRdValidWays = Option.when(sramStlb)(RegInit(0.B(stlbWays)))
+    val stlbFillWay = Option.when(sramStlb)(RegInit(0.U(2)))
+    val stlbHitEntry = Option.when(sramStlb)(Reg(new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits)))
+    val stlbSuperCap = 8
+    val stlbSuper = Option.when(sramStlb)(Reg(Vec(stlbSuperCap, new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))))
+    val stlbSuperValid = Option.when(sramStlb)(RegInit(0.B(stlbSuperCap)))
+    val stlbSuperRepl = Option.when(sramStlb)(RegInit(0.U(3)))
+    val pwcN = parameter.pwcEntries
+    val pwcIdxBits = if hasPwc then Integer.numberOfTrailingZeros(pwcN) else 1
+    val pwc = Option.when(hasPwc)(Reg(Vec(pwcN, new PwcEntry(parameter.asidBits, parameter.enableHypervisorMode, sv48, vpnBits))))
+    val pwcValid = Option.when(hasPwc)(RegInit(0.B(pwcN)))
+    val pwcRepl = Option.when(hasPwc)(RegInit(0.U(pwcIdxBits)))
+    val walkRoot = Option.when(hasPwc)(Reg(UInt(64)))
     val refillAllowed = Option.when(parameter.hasTranslationCache)(RegInit(false.B))
     val currentAsid = if parameter.asidBits == 0 then 0.U(1) else io.state.satp.asBits.bits(43 + parameter.asidBits, 44).asUInt
     val walkAsid = Option.when(parameter.asidBits != 0 && parameter.hasTranslationCache)(Reg(UInt(parameter.asidBits)))
@@ -148,7 +201,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       address := rootAddress(root, va, true)
       level := rootLevel(root)
       pageTablePbmt.foreach(_ := 0.U(2))
-      state := 1.U(3)
+      state := (if hasPwc then 7.U(3) else 1.U(3))
       when(if sv48 then invalidGuestAddress(va, root) else
         (va.asBits.bits(63, 41) =/= 0.B(23)) | (root.asBits.bits(63, 60) =/= 8.B(4)) |
           (root.asBits.bits(1, 0) =/= 0.B(2))) {
@@ -390,6 +443,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         sum := guest.?(io.state.vsSum.getOrElse(false.B), io.state.sum)
         mxr := io.state.mxr | (guest & io.state.vsMxr.getOrElse(false.B))
         walkAsid.foreach(_ := lookups(i)._5)
+        walkRoot.foreach(_ := root)
         vsLeaf.foreach(_ := 0.U(64))
         walkVsPaged.foreach(_ := root.asBits.bits(63, 60) =/= 0.B(4))
         globalMapping.foreach(_ := false.B)
@@ -402,7 +456,15 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         walkDataReadOk.foreach(_ := false.B)
         walkDataWriteOk.foreach(_ := false.B)
         refillAllowed.foreach(_ := true.B)
-        state := (if stlb.isDefined then 5.U(3) else 1.U(3))
+        state := (if hasStlb then 5.U(3) else if hasPwc then 7.U(3) else 1.U(3))
+        if sramStlb then
+          val reqSet = incoming.address.asBits.bits(12 + stlbSetBits - 1, 12).asUInt
+          stlbRdEn.get := true.B
+          stlbRdAddr.get := reqSet
+          stlbRdSet.get := reqSet
+          stlbRdValidWays.get := (0 until stlbWays).reverse.map(w =>
+            (stlbSramValid.get(w).asUInt >> reqSet).asBits.bit(0).asBits
+          ).reduce(_ ## _)
         if parameter.enableHypervisorMode then
           walkPhase.get := 0.U(2)
           guestFault.get := false.B
@@ -421,7 +483,7 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
                 (io.state.hgatp.get.asBits.bits(1, 0) =/= 0.B(2))
             when(vsPaged) { beginGuest(rootAddress(root, incoming.address, false), io.state.hgatp.get, true, rootLevel(root), incoming.address) }
               .otherwise { beginGuest(incoming.address, io.state.hgatp.get, false, rootLevel(root), incoming.address) }
-            if stlb.isDefined then
+            if hasStlb then
               stlbWalkRootFault.get := initInvalidGuest
               fault := false.B
               pageFault := false.B
@@ -606,10 +668,102 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
                   for bank <- banks.indices do
                     val allocate = if bank == 3 then owner & request.atomic else (bank == 0 || bank == 4).B | (owner === (bank == 2).B)
                     update(bank, entry, allocate)
+                  if sramStlb then
+                    val is4k = effectiveMask(entry) === 0.B(4)
+                    val wrSet = entry.vpn.asBits.bits(stlbSetBits - 1, 0).asUInt
+                    val wrMask = (1.U(stlbSets) << wrSet).asBits.bits(stlbSets - 1, 0)
+                    val chunks = scala.collection.mutable.ArrayBuffer[Referable[Bits]](
+                      entry.vpn.asBits.bits(vpnBits - 1, stlbSetBits),
+                      entry.pte.asBits
+                    )
+                    entry.asid.foreach(a => chunks += a.asBits)
+                    entry.execAllowed.foreach(e => chunks += e.asBits)
+                    entry.dataReadOk.foreach(d => chunks += d.asBits)
+                    entry.dataWriteOk.foreach(d => chunks += d.asBits)
+                    if parameter.enableHypervisorMode then
+                      chunks += entry.guest.get.asBits
+                      chunks += entry.vsPaged.get.asBits
+                      chunks += entry.gPaged.get.asBits
+                      chunks += entry.gPte.get.asBits
+                      chunks += entry.gLevel.get.asBits
+                    val packed = chunks.reverse.reduce(_ ## _).asUInt
+                    require(packed.width == stlbEntryBits, s"STLB pack width mismatch: ${packed.width} vs $stlbEntryBits")
+                    when(is4k) {
+                      stlbWrEn.get := true.B
+                      stlbWrAddr.get := wrSet
+                      stlbWrWay.get := stlbFillWay.get
+                      stlbWrData.get := packed
+                      for w <- 0 until stlbWays do
+                        when(stlbFillWay.get === w.U(2)) {
+                          stlbSramValid.get(w) := stlbSramValid.get(w) | wrMask
+                          stlbSramGlobal.get(w) := entry.pte.asBits.bit(5).?(
+                            stlbSramGlobal.get(w) | wrMask,
+                            stlbSramGlobal.get(w) & ~wrMask
+                          )
+                        }
+                      stlbSramRepl.get := (stlbSramRepl.get + 1.U(2)).asBits.bits(1, 0).asUInt
+                    }.otherwise {
+                      val sup = stlbSuper.get
+                      val retainedSup = (0 until stlbSuperCap).reverse.map { n =>
+                        val selected = stlbSuperRepl.get === n.U(3)
+                        val sameSpace = (sup(n).guest.getOrElse(false.B) === entry.guest.getOrElse(false.B)) &
+                          (sup(n).asid.map(_ === entry.asid.get).getOrElse(true.B) | sup(n).pte.asBits.bit(5) | entry.pte.asBits.bit(5))
+                        val overlap = sameSpace & matches(sup(n).vpn, entry.vpn, effectiveMask(sup(n)) | effectiveMask(entry))
+                        when(selected) { copyEntry(sup(n), entry) }
+                        (selected | (stlbSuperValid.get.bit(n) & !overlap)).asBits
+                      }.reduce(_ ## _)
+                      stlbSuperValid.get := retainedSup
+                      stlbSuperRepl.get := (stlbSuperRepl.get + 1.U(3)).asBits.bits(2, 0).asUInt
+                    }
                 }
             }.otherwise {
-              globalMapping.foreach(value => value := value | (!translatingGuest & pte.bit(5)))
+              val nextGlobal = globalMapping.map(_ | (!translatingGuest & pte.bit(5))).getOrElse(!translatingGuest & pte.bit(5))
+              globalMapping.foreach(_ := nextGlobal)
               val va = translatingGuest.?(guestAddress.getOrElse(0.U(64)), request.address).asBits
+              if hasPwc then
+                val activeRoot = translatingGuest.?(guestRoot.getOrElse(0.U(64)), walkRoot.get)
+                val activeRootPpn = activeRoot.asBits.bits(43, 0).asUInt
+                val activeSv48 = activeRoot.asBits.bit(60)
+                val reqGuest = request.virtualMode.getOrElse(false.B)
+                val candPref = va.bits(vpnBits + 11, 21).asUInt
+                val candNextPpn = pte.bits(53, 10).asUInt
+                when(refillAllowed.get & !maintaining) {
+                  val entries = pwc.get
+                  val sameKeys = (0 until pwcN).map { n =>
+                    val e = entries(n)
+                    val prefEq = if sv48 then
+                      (e.vpnPrefix.asBits.bits(vpnBits - 10, 18) === candPref.asBits.bits(vpnBits - 10, 18)) &
+                        ((level === 3.U(2)) | (e.vpnPrefix.asBits.bits(17, 9) === candPref.asBits.bits(17, 9))) &
+                        ((level =/= 1.U(2)) | (e.vpnPrefix.asBits.bits(8, 0) === candPref.asBits.bits(8, 0)))
+                    else
+                      (e.vpnPrefix.asBits.bits(vpnBits - 10, 9) === candPref.asBits.bits(vpnBits - 10, 9)) &
+                        ((level =/= 1.U(2)) | (e.vpnPrefix.asBits.bits(8, 0) === candPref.asBits.bits(8, 0)))
+                    pwcValid.get.bit(n) &
+                      (e.rootPpn === activeRootPpn) &
+                      e.sv48Mode.map(_ === activeSv48).getOrElse(true.B) &
+                      (e.guest.getOrElse(false.B) === reqGuest) &
+                      (e.gStage.getOrElse(false.B) === translatingGuest) &
+                      (translatingGuest | e.asid.map(_ === walkAsid.get).getOrElse(true.B) | e.global | nextGlobal) &
+                      (e.level === level) & prefEq
+                  }
+                  val retainedPwc = (0 until pwcN).reverse.map { n =>
+                    val sel = pwcRepl.get === n.U(pwcIdxBits)
+                    when(sel) {
+                      entries(n).rootPpn := activeRootPpn
+                      entries(n).asid.foreach(_ := walkAsid.get)
+                      entries(n).sv48Mode.foreach(_ := activeSv48)
+                      entries(n).guest.foreach(_ := reqGuest)
+                      entries(n).gStage.foreach(_ := translatingGuest)
+                      entries(n).level := level
+                      entries(n).vpnPrefix := candPref
+                      entries(n).nextPpn := candNextPpn
+                      entries(n).global := !translatingGuest & nextGlobal
+                    }
+                    (sel | (pwcValid.get.bit(n) & !sameKeys(n))).asBits
+                  }.reduce(_ ## _)
+                  pwcValid.get := retainedPwc
+                  pwcRepl.get := (pwcRepl.get + 1.U(pwcIdxBits)).asBits.bits(pwcIdxBits - 1, 0).asUInt
+                }
               val vpn = if sv48 then (level === 3.U(2)).?(va.bits(38, 30),
                 (level === 2.U(2)).?(va.bits(29, 21), va.bits(20, 12))) else
                 (level === 2.U(2)).?(va.bits(29, 21), va.bits(20, 12))
@@ -630,48 +784,11 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val iMissFire = io.ports(0).request.valid & io.ports(0).request.ready & !lookups(0)._1
     val dMissFire = io.ports(1).request.valid & io.ports(1).request.ready & !lookups(1)._1
     val stlbMissFire = Wire(Bool()); stlbMissFire := iMissFire | dMissFire
-    stlb.foreach { entries =>
-      val reqGuest = request.virtualMode.getOrElse(false.B)
-      val reqVsPaged = walkVsPaged.getOrElse(true.B)
-      val reqGPaged = stlbWalkGPaged.getOrElse(false.B)
-      val rawHits = (0 until parameter.l2TlbEntries).map { n =>
-        stlbValid.get.bit(n) &
-          (entries(n).guest.getOrElse(false.B) === reqGuest) &
-          (entries(n).vsPaged.getOrElse(true.B) === reqVsPaged) &
-          (entries(n).gPaged.getOrElse(false.B) === reqGPaged) &
-          entryMatches(entries(n), request.address) &
-          (entries(n).asid.map(_ === walkAsid.get).getOrElse(true.B) | entries(n).pte.asBits.bit(5))
-      }
-      val anyHit = balOr(rawHits)
-      val hitMask = rawHits.reverse.map(_.asBits).reduce(_ ## _)
-      val stlbRootFault = stlbWalkRootFault.getOrElse(false.B)
-      stlbMissFire := ((state === 5.U(3)) & !cancelled & (!anyHit | stlbRootFault | maintaining | !refillAllowed.get)) |
-        ((state === 6.U(3)) & !cancelled & (maintaining | !refillAllowed.get))
-      when(state === 5.U(3)) {
-        when(cancelled) {
-          address := request.address
-          fault := false.B
-          state := 4.U(3)
-        }.otherwise {
-          when(anyHit & !stlbRootFault & !maintaining & refillAllowed.get) {
-            stlbHitVec.get := hitMask
-            state := 6.U(3)
-          }.otherwise {
-            when(stlbRootFault) {
-              address := request.address
-              fault := true.B
-              pageFault := true.B
-              guestFault.foreach(_ := true.B)
-              state := 4.U(3)
-            }.otherwise {
-              when(maintaining) { state := 1.U(3) }
-                .otherwise { checkRead := true.B }
-            }
-          }
-        }
-      }
-      val hitVecBits = (0 until parameter.l2TlbEntries).map(n => stlbHitVec.get.bit(n))
-      val chosen = selectEntryTree(hitVecBits, (0 until parameter.l2TlbEntries).map(n => entries(n)))
+    def completeStlbHit(
+      chosen: Referable[TranslationEntry],
+      reqVsPaged: Referable[Bool],
+      reqGPaged: Referable[Bool]
+    )(using Arena, Context, Block, InstanceContext): Unit =
       val pte = chosen.pte.asBits
       val vsDenied = reqVsPaged & leafDenied(pte, request, sum, mxr)
       val gAccess = Wire(new TranslationRequest(parameter))
@@ -714,7 +831,231 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           }
         }
       }
+
+    stlb.foreach { entries =>
+      val reqGuest = request.virtualMode.getOrElse(false.B)
+      val reqVsPaged = walkVsPaged.getOrElse(true.B)
+      val reqGPaged = stlbWalkGPaged.getOrElse(false.B)
+      val rawHits = (0 until parameter.l2TlbEntries).map { n =>
+        stlbValid.get.bit(n) &
+          (entries(n).guest.getOrElse(false.B) === reqGuest) &
+          (entries(n).vsPaged.getOrElse(true.B) === reqVsPaged) &
+          (entries(n).gPaged.getOrElse(false.B) === reqGPaged) &
+          entryMatches(entries(n), request.address) &
+          (entries(n).asid.map(_ === walkAsid.get).getOrElse(true.B) | entries(n).pte.asBits.bit(5))
+      }
+      val anyHit = balOr(rawHits)
+      val hitMask = rawHits.reverse.map(_.asBits).reduce(_ ## _)
+      val stlbRootFault = stlbWalkRootFault.getOrElse(false.B)
+      stlbMissFire := ((state === 5.U(3)) & !cancelled & (!anyHit | stlbRootFault | maintaining | !refillAllowed.get)) |
+        ((state === 6.U(3)) & !cancelled & (maintaining | !refillAllowed.get))
+      when(state === 5.U(3)) {
+        when(cancelled) {
+          address := request.address
+          fault := false.B
+          state := 4.U(3)
+        }.otherwise {
+          when(anyHit & !stlbRootFault & !maintaining & refillAllowed.get) {
+            stlbHitVec.get := hitMask
+            state := 6.U(3)
+          }.otherwise {
+            when(stlbRootFault) {
+              address := request.address
+              fault := true.B
+              pageFault := true.B
+              guestFault.foreach(_ := true.B)
+              state := 4.U(3)
+            }.otherwise {
+              when(maintaining) { state := 1.U(3) }
+                .otherwise {
+                  if hasPwc then state := 7.U(3)
+                  else checkRead := true.B
+                }
+            }
+          }
+        }
+      }
+      val hitVecBits = (0 until parameter.l2TlbEntries).map(n => stlbHitVec.get.bit(n))
+      val chosen = selectEntryTree(hitVecBits, (0 until parameter.l2TlbEntries).map(n => entries(n)))
+      completeStlbHit(chosen, reqVsPaged, reqGPaged)
     }
+    if sramStlb then
+      val reqGuest = request.virtualMode.getOrElse(false.B)
+      val reqVsPaged = walkVsPaged.getOrElse(true.B)
+      val reqGPaged = stlbWalkGPaged.getOrElse(false.B)
+      val reqTag = request.address.asBits.bits(vpnBits + 11, 12 + stlbSetBits).asUInt
+      val sramEntries = (0 until stlbWays).map { w =>
+        val raw = stlbSramReads.get(w).asBits
+        var off = 0
+        val tagBits = raw.bits(off + stlbTagBits - 1, off); off += stlbTagBits
+        val pteBits = raw.bits(off + 63, off); off += 64
+        val asidBitsVal = Option.when(parameter.asidBits != 0) {
+          val v = raw.bits(off + parameter.asidBits - 1, off).asUInt; off += parameter.asidBits; v
+        }
+        val execBitVal = Option.when(fastExec) {
+          val v = raw.bit(off); off += 1; v
+        }
+        val dataReadVal = Option.when(fastData) {
+          val v = raw.bit(off); off += 1; v
+        }
+        val dataWriteVal = Option.when(fastData) {
+          val v = raw.bit(off); off += 1; v
+        }
+        val hFields = Option.when(parameter.enableHypervisorMode) {
+          val g = raw.bit(off); off += 1
+          val vsp = raw.bit(off); off += 1
+          val gp = raw.bit(off); off += 1
+          val gpte = raw.bits(off + 63, off).asUInt; off += 64
+          val glvl = raw.bits(off + 1, off).asUInt; off += 2
+          (g, vsp, gp, gpte, glvl)
+        }
+        require(off == stlbEntryBits, s"STLB unpack width mismatch: $off vs $stlbEntryBits")
+        val e = Wire(new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))
+        e.vpn := (tagBits ## stlbRdSet.get.asBits).asUInt
+        e.pte := pteBits.asUInt
+        e.level := 0.U(2)
+        e.asid.foreach(_ := asidBitsVal.get)
+        e.execAllowed.foreach(_ := execBitVal.get)
+        e.dataReadOk.foreach(_ := dataReadVal.get)
+        e.dataWriteOk.foreach(_ := dataWriteVal.get)
+        hFields.foreach { case (g, vsp, gp, gpte, glvl) =>
+          e.guest.get := g
+          e.vsPaged.get := vsp
+          e.gPaged.get := gp
+          e.gPte.get := gpte
+          e.gLevel.get := glvl
+          e.ignore.get := 0.B(4)
+        }
+        e
+      }
+      val sramHits = (0 until stlbWays).map { w =>
+        val e = sramEntries(w)
+        stlbRdValidWays.get.bit(w) &
+          (e.vpn.asBits.bits(vpnBits - 1, stlbSetBits).asUInt === reqTag) &
+          (e.guest.getOrElse(false.B) === reqGuest) &
+          (e.vsPaged.getOrElse(true.B) === reqVsPaged) &
+          (e.gPaged.getOrElse(false.B) === reqGPaged) &
+          (e.asid.map(_ === walkAsid.get).getOrElse(true.B) | e.pte.asBits.bit(5))
+      }
+      val sup = stlbSuper.get
+      val superEntries = (0 until stlbSuperCap).map(n => sup(n))
+      val superHits = (0 until stlbSuperCap).map { n =>
+        val e = sup(n)
+        stlbSuperValid.get.bit(n) &
+          (e.guest.getOrElse(false.B) === reqGuest) &
+          (e.vsPaged.getOrElse(true.B) === reqVsPaged) &
+          (e.gPaged.getOrElse(false.B) === reqGPaged) &
+          entryMatches(e, request.address) &
+          (e.asid.map(_ === walkAsid.get).getOrElse(true.B) | e.pte.asBits.bit(5))
+      }
+      val allHits = sramHits ++ superHits
+      val allEntries = sramEntries ++ superEntries
+      val anyHit = balOr(allHits)
+      val stlbRootFault = stlbWalkRootFault.getOrElse(false.B)
+      stlbMissFire := ((state === 5.U(3)) & !cancelled & (!anyHit | stlbRootFault | maintaining | !refillAllowed.get)) |
+        ((state === 6.U(3)) & !cancelled & (maintaining | !refillAllowed.get))
+      val firstInvWay = (!stlbRdValidWays.get.bit(0)).?(0.U(2),
+        (!stlbRdValidWays.get.bit(1)).?(1.U(2),
+          (!stlbRdValidWays.get.bit(2)).?(2.U(2),
+            (!stlbRdValidWays.get.bit(3)).?(3.U(2), stlbSramRepl.get))))
+      when(state === 5.U(3)) {
+        stlbFillWay.get := firstInvWay
+        when(cancelled) {
+          address := request.address
+          fault := false.B
+          state := 4.U(3)
+        }.otherwise {
+          when(anyHit & !stlbRootFault & !maintaining & refillAllowed.get) {
+            val picked = selectEntryTree(allHits, allEntries)
+            copyEntry(stlbHitEntry.get, picked)
+            state := 6.U(3)
+          }.otherwise {
+            when(stlbRootFault) {
+              address := request.address
+              fault := true.B
+              pageFault := true.B
+              guestFault.foreach(_ := true.B)
+              state := 4.U(3)
+            }.otherwise {
+              when(maintaining) { state := 1.U(3) }
+                .otherwise {
+                  if hasPwc then state := 7.U(3)
+                  else checkRead := true.B
+                }
+            }
+          }
+        }
+      }
+      completeStlbHit(stlbHitEntry.get, reqVsPaged, reqGPaged)
+    if hasPwc then
+      def pwcPrefixMatch(entry: Referable[PwcEntry], va: Referable[UInt], lvl: Referable[UInt])(using Block): Referable[Bool] =
+        val vaPref = va.asBits.bits(vpnBits + 11, 21)
+        val ePref = entry.vpnPrefix.asBits
+        val hiOk = if sv48 then
+          (ePref.bits(vpnBits - 10, 18) === vaPref.bits(vpnBits - 10, 18)) &
+            ((lvl === 3.U(2)) | (ePref.bits(17, 9) === vaPref.bits(17, 9)))
+        else
+          ePref.bits(vpnBits - 10, 9) === vaPref.bits(vpnBits - 10, 9)
+        hiOk & ((lvl =/= 1.U(2)) | (ePref.bits(8, 0) === vaPref.bits(8, 0)))
+
+      val activeVa = translatingGuest.?(guestAddress.getOrElse(0.U(64)), request.address)
+      val activeRoot = translatingGuest.?(guestRoot.getOrElse(0.U(64)), walkRoot.get)
+      val activeRootPpn = activeRoot.asBits.bits(43, 0).asUInt
+      val activeSv48 = activeRoot.asBits.bit(60)
+      val reqGuest = request.virtualMode.getOrElse(false.B)
+      val entries = pwc.get
+      val baseMatches = (0 until pwcN).map { n =>
+        val e = entries(n)
+        pwcValid.get.bit(n) &
+          (e.rootPpn === activeRootPpn) &
+          e.sv48Mode.map(_ === activeSv48).getOrElse(true.B) &
+          (e.guest.getOrElse(false.B) === reqGuest) &
+          (e.gStage.getOrElse(false.B) === translatingGuest) &
+          (translatingGuest | e.asid.map(_ === walkAsid.get).getOrElse(true.B) | e.global) &
+          (e.level <= level) & (e.level =/= 0.U(2))
+      }
+      val hitsL1 = (0 until pwcN).map(n => baseMatches(n) & (entries(n).level === 1.U(2)) & pwcPrefixMatch(entries(n), activeVa, 1.U(2)))
+      val hitsL2 = (0 until pwcN).map(n => baseMatches(n) & (entries(n).level === 2.U(2)) & pwcPrefixMatch(entries(n), activeVa, 2.U(2)))
+      val hitsL3 = (0 until pwcN).map(n => if sv48 then baseMatches(n) & (entries(n).level === 3.U(2)) & pwcPrefixMatch(entries(n), activeVa, 3.U(2)) else false.B)
+      val anyL1 = balOr(hitsL1)
+      val anyL2 = !anyL1 & balOr(hitsL2)
+      val anyL3 = if sv48 then !anyL1 & !anyL2 & balOr(hitsL3) else false.B
+      val anyPwcHit = anyL1 | anyL2 | anyL3
+      val winBits = (0 until pwcN).map(n => anyL1.?(hitsL1(n), anyL2.?(hitsL2(n), hitsL3(n))))
+      val hitNextPpn = {
+        var cur: Seq[(Referable[Bool], Referable[UInt])] = winBits.zipWithIndex.map { case (h, n) => (h, entries(n).nextPpn) }
+        while cur.size > 1 do
+          cur = cur.grouped(2).map(g => if g.size == 2 then (g(0)._1 | g(1)._1, g(0)._1.?(g(0)._2, g(1)._2)) else g(0)).toSeq
+        cur.head._2
+      }
+      val hitGlobal = balOr((0 until pwcN).map(n => winBits(n) & entries(n).global))
+      val hitLevel = anyL1.?(1.U(2), anyL2.?(2.U(2), 3.U(2)))
+      val nextLvl = (hitLevel - 1.U(2)).asBits.bits(1, 0).asUInt
+      val nextVpn = if sv48 then (nextLvl === 2.U(2)).?(activeVa.asBits.bits(38, 30),
+        (nextLvl === 1.U(2)).?(activeVa.asBits.bits(29, 21), activeVa.asBits.bits(20, 12)))
+      else (nextLvl === 1.U(2)).?(activeVa.asBits.bits(29, 21), activeVa.asBits.bits(20, 12))
+      val nextAddr = (0.B(8) ## hitNextPpn.asBits ## nextVpn ## 0.B(3)).asUInt
+      when(state === 7.U(3)) {
+        when(cancelled) {
+          address := request.address
+          fault := false.B
+          state := 4.U(3)
+        }.otherwise {
+          when(anyPwcHit & !maintaining & refillAllowed.get) {
+            globalMapping.foreach(g => g := g | (!translatingGuest & hitGlobal))
+            address := nextAddr
+            level := nextLvl
+            pageTablePbmt.foreach(_ := 0.U(2))
+            state := 1.U(3)
+            if parameter.enableHypervisorMode then
+              when(!translatingGuest & request.virtualMode.get & (guestRoot.get.asBits.bits(63, 60) =/= 0.B(4))) {
+                beginGuest(nextAddr, guestRoot.get, true, nextLvl, request.address)
+              }
+          }.otherwise {
+            state := 1.U(3)
+          }
+        }
+      }
     when(checkRead) {
       val issue = allowed & !cancelled
       state := issue.?(2.U(3), 4.U(3))
@@ -750,6 +1091,50 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
             (valid(bank).get.bit(n) & !discard).asBits
           }.reduce(_ ## _)
         }
+        if sramStlb then
+          when(maintenance.fence) {
+            val anyCanonical = hostCanonical | guestCanonical.getOrElse(false.B)
+            val setIdx = maintenance.address.asBits.bits(12 + stlbSetBits - 1, 12).asUInt
+            val setMask = (1.U(stlbSets) << setIdx).asBits.bits(stlbSets - 1, 0)
+            for w <- 0 until stlbWays do
+              val curV = stlbSramValid.get(w)
+              val curG = stlbSramGlobal.get(w)
+              val nextV = (!maintenance.addressValid & !maintenance.asidValid).?(0.B(stlbSets),
+                (!maintenance.addressValid & maintenance.asidValid).?(curV & curG,
+                  (maintenance.addressValid & !anyCanonical).?(curV,
+                    maintenance.asidValid.?(curV & (~setMask | curG), curV & ~setMask))))
+              stlbSramValid.get(w) := nextV
+            val sup = stlbSuper.get
+            stlbSuperValid.get := (0 until stlbSuperCap).reverse.map { n =>
+              val entry = sup(n)
+              val canonical = entry.guest.map(_.?(guestCanonical.get, hostCanonical)).getOrElse(hostCanonical)
+              val mask = entry.vsPaged.getOrElse(true.B).?(pageMask(entry.level, entry.pte), effectiveMask(entry))
+              val addressMatches = !maintenance.addressValid | (canonical & matches(entry.vpn, vpn, mask))
+              val asidMatches = !maintenance.asidValid | (!entry.pte.asBits.bit(5) &
+                (entry.asid.getOrElse(currentAsid) === maintenance.asid))
+              (stlbSuperValid.get.bit(n) & !(addressMatches & asidMatches)).asBits
+            }.reduce(_ ## _)
+          }
+        if hasPwc then
+          when(maintenance.fence) {
+            val entries = pwc.get
+            val maintPref = maintenance.address.asBits.bits(vpnBits + 11, 21)
+            pwcValid.get := (0 until pwcN).reverse.map { n =>
+              val e = entries(n)
+              val canonical = e.guest.map(_.?(guestCanonical.get, hostCanonical)).getOrElse(hostCanonical)
+              val ePref = e.vpnPrefix.asBits
+              val prefMatch = (if sv48 then
+                (ePref.bits(vpnBits - 10, 18) === maintPref.bits(vpnBits - 10, 18)) &
+                  ((e.level === 3.U(2)) | (ePref.bits(17, 9) === maintPref.bits(17, 9)))
+              else
+                ePref.bits(vpnBits - 10, 9) === maintPref.bits(vpnBits - 10, 9)) &
+                ((e.level =/= 1.U(2)) | (ePref.bits(8, 0) === maintPref.bits(8, 0)))
+              val addrMatches = !maintenance.addressValid | e.gStage.getOrElse(false.B) | (canonical & prefMatch)
+              val asidMatches = !maintenance.asidValid | e.gStage.getOrElse(false.B) |
+                (!e.global & (e.asid.getOrElse(currentAsid) === maintenance.asid))
+              (pwcValid.get.bit(n) & !(addrMatches & asidMatches)).asBits
+            }.reduce(_ ## _)
+          }
         refillAllowed.get := false.B
       }
     }
@@ -758,9 +1143,44 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         for bank <- banks.indices if banks(bank).isDefined do
           valid(bank).get := 0.B(capacities(bank))
           positions(bank).foreach(_ := 0.U(Integer.numberOfTrailingZeros(capacities(bank)).max(1)))
+        if sramStlb then
+          for w <- 0 until stlbWays do stlbSramValid.get(w) := 0.B(stlbSets)
+          stlbSramRepl.get := 0.U(2)
+          stlbSuperValid.get := 0.B(stlbSuperCap)
+          stlbSuperRepl.get := 0.U(3)
+        if hasPwc then
+          pwcValid.get := 0.B(pwcN)
+          pwcRepl.get := 0.U(pwcIdxBits)
         refillAllowed.get := false.B
       }
     }
+    if sramStlb then
+      DitDahA1Formal.safety(parameter):
+        DitDahA1Formal.assertActive(!(stlbRdEn.get & stlbWrEn.get), "translation_sram_stlb_no_ruw")
+        val prevInv = RegInit(false.B)
+        val prevSfenceAll = RegInit(false.B)
+        val invNow = io.invalidate.getOrElse(false.B)
+        val mV = io.maintenance.map(_.valid).getOrElse(false.B)
+        val mF = io.maintenance.map(_.fence).getOrElse(false.B)
+        val mAV = io.maintenance.map(_.addressValid).getOrElse(false.B)
+        val mSV = io.maintenance.map(_.asidValid).getOrElse(false.B)
+        prevInv := invNow
+        prevSfenceAll := mV & mF & !mAV & !mSV
+        for w <- 0 until stlbWays do
+          DitDahA1Formal.assertActive(!(prevInv | prevSfenceAll) | (stlbSramValid.get(w) === 0.B(stlbSets)), s"translation_sram_stlb_flush_w$w")
+        DitDahA1Formal.assertActive(!(prevInv | prevSfenceAll) | (stlbSuperValid.get === 0.B(stlbSuperCap)), "translation_sram_stlb_super_flush")
+    if hasPwc then
+      DitDahA1Formal.safety(parameter):
+        val prevInvPwc = RegInit(false.B)
+        val prevAllPwc = RegInit(false.B)
+        val invNow = io.invalidate.getOrElse(false.B)
+        val mV = io.maintenance.map(_.valid).getOrElse(false.B)
+        val mF = io.maintenance.map(_.fence).getOrElse(false.B)
+        val mAV = io.maintenance.map(_.addressValid).getOrElse(false.B)
+        val mSV = io.maintenance.map(_.asidValid).getOrElse(false.B)
+        prevInvPwc := invNow
+        prevAllPwc := mV & mF & !mAV & !mSV
+        DitDahA1Formal.assertActive(!(prevInvPwc | prevAllPwc) | (pwcValid.get === 0.B(pwcN)), "translation_pwc_flush_all")
     DitDahA1CoreFormal.translation(
       parameter, read, response, cancelled, walkPhase, guestMxr, fault, pageFault, guestFault,
       state, maintaining, io.invalidate, io.maintenance, refillAllowed, stlbValid, stlb

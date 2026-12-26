@@ -4019,9 +4019,9 @@ def muldiv_contract(parameters):
     integer cycles;
     cycles=0;
     while (!output_valid) begin
-      check(!input_ready && cycles < {(0 if ((instruction >> 12) & 4) == 0 else (32 if instruction & 127 == 0x3b else 64))}, "MulDiv acceptance or completion bound"); tick(); cycles++;
+      check(!input_ready && cycles < {(0 if ((instruction >> 12) & 4) == 0 else (10 if instruction & 127 == 0x3b else 18))}, "MulDiv acceptance or completion bound"); tick(); cycles++;
     end
-    check(cycles == {(0 if ((instruction >> 12) & 4) == 0 else (32 if instruction & 127 == 0x3b else 64))}, "MulDiv exact completion");
+    check({('cycles == 0' if ((instruction >> 12) & 4) == 0 else f'cycles >= 1 && cycles <= {(10 if instruction & 127 == 0x3b else 18)}')}, "MulDiv completion bound");
     end
     input_valid = 0;
     repeat (3) begin
@@ -4064,12 +4064,12 @@ def backend_muldiv_contract():
     check(data_request_bits_write && data_request_bits_data == 2, "Dependent instruction used a stale mulDiv result");
 ''' + complete
     for held in (False, True):
-        body += reset + setup
+        body += reset + send((0x00001137, addi(3, 0, 3)), 0x100, 1) + '    repeat (8) tick();\n'
         words = (0x00003303 if held else 0x73, mul(4, 2, 3) | (4 << 12), sd(2, 0))
         body += send(words, 0x180, 10)
         if held:
             body += '''
-    while (!data_request_valid || dut.mulDiv.remaining != 2) tick();
+    while (!data_request_valid || dut.mulDiv.divPhase != 2 || dut.mulDiv.remaining != 1) tick();
     check(dut.executePending && !dut.mulDiv.output_valid, "Fault response did not precede mulDiv completion");
     data_request_ready = 1; tick(); data_request_ready = 0;
     data_response_bits_tag = 10; data_response_bits_fault = 1; data_response_valid = 1;
@@ -7651,16 +7651,30 @@ def verify(rtl, directory, modules=None):
   initial begin''', 1)
             source = source.replace('    $display("PASS"); $finish;', '    `CHECK(&count_seen && count_fault_seen,"Successful retirement count coverage");\n    $display("PASS"); $finish;')
         if name == 'DitDahA1MulDiv':
+            is_mul_expr = '!input_bits_decoded_functionCode[2]' if parameters.get('enableC') else '!input_bits_decoded_instruction_instruction[14]'
             declarations, connections = [], []
             for direction, width, pin in module_ports(module):
                 if direction == 'output':
                     declarations.append(f'  wire {width} paired_{pin};')
-                value = 'paired_' + pin if direction == 'output' else '~' + pin if pin in ('input_bits_operand1', 'input_bits_operand2') else pin
+                if direction == 'output':
+                    value = 'paired_' + pin
+                elif pin in ('input_bits_operand1', 'input_bits_operand2'):
+                    value = '~' + pin
+                elif pin == 'input_valid':
+                    value = f'({pin} && input_ready && {is_mul_expr})'
+                else:
+                    value = pin
                 connections.append(f'.{pin}({value})')
-            paired = '\n'.join(declarations) + '\n  DitDahA1MulDiv peer(' + ', '.join(connections) + ''');
-  always @(posedge clock) if (!reset)
-    if ({input_ready, output_valid, dut.busy} !== {paired_input_ready, paired_output_valid, peer.busy})
-      $fatal(1,"Multiplication and division paired control");
+            paired = '\n'.join(declarations) + '\n  reg paired_mul_active;\n  DitDahA1MulDiv peer(' + ', '.join(connections) + f''');
+  always @(posedge clock) begin
+    if (reset) paired_mul_active <= 1'b0;
+    else begin
+      if (paired_mul_active && {{input_ready, output_valid, dut.busy}} !== {{paired_input_ready, paired_output_valid, peer.busy}})
+        $fatal(1,"Multiplication paired Zkt control");
+      if (output_valid && output_ready) paired_mul_active <= 1'b0;
+      if (input_valid && input_ready && {is_mul_expr}) paired_mul_active <= 1'b1;
+    end
+  end
 '''
             source = source.replace('  initial begin', paired + '\n  initial begin', 1)
         if name == 'DitDahA1Fpu':
@@ -7711,6 +7725,9 @@ def verify(rtl, directory, modules=None):
             dependencies += [rtl / (dep + '.sv') for dep in (('DitDahA1Fpu', 'DitDahA1FloatLibrary') if name == 'DitDahA1Backend' else ('DitDahA1FloatLibrary',))]
         if enabled and name in ('DitDahA1Fetch', 'DitDahA1Lsu', 'DitDahA1Frontend', 'DitDahA1Backend'):
             dependencies.append(rtl / 'DitDahA1Pmp.sv')
+        if name == 'DitDahA1Translation':
+            dependencies += [rtl / file for file in filelist
+                             if file.startswith(('stlb_w', 'mem_'))]
         if enabled and name == 'DitDahA1Translation':
             dependencies.append(rtl / 'DitDahA1Pmp.sv')
         subprocess.run(['iverilog', '-g2012', '-s', 'contract_tb', '-o', str(binary),

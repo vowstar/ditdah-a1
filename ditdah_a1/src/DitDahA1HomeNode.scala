@@ -43,10 +43,11 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val beatBits = lp.beatBits
     val wordsPerBeat = dataBits / 64
 
-    val hnCount = if parameter.clusterCount <= 2 then 2 else 4
+    val singleCluster = parameter.clusterCount == 1
+    val hnCount = if singleCluster then parameter.axiMemPorts else if parameter.clusterCount <= 2 then 2 else 4
     val activeClusters = ((1 << parameter.clusterCount) - 1).B(4)
-    val hnBits = if hnCount == 2 then 1 else 2
-    val hnShift = 8 + hnBits
+    val hnBits = Integer.numberOfTrailingZeros(hnCount)
+    val hnShift = if singleCluster then 6 + hnBits else 8 + hnBits
     val hasL3 = parameter.l3CacheBytes > 0
     val ways = 4
     val mshrCount = 4
@@ -57,9 +58,10 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     // Directory metadata: [8]=valid (SRAM mode when hasL3), [7]=l3Dirty, [6]=hasOwner, [5:4]=ownerCluster, [3:0]=sharers
     val metaBits = 9
 
-    // Bijective line key excluding the HN-select bits PA[hnShift-1:8] while preserving L2-bank bits PA[7:6]
+    // Bijective line key excluding the HN-select bits while preserving bank bits when multi-cluster
     def lineKey(addr: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
-      addr.asBits.bits(parameter.physicalAddressBits - 1, hnShift) ## addr.asBits.bits(7, 6)
+      if singleCluster then addr.asBits.bits(parameter.physicalAddressBits - 1, 6 + hnBits)
+      else addr.asBits.bits(parameter.physicalAddressBits - 1, hnShift) ## addr.asBits.bits(7, 6)
     def lineSet(addr: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
       lineKey(addr).bits(setBits - 1, 0).asUInt
     def lineTag(addr: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
@@ -348,10 +350,15 @@ object DitDahA1HomeNode extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val isCmo = lkReq.opcode === CoherentReqOp.CmoCleanInv.U(4)
 
       val victKey = victTag.asBits ## lkSet.asBits
-      val victHi = victKey.bits(keyBits - 1, 2)
-      val victLo = victKey.bits(1, 0)
-      val victHnBits = if hnCount == 2 then io.hnId.asBits.bit(0).asBits else io.hnId.asBits
-      val victAddr = (0.B(64 - parameter.physicalAddressBits) ## victHi ## victHnBits ## victLo ## 0.B(6)).asUInt
+      val victAddr = if singleCluster then
+        if hnCount == 1 then (0.B(64 - parameter.physicalAddressBits) ## victKey ## 0.B(6)).asUInt
+        else if hnCount == 2 then (0.B(64 - parameter.physicalAddressBits) ## victKey ## io.hnId.asBits.bit(0).asBits ## 0.B(6)).asUInt
+        else (0.B(64 - parameter.physicalAddressBits) ## victKey ## io.hnId.asBits ## 0.B(6)).asUInt
+      else
+        val victHi = victKey.bits(keyBits - 1, 2)
+        val victLo = victKey.bits(1, 0)
+        val victHnBits = if hnCount == 2 then io.hnId.asBits.bit(0).asBits else io.hnId.asBits
+        (0.B(64 - parameter.physicalAddressBits) ## victHi ## victHnBits ## victLo ## 0.B(6)).asUInt
       val evict = !hitAny & !isWbFull & !isCmo & !isDmaReq & !isWrUn
       val needVictEvict = evict & (victNeedSnp | (hasL3.B & victDirty))
 

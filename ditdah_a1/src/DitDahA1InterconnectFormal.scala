@@ -1037,11 +1037,17 @@ object DitDahA1InterconnectFormal:
     val lp = parameter.coherentLinkParameter
     val paHi = parameter.physicalAddressBits - 1
 
-    val hnCount = if parameter.clusterCount <= 2 then 2 else 4
+    val singleCluster = parameter.clusterCount == 1
+    val hnCount = if singleCluster then parameter.axiMemPorts else if parameter.clusterCount <= 2 then 2 else 4
     val reqIsUncached = (io.rn.req.bits.opcode === CoherentReqOp.ReadNoSnp.U(4)) |
       (io.rn.req.bits.opcode === CoherentReqOp.WriteNoSnp.U(4)) |
       (io.rn.req.bits.opcode === CoherentReqOp.Atomic.U(4))
-    val reqRoutesToHn = if hnCount == 2 then
+    val reqRoutesToHn = if hnCount == 1 then
+      true.B
+    else if singleCluster then
+      if hnCount == 2 then io.rn.req.bits.addr.asBits.bit(6) === io.hnId.asBits.bit(0)
+      else io.rn.req.bits.addr.asBits.bits(7, 6) === io.hnId.asBits
+    else if hnCount == 2 then
       io.rn.req.bits.addr.asBits.bit(8) === io.hnId.asBits.bit(0)
     else
       io.rn.req.bits.addr.asBits.bits(9, 8) === io.hnId.asBits

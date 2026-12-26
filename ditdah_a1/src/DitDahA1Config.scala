@@ -64,6 +64,7 @@ object DitDahA1Config:
         "iTlbEntries" -> (if parameter.enableTranslation then parameter.iTlbEntries else 0),
         "dTlbEntries" -> (if parameter.enableTranslation then parameter.dTlbEntries else 0),
         "l2TlbEntries" -> (if parameter.enableTranslation then parameter.l2TlbEntries else 0),
+        "pwcEntries" -> (if parameter.enableTranslation then parameter.pwcEntries else 0),
         "atomicTranslationEntries" -> parameter.atomicTranslationEntries,
         "fabricReadSlots" -> parameter.resolvedFabricReadSlots,
         "loadQueueEntries" -> parameter.loadQueueEntries,
