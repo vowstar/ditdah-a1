@@ -275,7 +275,9 @@ object DitDahA1BitManipUnit
     pkt.decoded.instruction.tval := 0.U(64)
     pkt.decoded.instruction.predictedTaken := false.B
     pkt.decoded.instruction.predictedPc.foreach(_ := 0.U(64))
-    pkt.decoded.instruction.predictedHistory.foreach(_ := 0.U(20))
+    pkt.decoded.instruction.predictedHistory.foreach(_ := 0.U(64))
+    pkt.decoded.instruction.rasSp.foreach(_ := 0.U(4))
+    pkt.decoded.instruction.rasCnt.foreach(_ := 0.U(5))
     pkt.decoded.instruction.guestValue.foreach(_ := 0.U(62))
     pkt.decoded.instruction.implicitRead.foreach(_ := false.B)
     pkt.decoded.instruction.gva.foreach(_ := false.B)

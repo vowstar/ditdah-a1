@@ -170,8 +170,9 @@ object DitDahA1Alu:
     val isBeq1 = op1 === Beq.U(operationBits)
     val isBr1 = op1 === Branch.U(operationBits)
     val isJal1 = op1 === Jal.U(operationBits)
+    val isJalr1 = parameter.enableC.B & (op1 === Jalr.U(operationBits))
     val isCond1 = isBeq1 | isBr1
-    val isCtrl1 = active & (isCond1 | isJal1) & !out1.instruction.fault
+    val isCtrl1 = active & (isCond1 | isJal1 | isJalr1) & !out1.instruction.fault
     val fn1 = if parameter.enableC then pkt1.decoded.functionCode.get.asBits.bits(2, 0).asUInt else pkt1.decoded.instruction.instruction.asBits.bits(14, 12).asUInt
     val isLd1 = active & ((op1 === Ld.U(operationBits)) | (op1 === Lw.U(operationBits)) | (op1 === Lwu.U(operationBits)) | (op1 === Load.U(operationBits)))
     val isSt1 = active & ((op1 === Sd.U(operationBits)) | (op1 === Sw.U(operationBits)) | (op1 === Store.U(operationBits)))
@@ -188,24 +189,31 @@ object DitDahA1Alu:
     val ltS1 = (a1.asBits.bit(63) =/= b1.asBits.bit(63)).?(a1.asBits.bit(63), ltU1)
     val brTaken1 = isBeq1.?(eq1, (fn1 === 0.U(3)).?(eq1, (fn1 === 1.U(3)).?(!eq1,
       (fn1 === 4.U(3)).?(ltS1, (fn1 === 5.U(3)).?(!ltS1, (fn1 === 6.U(3)).?(ltU1, !ltU1))))))
-    val t1 = isJal1 | (isCond1 & brTaken1)
+    val t1 = isJal1 | isJalr1 | (isCond1 & brTaken1)
     val seqPc1 = (pkt1.decoded.instruction.pc + pkt1.decoded.instruction.length).asBits.bits(63, 0).asUInt
-    val tgt1 = (pkt1.decoded.instruction.pc + pkt1.decoded.immediate).asBits.bits(63, 0).asUInt
+    val jalrTgt1 = (addImm1.asBits.bits(63, 1) ## 0.B(1)).asUInt
+    val tgt1 = isJalr1.?(jalrTgt1, (pkt1.decoded.instruction.pc + pkt1.decoded.immediate).asBits.bits(63, 0).asUInt)
     val npc1 = t1.?(tgt1, seqPc1)
     when(isCtrl1) {
       out1.nextPc := npc1
       out1.branchTaken.foreach(_ := t1)
-      when(isJal1) { out1.value := seqPc1 }
+      when(isJal1 | isJalr1) { out1.value := seqPc1 }
     }
     val predT1 = if parameter.enableBranchPrediction then pkt1.decoded.instruction.predictedTaken else false.B
     val predPc1 = if parameter.branchPredictorEntries != 0 then
       predT1.?(pkt1.decoded.instruction.predictedPc.get, seqPc1)
       else (pkt1.decoded.instruction.pc + predT1.?(pkt1.decoded.immediate, pkt1.decoded.instruction.length)).asBits.bits(63, 0).asUInt
-    val mis1 = isCond1.?(t1 =/= predT1, tgt1 =/= predPc1)
+    val jP1 = pkt1.operand1.asBits ^ pkt1.decoded.immediate.asBits
+    val jG1 = pkt1.operand1.asBits & pkt1.decoded.immediate.asBits
+    val pK1 = predPc1.asBits
+    val jCout1 = (jG1.bits(62, 1) | (jP1.bits(62, 1) & ~pK1.bits(62, 1))) ## jG1.bits(0, 0)
+    val jalrMatch1 = !pK1.bit(0) & ((jP1.bits(63, 1) ^ jCout1) === pK1.bits(63, 1))
+    val mis1 = isCond1.?(t1 =/= predT1, isJalr1.?(!jalrMatch1, tgt1 =/= predPc1))
     (isCtrl1, mis1, isCond1, t1, npc1, pkt1.decoded.instruction.pc)
 
   def lateEval(parameter: DitDahA1Parameter, op: Referable[UInt], insnWord: Referable[UInt], pc: Referable[UInt],
-      len: Referable[UInt], imm: Referable[UInt], a: Referable[UInt], b: Referable[UInt],
+      len: Referable[UInt], imm: Referable[UInt], fnCode: Option[Referable[UInt]], exCtrl: Referable[UInt],
+      a: Referable[UInt], b: Referable[UInt],
       predTaken: Referable[Bool], predPc: Referable[UInt])(using Arena, Context, Block, InstanceContext):
       (Referable[UInt], Referable[Bool], Referable[Bool], Referable[UInt]) =
     import DitDahA1Isa.*
@@ -216,8 +224,7 @@ object DitDahA1Alu:
     fake.decoded.floating.foreach(_ := false.B)
     fake.decoded.fpWrite.foreach(_ := false.B)
     fake.decoded.vector.foreach(_ := false.B)
-    val lateInsn32 = if parameter.enableC then (len === 2.U(3)).?(DitDahA1Compressed(insnWord, parameter), insnWord.asBits) else insnWord.asBits
-    fake.decoded.functionCode.foreach(_ := (lateInsn32.bits(30, 30) ## lateInsn32.bits(14, 12)).asUInt)
+    fake.decoded.functionCode.foreach(_ := fnCode.get)
     fake.decoded.instruction.guestValue.foreach(_ := 0.U(62))
     fake.decoded.instruction.implicitRead.foreach(_ := false.B)
     fake.decoded.instruction.gva.foreach(_ := false.B)
@@ -225,7 +232,9 @@ object DitDahA1Alu:
     fake.decoded.instruction.tag := 0.U(8)
     fake.decoded.instruction.predictedTaken := predTaken
     fake.decoded.instruction.predictedPc.foreach(_ := predPc)
-    fake.decoded.instruction.predictedHistory.foreach(_ := 0.U(20))
+    fake.decoded.instruction.predictedHistory.foreach(_ := 0.U(64))
+    fake.decoded.instruction.rasSp.foreach(_ := 0.U(4))
+    fake.decoded.instruction.rasCnt.foreach(_ := 0.U(5))
     fake.decoded.instruction.instruction := insnWord
     fake.decoded.instruction.length := len
     fake.decoded.instruction.fault := false.B
@@ -240,9 +249,9 @@ object DitDahA1Alu:
     fake.decoded.serializing := false.B
     fake.decoded.rd := insnWord.asBits.bits(11, 7).asUInt
     fake.decoded.immediate := imm
-    fake.decoded.exCtrl := DitDahA1BitManip.encodeCtrl(parameter, lateInsn32, op)
+    fake.decoded.exCtrl := exCtrl
     val (aluVal, _, _) = apply(parameter, fake)
-    val fn = lateInsn32.bits(14, 12).asUInt
+    val fn = fnCode.map(_.asBits.bits(2, 0).asUInt).getOrElse(insnWord.asBits.bits(14, 12).asUInt)
     val eq = a === b
     val ltU = a < b
     val ltS = (a.asBits.bit(63) =/= b.asBits.bit(63)).?(a.asBits.bit(63), ltU)

@@ -342,10 +342,6 @@ object DitDahA1CoreFormal:
     liveCarryHalf: Referable[UInt],
     liveCarryPc: Referable[UInt],
     liveCarryTag: Referable[UInt],
-    uValid: Referable[Bool],
-    carryValid: Referable[Bool],
-    carryHalf: Referable[UInt],
-    carryPc: Referable[UInt],
     carryOut: Referable[Bool],
     carryOutHalf: Referable[UInt],
     carryOutPc: Referable[UInt],
@@ -360,12 +356,8 @@ object DitDahA1CoreFormal:
     pc: Referable[UInt],
     fbtbPredTaken: Referable[Bool],
     pipeValid: Referable[Bool],
-    pipeFire: Referable[Bool],
     pipePacket: Referable[FetchPacket],
-    s2Pkt0: Referable[FetchPacket],
-    s2CarryOut: Referable[Bool],
-    s2Trailing16b: Referable[Bool],
-    restoreCarry: Referable[Bool]
+    s2Trailing16b: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -403,30 +395,29 @@ object DitDahA1CoreFormal:
         prevPredMatch := returned & !fetchedFault & predicted & !stop
         prevFaultRet := returned & fetchedFault
         DitDahA1Formal.assertActive(!liveCarryValid | (liveCarryHalf.asBits.bits(1, 0) === 3.B(2)), "frontend_rvc_carry_is_32b_low")
-        DitDahA1Formal.assertActive(!(returned & carryValid) | (carryHalf.asBits.bits(1, 0) === 3.B(2)), "frontend_rvc_snap_carry_is_32b_low")
         DitDahA1Formal.assertActive(!prevFlush | !liveCarryValid, "frontend_rvc_flush_clears_carry")
         DitDahA1Formal.assertActive(!prevPredStop | !liveCarryValid, "frontend_rvc_predicted_stop_clears_carry")
-        DitDahA1Formal.assertActive(!(prevPredMatch & uValid) | !carryValid, "frontend_rvc_predicted_match_clears_next_carry")
+        DitDahA1Formal.assertActive(!prevPredMatch | !liveCarryValid, "frontend_rvc_predicted_match_clears_next_carry")
         DitDahA1Formal.assertActive(!prevFaultRet | !liveCarryValid, "frontend_rvc_fault_clears_carry")
 
         val retOk = returned & !fetchedFault
         DitDahA1Formal.assertActive(!returned | (returnedCount <= rawUnpackedCount), "frontend_rvc_returned_le_unpacked")
         DitDahA1Formal.assertActive(!returned | (rawUnpackedCount <= words.U), "frontend_rvc_unpacked_in_bounds")
         DitDahA1Formal.assertActive(
-          !(returned & carryValid) | (fetchedPc === (carryPc + 2.U(64)).asBits.bits(63, 0).asUInt),
+          !(returned & liveCarryValid) | (fetchedPc === (liveCarryPc + 2.U(64)).asBits.bits(63, 0).asUInt),
           "frontend_rvc_carry_pc_contiguous"
         )
         DitDahA1Formal.assertActive(
-          !(retOk & carryValid) | (
+          !(retOk & liveCarryValid) | (
             (rawUnpackedCount >= 1.U) &
-            (incoming(0).pc === carryPc) &
+            (incoming(0).pc === liveCarryPc) &
             (incoming(0).length === 4.U(3)) &
-            (incoming(0).instruction === (parcelData.asBits.bits(15, 0) ## carryHalf.asBits).asUInt)
+            (incoming(0).instruction === (parcelData.asBits.bits(15, 0) ## liveCarryHalf.asBits).asUInt)
           ),
           "frontend_rvc_cross_boundary_assembly"
         )
         DitDahA1Formal.assertActive(
-          !(retOk & !carryValid & (rawUnpackedCount >= 1.U)) | (incoming(0).pc === fetchedPc),
+          !(retOk & !liveCarryValid & (rawUnpackedCount >= 1.U)) | (incoming(0).pc === fetchedPc),
           "frontend_rvc_lane0_pc_matches_fetch"
         )
         for i <- 0 until words do
@@ -455,66 +446,54 @@ object DitDahA1CoreFormal:
           ),
           "frontend_rvc_carry_out_valid"
         )
-        val uFetchedCause = Reg(UInt(64))
-        val uFetchedTval = Reg(UInt(64))
-        val uFetchedGuestValue = Option.when(parameter.enableHypervisorMode)(Reg(UInt(62)))
-        val uFetchedImplicitRead = Option.when(parameter.enableHypervisorMode)(Reg(Bool()))
-        val uFetchedGva = Option.when(parameter.enableHypervisorMode)(Reg(Bool()))
-        when(pipeFire) {
-          uFetchedCause := pipePacket.cause
-          uFetchedTval := pipePacket.tval
-          uFetchedGuestValue.foreach(_ := pipePacket.guestValue.get)
-          uFetchedImplicitRead.foreach(_ := pipePacket.implicitRead.get)
-          uFetchedGva.foreach(_ := pipePacket.gva.get)
-        }
         val hypervisorMatch: Referable[Bool] = if parameter.enableHypervisorMode then
-          (incoming(0).guestValue.get === uFetchedGuestValue.get) &
-          (incoming(0).implicitRead.get === uFetchedImplicitRead.get) &
-          (incoming(0).gva.get === uFetchedGva.get)
+          (incoming(0).guestValue.get === pipePacket.guestValue.get) &
+          (incoming(0).implicitRead.get === pipePacket.implicitRead.get) &
+          (incoming(0).gva.get === pipePacket.gva.get)
         else true.B
         DitDahA1Formal.assertActive(
           !(pipeValid & pipePacket.fault) | (pipePacket.tval === pipePacket.pc),
           "frontend_rvc_pipe_fault_tval_eq_pc"
         )
         DitDahA1Formal.assertActive(
-          !(uValid & fetchedFault) | (
+          !(pipeValid & fetchedFault) | (
             incoming(0).fault &
-            (incoming(0).cause === uFetchedCause) &
-            (incoming(0).tval === uFetchedTval) &
+            (incoming(0).cause === pipePacket.cause) &
+            (incoming(0).tval === pipePacket.tval) &
             (incoming(0).tval === fetchedPc) &
             hypervisorMatch
           ),
           "frontend_rvc_u_fault_metadata_preserved"
         )
         DitDahA1Formal.assertActive(
-          !(returned & fetchedFault & carryValid) | (
+          !(returned & fetchedFault & liveCarryValid) | (
             incoming(0).fault &
-            (incoming(0).pc === carryPc) &
-            (incoming(0).cause === uFetchedCause) &
-            (incoming(0).tval === uFetchedTval) &
-            (incoming(0).tval === (carryPc + 2.U(64)).asBits.bits(63, 0).asUInt) &
+            (incoming(0).pc === liveCarryPc) &
+            (incoming(0).cause === pipePacket.cause) &
+            (incoming(0).tval === pipePacket.tval) &
+            (incoming(0).tval === (liveCarryPc + 2.U(64)).asBits.bits(63, 0).asUInt) &
             hypervisorMatch &
             (returnedCount === 1.U)
           ),
           "frontend_rvc_upper_half_fault_priority"
         )
         val prevP0Fault = RegInit(false.B)
-        prevP0Fault := pipeFire & !restoreCarry & pipePacket.fault & !liveCarryValid
+        prevP0Fault := returned & pipePacket.fault & !liveCarryValid
         DitDahA1Formal.assertActive(
           (!(pipePacket.fault & !liveCarryValid) | (
-            s2Pkt0.fault &
-            (s2Pkt0.pc === pipePacket.pc) &
-            (s2Pkt0.tval === pipePacket.tval) &
-            (s2Pkt0.cause === pipePacket.cause) &
-            !s2CarryOut
+            incoming(0).fault &
+            (incoming(0).pc === pipePacket.pc) &
+            (incoming(0).tval === pipePacket.tval) &
+            (incoming(0).cause === pipePacket.cause) &
+            !carryOut
           )) &
           (!prevP0Fault | !liveCarryValid),
           "frontend_rvc_p0_fault_beats_p1"
         )
         val prevTrailing16b = RegInit(false.B)
-        prevTrailing16b := pipeFire & !restoreCarry & !pipePacket.fault & s2Trailing16b
+        prevTrailing16b := returned & !pipePacket.fault & s2Trailing16b
         DitDahA1Formal.assertActive(
-          (!(!pipePacket.fault & s2Trailing16b) | !s2CarryOut) &
+          (!(!pipePacket.fault & s2Trailing16b) | !carryOut) &
           (!prevTrailing16b | !liveCarryValid),
           "frontend_rvc_16b_trailing_no_carry"
         )
@@ -564,15 +543,15 @@ object DitDahA1CoreFormal:
           "frontend_rvc_cover_unpack_3_mixed"
         )
         DitDahA1Formal.coverActive(
-          retOk & (rawUnpackedCount === 4.U),
-          "frontend_rvc_cover_unpack_4_rvc"
+          retOk & (rawUnpackedCount === 8.U),
+          "frontend_rvc_cover_unpack_8_rvc"
         )
         DitDahA1Formal.coverActive(
-          retOk & carryValid,
+          retOk & liveCarryValid,
           "frontend_rvc_cover_cross_boundary_assemble"
         )
         DitDahA1Formal.coverActive(
-          returned & fetchedFault & carryValid,
+          returned & fetchedFault & liveCarryValid,
           "frontend_rvc_cover_cross_boundary_fault"
         )
         if parameter.enableBranchPrediction then

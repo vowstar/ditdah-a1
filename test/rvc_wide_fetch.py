@@ -632,9 +632,7 @@ def detect_fbtb_observer(rtl_dir: Path) -> str:
         if m:
             core_inst = m.group(1)
     src = fe_path.read_text()
-    has_fbtb = re.search(r"\breg\s+\[63:0\]\s+valid\s*;", src) and re.search(
-        r"\bwire\s+fbtbPredTaken\b", src
-    )
+    has_fbtb = re.search(r"\bwire\s+fbtbPredTaken\b", src) is not None
     if not has_fbtb:
         return "  wire fbtb_plus2_hit = 1'b0;"
     has_acc = re.search(r"\bwire\s+accepted\b", src)

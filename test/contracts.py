@@ -1992,7 +1992,7 @@ def prediction_contract(parameters):
 def instruction_cache_contract(parameters):
     base = int(parameters['resetVector'])
     burst = parameters.get('enableBurstRefill')
-    banks = 1 if parameters.get('enableC') else (4 if parameters['issueWidth'] >= 2 else 1)
+    banks = 4 if parameters['issueWidth'] >= 2 else 1
     body = f'''
     allowed = 1; upstream_request_valid = 1;
     upstream_request_bits_address = 'h{base:x}; upstream_request_bits_tag = 33;
@@ -2293,7 +2293,7 @@ def frontend_group_contract(parameters):
 
 
 def wide_fetch_contract(parameters):
-    banks = 1 if parameters.get('enableC') else (4 if parameters['issueWidth'] >= 2 else 1)
+    banks = 4 if parameters['issueWidth'] >= 2 else 1
     line = int(parameters['resetVector']) + 0x200
     translated = parameters.get('virtualAddressBits') in (39, 48)
     user_mode = bool(parameters.get('enableUserMode'))
@@ -4673,7 +4673,7 @@ def backend_csr_contract(parameters):
 def backend_group_contract(parameters):
     if parameters['issueWidth'] == 1:
         return ''
-    enable_late = parameters['issueWidth'] >= 2 and not parameters.get('enableC')
+    enable_late = parameters['issueWidth'] >= 2
     sequences = (
         ((addi(1, 2, 1), addi(3, 2, 2)), (2,), ((1, 6), (3, 7))),
         ((addi(1, 2, 1), addi(3, 1, 2)), (2,) if enable_late else (1, 1), ((1, 6), (3, 8))),
@@ -5279,7 +5279,7 @@ def pmp_contract(parameters):
         for config in (0, 0x99, 0x98, 0x94, 0x89):
             for kind in ('read', 'write', 'atomic'):
                 tests.append(([config, 0x9f] + [0] * 14, [0x407, (1 << width) - 1] + [0] * 14, address, 6, kind))
-    block = bool(parameters.get('iCacheBytes')) and parameters['issueWidth'] >= 2 and not parameters.get('enableC', False)
+    block = bool(parameters.get('iCacheBytes')) and parameters['issueWidth'] >= 2
     for address in (0xff4, 0xffc, 0x1000, 0x1004, 0x100c, (1 << pa) - 16, (1 << pa) - 4, (1 << 64) - 4):
         for config in (0, 0x9f, 0x9c, 0x98, 0x94, 0x8c):
             for kind in ('fetch', 'read', 'write', 'atomic'):
@@ -7690,7 +7690,7 @@ def verify(rtl, directory, modules=None):
                 dependencies.append(rtl / 'DitDahA1Coherence.sv')
             if parameters.get('localInterruptBase'):
                 dependencies.append(rtl / 'DitDahA1LocalInterrupts.sv')
-            if parameters.get('fabricReadSlots') or parameters['hartCount'] > 1:
+            if parameters.get('fabricReadSlots') or parameters['hartCount'] > 1 or (rtl / 'DitDahA1ReadQueue.sv').is_file():
                 dependencies.append(rtl / 'DitDahA1ReadQueue.sv')
         if name == 'DitDahA1DataCache':
             dependencies = [rtl / file for file in filelist

@@ -262,7 +262,9 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     io.output.bits.gva.foreach(_ := packet.gva.get)
     io.output.bits.predictedTaken := false.B
     io.output.bits.predictedPc.get := 0.U(64)
-    io.output.bits.predictedHistory.get := 0.U(20)
+    io.output.bits.predictedHistory.get := 0.U(64)
+    io.output.bits.rasSp.get := 0.U(4)
+    io.output.bits.rasCnt.get := 0.U(5)
     io.output.bits.count.foreach(_ := wideCount.getOrElse(1.U(parameter.frontendFetchCountBits)))
     io.output.bits.following.foreach { words =>
       for i <- 0 until parameter.frontendFetchWords - 1 do
@@ -387,7 +389,7 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       t.request.bits.write := false.B
       t.request.bits.atomic := false.B
       t.request.bits.management.foreach(_ := false.B)
-      t.response.ready := (if wide then (translating | (accepted & aligned)) &
+      t.response.ready := (if wide then (translating | (accepted & aligned) | (parcelCheck & !killed & !flush)) &
         (discard | (!refillCheck & (allowDemand | t.response.bits.fault)))
       else if fastC then (translating | (((idle & io.localRequestValid.get & aligned) | (parcelCheck & !killed)) & !flush)) &
         (allowDemand | t.response.bits.fault | flush | (translating & killed))

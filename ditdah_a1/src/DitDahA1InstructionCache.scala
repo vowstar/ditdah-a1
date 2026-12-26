@@ -66,7 +66,9 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     def parcelBlock(value: Referable[UInt])(using Block) =
       if !parameter.enableC then value
       else if banks == 1 then parcelWord(value)
-      else address.asBits.bit(1).?((0.B(16) ## value.asBits.bits(32 * banks - 1, 16)).asUInt, value)
+      else
+        val w = value.asBits.width
+        address.asBits.bit(1).?((0.B(16) ## value.asBits.bits(w - 1, 16)).asUInt, value)
     val killed = RegInit(false.B)
     val upperWord = Option.when(parameter.enableBurstRefill && banks == 1)(Reg(UInt(32)))
     val up = io.upstream
@@ -269,7 +271,9 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
           when(!complete) { word := (word + 2.U(4)).asBits.bits(3, 0).asUInt }
           when(filling & (word.asBits.bits(3, 1) === demandWord.asBits.bits(3, 1))) {
             val single = parcelWord(address.asBits.bit(2).?(high, low))
-            data := refillPair.?(parcelBlock(down.response.bits.data), single)
+            val pairData = if banks > 2 then (0.B(32 * banks - 64) ## parcelBlock(down.response.bits.data).asBits).asUInt
+              else parcelBlock(down.response.bits.data)
+            data := refillPair.?(pairData, single)
           }
           when(down.response.bits.last) {
             finishBurst(lineFault)

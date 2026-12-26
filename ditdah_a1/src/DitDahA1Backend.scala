@@ -34,6 +34,8 @@ private object DitDahA1BackendHpm:
       commitCount: Referable[UInt],
       retirement: Referable[Vec[ResultPacket]],
       issuedOp0: Referable[UInt],
+      issuedOp1: Referable[UInt],
+      issuedOp2: Referable[UInt],
       lane0Mispred: Referable[Bool],
       conditional: Referable[Bool],
       lane1Mispred: Referable[Bool],
@@ -92,8 +94,10 @@ private object DitDahA1BackendHpm:
       ev.atomics := cleanRetire & retirement(0).atomic
       ev.vectorOps := cleanRetire & retirement(0).vector.getOrElse(false.B)
       val isJalr0 = issuedOp0 === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)
+      val isJalr1 = parameter.enableC.B & (issuedOp1 === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits))
+      val isJalr2 = parameter.enableC.B & (issuedOp2 === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits))
       val rawBrMispred = (lane0Mispred & (conditional | isJalr0)) |
-        (lane1Mispred & conditional1) | (lane2Mispred & conditional2) | lateRedirect
+        (lane1Mispred & (conditional1 | isJalr1)) | (lane2Mispred & (conditional2 | isJalr2)) | lateRedirect
       val brMispredReg = RegInit(false.B); brMispredReg := rawBrMispred
       val stallReg = RegInit(false.B); stallReg := decodedValid & !issued
       ev.branchMispredicts := brMispredReg
@@ -225,10 +229,12 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         .map(op => decodedPackets(0).operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _)
     val lane0TgtBits = (decodedPackets(0).instruction.pc.asBits.bits(1, 0).asUInt + decodedPackets(0).immediate.asBits.bits(1, 0).asUInt).asBits
     val lane0Aligned = if parameter.enableC then !lane0TgtBits.bit(0) else lane0TgtBits.bits(1, 0) === 0.B(2)
-    val lane0Ctrl = !decodedPackets(0).serializing & !decodedPackets(0).floating.getOrElse(false.B) & !decodedPackets(0).instruction.fault & lane0Aligned &
-      ((decodedPackets(0).operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) |
-       (decodedPackets(0).operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)) |
-       (decodedPackets(0).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)))
+    val lane0Ctrl = !decodedPackets(0).serializing & !decodedPackets(0).floating.getOrElse(false.B) & !decodedPackets(0).instruction.fault &
+      ((lane0Aligned &
+        ((decodedPackets(0).operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) |
+         (decodedPackets(0).operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)) |
+         (decodedPackets(0).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)))) |
+       (parameter.enableC.B & (decodedPackets(0).operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits))))
     val lane0Mul = isMulDecoded(parameter, decodedPackets(0))
     val groupedHead = robScalarOnly.?(simple(0) | lane0Ctrl, simple(0) | lane0Mem | lane0Ctrl | lane0Mul) & !forceSingle
     val issueL1Late = Wire(Bool()); issueL1Late := false.B
@@ -240,7 +246,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val issueL2LateKind = Wire(UInt(2)); issueL2LateKind := 0.U(2)
     val issueL2LateSrc1 = Wire(Bool()); issueL2LateSrc1 := false.B
     val issueL2LateSrc2 = Wire(Bool()); issueL2LateSrc2 := false.B
-    val lane0TakenCtrl = lane0Ctrl & ((decodedPackets(0).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)) | decodedPackets(0).instruction.predictedTaken)
+    val lane0TakenCtrl = lane0Ctrl & ((decodedPackets(0).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)) |
+      (decodedPackets(0).operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)) | decodedPackets(0).instruction.predictedTaken)
     val lane1Mem = if width >= 2 then
       !decodedPackets(1).serializing & !decodedPackets(1).floating.getOrElse(false.B) & !decodedPackets(1).instruction.fault &
         Seq(DitDahA1Isa.Ld, DitDahA1Isa.Lw, DitDahA1Isa.Lwu, DitDahA1Isa.Load, DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store)
@@ -250,9 +257,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       !decodedPackets(1).serializing & !decodedPackets(1).floating.getOrElse(false.B) & !decodedPackets(1).instruction.fault &
         ((decodedPackets(1).operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) |
          (decodedPackets(1).operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)) |
-         (decodedPackets(1).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)))
+         (decodedPackets(1).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)) |
+         (parameter.enableC.B & (decodedPackets(1).operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits))))
     else false.B
-    val lane1TakenCtrl = if width >= 2 then lane1Ctrl & ((decodedPackets(1).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)) | decodedPackets(1).instruction.predictedTaken) else false.B
+    val lane1TakenCtrl = if width >= 2 then lane1Ctrl & ((decodedPackets(1).operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)) |
+      (decodedPackets(1).operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)) | decodedPackets(1).instruction.predictedTaken) else false.B
     val lane1Mul = if width >= 2 then isMulDecoded(parameter, decodedPackets(1)) else false.B
     val l0ConstOk = simple(0) & decodedPackets(0).writesRd & (decodedPackets(0).rd =/= 0.U(5)) &
       ((decodedPackets(0).operation === DitDahA1Isa.Lui.U(DitDahA1Isa.operationBits)) |
@@ -285,18 +294,36 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           ((packet.usesRs1 & (writer.rd === packet.rs1)) | (packet.usesRs2 & (writer.rd === packet.rs2)) |
             (packet.writesRd & (writer.rd === packet.rd)))
       val conflict = (0 until lane).map(conflictWith).foldLeft[Referable[Bool]](false.B)(_ | _)
+      val brTgtBits = (packet.instruction.pc.asBits.bits(1, 0).asUInt + packet.immediate.asBits.bits(1, 0).asUInt).asBits
+      val brAligned = if parameter.enableC then !brTgtBits.bit(0) else brTgtBits.bits(1, 0) === 0.B(2)
+      val isJalrCand = parameter.enableC.B & (packet.operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits))
+      val isBrCand = !packet.instruction.fault & !packet.serializing &
+        ((brAligned &
+          ((packet.operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) |
+           (packet.operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)) |
+           (packet.operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)))) |
+         isJalrCand)
+      val isMemCand = !packet.instruction.fault & !packet.serializing & !packet.floating.getOrElse(false.B) &
+        Seq(DitDahA1Isa.Ld, DitDahA1Isa.Lw, DitDahA1Isa.Lwu, DitDahA1Isa.Load, DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store)
+          .map(op => packet.operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _)
+      val isStCand = isMemCand & Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store)
+        .map(op => packet.operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _)
+      val branchLane = if lane == 1 then !lane0TakenCtrl & isBrCand else if lane == 2 then !lane0TakenCtrl & !lane1TakenCtrl & isBrCand else false.B
+      val memLane = !robScalarOnly & (if lane == 1 then !lane0Mem & isMemCand else if lane == 2 then !lane0Mem & !lane1Mem & isMemCand else false.B)
+      val mulLane = !robScalarOnly & (if lane == 1 then !lane0Mul & isMulDecoded(parameter, packet) else if lane == 2 then !lane0Mul & !lane1Mul & isMulDecoded(parameter, packet) else false.B)
+      val constConsumer = simple(lane) | memLane | (branchLane & isJalrCand)
       val constFwd = if lane == 1 then
         val h1 = packet.usesRs1 & (packet.rs1 === decodedPackets(0).rd)
         val h2 = packet.usesRs2 & (packet.rs2 === decodedPackets(0).rd)
-        l0ConstOk & simple(1) & !blocked & (h1 | h2)
+        l0ConstOk & constConsumer & !blocked & (h1 | h2)
       else if lane == 2 then
         val h1a = packet.usesRs1 & (packet.rs1 === decodedPackets(1).rd)
         val h1b = packet.usesRs2 & (packet.rs2 === decodedPackets(1).rd)
-        val f1 = l1ConstOk & !conflictWith(0) & simple(2) & !blocked & (h1a | h1b)
+        val f1 = l1ConstOk & !conflictWith(0) & constConsumer & !blocked & (h1a | h1b)
         val h0a = packet.usesRs1 & (packet.rs1 === decodedPackets(0).rd)
         val h0b = packet.usesRs2 & (packet.rs2 === decodedPackets(0).rd)
         val f0 = l0ConstOk & !conflictWith(1) & !(decodedPackets(1).writesRd & (decodedPackets(1).rd === decodedPackets(0).rd)) &
-          simple(2) & !blocked & (h0a | h0b)
+          constConsumer & !blocked & (h0a | h0b)
         f1 | f0
       else false.B
       val fwdVal = if lane == 2 then
@@ -321,27 +348,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           }
           if parameter.enableVector then
             when(packet.vector.get) { unit.io.rdata3.get := floatingOperands.get(0) }
-      val brTgtBits = (packet.instruction.pc.asBits.bits(1, 0).asUInt + packet.immediate.asBits.bits(1, 0).asUInt).asBits
-      val isBrCand = !packet.instruction.fault & !packet.serializing &
-        (if parameter.enableC then !brTgtBits.bit(0) else brTgtBits.bits(1, 0) === 0.B(2)) &
-        ((packet.operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) |
-         (packet.operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)) |
-         (packet.operation === DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits)))
-      val isMemCand = !packet.instruction.fault & !packet.serializing & !packet.floating.getOrElse(false.B) &
-        Seq(DitDahA1Isa.Ld, DitDahA1Isa.Lw, DitDahA1Isa.Lwu, DitDahA1Isa.Load, DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store)
-          .map(op => packet.operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _)
-      val isStCand = isMemCand & Seq(DitDahA1Isa.Sd, DitDahA1Isa.Sw, DitDahA1Isa.Store)
-        .map(op => packet.operation === op.U(DitDahA1Isa.operationBits)).reduce(_ | _)
-      val branchLane = if lane == 1 then !lane0TakenCtrl & isBrCand else if lane == 2 then !lane0TakenCtrl & !lane1TakenCtrl & isBrCand else false.B
-      val memLane = !robScalarOnly & (if lane == 1 then !lane0Mem & isMemCand else if lane == 2 then !lane0Mem & !lane1Mem & isMemCand else false.B)
-      val mulLane = !robScalarOnly & (if lane == 1 then !lane0Mul & isMulDecoded(parameter, packet) else if lane == 2 then !lane0Mul & !lane1Mul & isMulDecoded(parameter, packet) else false.B)
+      val isSlowLate = (parameter.enableZbb || parameter.enableZbc).B & DitDahA1BitManip.isSlowCtrl(packet.exCtrl)
       val allowLate = if enableLate && lane == 1 then
         val w0 = simple(0) & decodedPackets(0).writesRd & (decodedPackets(0).rd =/= 0.U(5))
         val hit1 = packet.usesRs1 & (packet.rs1 === decodedPackets(0).rd)
         val hit2 = packet.usesRs2 & (packet.rs2 === decodedPackets(0).rd)
         val raw0 = hit1 | hit2
-        val isBr1 = branchLane & (packet.operation =/= DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits))
-        val okAlu = simple(1) & raw0
+        val isBr1 = branchLane & ((packet.operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) | (packet.operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)))
+        val okAlu = simple(1) & !isSlowLate & raw0
         val okBr = isBr1 & raw0
         val okSt = memLane & isStCand & !hit1 & hit2
         val ok = w0 & (okAlu | okBr | okSt) & !blocked & !robScalarOnly & !constFwd
@@ -351,17 +365,17 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         issueL1LateSrc2 := hit2
         ok
       else if enableLate && lane == 2 then
-        val isBr2 = branchLane & (packet.operation =/= DitDahA1Isa.Jal.U(DitDahA1Isa.operationBits))
+        val isBr2 = branchLane & ((packet.operation === DitDahA1Isa.Beq.U(DitDahA1Isa.operationBits)) | (packet.operation === DitDahA1Isa.Branch.U(DitDahA1Isa.operationBits)))
         val isSt2 = memLane & isStCand
         val w1 = simple(1) & decodedPackets(1).writesRd & (decodedPackets(1).rd =/= 0.U(5)) & !issueL1Late
         val h1a = packet.usesRs1 & (packet.rs1 === decodedPackets(1).rd)
         val h1b = packet.usesRs2 & (packet.rs2 === decodedPackets(1).rd)
-        val ok1 = w1 & !conflictWith(0) & ((simple(2) & (h1a | h1b)) | (isBr2 & (h1a | h1b)) | (isSt2 & !h1a & h1b)) & !blocked
+        val ok1 = w1 & !conflictWith(0) & ((simple(2) & !isSlowLate & (h1a | h1b)) | (isBr2 & (h1a | h1b)) | (isSt2 & !h1a & h1b)) & !blocked
         val w0 = simple(0) & decodedPackets(0).writesRd & (decodedPackets(0).rd =/= 0.U(5)) & !issueL1Late &
           !(decodedPackets(1).writesRd & (decodedPackets(1).rd === decodedPackets(0).rd))
         val h0a = packet.usesRs1 & (packet.rs1 === decodedPackets(0).rd)
         val h0b = packet.usesRs2 & (packet.rs2 === decodedPackets(0).rd)
-        val ok0 = w0 & !conflictWith(1) & ((simple(2) & (h0a | h0b)) | (isBr2 & (h0a | h0b)) | (isSt2 & !h0a & h0b)) & !blocked
+        val ok0 = w0 & !conflictWith(1) & ((simple(2) & !isSlowLate & (h0a | h0b)) | (isBr2 & (h0a | h0b)) | (isSt2 & !h0a & h0b)) & !blocked
         val ok = (ok1 | ok0) & !robScalarOnly & !constFwd
         issueL2Late := ok
         issueL2LateProd1 := ok1
@@ -634,7 +648,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
   private def connectPredictionUpdate(parameter: DitDahA1Parameter, io: Interface[DitDahA1BackendIO],
       redirect: Referable[Bool], resultAdvance: Referable[Bool], lateBrActive: Referable[Bool],
       lateBrPc: Referable[UInt], lateBrNextPc: Referable[UInt], lateBrTaken: Referable[Bool],
-      lateBrMispred: Referable[Bool], resLatePredHist: Option[Reg[UInt]],
+      lateBrMispred: Referable[Bool], lateBrCompressed: Referable[Bool],
+      resLatePredHist: Option[Reg[UInt]], resLateRasSp: Option[Reg[UInt]], resLateRasCnt: Option[Reg[UInt]],
       executed: Referable[Bool], issuedPackets: Referable[Vec[IssuedPacket]], execution0: Referable[ResultPacket],
       resolved: Referable[Bool], conditional: Referable[Bool], mismatch: Referable[Bool],
       resolved1: Referable[Bool], conditional1: Referable[Bool], mismatch1: Referable[Bool],
@@ -647,22 +662,41 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     io.prediction.foreach { update =>
       update.clear := redirect
       val uLate = resultAdvance & lateBrActive
-      val u0 = resolved & (conditional | (issuedPacket.decoded.operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)))
-      val u1 = resolved1 & conditional1 & !(resolved & mismatch)
-      val u2 = resolved2 & conditional2 & !(resolved & mismatch) & !(resolved1 & mismatch1)
+      val isJalr0 = issuedPacket.decoded.operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)
+      val isJalr1 = if width >= 2 then parameter.enableC.B & (issuedPackets(1).decoded.operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)) else false.B
+      val isJalr2 = if width >= 3 then parameter.enableC.B & (issuedPackets(2).decoded.operation === DitDahA1Isa.Jalr.U(DitDahA1Isa.operationBits)) else false.B
+      val u0 = resolved & (conditional | isJalr0)
+      val u1 = resolved1 & (conditional1 | isJalr1) & !(resolved & mismatch)
+      val u2 = resolved2 & (conditional2 | isJalr2) & !(resolved & mismatch) & !(resolved1 & mismatch1)
       val m0 = u0 & mismatch
       val m1 = u1 & mismatch1
       val m2 = u2 & mismatch2
       val pick0 = m0 | (!m1 & !m2 & u0)
       val pick1 = !pick0 & (m1 | (!m2 & u1))
+      def laneCallRet(p: Referable[IssuedPacket], isJ: Referable[Bool]) =
+        val rd = p.decoded.rd
+        val rs1 = p.decoded.rs1
+        val linkRd = (rd === 1.U(5)) | (rd === 5.U(5))
+        val linkRs1 = (rs1 === 1.U(5)) | (rs1 === 5.U(5))
+        (isJ & linkRd, isJ & !linkRd & linkRs1,
+          (p.decoded.instruction.pc + p.decoded.instruction.length).asBits.bits(63, 0).asUInt,
+          p.decoded.instruction.length === 2.U(3),
+          p.decoded.instruction.predictedTaken,
+          p.decoded.instruction.rasSp.get,
+          p.decoded.instruction.rasCnt.get)
+      val (c0, r0, l0, cmp0, wt0, rsp0, rcnt0) = laneCallRet(issuedPacket, isJalr0)
+      val (c1, r1, l1, cmp1, wt1, rsp1, rcnt1) = if width >= 2 then laneCallRet(issuedPackets(1), isJalr1)
+        else (false.B, false.B, 0.U(64), false.B, false.B, 0.U(4), 0.U(5))
+      val (c2, r2, l2, cmp2, wt2, rsp2, rcnt2) = if width >= 3 then laneCallRet(issuedPackets(2), isJalr2)
+        else (false.B, false.B, 0.U(64), false.B, false.B, 0.U(4), 0.U(5))
       val exPc = pick0.?(issuedPacket.decoded.instruction.pc, pick1.?(branchPc1, branchPc2))
       val exNext = pick0.?(execution0.nextPc, pick1.?(nextPc1, nextPc2))
-      val exCond = pick0.?(conditional, true.B)
+      val exCond = pick0.?(conditional, pick1.?(conditional1, conditional2))
       val taken0 = execution0.branchTaken.getOrElse(DitDahA1Alu.resolvedTaken(issuedPacket))
       val exTaken = pick0.?(taken0, pick1.?(taken1, taken2))
       val exMispred = pick0.?(mismatch, pick1.?(mismatch1, mismatch2))
-      val h1 = if width >= 2 then issuedPackets(1).decoded.instruction.predictedHistory.get else 0.U(20)
-      val h2 = if width >= 3 then issuedPackets(2).decoded.instruction.predictedHistory.get else 0.U(20)
+      val h1 = if width >= 2 then issuedPackets(1).decoded.instruction.predictedHistory.get else 0.U(64)
+      val h2 = if width >= 3 then issuedPackets(2).decoded.instruction.predictedHistory.get else 0.U(64)
       val exHist = pick0.?(issuedPacket.decoded.instruction.predictedHistory.get, pick1.?(h1, h2))
       update.valid := uLate | (executed & (u0 | u1 | u2))
       update.pc := uLate.?(lateBrPc, exPc)
@@ -670,7 +704,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       update.conditional := uLate.?(true.B, exCond)
       update.taken := uLate.?(lateBrTaken, exTaken)
       update.mispredicted := uLate.?(lateBrMispred, exMispred)
-      update.history := uLate.?(resLatePredHist.getOrElse(0.U(20)), exHist)
+      update.history := uLate.?(resLatePredHist.getOrElse(0.U(64)), exHist)
+      update.compressed := uLate.?(lateBrCompressed, pick0.?(cmp0, pick1.?(cmp1, cmp2)))
+      update.isCall := uLate.?(false.B, pick0.?(c0, pick1.?(c1, c2)))
+      update.isRet := uLate.?(false.B, pick0.?(r0, pick1.?(r1, r2)))
+      update.wasTaken := uLate.?(false.B, pick0.?(wt0, pick1.?(wt1, wt2)))
+      update.linkAddr := uLate.?(0.U(64), pick0.?(l0, pick1.?(l1, l2)))
+      update.rasSp := uLate.?(resLateRasSp.getOrElse(0.U(4)), pick0.?(rsp0, pick1.?(rsp1, rsp2)))
+      update.rasCnt := uLate.?(resLateRasCnt.getOrElse(0.U(5)), pick0.?(rcnt0, pick1.?(rcnt1, rcnt2)))
     }
   def isMulDecoded(parameter: DitDahA1Parameter, d: Referable[DecodedPacket])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     val fn = if parameter.enableC then d.functionCode.get.asBits.bits(2, 0) else d.instruction.instruction.asBits.bits(14, 12)
@@ -1118,8 +1159,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       issLateKind: Option[Reg[UInt]], issLateSrc1: Option[Reg[Bool]], issLateSrc2: Option[Reg[Bool]],
       resLateValid: Option[Reg[Bool]], resLateLane: Option[Reg[UInt]], resLateProd1: Option[Reg[Bool]],
       resLateKind: Option[Reg[UInt]], resLateSrc1: Option[Reg[Bool]], resLateSrc2: Option[Reg[Bool]],
-      resLateOp: Option[Reg[UInt]], resLateImm: Option[Reg[UInt]], resLateOp1: Option[Reg[UInt]],
+      resLateOp: Option[Reg[UInt]], resLateImm: Option[Reg[UInt]], resLateFn: Option[Reg[UInt]], resLateExCtrl: Option[Reg[UInt]],
+      resLateOp1: Option[Reg[UInt]],
       resLateOp2: Option[Reg[UInt]], resLatePredPc: Option[Reg[UInt]], resLatePredHist: Option[Reg[UInt]],
+      resLateRasSp: Option[Reg[UInt]], resLateRasCnt: Option[Reg[UInt]],
       issEarlyValid: Option[Reg[Bool]], issEarlyLane: Option[Reg[UInt]], issEarlyAddr: Option[Reg[UInt]],
       memoryCount: Reg[UInt], memoryPackets: Reg[Vec[ResultPacket]], memoryPending: Reg[Bool],
       memorySplitFault: Option[Reg[Bool]],
@@ -1213,10 +1256,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         resLateSrc2.get := issLateSrc2.get
         resLateOp.get := lp.decoded.operation
         resLateImm.get := lp.decoded.immediate
+        resLateFn.foreach(_ := lp.decoded.functionCode.get)
+        resLateExCtrl.get := lp.decoded.exCtrl
         resLateOp1.get := lp.operand1
         resLateOp2.get := lp.operand2
         resLatePredPc.get := lp.decoded.instruction.predictedPc.getOrElse(0.U(64))
-        resLatePredHist.get := lp.decoded.instruction.predictedHistory.getOrElse(0.U(20))
+        resLatePredHist.get := lp.decoded.instruction.predictedHistory.getOrElse(0.U(64))
+        resLateRasSp.get := lp.decoded.instruction.rasSp.getOrElse(0.U(4))
+        resLateRasCnt.get := lp.decoded.instruction.rasCnt.getOrElse(0.U(5))
       when(execDirectCommit) {
         resultCount := 0.U
         commitCount := executedCount
@@ -1451,7 +1498,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val executePending = Option.when(parameter.enableM || parameter.floatingPointBits != 0)(RegInit(false.B))
     val resultMulPending = Option.when(parameter.enableM)(RegInit(false.B))
     val resultMulLane = Option.when(parameter.enableM && width >= 2)(RegInit(0.U(2)))
-    val enableLate = (width >= 2) && !parameter.enableC
+    val enableLate = width >= 2
     val issLateValid = Option.when(enableLate)(RegInit(false.B))
     val issLateLane = Option.when(enableLate)(Reg(UInt(2)))
     val issLateProd1 = Option.when(enableLate)(Reg(Bool()))
@@ -1466,10 +1513,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val resLateSrc2 = Option.when(enableLate)(Reg(Bool()))
     val resLateOp = Option.when(enableLate)(Reg(UInt(DitDahA1Isa.operationBits)))
     val resLateImm = Option.when(enableLate)(Reg(UInt(64)))
+    val resLateFn = Option.when(enableLate && parameter.enableC)(Reg(UInt(4)))
+    val resLateExCtrl = Option.when(enableLate)(Reg(UInt(DitDahA1BitManip.ctrlBits)))
     val resLateOp1 = Option.when(enableLate)(Reg(UInt(64)))
     val resLateOp2 = Option.when(enableLate)(Reg(UInt(64)))
     val resLatePredPc = Option.when(enableLate)(Reg(UInt(64)))
-    val resLatePredHist = Option.when(enableLate)(Reg(UInt(20)))
+    val resLatePredHist = Option.when(enableLate)(Reg(UInt(64)))
+    val resLateRasSp = Option.when(enableLate)(Reg(UInt(4)))
+    val resLateRasCnt = Option.when(enableLate)(Reg(UInt(5)))
     val issEarlyValid = Option.when(parameter.enableEarlyLoad)(RegInit(false.B))
     val issEarlyLane = Option.when(parameter.enableEarlyLoad)(Reg(UInt(2)))
     val issEarlyAddr = Option.when(parameter.enableEarlyLoad)(Reg(UInt(16)))
@@ -1616,7 +1667,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     if width >= 2 then when(resultLane1Mem) { resultActiveMem :<= resultPackets(1) }
     if width >= 3 then when(resultLane2Mem) { resultActiveMem :<= resultPackets(2) }
     val secondaryAlu = parameter.copy(enableZbc = false)
-    val (lateProdVal, lateAluVal, lateBrTaken, lateBrMispred, lateBrNextPc, lateBrPc) = if enableLate then
+    val (lateProdVal, lateAluVal, lateBrTaken, lateBrMispred, lateBrNextPc, lateBrPc, lateBrCompressed) = if enableLate then
       val prod = if width >= 3 then resLateProd1.get.?(resultPackets(1).value, resultPackets(0).value) else resultPackets(0).value
       val inA = resLateSrc1.get.?(prod, resLateOp1.get)
       val inB = resLateSrc2.get.?(prod, resLateOp2.get)
@@ -1624,10 +1675,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       lp :<= resultPackets(1)
       if width >= 3 then when(resLateLane.get === 2.U(2)) { lp :<= resultPackets(2) }
       val (av, bt, bm, bnpc) = DitDahA1Alu.lateEval(secondaryAlu, resLateOp.get, lp.instruction.instruction,
-        lp.instruction.pc, lp.instruction.length, resLateImm.get, inA, inB, lp.instruction.predictedTaken, resLatePredPc.get)
+        lp.instruction.pc, lp.instruction.length, resLateImm.get, resLateFn, resLateExCtrl.get,
+        inA, inB, lp.instruction.predictedTaken, resLatePredPc.get)
       when(resLateValid.get & (resLateKind.get === 2.U(2))) { resultActiveMem.storeData := prod }
-      (prod, av, bt, bm, bnpc, lp.instruction.pc)
-    else (0.U(64), 0.U(64), false.B, false.B, 0.U(64), 0.U(64))
+      (prod, av, bt, bm, bnpc, lp.instruction.pc, lp.instruction.length === 2.U(3))
+    else (0.U(64), 0.U(64), false.B, false.B, 0.U(64), 0.U(64), false.B)
     val memoryActiveMem = Wire(new ResultPacket(parameter))
     memoryActiveMem :<= memoryPacket
     if width >= 2 then when(memoryLane1Mem) { memoryActiveMem :<= memoryPackets(1) }
@@ -1790,7 +1842,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       trigChecked, trigFireReg, trigDebugReg, trigTvalReg, trigMaskReg, trigGvaReg,
       resultAdvance, redirect, lateRedirect)
     connectPredictionUpdate(parameter, io, redirect, resultAdvance, lateBrActive,
-      lateBrPc, lateBrNextPc, lateBrTaken, lateBrMispred, resLatePredHist,
+      lateBrPc, lateBrNextPc, lateBrTaken, lateBrMispred, lateBrCompressed,
+      resLatePredHist, resLateRasSp, resLateRasCnt,
       executed, issuedPackets, execution(0), resolved, conditional, mismatch,
       resolved1, conditional1, mismatch1, taken1, nextPc1, branchPc1,
       resolved2, conditional2, mismatch2, taken2, nextPc2, branchPc2)
@@ -1867,9 +1920,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     connectRetireAndCsr(parameter, io, gpr, csr, lsu, vector, retire, retired, retireCount, retirement,
       debugging, debugBreak, debugTriggerBreak, debugReturn, nmiReturn, enterWfi, enterDebug, takeInterrupt, takeRnmi, interruptCause,
       issued, stepping, sleeping, resumePc, stepIssued, sleep)
+    val issuedOp1 = if width >= 2 then issuedPackets(1).decoded.operation else 0.U(DitDahA1Isa.operationBits)
+    val issuedOp2 = if width >= 3 then issuedPackets(2).decoded.operation else 0.U(DitDahA1Isa.operationBits)
     DitDahA1BackendHpm.connect(
       parameter, io, csr, retired, retire.bits.instruction.fault, commitCount, retirement,
-      issuedPacket.decoded.operation, lane0Mispred, conditional, lane1Mispred, conditional1,
+      issuedPacket.decoded.operation, issuedOp1, issuedOp2, lane0Mispred, conditional, lane1Mispred, conditional1,
       lane2Mispred, conditional2, lateRedirect, decodedValid, issued
     )
     val appendToExtra = append & (!memoryAdvance | laneMemFault)
@@ -1880,7 +1935,8 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       resultCount, resultPackets, resultOutPackets, resultMulPending, resultMulLane,
       issLateValid, issLateLane, issLateProd1, issLateKind, issLateSrc1, issLateSrc2,
       resLateValid, resLateLane, resLateProd1, resLateKind, resLateSrc1, resLateSrc2,
-      resLateOp, resLateImm, resLateOp1, resLateOp2, resLatePredPc, resLatePredHist,
+      resLateOp, resLateImm, resLateFn, resLateExCtrl, resLateOp1, resLateOp2,
+      resLatePredPc, resLatePredHist, resLateRasSp, resLateRasCnt,
       issEarlyValid, issEarlyLane, issEarlyAddr,
       memoryCount, memoryPackets, memoryPending, memorySplitFault,
       extraCount, extraPackets, extraPending, commitCount, commitPackets,
