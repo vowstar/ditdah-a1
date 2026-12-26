@@ -105,6 +105,34 @@ object DitDahA1MemoryArbiter extends Generator[DitDahA1Parameter, DitDahA1UnitLa
     translation.response.bits.tag := 0.U(8)
     down.response.ready := translated.?(translation.response.ready, data.response.ready)
 
+  def scalarVector(scalar: Referable[MemoryPort], vector: Referable[MemoryPort], down: Referable[MemoryPort])
+    (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val held = RegInit(false.B)
+    val owner = Reg(UInt(1))
+    val vecInFlight = RegInit(false.B)
+    val vecTag = Reg(UInt(8))
+    // Zero-cycle combinational pass-through for scalar LSU (tags 0,1,3); vector slowMem uses reserved tag 4.
+    val vecReqActive = vector.request.valid & !vecInFlight
+    val pickVec = held.?(owner === 1.U(1), vecReqActive)
+    val selected = pickVec.?(1.U(1), 0.U(1))
+    down.request.valid := pickVec.?(vecReqActive, scalar.request.valid)
+    down.request.bits :<= scalar.request.bits
+    when(pickVec) { down.request.bits :<= vector.request.bits; down.request.bits.tag := 4.U(8) }
+    scalar.request.ready := !pickVec & down.request.ready
+    vector.request.ready := pickVec & !vecInFlight & down.request.ready
+    when(down.request.valid & !down.request.ready) { held := true.B; owner := selected }
+    when(!down.request.valid) { held := false.B }
+    when(down.request.valid & down.request.ready) { held := false.B }
+    when(vector.request.valid & vector.request.ready) { vecInFlight := true.B; vecTag := vector.request.bits.tag }
+    val isVecResp = down.response.bits.tag === 4.U(8)
+    scalar.response.valid := down.response.valid & !isVecResp
+    scalar.response.bits :<= down.response.bits
+    vector.response.valid := down.response.valid & isVecResp
+    vector.response.bits :<= down.response.bits
+    vector.response.bits.tag := vecTag
+    down.response.ready := isVecResp.?(vector.response.ready, scalar.response.ready)
+    when(vector.response.valid & vector.response.ready & vector.response.bits.last) { vecInFlight := false.B }
+
   def selectRequest(requests: Seq[Referable[MemoryRequest]], index: Referable[UInt])
     (using Arena, Context, Block, InstanceContext): Referable[MemoryRequest] =
     if requests.size == 1 then requests.head else

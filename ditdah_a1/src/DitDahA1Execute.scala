@@ -262,7 +262,13 @@ object DitDahA1Alu:
     val tgt = (pc + imm).asBits.bits(63, 0).asUInt
     val nextPc = brTaken.?(tgt, seqPc)
     val mispred = if parameter.branchPredictorEntries != 0 then
-      brTaken.?(tgt =/= predTaken.?(predPc, seqPc), predTaken & (predPc =/= seqPc))
+      // Carry-free target match: (pc + imm) == target without waiting for 64-bit CPA carry propagation.
+      val cmpTgt = predTaken.?(predPc, seqPc).asBits
+      val bP = pc.asBits ^ imm.asBits
+      val bG = pc.asBits & imm.asBits
+      val bCout = (bG.bits(62, 0) | (bP.bits(62, 0) & ~cmpTgt.bits(62, 0))) ## 0.B(1)
+      val tgtMatch = (bP ^ bCout) === cmpTgt
+      brTaken.?(!tgtMatch, predTaken & (predPc =/= seqPc))
     else (brTaken =/= predTaken) & (imm =/= len)
     (aluVal, brTaken, mispred, nextPc)
 

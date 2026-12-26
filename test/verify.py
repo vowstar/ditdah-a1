@@ -255,8 +255,8 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
             elif issue_width >= 2 and has_lane1 and has_lane0:
                 expr = f'({backend}.lane0Mispred ? {backend}.issuedPackets_0_decoded_instruction_{field} : {backend}.issuedPackets_1_decoded_instruction_{field})'
             if has_late:
-                late_expr = (f'({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{field} : {backend}.resultPackets_1_instruction_{field})'
-                             if issue_width >= 3 else f'{backend}.resultPackets_1_instruction_{field}')
+                late_expr = (f'({backend}.resLateLane == 2\'h0 ? {backend}.resultPackets_0_instruction_{field} : ({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{field} : {backend}.resultPackets_1_instruction_{field}))'
+                             if issue_width >= 3 else f'({backend}.resLateLane == 2\'h0 ? {backend}.resultPackets_0_instruction_{field} : {backend}.resultPackets_1_instruction_{field})')
                 expr = f'({backend}.lateRedirect ? {late_expr} : {expr})'
             return expr
         rec_cond = f'({backend}.lateRedirect || {backend}.{recovery})' if has_late else f'{backend}.{recovery}'
@@ -455,7 +455,7 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
       {prefix}$display("CACHE_SAMPLE %016h %016h %02h %0d", {sample}.sampleAddress,
         {sample}.sampleData & access_mask({sample}.sampleSize), {sample}.sampleTag, 1 << {sample}.sampleSize);
     end
-''' if top == 'core_tb' and parameters['dCacheBytes'] else '') + (f'''    if ({f"{cache}.localStoreHit || " if harts == 1 and re.search(r'\blocalStoreHit\b', (rtl / 'DitDahA1DataCache.sv').read_text()) else ""}({cache}.storeUpdating && {cache}.acquiring)) begin
+''' if top == 'core_tb' and parameters['dCacheBytes'] else '') + (f'''    if ({f"{cache}.localStoreHit || " if re.search(r'\blocalStoreHit\b', (rtl / 'DitDahA1DataCache.sv').read_text()) else ""}({cache}.storeUpdating && {cache}.acquiring)) begin
       {prefix}$display("CACHE_STORE %016h %016h %02h %0d", {cache}.request_address,
         {cache}.request_data & access_mask({cache}.request_size), {cache}.request_tag, 1 << {cache}.request_size);
     end

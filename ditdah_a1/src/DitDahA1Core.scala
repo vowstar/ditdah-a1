@@ -22,6 +22,7 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
     backend.io.reset := io.reset
     backend.io.hartId := io.hartId
     io.earlyLoad.foreach(_ :<>= backend.io.earlyLoad.get)
+    io.viptHint.foreach(_ :<= backend.io.viptHint.get)
     io.snoopAlert.foreach(s => backend.io.snoopAlert.get :<= s)
     io.reservation.foreach(_ :<>= backend.io.reservation.get)
     backend.io.timeValue.foreach(_ := io.timeValue.get)
@@ -100,10 +101,13 @@ object DitDahA1Core extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDahA
       frontend.io.translationLocalReady.foreach(_ := translation.io.instructionLocalReady.get & !changedMode)
       frontend.io.translationLocalResponseValid.foreach(_ := translation.io.instructionLocalResponseValid.get & !changedMode)
       val dataTranslation = backend.io.translation.get
-      translation.io.ports(1).request :<>= dataTranslation.request
-      translation.io.ports(1).response.ready := dataTranslation.response.ready & translation.io.registeredDataValid
-      dataTranslation.response.valid := translation.io.registeredDataValid
-      dataTranslation.response.bits :<= translation.io.registeredDataResponse
+      if parameter.enableViptFast then
+        translation.io.ports(1) :<>= dataTranslation
+      else
+        translation.io.ports(1).request :<>= dataTranslation.request
+        translation.io.ports(1).response.ready := dataTranslation.response.ready & translation.io.registeredDataValid
+        dataTranslation.response.valid := translation.io.registeredDataValid
+        dataTranslation.response.bits :<= translation.io.registeredDataResponse
       iTlbMissWire.foreach(_ := translation.io.iTlbMiss.get)
       dTlbMissWire.foreach(_ := translation.io.dTlbMiss.get)
       sTlbMissWire.foreach(_ := translation.io.sTlbMiss.get)

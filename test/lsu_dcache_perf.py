@@ -1530,9 +1530,10 @@ def stage_all(stage_dir: Path) -> dict:
         ("formal_backend", "DitDahA1Backend", 6, True),
     ]:
         rdir = stage_dir / unit_dir / "rtl"
-        write_sby_task(rdir, top, "bmc.sby", mode="bmc", depth=depth, solver="yices",
+        sby_solver = "yices" if shutil.which("yices-smt2") else ("bitwuzla" if shutil.which("bitwuzla") else "z3")
+        write_sby_task(rdir, top, "bmc.sby", mode="bmc", depth=depth, solver=sby_solver,
                        include_safety=True, include_cover=False, top_only=top_only)
-        write_sby_task(rdir, top, "cover.sby", mode="cover", depth=depth + 4, solver="yices",
+        write_sby_task(rdir, top, "cover.sby", mode="cover", depth=depth + 4, solver=sby_solver,
                        include_safety=False, include_cover=True, top_only=top_only)
 
     # Emit Yosys logic-depth scripts

@@ -196,11 +196,17 @@ object DitDahA1Cluster extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
             ue.respTag := ce.respTag
             ue.respData := ce.respData
           }
+          cache.io.viptHint.foreach { vh =>
+            val uh = core.io.viptHint.get
+            vh.valid := !f.io.coreResetOut & uh.valid
+            vh.word := uh.word
+          }
         case None =>
           xbar.io.instruction(h) :<>= core.io.instruction
           xbar.io.wideMem.foreach(_(h) :<>= core.io.wideMem.get)
           cache.io.upstream :<>= core.io.data
           cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
+          cache.io.viptHint.foreach(_ :<= core.io.viptHint.get)
       core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
       core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)
       xbar.io.data(h) :<>= cache.io.downstream

@@ -130,8 +130,10 @@ class TranslationResponse(parameter: DitDahA1Parameter) extends Bundle:
   val guestValue = Option.when(parameter.enableHypervisorMode)(Aligned(UInt(62)))
   val implicitRead = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val pbmt = Option.when(parameter.enableSvpbmt)(Aligned(UInt(2)))
-  val translated = Option.when(parameter.iCacheBytes != 0)(Aligned(Bool()))
+  val translated = Option.when(parameter.iCacheBytes != 0 || parameter.enableViptFast)(Aligned(Bool()))
   val execAllowed = Option.when(parameter.iCacheBytes != 0)(Aligned(Bool()))
+  val dataReadOk = Option.when(parameter.enableViptFast)(Aligned(Bool()))
+  val dataWriteOk = Option.when(parameter.enableViptFast)(Aligned(Bool()))
   val address = Aligned(UInt(64))
   val fault = Aligned(Bool())
   val cause = Aligned(UInt(64))
@@ -423,8 +425,13 @@ class EarlyLoadPort extends Bundle:
   val respTag = Flipped(UInt(48))
   val respData = Flipped(UInt(64))
 
+class ViptHintPort extends Bundle:
+  val valid = Aligned(Bool())
+  val word = Aligned(UInt(13))
+
 class DitDahA1CoreIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
+  val viptHint = Option.when(parameter.enableViptFast)(Aligned(new ViptHintPort))
   val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val reservation = Option.when(parameter.enableA)(Aligned(new ReservationPort))
   val timeValue = Option.when(parameter.enableCounters)(Flipped(UInt(64)))
@@ -497,6 +504,7 @@ class DitDahA1MemoryFabricIO(parameter: DitDahA1Parameter) extends HWBundle(para
 
 class DitDahA1BackendIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Aligned(new EarlyLoadPort))
+  val viptHint = Option.when(parameter.enableViptFast)(Aligned(new ViptHintPort))
   val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Flipped(new SnoopAlertPort))
   val virtualMode = Option.when(parameter.enableHypervisorMode)(Aligned(Bool()))
   val idle = Option.when(parameter.enableSvpbmt)(Aligned(Bool()))

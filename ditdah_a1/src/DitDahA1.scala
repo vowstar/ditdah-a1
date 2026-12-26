@@ -714,9 +714,15 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
               ue.respTag := ce.respTag
               ue.respData := ce.respData
             }
+            cache.io.viptHint.foreach { vh =>
+              val uh = core.io.viptHint.get
+              vh.valid := !f.io.coreResetOut & uh.valid
+              vh.word := uh.word
+            }
           case None =>
             cache.io.upstream :<>= core.io.data
             cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
+            cache.io.viptHint.foreach(_ :<= core.io.viptHint.get)
         cache.io.idle.foreach(legacyCacheIdles += _)
         core.io.dCacheMiss.foreach(_ := cache.io.miss.get)
         core.io.snoopAlert.foreach(_ :<= cache.io.snoopAlert.get)

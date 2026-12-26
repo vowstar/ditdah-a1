@@ -141,8 +141,8 @@ case class DitDahA1Parameter(
   require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
   require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must select Bare, Sv39 or Sv48")
   require(Set(0, 2, 4).contains(tlbEntries), "tlbEntries must be zero, two or four")
-  require(Set(0, 2, 4, 8).contains(iTlbEntries), "iTlbEntries must be zero, two, four or eight")
-  require(Set(0, 2, 4, 8).contains(dTlbEntries), "dTlbEntries must be zero, two, four or eight")
+  require(Set(0, 2, 4, 8, 16).contains(iTlbEntries), "iTlbEntries must be zero, two, four, eight or sixteen")
+  require(Set(0, 2, 4, 8, 16).contains(dTlbEntries), "dTlbEntries must be zero, two, four, eight or sixteen")
   require(Set(0, 16, 32).contains(l2TlbEntries), "l2TlbEntries must be zero, sixteen or thirty-two")
   require(Set(0, 4, 9).contains(asidBits), "asidBits must be zero, four or nine")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits), "resetVector must fit the physical address space")
@@ -379,6 +379,7 @@ case class DitDahA1Parameter(
   def enableDataBurstRefill: Boolean = dCacheRefillBytes == 64
   def enableLineRefill: Boolean = enableBurstRefill || enableDataBurstRefill
   def enableEarlyLoad: Boolean = dCacheBytes != 0 && dCacheWays == 1 && loadQueueEntries == 2 && storeBufferEntries == 0 && dCacheMshrs == 1 && !enableHypervisorMode && !enableC && hartCount == 1 && !enableCoherentDmaPort && !clusterInterconnect
+  def enableViptFast: Boolean = dCacheBytes != 0 && loadQueueEntries == 2 && !enableEarlyLoad
 
   val xlen: Int = 64
   val vectorElen: Int = 64

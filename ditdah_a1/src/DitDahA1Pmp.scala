@@ -13,7 +13,7 @@ class DitDahA1PmpIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val state = Flipped(new PmpState(parameter))
   val address = Flipped(UInt(64))
   val size = Flipped(UInt(3))
-  val pageSize = Option.when(parameter.enableTranslation && parameter.iCacheBytes != 0)(Flipped(UInt(3)))
+  val pageSize = Option.when(parameter.enableTranslation && (parameter.iCacheBytes != 0 || parameter.enableViptFast))(Flipped(UInt(3)))
   val write = Flipped(Bool())
   val fetch = Flipped(Bool())
   val atomic = Flipped(Bool())
@@ -24,6 +24,7 @@ class DitDahA1PmpIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val vectorEntries = Option.when(parameter.enableVector && parameter.pmpEntries > 0)(
     Aligned(Bits(3 + 2 * parameter.pmpEntries)))
   val allowed = Aligned(Bool())
+  val pageRwAllowed = Option.when(parameter.enableTranslation && parameter.enableViptFast)(Aligned(UInt(2)))
   val permissions = Option.when(parameter.enableZicboz || parameter.enableZicbom)(Aligned(UInt(3)))
 
 @generator
@@ -190,17 +191,21 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val permission = io.executeRead.getOrElse(false.B).?(config.bit(0) & config.bit(2), io.management.getOrElse(false.B).?(config.bit(0) | config.bit(1),
         (io.atomic | writeAllocLinePerm).?(config.bit(0) & config.bit(1), io.fetch.?(config.bit(2), io.write.?(config.bit(1), config.bit(0))))))
       val grant = full & ((machine & !config.bit(7)) | permission)
-      val (selectedGrant, selectedPerm) = if index == points.size - 1 then
-        (hit.?(grant, machine), hit.?(config.bits(2, 0), 7.B(3)))
-      else (grant, config.bits(2, 0))
-      (hit, selectedGrant, selectedPerm)
+      val pageR = full & ((machine & !config.bit(7)) | config.bit(0))
+      val pageRW = full & ((machine & !config.bit(7)) | (config.bit(0) & config.bit(1)))
+      val pageRwBits = (pageRW.asBits ## pageR.asBits)
+      val (selectedGrant, selectedPerm, selectedPageRw) = if index == points.size - 1 then
+        (hit.?(grant, machine), hit.?(config.bits(2, 0), 7.B(3)), hit.?(pageRwBits, (machine.asBits ## machine.asBits)))
+      else (grant, config.bits(2, 0), pageRwBits)
+      (hit, selectedGrant, selectedPerm, selectedPageRw)
     }
-    val (_, grant, permissions) = if entries.isEmpty then (false.B, machine, 7.B(3)) else
+    val (_, grant, permissions, pageRw) = if entries.isEmpty then (false.B, machine, 7.B(3), (machine.asBits ## machine.asBits)) else
       Iterator.iterate(entries) { level =>
         level.grouped(2).map { pair =>
-          val (leftHit, leftGrant, leftPermissions) = pair(0)
-          val (rightHit, rightGrant, rightPermissions) = pair(1)
-          (leftHit | rightHit, leftHit.?(leftGrant, rightGrant), leftHit.?(leftPermissions, rightPermissions))
+          val (leftHit, leftGrant, leftPermissions, leftPageRw) = pair(0)
+          val (rightHit, rightGrant, rightPermissions, rightPageRw) = pair(1)
+          (leftHit | rightHit, leftHit.?(leftGrant, rightGrant), leftHit.?(leftPermissions, rightPermissions),
+            leftHit.?(leftPageRw, rightPageRw))
         }.toIndexedSeq
       }.drop(Integer.numberOfTrailingZeros(parameter.pmpEntries)).next().head
     io.permissions.foreach(_ := hasLast.?(permissions, 7.B(3)).asUInt)
@@ -213,7 +218,8 @@ object DitDahA1Pmp extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val fits = if checkEmpty then empty.?(io.address <= (BigInt(1) << physicalBits).U(64), positiveFits) else positiveFits
     val range = fits & (pageCheck | (io.size <= 3.U(3)) | (io.fetch & !io.write & !io.atomic & fetchSize) | dataLine)
     io.allowed := hasLast.?(grant, machine) & range
+    io.pageRwAllowed.foreach(_ := (hasLast & range).?(pageRw, 0.B(2)).asUInt)
     io.vectorEntries.foreach { encoded =>
-      val decisions = entries.reverse.map { (hit, grant, _) => hit.asBits ## grant.asBits }
+      val decisions = entries.reverse.map { (hit, grant, _, _) => hit.asBits ## grant.asBits }
       encoded := decisions.reduce(_ ## _) ## hasLast.asBits ## machine.asBits ## range.asBits
     }

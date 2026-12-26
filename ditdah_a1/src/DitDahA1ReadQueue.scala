@@ -66,6 +66,8 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val accept = valid.reduce(_ | _) & free.reduce(_ | _) & !poisoned
     val slot = if depth == 1 then 0.U(1) else DitDahA1MemoryArbiter.select(free, 0.U(slotBits))
     io.empty := free.reduce(_ & _) & !poisoned
+    val rStreamTake = Wire(Vec(depth, Bool()))
+    for n <- 0 until depth do rStreamTake(n) := false.B
     val portLocks = (0 until count).map { i =>
       val port = io.ports(i)
       port.request.ready := available(i) & free.reduce(_ | _) & (selected === i.U(ownerBits)) & !poisoned
@@ -100,6 +102,9 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           port.response.bits.fault := fault(n)
           port.response.bits.tag := request(n).tag
           terminal.foreach(t => port.response.bits.last := !streaming | (t(n) & finalSlice))
+          if parameter.enableLineRefill then
+            val end = beat.get(n) === (512 / parameter.axiDataBits - 1).U(3)
+            rStreamTake(n) := streaming & port.response.ready & finalSlice & !terminal.get(n) & !end
           when(port.response.ready) {
             state(n) := 0.U(3)
             if parameter.enableLineRefill then
@@ -120,6 +125,7 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val addressSlot = RegInit((depth - 1).U(slotBits))
     val addressNext = (addressSlot === (depth - 1).U(slotBits)).?(0.U(slotBits),
       (addressSlot + 1.U(slotBits)).asBits.bits(slotBits - 1, 0).asUInt)
+    val state1Any = state.map(_ === 1.U(3)).reduce(_ | _)
     val addressSelected = DitDahA1MemoryArbiter.select(state.map(_ === 1.U(3)), addressNext)
     val addressRequest = DitDahA1MemoryArbiter.selectRequest(request, addressSlot)
     DitDahA1Axi.readAddress(parameter, io.ar.bits, addressRequest, addressSlot)
@@ -136,9 +142,12 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val matches = (0 until depth).map(n => inflight(n) & (io.r.bits.id === n.U(parameter.axiIdBits)))
     val known = matches.reduce(_ | _)
     io.r.ready := (!known & inflight.reduce(_ | _)) | (0 until depth).map(n =>
-      matches(n) & waiting(n) & (!line(n) | (!blockBusy & !portLockedOther(n)) | (state(n) === 6.U(3)))).reduce(_ | _)
+      matches(n) & ((waiting(n) & (!line(n) | (!blockBusy & !portLockedOther(n)) | (state(n) === 6.U(3)))) |
+        rStreamTake(n))).reduce(_ | _)
     val unexpected = io.r.valid & io.r.ready & !known
     when(unexpected) { poisoned := true.B }
+    val capturedOrdinary = !DitDahA1Memory.device(parameter, captured.address, captured.pbmt.getOrElse(0.U(2)))
+    val capturedPermitted = !captured.write & !captured.atomic & capturedOrdinary & DitDahA1Memory.permitted(parameter, captured)
     for n <- 0 until depth do
       val ordinary = !DitDahA1Memory.device(parameter, request(n).address, request(n).pbmt.getOrElse(0.U(2)))
       val permitted = !request(n).write & !request(n).atomic &
@@ -161,13 +170,14 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         fault(n) := fault(n) | poisoned | (io.r.bits.resp =/= 0.U(2)) | !io.r.bits.last
         when(io.r.bits.last) { state(n) := 4.U(3) }
         if parameter.enableLineRefill then
-          when(line(n) & (state(n) === 3.U(3))) {
+          when(line(n) & ((state(n) === 3.U(3)) | rStreamTake(n))) {
+            val nextBeatVal = rStreamTake(n).?((beat.get(n) + 1.U(3)).asBits.bits(2, 0).asUInt, beat.get(n))
             block.foreach(_ := io.r.bits.data)
             slice.foreach(_ := 0.U(sliceBits))
             terminal.get(n) := io.r.bits.last
             data(n) := io.r.bits.data.asBits.bits(63, 0).asUInt
             fault(n) := fault(n) | poisoned | (io.r.bits.resp =/= 0.U(2)) |
-              (io.r.bits.last =/= (beat.get(n) === (512 / parameter.axiDataBits - 1).U(3)))
+              (io.r.bits.last =/= (nextBeatVal === (512 / parameter.axiDataBits - 1).U(3)))
             state(n) := 5.U(3)
           }
           when(state(n) === 6.U(3)) {
@@ -180,7 +190,9 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         owner(n) := selected
         fault(n) := false.B
         beat.foreach(_(n) := 0.U(3))
-        state(n) := 1.U(3)
+        val fastPromote = !unexpected & canPromote & !state1Any & capturedPermitted
+        state(n) := fastPromote.?(2.U(3), 1.U(3))
+        when(fastPromote) { addressSlot := n.U(slotBits) }
       }
     when(accept) {
       next := (selected === (count - 1).U(ownerBits)).?(0.U(ownerBits),

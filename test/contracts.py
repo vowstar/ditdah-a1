@@ -6591,6 +6591,8 @@ def hypervisor_translation_contract(parameters):
         reads = []
 
         def read_pte(physical, memory_type):
+            if memory_type == 2:
+                raise Fault(5, physical)
             if case.get('pmp_denied'):
                 raise Fault(5, physical)
             if not any(r['readable'] and not r['device'] and int(r['base']) <= physical and

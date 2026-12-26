@@ -11,6 +11,7 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DitDahA1DataCacheIO(parameter: DitDahA1Parameter) extends HWBundle(parameter):
   val earlyLoad = Option.when(parameter.enableEarlyLoad)(Flipped(new EarlyLoadPort))
+  val viptHint = Option.when(parameter.enableViptFast)(Flipped(new ViptHintPort))
   val snoopAlert = Option.when(parameter.storeBufferEntries > 0)(Aligned(new SnoopAlertPort))
   val writeEvent = Option.when(parameter.enableA && parameter.dCacheWriteback && !parameter.clusterInterconnect)(Aligned(new MemoryWriteEvent(parameter)))
   val reservationWatch = Option.when(parameter.enableA && parameter.clusterInterconnect)(Aligned(new ReservationWatchPort))
@@ -323,7 +324,12 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     switchWire: Wire[Bool],
     restoreWire: Wire[Bool],
     matchSelWires: Seq[Wire[Bool]],
-    firstSelWires: Seq[Wire[Bool]]
+    firstSelWires: Seq[Wire[Bool]],
+    normalUpReadyWire: Wire[Bool],
+    viptUsePort: Referable[Bool],
+    viptHitNow: Referable[Bool],
+    earlyRespBusy: Referable[Bool],
+    activeComplete: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
     val up = io.upstream
     val down = io.downstream
@@ -346,10 +352,10 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       (0 until numParked).map(p => !parkedValid(p) | (up.request.bits.tag =/= parked(p).request.tag)).reduce(_ & _)
     val disjointSet = (upSetIdx =/= index) &
       (0 until numParked).map(p => !parkedValid(p) | (upSetIdx =/= extraIndices(p))).reduce(_ & _)
-    val park = waiting & !offered & hasFreeParked & !down.response.valid & parkable(request) & parkable(up.request.bits) &
+    val park = waiting & !offered & !earlyRespBusy & hasFreeParked & !down.response.valid & parkable(request) & parkable(up.request.bits) &
       disjointTag & disjointSet
-    val switch = (waiting | ((state === 2.U(3)) & offered)) & down.response.valid & anyExtraMatch & !currentMatch
-    val restore = up.response.valid & up.response.ready & anyParkedValid
+    val switch = (waiting | ((state === 2.U(3)) & offered)) & !earlyRespBusy & down.response.valid & anyExtraMatch & !currentMatch
+    val restore = activeComplete & anyParkedValid
     parkWire := park
     switchWire := switch
     restoreWire := restore
@@ -389,9 +395,11 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       (state === 1.U(3)) & pipeEligible & !anyParkedValid & !commitActive & up.response.ready &
         !up.request.bits.atomic & (up.request.bits.cacheOperation === 0.U(2)) & (up.request.bits.tag =/= request.tag)
     else false.B
-    up.request.ready := ((((state === 0.U(3)) | (!commitActive & (state === 4.U(3)) & up.response.ready)) & !anyParkedValid) | (!commitActive & park) | pipeReadReady) &
+    val multiNormalReady = ((((state === 0.U(3)) | (!commitActive & (state === 4.U(3)) & up.response.ready)) & !anyParkedValid) | (!commitActive & park) | pipeReadReady) &
       !commitConflict & !replayValid.getOrElse(false.B) & !storeSameWord & !poisoned & !upWbbBlock &
       (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
+    normalUpReadyWire := multiNormalReady
+    up.request.ready := multiNormalReady
     if concurrent then
       when(pipeMiss) { replayValid.get := true.B; replayReq.get :<= up.request.bits }
       when(replayFire) { replayValid.get := false.B }
@@ -434,6 +442,212 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       e.respWordValid := earlyWordValid.get
       e.respTag := (0.B(48 - tagBits) ## tagReads.head.asBits).asUInt
       e.respData := wordReads.head
+    }
+
+  private def connectViptAndRepl(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1DataCacheIO],
+    ways: Int,
+    wayBits: Int,
+    indexBits: Int,
+    wayWords: Int,
+    sets: Int,
+    state: Reg[UInt],
+    valid: Reg[Bits],
+    index: Referable[UInt],
+    selectedWay: Referable[UInt],
+    lru: Option[Reg[Bits]],
+    plru: Option[Seq[Reg[Bits]]],
+    viptValid: Option[Reg[Bool]],
+    viptWord: Option[Reg[UInt]],
+    viptWordValids: Option[Reg[Bits]],
+    viptFire: Referable[Bool],
+    viptReadWord: Referable[UInt],
+    anyParkedValid: Referable[Bool],
+    commitActive: Referable[Bool],
+    replayValid: Option[Reg[Bool]],
+    poisoned: Option[Reg[Bool]],
+    invalidating: Referable[Bool],
+    wbbCopyBusy: Referable[Bool],
+    upWbbBlock: Referable[Bool],
+    probeActive: Referable[Bool],
+    tagReads: Seq[Referable[UInt]],
+    wordReads: Seq[Referable[UInt]],
+    hitResponse: Referable[Bool],
+    wordFilling: Referable[Bool],
+    publish: Referable[Bool],
+    storeUpdating: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt]) =
+    val up = io.upstream
+    val (viptHitNow, viptHitData, viptHitSetIdx, viptHitWay) = if parameter.enableViptFast then
+      val uAddr = up.request.bits.address
+      val uWordIdx = uAddr.asBits.bits(indexBits + 5, 3).asUInt
+      val uSetIdx = uAddr.asBits.bits(indexBits + 5, 6).asUInt
+      val uTag = uAddr.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt
+      val uUpperZero = if parameter.physicalAddressBits < 64 then uAddr.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits) else true.B
+      val uCacheable = (up.request.bits.pbmt.getOrElse(0.U(2)) === 0.U(2)) & (up.request.bits.cacheOperation === 0.U(2)) &
+        !up.request.bits.fetch & !up.request.bits.atomic & !up.request.bits.write & (up.request.bits.size <= 3.U(3)) &
+        uUpperZero & DitDahA1Memory.permitted(parameter, up.request.bits) &
+        DitDahA1Memory.dataCacheable(parameter, (uAddr.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
+      val vMatches = (0 until ways).map(w => viptWordValids.get.bit(w) & (tagReads(w) === uTag))
+      val vAnyHit = vMatches.reduce(_ | _)
+      val vClean = (state === 0.U(3)) & !anyParkedValid & !commitActive & !replayValid.getOrElse(false.B) &
+        !poisoned.getOrElse(false.B) & !invalidating & !wbbCopyBusy & !upWbbBlock &
+        (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
+      val vHit = viptValid.get & vClean & up.request.valid & uCacheable & (uWordIdx === viptWord.get) & vAnyHit
+      val vWord = if ways == 1 then wordReads.head else
+        val bits = (0 until ways).map(w => vMatches(w).?(wordReads(w).asBits, 0.B(64)))
+        Iterator.iterate(bits)(_.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g.head).toIndexedSeq)
+          .dropWhile(_.size > 1).next().head.asUInt
+      val vRaw = buildHitRaw(vWord, uAddr.asBits.bits(2, 0))
+      val vMask = Wire(UInt(64))
+      vMask := ((BigInt(1) << 64) - 1).U(64)
+      for size <- 0 to 2 do
+        when(up.request.bits.size === size.U(3)) { vMask := ((BigInt(1) << (8 << size)) - 1).U(64) }
+      val vData = (vRaw.asBits & vMask.asBits).asUInt
+      val vWay: Referable[UInt] = if ways == 1 then 0.U(1)
+        else if ways == 2 then vMatches(1).?(1.U(1), 0.U(1))
+        else
+          val lo = vMatches(0) | vMatches(1)
+          lo.?(vMatches(0).?(0.U(2), 1.U(2)), vMatches(2).?(2.U(2), 3.U(2)))
+      val nextViptValids = (0 until ways).reverse.map { w =>
+        val waySlice = valid.bits((w + 1) * wayWords - 1, w * wayWords)
+        (waySlice.asUInt >> viptReadWord).asBits.bit(0).asBits
+      }.reduce(_ ## _)
+      viptValid.get := viptFire
+      when(viptFire) {
+        viptWord.get := viptReadWord
+        viptWordValids.get := nextViptValids
+      }
+      (vHit, vData, uSetIdx, vWay)
+    else (false.B, 0.U(64), index, 0.U(wayBits))
+    if ways == 2 then
+      val replIdx = viptHitNow.?(viptHitSetIdx, index)
+      val replWay = viptHitNow.?(viptHitWay, selectedWay)
+      val bit = (1.U(sets) << replIdx).asBits.bits(sets - 1, 0)
+      when((viptHitNow & up.response.ready) | hitResponse | wordFilling | publish | storeUpdating) {
+        lru.get := (lru.get & ~bit) | (replWay === 0.U(1)).?(bit, 0.B(sets))
+      }
+    else if ways == 4 then
+      val replIdx = viptHitNow.?(viptHitSetIdx, index)
+      val replWay = viptHitNow.?(viptHitWay, selectedWay)
+      val bit = (1.U(sets) << replIdx).asBits.bits(sets - 1, 0)
+      val p = plru.get
+      when((viptHitNow & up.response.ready) | hitResponse | wordFilling | publish | storeUpdating) {
+        when(replWay === 0.U(2)) { p(0) := p(0) | bit; p(1) := p(1) | bit }
+        when(replWay === 1.U(2)) { p(0) := p(0) | bit; p(1) := p(1) & ~bit }
+        when(replWay === 2.U(2)) { p(0) := p(0) & ~bit; p(2) := p(2) | bit }
+        when(replWay === 3.U(2)) { p(0) := p(0) & ~bit; p(2) := p(2) & ~bit }
+      }
+    (viptHitNow, viptHitData)
+
+  private def connectProbeAndWatch(
+    parameter: DitDahA1Parameter,
+    io: Interface[DitDahA1DataCacheIO],
+    ways: Int,
+    indexBits: Int,
+    tagBits: Int,
+    words: Int,
+    probeWords: Int,
+    state: Reg[UInt],
+    request: Reg[MemoryRequest],
+    valid: Reg[Bits],
+    dirtyLines: Option[Reg[Bits]],
+    probeState: Option[Reg[UInt]],
+    probeRequest: Option[Reg[CacheProbeRequest]],
+    probeWord: Option[Reg[UInt]],
+    probeMatch: Option[Reg[Bool]],
+    probeData: Option[Reg[UInt]],
+    probeMask: Option[Reg[UInt]],
+    probeAddress: Referable[UInt],
+    probeSelection: Referable[UInt],
+    probeLineIndex: Referable[UInt],
+    probeLineMask: Referable[Bits],
+    probeSector: Referable[UInt],
+    probeAccepted: Referable[Bool],
+    probeCompleted: Referable[Bool],
+    probeWbbHit: Referable[Bool],
+    commitActive: Referable[Bool],
+    wbbCopyBusy: Referable[Bool],
+    wbbCopyFinish: Referable[Bool],
+    tagReads: Seq[Referable[UInt]],
+    wordRead: Referable[UInt],
+    wideProbeDataRead: Option[Referable[UInt]],
+    dirtyRead: Option[Referable[UInt]],
+    wideProbeDirtyRead: Option[Referable[UInt]],
+    lineIndex: Referable[UInt],
+    storeUpdating: Referable[Bool],
+    acquireActive: Referable[Bool],
+    localStoreHit: Referable[Bool],
+    waSingleCommit: Referable[Bool],
+    storeComplete: Referable[Bool],
+    responseFault: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val down = io.downstream
+    def selTag(elems: Seq[Referable[UInt]], sel: Referable[UInt]): Referable[UInt] =
+      if ways == 1 then elems.head
+      else
+        val wb = Integer.numberOfTrailingZeros(ways)
+        (1 until ways).foldLeft[Referable[UInt]](elems.head)((acc, w) => (sel === w.U(wb)).?(elems(w), acc))
+    if parameter.dCacheWriteback then
+      val ps = probeState.get
+      val pw = probeWord.get
+      val dirtyLine = (dirtyLines.get.asUInt >> probeLineIndex).asBits.bit(0)
+      io.probe.request.ready := (ps === 0.U(3)) & !((state === 1.U(3)) & request.write) & !commitActive &
+        !wbbCopyBusy & !probeWbbHit & !(down.response.valid & down.response.ready)
+      io.probe.response.valid := ps === 4.U(3)
+      io.probe.response.bits.data := probeData.get
+      io.probe.response.bits.mask := probeMask.get
+      io.probe.response.bits.word := pw
+      io.probe.response.bits.last := !probeMatch.get | !dirtyLine | (pw === (8 - probeWords).U(3))
+      val probeTag = selTag(tagReads, probeSelection)
+      when(probeAccepted) { probeRequest.get :<= io.probe.request.bits; ps := 1.U(3) }
+      when(ps === 1.U(3)) {
+        val probeUpperZero =
+          if parameter.physicalAddressBits < 64 then probeAddress.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
+          else true.B
+        val matching = probeUpperZero &
+          (probeTag === probeAddress.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt) &
+          ((valid & probeLineMask) =/= 0.B(words))
+        probeMatch.get := matching
+        pw := 0.U(3)
+        probeData.get := 0.U(parameter.probeDataBits)
+        probeMask.get := 0.U(parameter.probeDataBits / 8)
+        ps := (matching & dirtyLine).?(2.U(3), 4.U(3))
+      }
+      when(ps === 2.U(3)) { ps := 3.U(3) }
+      when(ps === 3.U(3)) {
+        probeData.get := wideProbeDataRead.getOrElse(wordRead)
+        probeMask.get := wideProbeDirtyRead.getOrElse((valid.asUInt >> probeSector).asBits.bit(0).?(dirtyRead.get, 0.U(8)))
+        ps := 4.U(3)
+      }
+      when(probeCompleted) {
+        when(io.probe.response.bits.last) { ps := 0.U(3) }
+          .otherwise { pw := (pw + probeWords.U(3)).asBits.bits(2, 0).asUInt; ps := 2.U(3) }
+      }
+      val bit = (1.U(words / 8) << lineIndex).asBits.bits(words / 8 - 1, 0)
+      val probeBit = (1.U(words / 8) << probeLineIndex).asBits.bits(words / 8 - 1, 0)
+      when((storeUpdating & acquireActive) | localStoreHit | waSingleCommit) { dirtyLines.get := dirtyLines.get | bit }
+      when(probeCompleted & io.probe.response.bits.last & probeMatch.get) { dirtyLines.get := dirtyLines.get & ~probeBit }
+      when(wbbCopyFinish) { dirtyLines.get := dirtyLines.get & ~bit }
+    else
+      val probePending = RegInit(false.B)
+      io.probe.request.ready := !probePending | io.probe.response.ready
+      io.probe.response.valid := probePending
+      io.probe.response.bits.data := 0.U(parameter.probeDataBits)
+      io.probe.response.bits.mask := 0.U(parameter.probeDataBits / 8)
+      io.probe.response.bits.word := 0.U(3)
+      io.probe.response.bits.last := true.B
+      when(probeCompleted) { probePending := false.B }
+      when(probeAccepted) { probePending := true.B }
+    io.reservationWatch.foreach { watch =>
+      val localStoreCommit = (storeUpdating & acquireActive) | localStoreHit | waSingleCommit | (storeComplete & !acquireActive & !responseFault)
+      val localOverlap = localStoreCommit &
+        ((request.address.asBits.bits(63, 3) ## 0.B(3)).asUInt === watch.address) &
+        (((request.mask << request.address.asBits.bits(2, 0).asUInt).asBits.bits(7, 0) & watch.mask.asBits) =/= 0.B(8))
+      val probeLineHit = probeAccepted & io.probe.request.bits.invalidate &
+        (io.probe.request.bits.address.asBits.bits(63, 6) === watch.address.asBits.bits(63, 6))
+      watch.invalidate := localOverlap | probeLineHit
     }
 
   def architecture(parameter: DitDahA1Parameter) =
@@ -515,6 +729,17 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val earlyWordValid = Option.when(parameter.enableEarlyLoad)(RegInit(false.B))
     val earlyLineIdx = Option.when(parameter.enableEarlyLoad)(Reg(UInt(indexBits)))
     val earlyFire = Wire(Bool()); earlyFire := false.B
+    val hasEarlyRestart = parameter.enableViptFast && parameter.dCacheWriteback && parameter.dCacheWriteAllocate &&
+      parameter.enableDataBurstRefill && !parameter.clusterInterconnect
+    val earlyRespSent = Option.when(hasEarlyRestart)(RegInit(false.B))
+    val earlyRespPending = Option.when(hasEarlyRestart)(RegInit(false.B))
+    val earlyRespBusy = earlyRespSent.getOrElse(false.B) | earlyRespPending.getOrElse(false.B)
+    val viptValid = Option.when(parameter.enableViptFast)(RegInit(false.B))
+    val viptWord = Option.when(parameter.enableViptFast)(Reg(UInt(indexBits + 3)))
+    val viptWordValids = Option.when(parameter.enableViptFast)(RegInit(0.B(ways)))
+    val viptHitNowWire = Wire(Bool()); viptHitNowWire := false.B
+    val viptUsePortWire = Wire(Bool()); viptUsePortWire := false.B
+    val normalUpReadyWire = Wire(Bool()); normalUpReadyWire := false.B
     val commitValid = Option.when(parameter.dCacheWriteback)(RegInit(false.B))
     val commitWay = Option.when(parameter.dCacheWriteback && ways > 1)(Reg(UInt(wayBits)))
     val commitWord = Option.when(parameter.dCacheWriteback)(Reg(UInt(indexBits + 3)))
@@ -665,7 +890,8 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       event.mask := (request.mask << request.address.asBits.bits(2, 0).asUInt).asBits.bits(7, 0).asUInt
     }
     val filling = wordFilling | lineFilling | storeUpdating
-    val reading = up.request.valid & up.request.ready
+    val viptTaken = viptHitNowWire & up.response.ready
+    val reading = up.request.valid & up.request.ready & !viptTaken
     val tag = request.address.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt
     val writeWord = beat.map(b => lineActive.?((index.asBits ## b.asBits).asUInt, arrayWord)).getOrElse(arrayWord)
     val shift = (request.address.asBits.bits(2, 0) ## 0.B(3)).asUInt
@@ -681,14 +907,25 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val earlyReadWord = io.earlyLoad.map(_.reqAddr.asBits.bits(indexBits + 5, 3).asUInt).getOrElse(0.U(indexBits + 3))
     val earlyReadIdx = io.earlyLoad.map(_.reqAddr.asBits.bits(indexBits + 5, 6).asUInt).getOrElse(0.U(indexBits))
     val wbbCopyReadWord = wbbCopyWord.map(w => (index.asBits ## w.asBits).asUInt).getOrElse(arrayWord)
-    val readWord = wbbRdEn.?(wbbCopyReadWord, probeReading.?(probeArraySector, (reading | replayFire).?(nextReadAddr.asBits.bits(indexBits + 5, 3).asUInt, earlyReadWord)))
+    val viptCanRead = if parameter.enableViptFast then
+      ((state === 0.U(3)) | (!commitActive & (state === 4.U(3)) & up.response.ready)) &
+        !anyParkedValid & !commitActive & !replayValid.getOrElse(false.B) & !poisoned.getOrElse(false.B) &
+        !invalidating & !wbbCopyBusy & (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
+    else false.B
+    val viptFire = if parameter.enableViptFast then viptCanRead & io.viptHint.get.valid & (!up.request.valid | viptTaken) else false.B
+    viptUsePortWire := viptFire
+    val viptReadWord = io.viptHint.map(_.word.asBits.bits(indexBits + 2, 0).asUInt).getOrElse(0.U(indexBits + 3))
+    val viptReadIdx = io.viptHint.map(_.word.asBits.bits(indexBits + 2, 3).asUInt).getOrElse(0.U(indexBits))
+    val upSramRead = up.request.valid & normalUpReadyWire & !viptTaken
+    val readWord = wbbRdEn.?(wbbCopyReadWord, probeReading.?(probeArraySector,
+      viptFire.?(viptReadWord, (upSramRead | replayFire).?(nextReadAddr.asBits.bits(indexBits + 5, 3).asUInt, earlyReadWord))))
     val bankBits = if probeWords > 1 then Integer.numberOfTrailingZeros(probeWords) else 0
     val readBank = if probeWords > 1 then
       val reg = RegInit(0.U(bankBits))
-      when(reading | replayFire | earlyFire) { reg := readWord.asBits.bits(bankBits - 1, 0).asUInt }
+      when(upSramRead | replayFire | earlyFire | viptFire) { reg := readWord.asBits.bits(bankBits - 1, 0).asUInt }
       Some(reg)
     else None
-    val dataRdEn = reading | replayFire | probeReading | earlyFire | wbbRdEn
+    val dataRdEn = upSramRead | replayFire | probeReading | earlyFire | wbbRdEn | viptFire
     commitDrain := commitActive & !dataRdEn
     val dataWrAddr = commitDrain.?(commitWord.getOrElse(writeWord), writeWord)
     val dataWrEnPerWay = (0 until ways).map { w =>
@@ -725,8 +962,8 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       (muxedReads, Some(wideReads))
     val probeIndex = io.probe.request.bits.address.asBits.bits(indexBits + 5, 6).asUInt
     val probeTagReading = if parameter.dCacheWriteback then probeAccepted else false.B
-    val tagReadIdx = probeTagReading.?(probeIndex, (reading | replayFire).?(nextReadAddr.asBits.bits(indexBits + 5, 6).asUInt, earlyReadIdx))
-    val tagRdEn = reading | replayFire | probeTagReading | earlyFire
+    val tagReadIdx = probeTagReading.?(probeIndex, viptFire.?(viptReadIdx, (upSramRead | replayFire).?(nextReadAddr.asBits.bits(indexBits + 5, 6).asUInt, earlyReadIdx)))
+    val tagRdEn = upSramRead | replayFire | probeTagReading | earlyFire | viptFire
     val tagWrEnPerWay = (0 until ways).map(w => (wordFilling | publish) & (if ways == 1 then true.B else selectedWay === w.U(wayBits)))
     val tagReads = (0 until ways).map { w =>
       StorageArray("dataTags", sets, tagBits,
@@ -771,7 +1008,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val arraySelection = probeActive.?(probeSelection, selectedWay)
     val wordRead = selectWay(wordReads, arraySelection, 64)
     val wideProbeDataRead = wideProbeWordReads.map(wrs => selectWay(wrs, arraySelection, parameter.probeDataBits))
-    val dirtyRdEn = reading | replayFire | probeReading | wbbRdEn
+    val dirtyRdEn = upSramRead | replayFire | probeReading | wbbRdEn
     val clearingDirty = if parameter.dCacheWriteback then probeCompleted & (io.probe.response.bits.mask =/= 0.U(parameter.probeDataBits / 8)) else false.B
     val dirtyWrAddr = clearingDirty.?(probeArraySector, dataWrAddr)
     val dirtyWrEnPerWay = (0 until ways).map { w =>
@@ -844,89 +1081,45 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val refillData = ((down.response.bits.data >> shift).asBits & readMask.asBits).asUInt
     val hitResponse = (state === 1.U(3)) & cacheable & hit & (!request.write | canLocalStoreHit)
     io.miss.foreach(_ := (state === 1.U(3)) & cacheable & !hit)
-    if ways == 2 then
-      val bit = (1.U(sets) << index).asBits.bits(sets - 1, 0)
-      when(hitResponse | wordFilling | publish | storeUpdating) {
-        lru.get := (lru.get & ~bit) | (selectedWay === 0.U(1)).?(bit, 0.B(sets))
-      }
-    else if ways == 4 then
-      val bit = (1.U(sets) << index).asBits.bits(sets - 1, 0)
-      val p = plru.get
-      when(hitResponse | wordFilling | publish | storeUpdating) {
-        when(selectedWay === 0.U(2)) { p(0) := p(0) | bit; p(1) := p(1) | bit }
-        when(selectedWay === 1.U(2)) { p(0) := p(0) | bit; p(1) := p(1) & ~bit }
-        when(selectedWay === 2.U(2)) { p(0) := p(0) & ~bit; p(2) := p(2) | bit }
-        when(selectedWay === 3.U(2)) { p(0) := p(0) & ~bit; p(2) := p(2) & ~bit }
-      }
+    val (viptHitNow, viptHitData) = connectViptAndRepl(
+      parameter, io, ways, wayBits, indexBits, wayWords, sets, state, valid, index, selectedWay,
+      lru, plru, viptValid, viptWord, viptWordValids, viptFire, viptReadWord, anyParkedValid,
+      commitActive, replayValid, poisoned, invalidating, wbbCopyBusy, upWbbBlock, probeActive,
+      tagReads, wordReads, hitResponse, wordFilling, publish, storeUpdating
+    )
+    viptHitNowWire := viptHitNow
     val needsRelease = if !parameter.dCacheWriteback then false.B else
       (eligible | writeAllocCand) & !hit & curLineDirty & (lineCandidate | writeAllocLineCand | !anyWayTagMatch)
     val startLine = (state === 1.U(3)) & !hitResponse & !hit & (lineCandidate | writeAllocLineCand) & !needsRelease
-    if parameter.dCacheWriteback then
-      val ps = probeState.get
-      val pw = probeWord.get
-      val dirtyLine = (dirtyLines.get.asUInt >> probeLineIndex).asBits.bit(0)
-      io.probe.request.ready := (ps === 0.U(3)) & !((state === 1.U(3)) & request.write) & !commitActive &
-        !wbbCopyBusy & !probeWbbHit & !(down.response.valid & down.response.ready)
-      io.probe.response.valid := ps === 4.U(3)
-      io.probe.response.bits.data := probeData.get
-      io.probe.response.bits.mask := probeMask.get
-      io.probe.response.bits.word := pw
-      io.probe.response.bits.last := !probeMatch.get | !dirtyLine | (pw === (8 - probeWords).U(3))
-      when(probeAccepted) { probeRequest.get :<= io.probe.request.bits; ps := 1.U(3) }
-      when(ps === 1.U(3)) {
-        val probeUpperZero =
-          if parameter.physicalAddressBits < 64 then probeAddress.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
-          else true.B
-        val probeTag = selectWay(tagReads, probeSelection, tagBits)
-        val matching = probeUpperZero &
-          (probeTag === probeAddress.asBits.bits(parameter.physicalAddressBits - 1, indexBits + 6).asUInt) &
-          ((valid & probeLineMask) =/= 0.B(words))
-        probeMatch.get := matching
-        pw := 0.U(3)
-        probeData.get := 0.U(parameter.probeDataBits)
-        probeMask.get := 0.U(parameter.probeDataBits / 8)
-        ps := (matching & dirtyLine).?(2.U(3), 4.U(3))
-      }
-      when(ps === 2.U(3)) { ps := 3.U(3) }
-      when(ps === 3.U(3)) {
-        probeData.get := wideProbeDataRead.getOrElse(wordRead)
-        probeMask.get := wideProbeDirtyRead.getOrElse((valid.asUInt >> probeSector).asBits.bit(0).?(dirtyRead.get, 0.U(8)))
-        ps := 4.U(3)
-      }
-      when(probeCompleted) {
-        when(io.probe.response.bits.last) { ps := 0.U(3) }
-          .otherwise { pw := (pw + probeWords.U(3)).asBits.bits(2, 0).asUInt; ps := 2.U(3) }
-      }
-      val bit = (1.U(words / 8) << lineIndex).asBits.bits(words / 8 - 1, 0)
-      val probeBit = (1.U(words / 8) << probeLineIndex).asBits.bits(words / 8 - 1, 0)
-      when((storeUpdating & acquireActive) | localStoreHit | waSingleCommit) { dirtyLines.get := dirtyLines.get | bit }
-      when(probeCompleted & io.probe.response.bits.last & probeMatch.get) { dirtyLines.get := dirtyLines.get & ~probeBit }
-      when(wbbCopyFinish) { dirtyLines.get := dirtyLines.get & ~bit }
-    else
-      val probePending = RegInit(false.B)
-      io.probe.request.ready := !probePending | io.probe.response.ready
-      io.probe.response.valid := probePending
-      io.probe.response.bits.data := 0.U(parameter.probeDataBits)
-      io.probe.response.bits.mask := 0.U(parameter.probeDataBits / 8)
-      io.probe.response.bits.word := 0.U(3)
-      io.probe.response.bits.last := true.B
-      when(probeCompleted) { probePending := false.B }
-      when(probeAccepted) { probePending := true.B }
-    io.reservationWatch.foreach { watch =>
-      val localStoreCommit = (storeUpdating & acquireActive) | localStoreHit | waSingleCommit | (storeComplete & !acquireActive & !responseFault)
-      val localOverlap = localStoreCommit &
-        ((request.address.asBits.bits(63, 3) ## 0.B(3)).asUInt === watch.address) &
-        (((request.mask << request.address.asBits.bits(2, 0).asUInt).asBits.bits(7, 0) & watch.mask.asBits) =/= 0.B(8))
-      val probeLineHit = probeAccepted & io.probe.request.bits.invalidate &
-        (io.probe.request.bits.address.asBits.bits(63, 6) === watch.address.asBits.bits(63, 6))
-      watch.invalidate := localOverlap | probeLineHit
-    }
-    up.request.ready := ((state === 0.U(3)) | (!commitActive & up.response.valid & up.response.ready)) & !commitConflict & !storeSameWord & !upWbbBlock &
-      (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
-    up.response.valid := (state === 4.U(3)) | hitResponse
-    up.response.bits.data := (request.write & !request.atomic).?(0.U(64), hitResponse.?(hitData, data))
-    up.response.bits.fault := !hitResponse & fault
-    up.response.bits.tag := request.tag
+    connectProbeAndWatch(
+      parameter, io, ways, indexBits, tagBits, words, probeWords, state, request, valid, dirtyLines,
+      probeState, probeRequest, probeWord, probeMatch, probeData, probeMask, probeAddress,
+      probeSelection, probeLineIndex, probeLineMask, probeSector, probeAccepted, probeCompleted,
+      probeWbbHit, commitActive, wbbCopyBusy, wbbCopyFinish, tagReads, wordRead, wideProbeDataRead,
+      dirtyRead, wideProbeDirtyRead, lineIndex, storeUpdating, acquireActive, localStoreHit,
+      waSingleCommit, storeComplete, responseFault
+    )
+    val critBeatNow = if hasEarlyRestart then
+      lineFilling & !writeAllocActive & !earlyRespSent.get & !earlyRespPending.get &
+        (beat.get === request.address.asBits.bits(5, 3).asUInt)
+    else false.B
+    val beat7Direct = if parameter.enableDataBurstRefill then
+      publish & !earlyRespSent.getOrElse(false.B) & !earlyRespPending.getOrElse(false.B) &
+        !critBeatNow & (!writeAllocActive | singleHartWriteback.B)
+    else false.B
+    val earlyRespNow = critBeatNow | earlyRespPending.getOrElse(false.B)
+    val singleNormalReady = ((state === 0.U(3)) | (!commitActive & up.response.valid & up.response.ready & ((state === 4.U(3)) | hitResponse | beat7Direct))) &
+      !commitConflict & !storeSameWord & !upWbbBlock & (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
+    normalUpReadyWire := singleNormalReady
+    up.request.ready := singleNormalReady
+    up.response.valid := (state === 4.U(3)) | hitResponse | viptHitNow | earlyRespNow | beat7Direct
+    val normalRespData = (request.write & !request.atomic).?(0.U(64),
+      hitResponse.?(hitData,
+        critBeatNow.?(refillData,
+          beat7Direct.?((beat.getOrElse(0.U(3)) === request.address.asBits.bits(5, 3).asUInt).?(refillData, data), data))))
+    up.response.bits.data := viptHitNow.?(viptHitData, normalRespData)
+    up.response.bits.fault := !(hitResponse | viptHitNow | earlyRespNow | beat7Direct) & fault
+    up.response.bits.tag := viptHitNow.?(up.request.bits.tag, request.tag)
     up.response.bits.last := true.B
     val transmit = if !hasMultiMshr then request else
       val selected = Wire(new MemoryRequest(parameter))
@@ -1019,27 +1212,45 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
           }
       }.otherwise { when(lineActive) {
         if parameter.enableDataBurstRefill then
+          val earlyAlreadyDone = earlyRespSent.getOrElse(false.B) | (critBeatNow & up.response.ready)
           fault := fault | lineFault | invalidated | collision
           when((state === 3.U(3)) & (beat.get === request.address.asBits.bits(5, 3).asUInt)) {
             data := writeAllocActive.?(down.response.bits.data, refillData)
           }
+          if hasEarlyRestart then
+            when(critBeatNow) {
+              when(up.response.ready) { earlyRespSent.get := true.B }
+                .otherwise { earlyRespPending.get := true.B }
+            }
           when(down.response.bits.last) {
             line.get := false.B
-            when((state === 5.U(3)) | lineFault | fault | invalidated | collision) {
+            when(earlyAlreadyDone) {
+              writeAlloc.foreach(_ := false.B)
+              earlyRespSent.foreach(_ := false.B)
+              earlyRespPending.foreach(_ := false.B)
+              fault := false.B
+              state := 0.U(3)
+            }.otherwise { when(earlyRespPending.getOrElse(false.B)) {
+              writeAlloc.foreach(_ := false.B)
+              earlyRespPending.foreach(_ := false.B)
+              earlyRespSent.foreach(_ := false.B)
+              fault := false.B
+              state := up.response.ready.?(0.U(3), 4.U(3))
+            }.otherwise { when((state === 5.U(3)) | lineFault | fault | invalidated | collision) {
               writeAlloc.foreach(_ := false.B)
               fault := true.B; state := 2.U(3)
             }.otherwise {
               when(writeAllocActive) {
                 writeAlloc.foreach(_ := false.B)
                 if singleHartWriteback then
-                  data := 0.U(64); fault := false.B; state := 4.U(3)
+                  data := 0.U(64); fault := false.B; state := (beat7Direct & up.response.ready).?(0.U(3), 4.U(3))
                 else
                   storeHit := true.B
                   acquiring.foreach(_ := true.B)
                   storedDirty.foreach(_ := 0.U(8))
                   state := 2.U(3)
-              }.otherwise { state := 4.U(3) }
-            }
+              }.otherwise { state := (beat7Direct & up.response.ready).?(0.U(3), 4.U(3)) }
+            } } }
           }.otherwise {
             when(state === 3.U(3)) {
               when(lastWord) { state := 5.U(3) }
@@ -1075,16 +1286,26 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         }
       } }
     }
+    if hasEarlyRestart then
+      when(earlyRespPending.get & up.response.ready & !(responding & lineActive & down.response.bits.last)) {
+        earlyRespPending.get := false.B
+        earlyRespSent.get := true.B
+      }
+    val earlyBgFinish = if hasEarlyRestart then
+      responding & !releaseActive & lineActive & down.response.bits.last &
+        (earlyRespSent.get | (critBeatNow & up.response.ready) | (earlyRespPending.get & up.response.ready))
+    else false.B
+    val activeComplete = (up.response.valid & up.response.ready & ((state === 4.U(3)) | hitResponse | beat7Direct)) | earlyBgFinish
     val allocated = sameTag.?(valid, valid & ~lineMask) | mask
     val clearLine = startLine | storeFailed | releaseDone | wbbCopyFinish | wbbSkipCopy
     val nextValid = clearLine.?(valid & ~lineMask, publish.?(valid | lineMask, wordFilling.?(allocated, valid)))
     when(clearLine | publish | wordFilling | invalidating) { valid := invalidating.?(nextValid & ~invalidateMask, nextValid) }
-    when(up.response.valid & up.response.ready) { state := 0.U(3) }
+    when(up.response.valid & up.response.ready & ((state === 4.U(3)) | hitResponse | beat7Direct)) { state := 0.U(3) }
     when(mshrInvalidating) {
       when((state =/= 0.U(3)) & (invalidateIndex === index)) { invalidated := true.B }
     }
     val pipeMiss = if concurrent then reading & (state === 1.U(3)) & !hitResponse else false.B
-    val loadReq = (reading & !pipeMiss) | replayFire
+    val loadReq = (reading & !pipeMiss & !viptHitNow) | replayFire
     val loadedReq = if concurrent then replayFire.?(replayReq.get, up.request.bits) else up.request.bits
     when(loadReq) {
       request :<= loadedReq
@@ -1094,6 +1315,8 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       expanded := false.B
       line.foreach(_ := false.B)
       beat.foreach(_ := 0.U(3))
+      earlyRespSent.foreach(_ := false.B)
+      earlyRespPending.foreach(_ := false.B)
       fault := false.B
       storeHit := false.B
       acquiring.foreach(_ := false.B)
@@ -1123,7 +1346,8 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         offerBlocksResp, offerBlocksActive, currentMatch, capture, reading, responding,
         eligible, cacheable, hitResponse, pipeMiss, commitActive, commitConflict, storeSameWord,
         probeActive, upWbbBlock, replayWbbBlock, wbbEmpty, wbbCopyBusy, tagReads, wordReads,
-        parkWire.get, switchWire.get, restoreWire.get, matchSelWires, firstSelWires
+        parkWire.get, switchWire.get, restoreWire.get, matchSelWires, firstSelWires,
+        normalUpReadyWire, viptUsePortWire, viptHitNowWire, earlyRespBusy, activeComplete
       )
     layer("DV"):
       val sampleValid = Wire(Bool())
@@ -1131,11 +1355,12 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       val sampleData = Wire(UInt(64))
       val sampleSize = Wire(UInt(3))
       val sampleTag = Wire(UInt(8))
-      sampleValid := hitResponse & !request.write
-      sampleAddress := request.address
-      sampleData := hitData
-      sampleSize := request.size
-      sampleTag := request.tag
+      val viptSample = viptHitNow & up.response.ready
+      sampleValid := (hitResponse & !request.write) | viptSample
+      sampleAddress := viptSample.?(up.request.bits.address, request.address)
+      sampleData := viptSample.?(viptHitData, hitData)
+      sampleSize := viptSample.?(up.request.bits.size, request.size)
+      sampleTag := viptSample.?(up.request.bits.tag, request.tag)
       probe.sampleValid <== sampleValid
       probe.sampleAddress <== sampleAddress
       probe.sampleData <== sampleData

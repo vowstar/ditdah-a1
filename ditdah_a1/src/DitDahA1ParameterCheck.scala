@@ -233,13 +233,13 @@ object DitDahA1ParameterCheck:
       cached.validateCore()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
       assert(DitDahA1Config.document(cached)("implementation")("tlbEntries").num == entries)
-    for instruction <- Seq(0, 2, 4, 8); data <- Seq(0, 2, 4, 8); shared <- Seq(0, 2, 4); l2 <- Seq(0, 16, 32); asid <- Seq(0, 4, 9) do
+    for instruction <- Seq(0, 2, 4, 8, 16); data <- Seq(0, 2, 4, 8, 16); shared <- Seq(0, 2, 4); l2 <- Seq(0, 16, 32); asid <- Seq(0, 4, 9) do
       val cached = paged.copy(iTlbEntries = instruction, dTlbEntries = data, tlbEntries = shared, l2TlbEntries = l2, asidBits = asid)
       cached.validateCore()
       assert(DitDahA1Config.parameter(DitDahA1Config.document(cached)) == cached)
       assert(DitDahA1Config.document(cached)("implementation")("l2TlbEntries").num == l2)
     rejects { paged.copy(iTlbEntries = 1); () }
-    rejects { paged.copy(dTlbEntries = 16); () }
+    rejects { paged.copy(dTlbEntries = 32); () }
     rejects { paged.copy(l2TlbEntries = 8); () }
     rejects { paged.copy(l2TlbEntries = 64); () }
     rejects { supervisor.copy(iTlbEntries = 2).validateCore() }
