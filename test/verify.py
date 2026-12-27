@@ -313,21 +313,26 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
             if parameters.get('enableC'):
                 operation = issued.removesuffix('_instruction') + '_operation'
                 control = '(' + ' || '.join(operation + ' == 5\'d' + str(op) for op in (5, 6, 7, 25)) + ')'
+            has_iss_late = bool(re.search(r'\bissLateValid\b', backend_src))
+            has_iss_late_lane = bool(re.search(r'\bissLateLane\b', backend_src))
+            not_late0 = f" && !({backend}.issLateValid && {backend}.issLateLane == 2'h0)" if has_iss_late and has_iss_late_lane else ''
+            not_late1 = (f" && !({backend}.issLateValid && {backend}.issLateLane == 2'h1)" if has_iss_late and has_iss_late_lane
+                         else f' && !{backend}.issLateValid' if has_iss_late else '')
+            not_late2 = f" && !({backend}.issLateValid && {backend}.issLateLane == 2'h2)" if has_iss_late and has_iss_late_lane else ''
             prediction = f'''    if ({backend}.execute.output_valid && {backend}.execute.output_ready &&
-        !{backend}.execute.output_bits_instruction_fault && {control}) begin
+        !{backend}.execute.output_bits_instruction_fault && {control}{not_late0}) begin
       {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {issued}_pc, {issued}_tag,
         {issued}_instruction, {issued}_predictedTaken, {issued}_predictedPc, {backend}.execute.output_bits_nextPc); end
 '''
             if issue_width >= 2 and has_lane1:
                 i1 = f'{backend}.issuedPackets_1_decoded_instruction'
-                r1 = f'{backend}.resolved1' if re.search(r'\bresolved1\b', backend_src) else f'!{backend}.execute.output_bits_instruction_fault && {backend}.isCtrl1'
+                r1 = f'{backend}.resolved1' if re.search(r'\bresolved1\b', backend_src) else f'!{backend}.execute.output_bits_instruction_fault && {backend}.isCtrl1{not_late1}'
                 prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && {r1}) begin
       {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {i1}_pc, {i1}_tag,
         {i1}_instruction, {i1}_predictedTaken, {i1}_predictedPc, {backend}.execution_1_nextPc); end
 '''
             if issue_width >= 3 and re.search(r'\bisCtrl1_0\b', backend_src):
                 i2 = f'{backend}.issuedPackets_2_decoded_instruction'
-                not_late2 = f' && !{backend}.execLane2Late' if re.search(r'\bexecLane2Late\b', backend_src) else ''
                 prediction += f'''    if ({backend}.executed && !{backend}.lane0Mispred && !{backend}.lane1Mispred && !{backend}.execute.output_bits_instruction_fault && {backend}.isCtrl1_0{not_late2}) begin
       {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {i2}_pc, {i2}_tag,
         {i2}_instruction, {i2}_predictedTaken, {i2}_predictedPc, {backend}.execution_2_nextPc); end

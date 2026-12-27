@@ -47,6 +47,10 @@ class SolverTest(unittest.TestCase):
             ('ReadQueue', 'prove-read-data', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('ReadQueue', 'mutation-data', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('MemoryFabric', 'mutation-response-tag', 'smtbmc z3', 'smtbmc bitwuzla'),
+            ('PipelineBackend', 'prove', 'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
+            ('SynchronizationBackend', 'prove', 'smtbmc --syn --unroll z3', 'smtbmc --unroll bitwuzla'),
+            ('SynchronizationBackend', 'cover', 'smtbmc --syn --unroll z3', 'smtbmc --unroll bitwuzla'),
+            ('WfiBackend', 'prove', 'smtbmc --syn --unroll z3', 'smtbmc --unroll bitwuzla'),
         ):
             with self.subTest(name=name, mode=mode):
                 self.assertEqual(partition_engine(name, mode, engine, True), expected)

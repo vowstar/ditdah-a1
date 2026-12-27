@@ -5157,16 +5157,21 @@ def verify_cache_coherence(cache_rtl, fabric_rtl, directory, mutations=False):
         original = modules['DitDahA1DataCache'].read_text()
         mask = re.search(r'assign probe_response_bits_mask\s*=[^;]+;', original).group()
         word = re.search(r'assign probe_response_bits_word\s*=[^;]+;', original).group()
-        mask_accum_before = ('_dataDirty_ext_R0_data | accessMask[7:0]'
-                             if '_dataDirty_ext_R0_data | accessMask[7:0]' in original
-                             else 'storedDirty | accessMask[7:0]')
+        mask_accum_before = next(
+            expr for expr in ('_dataDirty_ext_R0_data | accessMask[7:0]',
+                              'buildDirtyArrays | accessMask[7:0]',
+                              'storedDirty | accessMask[7:0]')
+            if expr in original)
         specs = (
             ('mask-accumulation', mask_accum_before, 'accessMask[7:0]'),
             ('probe-mask', mask, 'assign probe_response_bits_mask = 0;'),
             ('probe-word', word, 'assign probe_response_bits_word = 0;'))
         def run_mutation(spec):
             name, before, after = spec
-            assert original.count(before) == (parameters.get('dCacheWays', 1) if name == 'mask-accumulation' else 1)
+            expected_count = (parameters.get('dCacheWays', 1)
+                              if name == 'mask-accumulation' and before == 'storedDirty | accessMask[7:0]'
+                              else 1)
+            assert original.count(before) == expected_count
             work = directory / ('mutation-' + name)
             work.mkdir(exist_ok=True)
             changed = work / 'DitDahA1DataCache.sv'

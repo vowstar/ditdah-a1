@@ -1160,8 +1160,10 @@ class Model:
         elif address in (0x180, 0x280) and self.config.get('virtualAddressBits') in (39, 48):
             if value >> 60 == 0:
                 self.csrs[address] = 0
-            elif (value >> 60 == 8 or value >> 60 == 9 and self.config["virtualAddressBits"] == 48) and (address == 0x280 or value & ((1 << 44) - 1) < 1 << (self.config['physicalAddressBits'] - 12)):
-                self.csrs[address] = (value >> 60 << 60) | (value & ((1 << (44 + self.config.get('asidBits', 0))) - 1))
+            elif value >> 60 == 8 or value >> 60 == 9 and self.config["virtualAddressBits"] == 48:
+                ppn_mask = ((1 << 44) - 1) if address == 0x280 else ((1 << (self.config['physicalAddressBits'] - 12)) - 1)
+                asid_mask = ((1 << self.config.get('asidBits', 0)) - 1) << 44
+                self.csrs[address] = (value >> 60 << 60) | (value & (asid_mask | ppn_mask))
         elif address == 0x304 and self.config.get('enableInterrupts', False):
             self.csrs[address] = value & ((0xaaa if self.config.get('enableSupervisorMode') else 0x888) | (0x444 if self.config.get('enableHypervisorMode') else 0) | (0x2000 if self.config.get('hpmCounters') else 0))
         elif address == 0x104:

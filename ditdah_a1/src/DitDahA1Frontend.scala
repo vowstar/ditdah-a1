@@ -189,7 +189,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val useFbtb = twoOwners && parameter.enableBranchPrediction && useTage
     val fbtbAlignBits = alignBits
     val fbtbBlockBits = Integer.numberOfTrailingZeros(parameter.fetchWords) + 2
-    val fbtbOffBits = fbtbBlockBits - fbtbAlignBits
+    val fbtbOffBits = math.max(1, fbtbBlockBits - fbtbAlignBits)
     val fbtbSets = if fullBpu then 128 else 32
     val fbtbIndexBits = Integer.numberOfTrailingZeros(fbtbSets)
     val fbtbTagBits = 12
@@ -1266,7 +1266,8 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         predMatchedTarget := targetMatchesHead & retTaken
         localPredMatchedTarget := targetMatchesHead & locTaken
         predIsCarry := false.B
-        predSlotOff := balOrBits((0 until words).map(i => firstHot(i).?((fetched.pc.asBits.bits(fbtbBlockBits - 1, fbtbAlignBits).asUInt + i.U(fbtbOffBits)).asBits.bits(fbtbOffBits - 1, 0), 0.B(fbtbOffBits)))).asUInt
+        if fbtbBlockBits > fbtbAlignBits then
+          predSlotOff := balOrBits((0 until words).map(i => firstHot(i).?((fetched.pc.asBits.bits(fbtbBlockBits - 1, fbtbAlignBits).asUInt + i.U(fbtbOffBits)).asBits.bits(fbtbOffBits - 1, 0), 0.B(fbtbOffBits)))).asUInt
         predKind := firstRet.?(2.U(2), firstCall.?(3.U(2), firstBranch.?(1.U(2), 0.U(2))))
         when(retTaken) {
           returnedCount := takenCount

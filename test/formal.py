@@ -2014,7 +2014,8 @@ def supervisor_cases(parameters):
         csr = csr.replace("64'h122", "64'hc0122").replace("64'h7219aa", "64'h7e19aa").replace("64'h3ff", "64'hb3ff")
         csr = csr.replace("&& readData == 0);", "&& readData == translationState_satp);")
         csr = paging_functions(parameters) + csr
-        root_fits = "1'b1" if parameters['physicalAddressBits'] == 56 else f"writeData[43:{parameters['physicalAddressBits']-12}] == 0"
+        host_ppn = (1 << (parameters['physicalAddressBits'] - 12)) - 1
+        satp_mask = (15 << 60) | (((1 << parameters.get('asidBits', 0)) - 1) << 44) | host_ppn
         csr += f'''
   wire supervisor_paged_write = paged_mode(writeData[63:60]);
   always @* if (supervisor_past) begin
@@ -2027,8 +2028,8 @@ def supervisor_cases(parameters):
     if ($past(reset)) assert(translationState_satp == 0);
     else begin
       if ($past(write && writeAddress == 12'h180 && writeData[63:60] == 0)) assert(translationState_satp == 0);
-      else if ($past(write && writeAddress == 12'h180 && supervisor_paged_write && ({root_fits})))
-        assert(translationState_satp == ($past(writeData) & 64'h{(15 << 60) | ((1 << (44 + parameters.get('asidBits', 0))) - 1):x}));
+      else if ($past(write && writeAddress == 12'h180 && supervisor_paged_write))
+        assert(translationState_satp == ($past(writeData) & 64'h{satp_mask:x}));
       else assert($stable(translationState_satp));
       if ($past(write && (writeAddress == 12'h100 || writeAddress == 12'h300)))
         assert(status[19:18] == $past(writeData[19:18]));
@@ -6361,14 +6362,14 @@ def associative_cache_case(parameters):
     wb = parameters.get('dCacheWriteback', False)
     dual = parameters.get('loadQueueEntries', 1) == 2
     waiting = '(state == 3 || state == 5)' if parameters.get('dCacheRefillBytes') == 64 else 'state == 3'
-    single_wb_fill = parameters.get('hartCount', 1) == 1 and wb
-    fill_ok = '(ways_bus_write || localStoreHit)' if single_wb_fill else 'ways_bus_write'
-    install_guard = '!storeUpdating && !localStoreHit' if single_wb_fill else '!storeUpdating'
+    fill_ok = '(ways_bus_write || commitDrain)' if wb else 'ways_bus_write'
+    fill_way = '(commitDrain ? commitWay : ways_selected)' if wb else 'ways_selected'
+    install_guard = '!storeUpdating && !commitDrain' if wb else '!storeUpdating'
     body = f'''
   reg ways_past = 0;
   reg [63:0] ways_victim, ways_parked_victim;
   wire ways_restore = {('upstream_response_valid && upstream_response_ready && parkedValid' if dual else '0')};
-  wire ways_switch = {(waiting + ' && downstream_response_valid && parkedValid && downstream_response_bits_tag == parked_request_tag && downstream_response_bits_tag != request_tag' if dual else '0')};
+  wire ways_switch = {(f'({waiting} || (state == 2 && offered)) && downstream_response_valid && parkedValid && !offerBlocksResp && downstream_response_bits_tag == parked_request_tag && downstream_response_bits_tag != request_tag' if dual else '0')};
   wire ways_save = {(waiting + ' && upstream_request_valid && upstream_request_ready || ways_switch' if dual else '0')};
   wire ways_swap = ways_restore || ways_switch;
   wire [{index-1}:0] ways_set = request_address[{index+5}:6];
@@ -6396,7 +6397,7 @@ def associative_cache_case(parameters):
       if (ways_swap) ways_victim <= ways_parked_victim;
       if (state != 1) assert(ways_selected == way);
       if (ways_fill) begin
-        assert({fill_ok} && FORMAL_DATA1_W0_en == ways_selected);
+        assert({fill_ok} && FORMAL_DATA1_W0_en == {fill_way});
         assert(FORMAL_DATA0_W0_addr == FORMAL_DATA1_W0_addr);
         assert(FORMAL_DATA0_W0_data == FORMAL_DATA1_W0_data);
         if ({install_guard} && {("(!line || (downstream_response_bits_last && beat == 7))" if parameters.get('dCacheRefillBytes') == 64 else "1")})
@@ -6460,9 +6461,12 @@ def associative_cache_case(parameters):
     if wb and dual and parameters.get('enableA', True):
         body += f'''
   always @(posedge clock) if (ways_past && !reset && $past(!reset)) begin
-    if (parkedValid) assert(!request_atomic);
+    if (parkedValid) assert(!request_atomic && !request_write && !parked_request_atomic && !parked_request_write);
+    if (replayValid) assert(!replayReq_atomic);
+    if (offered && !poisoned) assert(parkedValid ? (offerTag == parked_request_tag || ({waiting} && offerTag == request_tag)) : ({waiting} && offerTag == request_tag));
     if (state != 0 && request_atomic)
       assert(!expanded && {('!line && ' if parameters.get('dCacheRefillBytes') == 64 else '')}!releasing && !acquiring);
+    if ((state == 1 || state == 2) && request_atomic) assert(!poisoned && !offered);
     if ($past((state == 0 || (upstream_response_valid && upstream_response_ready)) && !parkedValid && !poisoned && !replayValid && upstream_request_valid && upstream_request_bits_atomic && !upstream_request_ready))
       assert(state == 0 && !parkedValid && !poisoned);
     if ($past(state == 0 && !parkedValid && !poisoned && !replayValid && upstream_request_valid && upstream_request_bits_atomic && probe_response_valid && probe_response_ready && probe_response_bits_last) && !probe_request_valid)
@@ -6481,27 +6485,50 @@ def associative_cache_case(parameters):
   end
 '''
     if wb and parameters.get('enableA', True):
-        single_wb = parameters.get('hartCount', 1) == 1
-        old_data = '(state == 1 ? (ways_selected ? FORMAL_DATA1_R0_data : FORMAL_DATA0_R0_data) : data)' if single_wb else 'data'
-        old_dirty = '(state == 1 ? (ways_selected ? FORMAL_DIRTY1_R0_data : FORMAL_DIRTY0_R0_data) : storedDirty)' if single_wb else 'storedDirty'
-        we_cond = '((ways_bus_write && acquiring && !releasing) || state == 1) && !request_atomic' if single_wb else 'ways_bus_write && acquiring && !releasing && !request_atomic'
+        we_cond = '((ways_bus_write && acquiring && !releasing) || state == 1) && !request_atomic'
         body += f'''
+  reg ways_commit_pending = 0, ways_commit_way;
+  reg [{index+2}:0] ways_commit_word;
+  reg [63:0] ways_commit_data;
+  reg [7:0] ways_commit_dirty;
   wire [63:0] ways_write_value = FORMAL_DATA0_W0_data;
-  wire [63:0] ways_old_data = {old_data};
-  wire [7:0] ways_old_dirty = {old_dirty};
-  always @(posedge clock) if (!reset) begin
-    if (state >= 2 && request_write) assert(acquiring == storeHit && !expanded{(' && !line' if parameters.get('dCacheRefillBytes') == 64 else '')});
-    assert(writeEvent_valid == (ways_fill && request_write));
+  wire [63:0] ways_hit_word = (ways_match0 ? FORMAL_DATA0_R0_data : 64'h0) | (ways_match1 ? FORMAL_DATA1_R0_data : 64'h0);
+  wire [63:0] ways_old_data = (state == 1 ? ways_hit_word : data);
+  wire [7:0] ways_old_dirty = (state == 1 ? (ways_selected ? FORMAL_DIRTY1_R0_data : FORMAL_DIRTY0_R0_data) : storedDirty);
+  wire [63:0] ways_store_mask = {{{{8{{writeEvent_mask[7]}}}}, {{8{{writeEvent_mask[6]}}}}, {{8{{writeEvent_mask[5]}}}}, {{8{{writeEvent_mask[4]}}}}, {{8{{writeEvent_mask[3]}}}}, {{8{{writeEvent_mask[2]}}}}, {{8{{writeEvent_mask[1]}}}}, {{8{{writeEvent_mask[0]}}}}}};
+  wire [63:0] ways_shifted_data = request_data << {{request_address[2:0], 3'b0}};
+  wire [63:0] ways_merged_data = (ways_shifted_data & ways_store_mask) | (ways_old_data & ~ways_store_mask);
+  always @(posedge clock) if (reset) ways_commit_pending <= 0; else begin
+    if ((state == 2 || state == 3 || state == 5) && request_write) assert(acquiring == storeHit && !expanded{(' && !line' if parameters.get('dCacheRefillBytes') == 64 else '')} && (!acquiring || (!request_atomic && !releasing)));
+    assert(commitValid == ways_commit_pending);
+    if (ways_commit_pending) assert(commitWay == ways_commit_way && commitWord == ways_commit_word && commitData == ways_commit_data && commitDirty == ways_commit_dirty);
+    assert(writeEvent_valid == ((ways_fill && !commitDrain && request_write) || localStoreHit));
     if (writeEvent_valid) begin
       assert({we_cond});
       assert(writeEvent_address == (request_address & ~64'd7));
-      assert(FORMAL_DATA0_W0_addr == writeEvent_address[{index+5}:3]);
       assert(writeEvent_mask == (request_mask << request_address[2:0]));
-      for (integer lane = 0; lane < 8; lane = lane + 1)
-        assert(ways_write_value[8*lane +: 8] == (writeEvent_mask[lane] ? request_data[8*(lane-request_address[2:0]) +: 8] : ways_old_data[8*lane +: 8]));
-      assert(ways_selected ? FORMAL_DIRTY1_W0_en : FORMAL_DIRTY0_W0_en);
-      assert((ways_selected ? FORMAL_DIRTY1_W0_addr : FORMAL_DIRTY0_W0_addr) == FORMAL_DATA0_W0_addr);
-      assert((ways_selected ? FORMAL_DIRTY1_W0_data : FORMAL_DIRTY0_W0_data) == (ways_old_dirty | writeEvent_mask));
+      if (!localStoreHit) begin
+        assert(FORMAL_DATA0_W0_addr == writeEvent_address[{index+5}:3]);
+        assert(ways_write_value == ways_merged_data);
+        assert(ways_selected ? FORMAL_DIRTY1_W0_en : FORMAL_DIRTY0_W0_en);
+        assert((ways_selected ? FORMAL_DIRTY1_W0_addr : FORMAL_DIRTY0_W0_addr) == FORMAL_DATA0_W0_addr);
+        assert((ways_selected ? FORMAL_DIRTY1_W0_data : FORMAL_DIRTY0_W0_data) == (ways_old_dirty | writeEvent_mask));
+      end
+    end
+    if (commitDrain) begin
+      assert(ways_commit_pending);
+      assert(FORMAL_DATA0_W0_addr == ways_commit_word && ways_write_value == ways_commit_data);
+      assert(ways_commit_way ? FORMAL_DIRTY1_W0_en : FORMAL_DIRTY0_W0_en);
+      assert((ways_commit_way ? FORMAL_DIRTY1_W0_addr : FORMAL_DIRTY0_W0_addr) == ways_commit_word);
+      assert((ways_commit_way ? FORMAL_DIRTY1_W0_data : FORMAL_DIRTY0_W0_data) == ways_commit_dirty);
+    end
+    if (commitDrain) ways_commit_pending <= 0;
+    if (localStoreHit) begin
+      ways_commit_pending <= 1;
+      ways_commit_way <= ways_selected;
+      ways_commit_word <= writeEvent_address[{index+5}:3];
+      ways_commit_data <= ways_merged_data;
+      ways_commit_dirty <= ways_old_dirty | writeEvent_mask;
     end
     cover(writeEvent_valid && writeEvent_mask != 0);
   end
@@ -8353,6 +8380,10 @@ def partition_engine(name, mode, engine, bitwuzla):
         ('MulDiv', 'prove'),
         ('MulDiv', 'cover-long'),
         ('MulDiv', 'cover-short'),
+        ('PipelineBackend', 'prove'),
+        ('SynchronizationBackend', 'prove'),
+        ('SynchronizationBackend', 'cover'),
+        ('WfiBackend', 'prove'),
     }
     prove_prefixes = {
         'HypervisorTranslation': (
@@ -8865,6 +8896,9 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
         if unit == 'InstructionCache' and manifest['parameters'].get('enableBurstRefill'):
             write = ports[0]['W0_data']
             body += f'\n  wire [31:0] formal_cache_write_data = {write};\n'
+        if unit == 'InstructionCache' and not re.search(r'\bwire\s+hit_0\b', sources['DitDahA1InstructionCache.sv']):
+            assert re.search(r'\bwire\s+hit\b', sources['DitDahA1InstructionCache.sv'])
+            body = re.sub(r'\bhit_0\b', 'hit', body)
         if unit in ('Lsu', 'InstructionCache') and name not in ('LsuReads', 'LsuContext'):
             request = 'input' if unit == 'Lsu' else 'upstream_request'
             output = 'memory_request' if unit == 'Lsu' else 'downstream_request'
@@ -8890,11 +8924,21 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 for way in (0, 1))
             way_ports = [instance_ports(original, memory, instance)[0][1] for memory, instance, _ in cache_memories]
             selected = (re.search(r'&\s*(\w+)\s*$', way_ports[1]['W0_en']) or re.search(r'&\s*(\w+)\s*$', way_ports[3]['W0_en']))[1]
-            collision = re.search(r'wire\s+(\w+)\s*=\s*(?:mshrInvalidating|invalidating)\s*&', original)[1]
+            collision_match = re.search(r'wire\s+(\w+)\s*=\s*(?:mshrInvalidating|invalidating)\s*&', original)
+            if collision_match:
+                collision = collision_match[1]
+            else:
+                inv_wire = 'mshrInvalidating' if re.search(r'\bwire\s+mshrInvalidating\b', original) else 'invalidating'
+                assert re.search(r'\bwire\s+' + inv_wire + r'\b', original) and re.search(r'\bwire\s+collision\b', original)
+                collision = f'({inv_wire} & collision)'
             body = body.replace('WAYS_SELECTED', selected).replace('WAYS_COLLISION', collision)
             if manifest['parameters'].get('dCacheWriteback'):
-                probe_select = re.search(r'(?:clearingDirty|clearing)\s*&\s*(\w+)\s*$', way_ports[-1]['W0_en'])[1]
-                body = body.replace('WAYS_PROBE_SELECTED', probe_select)
+                probe_w0 = way_ports[-1]['W0_en']
+                probe_match = re.search(r'(?:clearingDirty|clearing)\s*&\s*(\w+)\s*$', probe_w0)
+                if not probe_match:
+                    probe_def = re.search(r'wire\s+' + re.escape(probe_w0) + r'\s*=([^;]+);', original).group(1)
+                    probe_match = re.search(r'(?:clearingDirty|clearing)\s*&\s*(\w+)\s*$', probe_def)
+                body = body.replace('WAYS_PROBE_SELECTED', probe_match[1])
         if unit == 'DataCache' and name != 'DataCacheAssociativity':
             capacity = manifest['parameters']['dCacheBytes']
             tag_bits = manifest['parameters']['physicalAddressBits'] - (capacity - 1).bit_length()
@@ -9708,16 +9752,21 @@ endmodule''', 1)
         if name == 'DataCacheAssociativity':
             ways_cover_count, ways_assert_count = body.count('cover('), body.count('assert(')
             route = re.search(r'\.W0_en\s*\([^\n]+\)', instance_ports(original, *cache_memories[0][:2])[0][0]).group()
-            checks[-1] = ('mutation', route, route.replace('~' + selected, "1'h1"))
+            if '~' + selected in route:
+                checks[-1] = ('mutation', route, route.replace('~' + selected, "1'h1"))
+            else:
+                route_def = re.search(r'wire\s+' + re.escape(way_ports[0]['W0_en']) + r'\s*=[^;]+;', original).group()
+                assert '~' + selected in route_def, route_def
+                checks[-1] = ('mutation', route_def, route_def.replace('~' + selected, "1'h1"))
             tag_write = re.search(r'\.W0_en\s*\([^\n]+\)', instance_ports(original, *cache_memories[3][:2])[0][0]).group()
             checks.append(('mutation-way-tag', tag_write, ".W0_en (1'h0)"))
             tag_enable = '(' + way_ports[2]['W0_en'] + ') | (' + way_ports[3]['W0_en'] + ')'
             checks.append(('mutation-way-duplicate', tag_write, '.W0_en (' + tag_enable + ')'))
             if atomic_offer:
                 offer = re.search(r'assign\s+downstream_request_valid\s*=[^;]+;', original).group()
-                checks.append(('mutation-atomic-offer', offer, offer.replace('=', '= (probeState == 0) &', 1)))
+                checks.append(('mutation-atomic-offer', offer, offer.replace('=', '= (probeState == 0) & (', 1).replace(';', ');')))
                 ready = re.search(r'assign\s+upstream_request_ready\s*=[^;]+;', original).group()
-                checks.append(('mutation-atomic-admission', ready, ready.replace('=', '= ~upstream_request_bits_atomic &', 1)))
+                checks.append(('mutation-atomic-admission', ready, ready.replace('=', '= ~upstream_request_bits_atomic & (', 1).replace(';', ');')))
             if manifest['parameters']['dCacheBytes'] > 8192 or atomic_offer or cache_write_events:
                 checks[1:2] = [(f'cover-{i}', before, after) for i in range(ways_cover_count)]
             if manifest['parameters'].get('dCacheWriteback'):
@@ -9912,8 +9961,10 @@ endmodule''', 1)
                            ('mutation-satp-mode', "writeData[63:61] == 3'h4" if manifest['parameters']['virtualAddressBits'] == 48 else "writeData[63:60] == 4'h8", "writeData[63:60] != 4'h0"),
                            ('mutation-satp-asid', re.search(r"satp <= \{[^;]+;", sources[module + '.sv']).group(), "satp <= {4'h8, writeData[59:0]};")]
                 if manifest['parameters']['physicalAddressBits'] != 56:
-                    root = re.search(r"writeData\[43:\d+\] == \d+'h0", sources[module + '.sv']).group()
-                    checks += [('mutation-satp-root', root, "1'h1")]
+                    asid = manifest['parameters'].get('asidBits', 0)
+                    asid_expr = f"{16 - asid}'h0, writeData[{43 + asid}:44]" if asid else "16'h0"
+                    satp_assign = re.search(r"satp <= \{[^;]+;", sources[module + '.sv']).group()
+                    checks += [('mutation-satp-root', satp_assign, f"satp <= {{writeData[63:60], {asid_expr}, writeData[43:0]}};")]
         def napot_mutation(va):
             if manifest['parameters']['virtualAddressBits'] == 48:
                 select = re.search(rf'\? {va}\[15:12\]\s*:\s*memory_response_bits_data\[13:10\]', original).group()
@@ -11709,7 +11760,7 @@ endmodule''', 1)
                 timeout = 300
             if name == 'WfiFrontend' and task == 'prove' and manifest['parameters'].get('branchPredictorEntries'):
                 engine = 'abc pdr'
-            if name in ('SynchronizationBackend', 'WfiBackend') and task == 'prove':
+            if name in ('SynchronizationBackend', 'WfiBackend', 'PipelineBackend') and task == 'prove':
                 timeout = max(timeout, 180)
             if name == 'SynchronizationBackend' and task == 'cover':
                 timeout = max(timeout, 300)
