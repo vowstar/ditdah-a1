@@ -246,8 +246,15 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
         issued = backend + '.issuedPackets_0_decoded_instruction'
         _, recovery = backend_control_signals(backend_src)
         has_late = bool(re.search(r'\blateRedirect\b', backend_src))
+        has_late_lane = bool(re.search(r'\bresLateLane\b', backend_src))
         has_lane1 = bool(re.search(r'\blane1Mispred\b', backend_src))
         has_lane0 = bool(re.search(r'\blane0Mispred\b', backend_src))
+        def late_field(field):
+            if not has_late_lane:
+                return f'{backend}.resultPackets_1_instruction_{field}'
+            if issue_width >= 3:
+                return f'({backend}.resLateLane == 2\'h0 ? {backend}.resultPackets_0_instruction_{field} : ({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{field} : {backend}.resultPackets_1_instruction_{field}))'
+            return f'({backend}.resLateLane == 2\'h0 ? {backend}.resultPackets_0_instruction_{field} : {backend}.resultPackets_1_instruction_{field})'
         def rec_field(field):
             expr = f'{issued}_{field}'
             if issue_width >= 3 and has_lane1 and has_lane0:
@@ -255,9 +262,7 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
             elif issue_width >= 2 and has_lane1 and has_lane0:
                 expr = f'({backend}.lane0Mispred ? {backend}.issuedPackets_0_decoded_instruction_{field} : {backend}.issuedPackets_1_decoded_instruction_{field})'
             if has_late:
-                late_expr = (f'({backend}.resLateLane == 2\'h0 ? {backend}.resultPackets_0_instruction_{field} : ({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{field} : {backend}.resultPackets_1_instruction_{field}))'
-                             if issue_width >= 3 else f'({backend}.resLateLane == 2\'h0 ? {backend}.resultPackets_0_instruction_{field} : {backend}.resultPackets_1_instruction_{field})')
-                expr = f'({backend}.lateRedirect ? {late_expr} : {expr})'
+                expr = f'({backend}.lateRedirect ? {late_field(field)} : {expr})'
             return expr
         rec_cond = f'({backend}.lateRedirect || {backend}.{recovery})' if has_late else f'{backend}.{recovery}'
         rec_pc, rec_tag = rec_field('pc'), rec_field('tag')
@@ -328,12 +333,9 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
         {i2}_instruction, {i2}_predictedTaken, {i2}_predictedPc, {backend}.execution_2_nextPc); end
 '''
             if has_late:
-                def lp_field(f):
-                    return (f'({backend}.resLateLane == 2\'h2 ? {backend}.resultPackets_2_instruction_{f} : {backend}.resultPackets_1_instruction_{f})'
-                            if issue_width >= 3 else f'{backend}.resultPackets_1_instruction_{f}')
                 prediction += f'''    if ({backend}.resultAdvance && {backend}.resLateValid && {backend}.lateBrActive) begin
-      {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {lp_field('pc')}, {lp_field('tag')},
-        {lp_field('instruction')}, {lp_field('predictedTaken')}, ({lp_field('predictedTaken')} ? ({lp_field('pc')} + {backend}.resLateImm) : 64'h0), {backend}.nextPc); end
+      {prefix}$display("BRANCH_RESOLVE %016h %02h %08h %01h %016h %016h", {late_field('pc')}, {late_field('tag')},
+        {late_field('instruction')}, {late_field('predictedTaken')}, ({late_field('predictedTaken')} ? ({late_field('pc')} + {backend}.resLateImm) : 64'h0), {backend}.nextPc); end
 '''
             feedback = f'''    if ({frontend}.prediction_clear) begin {prefix}$display("PREDICT_CLEAR"); end
     else if ({frontend}.prediction_valid) begin

@@ -389,11 +389,22 @@ MULDIV = r'''
       assert(pending == (busy || valid));
       assert(!(busy && valid));
       if (pending) begin
-        assert(age <= (operation[3] ? 32 : 64));
         assert(functionCode == operation[2:0] && wordOperation == operation[3]);
         if (operation[2]) begin
-          if (busy) assert(remaining == (division_limit - age[5:0]));
-          assert(valid == (age == (operation[3] ? 32 : 64)));
+          assert(age <= (operation[3] ? 10 : 18));
+          if (busy) begin
+            assert(divPhase != 0 && remaining <= (operation[3] ? 7 : 15));
+            if (divPhase == 1) begin
+              assert(age == 0);
+              if (operation[3]) assert(divA[63:32] == 0);
+            end else if (divPhase == 2) begin
+              assert(age >= 1 && age + remaining <= (operation[3] ? 8 : 16));
+            end else begin
+              assert(divPhase == 3 && age >= 2 && age <= (operation[3] ? 9 : 17) && remaining == 0);
+            end
+          end else begin
+            assert(valid && divPhase == 0 && age >= 1);
+          end
         end else begin
           assert(output_valid);
           assert(age == 0);
@@ -416,8 +427,8 @@ MULDIV = r'''
       cover(output_valid && !operation[2] && second == 1);
       cover(pending && age > 2 && input_valid && !input_ready);
       cover(completed && input_valid && input_ready);
-      cover(output_valid && operation[2] && age == 64);
-      cover(output_valid && operation[3] && age == 32 && output_bits[31]);
+      cover(output_valid && operation[2] && age == 18);
+      cover(output_valid && operation[3] && age == 10 && output_bits[31]);
       cover(output_valid && operation[2] && second == 0);
     end
   end
@@ -490,6 +501,11 @@ def backend_names(text, source):
             text = re.sub(r'\bissueCount\b', 'issued_layerCapture', text)
     text = re.sub(r'\breceived\b', '(instruction_valid && instruction_ready)', text)
     text = text.replace('commit_output_valid_layerCapture', '_commit_output_valid')
+    for old_sig, new_sig in (('takeInterrupt_layerCapture', 'takeInterrupt'),
+                             ('csr_trapVector_layerCapture', '_csr_trapVector'),
+                             ('csr_interruptCause_layerCapture', '_csr_interruptCause')):
+        if not re.search(rf'\b{old_sig}\b', source) and re.search(rf'\b{new_sig}\b', source):
+            text = text.replace(old_sig, new_sig)
     for module_name, prefix in (('DitDahA1Commit', '_commit_'), ('DitDahA1Lsu', '_lsu_')):
         for _, pins in instance_ports(source, module_name):
             for pin, value in pins.items():
@@ -508,6 +524,35 @@ def backend_names(text, source):
     for name in ('divFire', 'execHasMul', 'lateRedirect', 'resultMulPending'):
         if not re.search(rf'\b(?:wire|reg)\s+(?:\[[^\]]+\]\s+)?{name}\b', source):
             text = re.sub(rf'\b{name}\b', "1'b0", text)
+    ring_decls = []
+    for stage, ring, head in (('instruction', 'instructionRing', 'icHead'), ('decoded', 'decodedRing', 'decHead')):
+        if not re.search(rf'\breg\b[^;]*\b{ring}_0_', source):
+            continue
+        indices = sorted({int(m) for m in re.findall(rf'\b{ring}_(\d+)_', source)})
+        cap = max(indices) + 1
+        has_head = bool(re.search(rf'\breg\s+(?:\[[^\]]+\]\s+)?{head}\b', source))
+        widths = {}
+        for m in re.finditer(r'\breg\s+(\[[^\]]+\])?\s*([^;]+);', source):
+            w = m.group(1) or ''
+            for item in m.group(2).split(','):
+                item = item.strip()
+                if item.startswith(f'{ring}_0_'):
+                    widths[item[len(f'{ring}_0_'):]] = w
+        for lane, field in sorted(set(re.findall(rf'\b{stage}Packets_(\d+)_(\w+)\b', text))):
+            alias = f'{stage}Packets_{lane}_{field}'
+            if field not in widths or re.search(rf'\b(?:wire|reg)\s+(?:\[[^\]]+\]\s+)?{alias}\b', source + '\n' + text):
+                continue
+            w = (widths[field] + ' ') if widths[field] else ''
+            l = int(lane)
+            if has_head and cap > 1:
+                expr = f'{ring}_{(cap - 1 + l) % cap}_{field}'
+                for h in range(cap - 2, -1, -1):
+                    expr = f'({head} == {h} ? {ring}_{(h + l) % cap}_{field} : {expr})'
+            else:
+                expr = f'{ring}_{l}_{field}'
+            ring_decls.append(f'  wire {w}{alias} = {expr};')
+    if ring_decls:
+        text = '\n'.join(ring_decls) + '\n' + text
     return text
 
 
@@ -821,6 +866,11 @@ def pipeline_case(source, parameters):
     for stage in stages:
         stage_max = ic_cap if stage == 'instruction' else width
         body += f'  always @(posedge clock) if (!reset) assert({stage}Count <= {stage_max});\n'
+        if stage == 'instruction' and re.search(r'\breg\s+(?:\[[^\]]+\]\s+)?icHead\b', source):
+            ic_sum = f'({{2\'b0, icHead}} + {{1\'b0, instructionCount}})'
+            body += f'  always @(posedge clock) if (!reset) assert(icHead < {ic_cap} && icTail < {ic_cap} && ({ic_sum} >= {ic_cap} ? {ic_sum} - {ic_cap} : {ic_sum}) == {{2\'b0, icTail}});\n'
+        if stage == 'decoded' and re.search(r'\breg\s+(?:\[[^\]]+\]\s+)?decHead\b', source):
+            body += f'  always @(posedge clock) if (!reset) assert(decHead < {width});\n'
         if stage in ('issued', 'result', 'memory', 'commit'):
             for lane in range(width):
                 fault = f'{stage}Packets_{lane}_' + ('decoded_' if stage == 'issued' else '') + 'instruction_fault'
@@ -928,9 +978,10 @@ def pipeline_case(source, parameters):
                         mul_bit = f'{p}_functionCode[2]' if parameters.get('enableC') else f'{p}_instruction_instruction[14]'
                         exec_mul = (('isMulDecoded' if re.search(r'\bisMulDecoded\b', source) else 'execHasMul') if previous == 0 else f'({p}_operation == 14 && !{mul_bit})') if parameters.get('enableM', True) else "1'b0"
                         exec_late = (f'(issLateValid && issLateLane == {previous})' if re.search(r'\bissLateLane\b', source) else 'issLateValid') if enable_late and previous > 0 else "1'b0"
-                        exec_mem = ('(ep_load || _execute_output_bits_store)' if re.search(r'\bep_load\b', source) else '(_execute_output_bits_load || _execute_output_bits_store)') if previous == 0 else (f'execLane{previous}Mem' if re.search(rf'\bexecLane{previous}Mem\b', source) else f'selLane{previous}Mem')
-                        exec_fault = '_execute_output_bits_instruction_fault' if previous == 0 else f'{p}_instruction_fault'
-                        ready = f'_execute_output_valid && !{exec_fault} && !{exec_mem} && !{exec_mul} && !{exec_late}'
+                        simple_ops = ' || '.join(f'{p}_operation == {op}' for op in ((1, 2, 3, 4, 21, 22, 23, 24) + ((6,) if parameters.get('enableC') else ())))
+                        exec_flt = f' && !{p}_floating' if parameters.get('floatingPointBits') else ''
+                        exec_slow = f' && !{p}_exCtrl[24]' if (parameters.get('enableZbb') or parameters.get('enableZbc')) and re.search(rf'\b{p}_exCtrl\b', source) else ''
+                        ready = f'_execute_output_valid && !{p}_instruction_fault && !{p}_serializing && ({simple_ops}){exec_flt}{exec_slow} && !{exec_mul} && !{exec_late}'
                         value = ('ep_value' if re.search(r'\bep_value\b', source) else '_execute_output_bits_value') if previous == 0 else f'pipeline_execution_{previous}'
                         if previous == 0 and parameters.get('floatingPointBits'):
                             value = f"isFloating ? ({instance_ports(source, 'DitDahA1Fpu')[0][1]['output_bits_value']}) : ({value})"
@@ -3037,6 +3088,7 @@ def synchronization_case(parameters):
       if (sync_bus_owned) assert(sync_sent && !sync_replied);
       if (data_request_valid) assert(sync_memory_owned && !sync_sent && !sync_replied);
       if (memoryPending) assert(sync_memory_owned);
+      SINGLE_PENDING_INVARIANT
       if (sync_memory_retired && sync_memory_owned) begin
         assert(!sync_bus_owned && (!sync_sent || sync_replied));
         assert(commitPacket_instruction_pc == sync_memory_pc && commitPacket_instruction_tag == sync_memory_tag);
@@ -3185,7 +3237,9 @@ def synchronization_case(parameters):
         {p}_serializing && !{p}_usesRs1 && !{p}_usesRs2 && !{p}_writesRd);
   end
 '''
-    return ('SynchronizationBackend', body, '| _commit_output_bits_fenceI', "| 1'h0 & _commit_output_bits_fenceI")
+    return ('SynchronizationBackend', body.replace('SINGLE_PENDING_INVARIANT',
+        'if (memoryValid && (memoryPacket_load || memoryPacket_store) && !memoryPacket_instruction_fault) assert(memoryPending);'
+        if parameters.get('loadQueueEntries', 1) == 1 else ''), '| _commit_output_bits_fenceI', "| 1'h0 & _commit_output_bits_fenceI")
 
 
 def wfi_cases(parameters):
@@ -4534,6 +4588,7 @@ def integer_cases(parameters):
   wire [63:0] i_a = input_bits_operand1, i_b = input_bits_operand2, i_imm = input_bits_decoded_immediate;
   wire i_small = i_op == 23 || i_op == 24;
   wire i_immediate = i_op == 21 || i_op == 23;
+  wire i_compressed = I_COMPRESSED;
   wire [63:0] i_rhs = i_immediate ? i_imm : i_b;
   wire [5:0] i_shift = i_small ? {1'b0, i_rhs[4:0]} : i_rhs[5:0];
   wire signed [63:0] i_signed_a = i_small ? {{32{i_a[31]}}, i_a[31:0]} : i_a;
@@ -4544,6 +4599,7 @@ def integer_cases(parameters):
   wire [63:0] i_sequential = input_bits_decoded_instruction_pc + input_bits_decoded_instruction_length;
   wire [63:0] i_csr_source = i_function[2] ? {59'd0, i_word[19:15]} : i_a;
   always @* begin
+    assume(!i_immediate || i_compressed || i_imm[5:0] == i_word[25:20]);
     case (i_function)
       0: i_result = !i_immediate && i_word[30] ? i_a - i_rhs : i_a + i_rhs;
       1: i_result = i_a << i_shift;
@@ -4621,6 +4677,7 @@ def integer_cases(parameters):
     if parameters.get('enableUserMode'):
         execute = execute.replace('i_sequential && output_bits_instruction_fault == input_bits_decoded_instruction_fault',
                                   'i_sequential && output_bits_instruction_fault == (input_bits_decoded_instruction_fault || (i_wfi && !wfiLegal))')
+    execute = execute.replace('I_COMPRESSED', 'input_bits_decoded_instruction_length == 3\'d2' if parameters.get('enableC') else "1'b0")
     if parameters.get('enableC'):
         execute = execute.replace('i_target[1:0] != 0', 'i_target[0] != 0')
     extended = dict(BITMANIP_ENCODINGS, **{name: entry for name, entry in SCALAR_ENCODINGS.items() if entry[0] == 'Zicond'})
@@ -4638,7 +4695,7 @@ def integer_cases(parameters):
         decode = decode.replace('output_bits_rs1 == i_word[19:15]', f'output_bits_rs1 == ({mop} ? 0 : i_word[19:15])')
     decode = decode.replace('    if (i_checked) begin', classification + '    if (i_checked) begin')
     if excluded:
-        execute = execute.replace('if (i_op >= 21', 'if (!(' + ' || '.join(excluded) + ') && i_op >= 21')
+        execute = execute.replace('if (i_op >= 21', 'if (input_bits_decoded_exCtrl == 0 && !(' + ' || '.join(excluded) + ') && i_op >= 21')
     if parameters.get('floatingPointBits'):
         decode += "  always @* if (i_opcode == 7'h73 || i_opcode == 7'h0f) assert(!output_bits_floating);\n"
     return [('IntegerDecode', decode, 'assign output_bits_usesRs1 =', "assign output_bits_usesRs1 = 1'h0 &"),
@@ -5814,15 +5871,17 @@ def local_interrupt_case(parameters):
   wire local_access = !memory_request_bits_fetch && !memory_request_bits_atomic;
   wire local_word = memory_request_bits_size == 2 && (!memory_request_bits_write || memory_request_bits_mask == 15);
   wire local_double = memory_request_bits_size == 3 && (!memory_request_bits_write || memory_request_bits_mask == 255);
+  wire local_timer = (local_word && memory_request_bits_address[1:0] == 2'h0) || (local_double && memory_request_bits_address[2:0] == 3'h0);
 '''
     for hart in range(count):
         body += f'  reg local_software_{hart};\n  reg [63:0] local_compare_{hart};\n'
     body += '  always @* begin\n    local_legal = 0; local_read = 0;\n'
     for hart in range(count):
-        for offset, width, value in ((4 * hart, 'local_word', f"{{63'd0, local_software_{hart}}}"),
-                                     (0x4000 + 8 * hart, 'local_double', f'local_compare_{hart}')):
-            body += f"    if (memory_request_bits_address == 64'h{base + offset:x} && {width}) begin local_legal = local_access; local_read = {value}; end\n"
-    body += f"    if (memory_request_bits_address == 64'h{base + 0xbff8:x} && local_double) begin local_legal = local_access; local_read = local_time; end\n"
+        body += f"    if (memory_request_bits_address == 64'h{base + 4 * hart:x} && local_word) begin local_legal = local_access; local_read = {{63'd0, local_software_{hart}}}; end\n"
+        cmp_word = f"(local_word ? {{32'd0, memory_request_bits_address[2] ? local_compare_{hart}[63:32] : local_compare_{hart}[31:0]}} : local_compare_{hart})"
+        body += f"    if (memory_request_bits_address[63:3] == 61'h{(base + 0x4000 + 8 * hart) >> 3:x} && local_timer) begin local_legal = local_access; local_read = {cmp_word}; end\n"
+    time_word = "(local_word ? {32'd0, memory_request_bits_address[2] ? local_time[63:32] : local_time[31:0]} : local_time)"
+    body += f"    if (memory_request_bits_address[63:3] == 61'h{(base + 0xbff8) >> 3:x} && local_timer) begin local_legal = local_access; local_read = {time_word}; end\n"
     body += r'''  end
   always @(posedge clock) begin
     local_past <= 1;
@@ -5847,10 +5906,12 @@ def local_interrupt_case(parameters):
         local_data <= local_legal && !memory_request_bits_write ? local_read : 0;
         if (local_legal && memory_request_bits_write) begin
 '''
+    def timer_write(reg):
+        return f"(local_word ? (memory_request_bits_address[2] ? {{memory_request_bits_data[31:0], {reg}[31:0]}} : {{{reg}[63:32], memory_request_bits_data[31:0]}}) : memory_request_bits_data)"
     for hart in range(count):
         body += f"          if (memory_request_bits_address == 64'h{base + 4 * hart:x}) local_software_{hart} <= memory_request_bits_data[0];\n"
-        body += f"          if (memory_request_bits_address == 64'h{base + 0x4000 + 8 * hart:x}) local_compare_{hart} <= memory_request_bits_data;\n"
-    body += f"          if (memory_request_bits_address == 64'h{base + 0xbff8:x}) local_time <= memory_request_bits_data;\n"
+        body += f"          if (memory_request_bits_address[63:3] == 61'h{(base + 0x4000 + 8 * hart) >> 3:x}) local_compare_{hart} <= {timer_write(f'local_compare_{hart}')};\n"
+    body += f"          if (memory_request_bits_address[63:3] == 61'h{(base + 0xbff8) >> 3:x}) local_time <= {timer_write('local_time')};\n"
     body += '        end\n      end\n'
     for hart in range(count):
         compare = 'compare' if hart == 0 else f'compare_{hart - 1}'
@@ -6788,7 +6849,7 @@ def data_cache_case(parameters):
       end
       assert(state <= {5 if data_line else 4} && cache_owned == (state != 0) && cache_bus == (state == 3 || state == 5));
       assert(cache_finished == (state == 4));
-      assert(upstream_response_valid == (cache_finished || cache_sample));
+      assert(upstream_response_valid == (cache_finished || cache_sample || cache_publish));
       if (cache_owned && cache_retried) assert(cache_eligible && !cache_store);
       if (cache_owned) begin
         assert(request_cacheOperation == 0);
@@ -6846,7 +6907,7 @@ def data_cache_case(parameters):
             cache_expanded <= 0; cache_sent <= 0; cache_retried <= 1;
           end else begin
             cache_finished <= 1;
-            cache_result <= cache_expanded ? cache_fill_data : downstream_response_bits_data;
+            cache_result <= (request_write && !request_atomic) ? 64'h0 : (cache_expanded ? cache_fill_data : downstream_response_bits_data);
             cache_fault <= cache_error;
           end
         end
@@ -6863,10 +6924,11 @@ def data_cache_case(parameters):
         assert(CACHE_WRITE_DATA == (cache_store_write ? cache_store_data : downstream_response_bits_data));
       end
       if (upstream_response_valid) begin
-        assert(cache_owned && (cache_finished || cache_sample) && !cache_bus && !downstream_request_valid);
+        assert(cache_owned && (cache_finished || cache_sample || cache_publish) && (!cache_bus || cache_publish) && !downstream_request_valid);
         assert(upstream_response_bits_last);
-        assert(upstream_response_bits_tag == cache_tag && upstream_response_bits_fault == (cache_sample ? 0 : cache_fault));
-        if (cache_sample || !cache_fault) assert(upstream_response_bits_data == (cache_sample ? cache_hit_data : cache_result));
+        assert(upstream_response_bits_tag == cache_tag && upstream_response_bits_fault == ((cache_sample || cache_publish) ? 0 : cache_fault));
+        if (cache_sample || cache_publish || !cache_fault)
+          assert(upstream_response_bits_data == (cache_sample ? cache_hit_data : cache_publish ? (cache_beats == cache_address[5:3] ? cache_fill_data : cache_line_result) : cache_result));
         if (upstream_response_ready) begin cache_owned <= 0; cache_finished <= 0; end
       end
       if (cache_accept) begin
@@ -6956,15 +7018,26 @@ def coherence_case(parameters):
     done = vector([f'(probe_{h}_response_valid && probe_{h}_response_ready && probe_{h}_response_bits_last)' for h in range(count)])
     dirty = vector([f'(cc_needed[{h}] && cc_issued[{h}] && !cc_done[{h}] && probe_{h}_response_valid && probe_{h}_response_bits_mask != 0)' for h in range(count)])
     choice = ''.join(f'cc_dirty[{h}] ? 4\'d{h} : ' for h in range(count)) + "4'd0"
+    saved_suffixes = tuple('' if i == 0 else f'_{i-1}' for i in range(8))
+    saved_choice = ''.join(f'cc_saved_mask[{i}] != 0 ? 3\'d{i} : ' for i in range(7)) + "3'd7"
+    saved_any = ' || '.join(f'cc_saved_mask[{i}] != 0' for i in range(8))
     body = memory_case(parameters)[1].split('  always @(posedge clock) begin', 1)[0] + f'''
   reg cc_past = 0, cc_owned, cc_accepted, cc_coherent, cc_synthetic, cc_fault;
   reg cc_bus, cc_bus_writeback, cc_writeback, cc_retried, cc_poisoned;
+  reg cc_ready_fwd, cc_aborted, cc_abort, cc_recovering;
+  reg [1:0] cc_retries;
+  reg [57:0] cc_saved_base;
+  reg [63:0] cc_saved_data [0:7];
+  reg [7:0] cc_saved_mask [0:7];
+  reg [2:0] cc_saved_word;
   reg [{count-1}:0] cc_needed, cc_issued, cc_done;
   reg [161:0] cc_request;
   reg [63:0] cc_address;
   reg [7:0] cc_tag;
   reg [3:0] cc_owner, cc_writeback_owner;
   reg cc_invalidate;
+  wire cc_saved_any = {saved_any};
+  wire [2:0] cc_saved_choice = {saved_choice};
   wire cc_authorized = {wb} && upstream_request_bits_cacheOperation == 2 ? ({release_ranges or '0'}) : ({ranges or '0'}) && m_allowed;
   wire cc_invalid = upstream_request_bits_cacheOperation != 0 &&
     (!{wb} || upstream_request_bits_cacheOperation == 3 || upstream_request_bits_atomic || upstream_request_bits_fetch ||
@@ -6976,6 +7049,7 @@ def coherence_case(parameters):
   wire cc_reply = downstream_response_valid && downstream_response_ready;
   wire cc_end = upstream_response_valid && upstream_response_ready && upstream_response_bits_last;
   wire cc_error = cc_poisoned || downstream_response_bits_fault || downstream_response_bits_tag != cc_tag || !downstream_response_bits_last;
+  wire cc_exhausted = cc_retries == 2'd2;
   wire [{count-1}:0] cc_sent_now = {sent};
   wire [{count-1}:0] cc_done_now = {done};
   wire [{count-1}:0] cc_dirty = {dirty};
@@ -6984,14 +7058,22 @@ def coherence_case(parameters):
     for field, width in (('data', 64), ('mask', 8), ('word', 3), ('last', 1)):
         select = ''.join(f'cc_writeback_owner == {h} ? probe_{h}_response_bits_{field} : ' for h in range(count - 1)) + f'probe_{count-1}_response_bits_{field}'
         body += f'  wire [{width-1}:0] cc_frame_{field} = {select};\n'
+    saved_reset = ' '.join(f'cc_saved_mask[{i}] <= 0;' for i in range(8))
+    saved_checks = '\n      '.join(
+        f'assert(savedMask{suf} == cc_saved_mask[{i}]); if (cc_saved_mask[{i}] != 0) assert(savedData{suf} == cc_saved_data[{i}]);'
+        for i, suf in enumerate(saved_suffixes)
+    )
     body += f'''
   always @(posedge clock) begin
     cc_past <= 1;
     if (!cc_past) assume(reset); else assume(!reset);
     if (reset) begin
       cc_owned <= 0; cc_accepted <= 0; cc_bus <= 0; cc_writeback <= 0;
+      cc_ready_fwd <= 0; cc_aborted <= 0; cc_abort <= 0; cc_recovering <= 0;
+      cc_retries <= 0;
       cc_needed <= 0; cc_issued <= 0; cc_done <= 0; cc_retried <= 0;
       cc_poisoned <= 0;
+      {saved_reset}
     end
     else begin
       if ($past(!reset && upstream_request_valid && !upstream_request_ready)) begin
@@ -7001,34 +7083,57 @@ def coherence_case(parameters):
       if ($past(!reset && downstream_response_valid && !downstream_response_ready)) begin
         assume(downstream_response_valid); assume($stable({{downstream_response_bits_data, downstream_response_bits_fault, downstream_response_bits_tag, downstream_response_bits_last}}));
       end
-      assert(state <= 6 && cc_owned == (state != 0) && cc_accepted == (state == 5 || state == 6));
+      assert(state <= 7 && cc_owned == (state != 0) && cc_accepted == (state == 5 || state == 6));
+      assert(cc_ready_fwd == (state == 4) && cc_aborted == (state == 7));
       assert(cc_bus == (state == 3 || state == 6));
       assert(cc_writeback == (state == 2 || state == 3));
+      assert(retries == cc_retries && cc_retries <= 2'd2 && abort == cc_abort && recovering == cc_recovering);
+      {saved_checks}
+      if (cc_saved_any) assert(savedBase == cc_saved_base);
+      if (!cc_owned) begin
+        cc_retries <= 0; cc_abort <= 0; cc_recovering <= 0;
+      end
       if (cc_owned && !cc_accepted) begin
         assert(upstream_request_valid && {payload('upstream_request')} == cc_request && hartId == cc_owner);
         assert(cc_coherent && cc_input_coherent && !cc_invalid && cc_synthetic == (upstream_request_bits_cacheOperation != 0));
         assert(cc_address == upstream_request_bits_address && cc_tag == upstream_request_bits_tag);
-        assert(cc_needed == {targets});
+        assert(cc_needed == (cc_recovering ? 0 : {targets}));
         assert(cc_invalidate == (upstream_request_bits_write || upstream_request_bits_atomic || upstream_request_bits_cacheOperation == 2));
       end
       if (cc_owned && cc_coherent) begin
         assert(pending == (cc_needed & ~cc_done) && sent == cc_issued);
         assert((cc_issued & ~cc_needed) == 0 && (cc_done & ~cc_issued) == 0);
         assert(tag == cc_tag);
-        assert(!cc_fault);
-        if (!cc_writeback) assert(!fault);
-        if (cc_accepted) assert(cc_needed == cc_done);
+        if (!cc_accepted) assert(!cc_fault && fault == cc_poisoned);
+        if (!cc_writeback && !cc_accepted && !cc_abort && !cc_aborted) assert(!fault);
+        if (cc_accepted || cc_ready_fwd || cc_aborted) assert(cc_needed == cc_done);
         cc_issued <= cc_issued | cc_sent_now;
         cc_done <= cc_done | cc_done_now;
         if (cc_needed != cc_done) assert(!upstream_request_ready && !upstream_response_valid);
       end
-      if (cc_owned && !cc_accepted && !cc_writeback && |cc_dirty) begin
-        cc_writeback <= 1; cc_writeback_owner <= cc_choice; cc_poisoned <= 0;
+      if (cc_owned && !cc_accepted && !cc_writeback && !cc_ready_fwd && !cc_aborted) begin
+        if (cc_recovering) begin
+          if (cc_saved_any) begin
+            cc_writeback <= 1; cc_saved_word <= cc_saved_choice;
+          end else begin
+            cc_owned <= 0; cc_coherent <= 0;
+          end
+        end else if (cc_needed == cc_done) begin
+          if (cc_abort) cc_aborted <= 1;
+          else cc_ready_fwd <= 1;
+        end else if (|cc_dirty) begin
+          cc_writeback <= 1; cc_writeback_owner <= cc_choice;
+        end
       end
       if (cc_writeback) begin
-        assert(cc_owned && cc_coherent && !cc_accepted && {'cc_writeback_owner == 0' if count == 1 else f"selected == ({count}'d1 << cc_writeback_owner)"});
+        assert(cc_owned && cc_coherent && !cc_accepted && !cc_ready_fwd && !cc_aborted);
         assert(fault == cc_poisoned);
-        assert(cc_writeback_owner < {count} && cc_dirty[cc_writeback_owner] && cc_frame_mask != 0);
+        if (cc_recovering) begin
+          assert(savedWord == cc_saved_word && cc_saved_mask[cc_saved_word] != 0);
+        end else begin
+          assert(selected == ({count}'d1 << cc_writeback_owner));
+          assert(cc_writeback_owner < {count} && cc_dirty[cc_writeback_owner] && cc_frame_mask != 0);
+        end
       end
       if (cc_bus) assert(cc_bus_writeback == cc_writeback);
       if (downstream_request_valid) begin
@@ -7036,11 +7141,16 @@ def coherence_case(parameters):
         if (cc_writeback) begin
           assert(downstream_request_bits_write && downstream_request_bits_privileged && !downstream_request_bits_fetch && !downstream_request_bits_atomic);
           assert(downstream_request_bits_size == 3 && downstream_request_bits_refillSize == 0);
-          assert(downstream_request_bits_address == ((cc_address & ~64'd63) | (64'd8 * cc_frame_word)));
-          assert(downstream_request_bits_data == cc_frame_data && downstream_request_bits_mask == cc_frame_mask && downstream_request_bits_tag == cc_tag);
+          if (cc_recovering) begin
+            assert(downstream_request_bits_address == {{cc_saved_base, cc_saved_word, 3'd0}});
+            assert(downstream_request_bits_data == cc_saved_data[cc_saved_word] && downstream_request_bits_mask == cc_saved_mask[cc_saved_word] && downstream_request_bits_tag == cc_tag);
+          end else begin
+            assert(downstream_request_bits_address == ((cc_address & ~64'd63) | (64'd8 * cc_frame_word)));
+            assert(downstream_request_bits_data == cc_frame_data && downstream_request_bits_mask == cc_frame_mask && downstream_request_bits_tag == cc_tag);
+          end
           assert(!upstream_request_ready);
         end else begin
-          assert(!cc_owned || (!cc_accepted && !cc_synthetic && cc_needed == cc_done));
+          assert(!cc_owned || (cc_ready_fwd && !cc_synthetic && cc_needed == cc_done));
           assert({payload('downstream_request')} == {payload('upstream_request')});
         end
       end
@@ -7055,8 +7165,20 @@ def coherence_case(parameters):
         if (cc_bus_writeback) begin
           cc_poisoned <= cc_error;
           if (downstream_response_bits_last) begin
-            if (cc_error) cc_retried <= 1;
-            else cc_writeback <= 0;
+            if (cc_error && !cc_exhausted) begin
+              cc_retried <= 1; cc_retries <= cc_retries + 2'd1;
+            end else begin
+              cc_retries <= 0; cc_writeback <= 0;
+              if (cc_recovering) begin
+                if (cc_error) cc_aborted <= 1;
+                else cc_saved_mask[cc_saved_word] <= 0;
+              end else if (cc_error) begin
+                cc_abort <= 1;
+                cc_saved_base <= cc_address[63:6];
+                cc_saved_data[cc_frame_word] <= cc_frame_data;
+                cc_saved_mask[cc_frame_word] <= cc_frame_mask;
+              end
+            end
           end
         end
       end
@@ -7070,17 +7192,19 @@ def coherence_case(parameters):
           {{downstream_response_bits_data, downstream_response_bits_fault, downstream_response_bits_tag, downstream_response_bits_last}});
       end
       if (cc_start || (!cc_owned && cc_accept)) begin
-        cc_owned <= 1; cc_coherent <= cc_start; cc_accepted <= 0;
+        cc_owned <= 1; cc_coherent <= cc_start; cc_accepted <= 0; cc_ready_fwd <= 0; cc_aborted <= 0;
         cc_request <= {payload('upstream_request')}; cc_owner <= hartId;
         cc_address <= upstream_request_bits_address; cc_tag <= upstream_request_bits_tag;
         cc_synthetic <= cc_invalid || upstream_request_bits_cacheOperation != 0;
         cc_fault <= cc_invalid;
         cc_invalidate <= upstream_request_bits_write || upstream_request_bits_atomic || upstream_request_bits_cacheOperation == 2;
-        cc_needed <= cc_start ? {targets} : 0; cc_issued <= 0; cc_done <= 0; cc_retried <= 0; cc_poisoned <= 0;
+        cc_needed <= (cc_start && !cc_saved_any) ? {targets} : 0; cc_issued <= 0; cc_done <= 0; cc_retried <= 0; cc_poisoned <= 0;
+        cc_recovering <= cc_start && cc_saved_any;
       end
       if (cc_accept) begin
-        assert(!cc_accepted && (!cc_owned || cc_needed == cc_done));
-        cc_accepted <= 1;
+        assert(!cc_accepted && (!cc_owned || ((cc_ready_fwd || cc_aborted) && cc_needed == cc_done)));
+        cc_accepted <= 1; cc_ready_fwd <= 0;
+        if (cc_aborted) begin cc_aborted <= 0; cc_synthetic <= 1; cc_fault <= 1; end
       end
       if (cc_end) begin cc_owned <= 0; cc_accepted <= 0; end
       if ($past(!reset && downstream_request_valid && !downstream_request_ready)) begin
@@ -7097,13 +7221,13 @@ def coherence_case(parameters):
       if ($past(!reset && probe_{hart}_response_valid && !probe_{hart}_response_ready)) begin
         assume(probe_{hart}_response_valid && $stable({{probe_{hart}_response_bits_data, probe_{hart}_response_bits_mask, probe_{hart}_response_bits_word, probe_{hart}_response_bits_last}}));
       end
-      assert(probe_{hart}_request_valid == (cc_owned && cc_coherent && !cc_accepted && cc_needed[{hart}] && !cc_issued[{hart}]));
+      assert(probe_{hart}_request_valid == (cc_owned && cc_coherent && !cc_accepted && !cc_ready_fwd && !cc_aborted && cc_needed[{hart}] && !cc_issued[{hart}]));
       if (probe_{hart}_request_valid) begin
         assert(probe_{hart}_request_bits_address == (cc_address & ~64'd63) && probe_{hart}_request_bits_invalidate == cc_invalidate);
       end
       if (probe_{hart}_response_valid) assert(probe_{hart}_response_ready == (cc_owned && cc_coherent && cc_issued[{hart}] && !cc_done[{hart}] &&
-        ((!cc_writeback && probe_{hart}_response_bits_mask == 0) ||
-         (cc_bus && cc_bus_writeback && cc_writeback_owner == {hart} && downstream_response_valid && !cc_error))));
+        ((!cc_writeback && !cc_ready_fwd && !cc_aborted && probe_{hart}_response_bits_mask == 0) ||
+         (cc_bus && cc_bus_writeback && !cc_recovering && cc_writeback_owner == {hart} && downstream_response_valid && downstream_response_bits_last && (!cc_error || cc_exhausted)))));
       if ($past(!reset && probe_{hart}_request_valid && !probe_{hart}_request_ready)) begin
         assert(probe_{hart}_request_valid && $stable({{probe_{hart}_request_bits_address, probe_{hart}_request_bits_invalidate}}));
       end
@@ -7898,7 +8022,8 @@ def read_schedule_case(depth):
   wire waiting_slot = schedule_state[watched_slot] == 1 || schedule_state[watched_slot] == 2;
   wire own_grant = schedule_state[watched_slot] == 2 && ar_valid && ar_ready;
   wire [{depth-1}:0] schedule_allowed = {{{', '.join(f'rq_dut_permission_{n}' for n in reversed(range(depth)))}}};
-  wire [{depth.bit_length()}:0] distance = watched_slot >= addressNext ? watched_slot - addressNext : {depth} + watched_slot - addressNext;
+  wire [{(depth-1).bit_length()-1}:0] schedule_next = addressSlot == {depth-1} ? 0 : addressSlot + 1;
+  wire [{depth.bit_length()}:0] distance = watched_slot >= schedule_next ? watched_slot - schedule_next : {depth} + watched_slot - schedule_next;
   integer selected_slot, selected_distance, active_slot;
   wire [{depth.bit_length()}:0] following = active_slot == {depth-1} ? 0 : active_slot + 1;
   wire [{depth.bit_length()}:0] remaining = watched_slot >= following ? watched_slot - following : {depth} + watched_slot - following;
@@ -7906,8 +8031,8 @@ def read_schedule_case(depth):
     selected_slot = 0; selected_distance = {depth}; active_slot = 0;
     for (integer n = 0; n < {depth}; n++) begin
       if (schedule_state[n] == 2) active_slot = n;
-      if (schedule_state[n] == 1 && ((n >= addressNext ? n - addressNext : {depth} + n - addressNext) < selected_distance)) begin
-        selected_slot = n; selected_distance = n >= addressNext ? n - addressNext : {depth} + n - addressNext;
+      if (schedule_state[n] == 1 && ((n >= schedule_next ? n - schedule_next : {depth} + n - schedule_next) < selected_distance)) begin
+        selected_slot = n; selected_distance = n >= schedule_next ? n - schedule_next : {depth} + n - schedule_next;
       end
     end
   end
@@ -7918,13 +8043,14 @@ def read_schedule_case(depth):
     if (reset || !waiting_slot || own_grant) bypassed <= 0;
     else if (ar_valid && ar_ready) bypassed <= bypassed + 1;
     if (!reset) begin
-      assert(addressNext < {depth});
+      assert(addressSlot < {depth} && schedule_next < {depth});
       assert($onehot0({{{', '.join(f'state{suffix} == 2' for suffix in suffixes)}}}));
+      if (ar_valid) assert(schedule_state[addressSlot] == 2);
       if (schedule_past && !poisoned && $past(!reset && !poisoned && !ar_valid && selected_distance < {depth} && schedule_allowed[selected_slot]))
         assert(schedule_state[$past(selected_slot)] == 2);
       assert(bypassed < {depth});
-      if (waiting_slot) assert(bypassed + distance < {depth});
-      if (waiting_slot && ar_valid && schedule_state[watched_slot] != 2) assert(bypassed + remaining < {depth-1});
+      if (schedule_state[watched_slot] == 1) assert(bypassed + distance < {depth});
+      if (schedule_state[watched_slot] == 1 && ar_valid) assert(bypassed + remaining < {depth-1});
       cover(own_grant && watched_slot == {depth-1} && bypassed == {depth-1});
     end
   end
@@ -7990,6 +8116,7 @@ def read_queue_case(parameters):
         body += f'''  wire rq_permission_{slot} = {permission(suffix)};
   wire [63:0] rq_word_{slot} = READ_QUEUE_DATA_{slot};
   wire rq_take_{slot} = rq_owned[{slot}] && rq_count[{slot}] != 0 && ({ready});
+  wire rq_is_allowed_{slot} = rq_checked[{slot}] ? rq_allowed[{slot}] : rq_permission_{slot};
 '''
     for port in range(2 * harts):
         body += f'  wire rq_accept_{port} = ports_{port}_request_valid && ports_{port}_request_ready;\n'
@@ -8050,15 +8177,19 @@ def read_queue_case(parameters):
         if (!rq_permission_{n}) begin rq_count[{n}] <= 1; rq_terminal[{n}] <= 1; rq_fault[{n}] <= 1; rq_data[{n}] <= 0; end
       end
       if (ar_valid && ar_bits_id == {n} && rq_owned[{n}]) begin
-        assert(rq_checked[{n}] && rq_allowed[{n}] && !rq_sent[{n}] && !rq_terminal[{n}]);
+        assert(state{suffix} == 2 && rq_is_allowed_{n} && !rq_sent[{n}] && !rq_terminal[{n}]);
         assert(ar_bits_len == (rq_line[{n}] ? {beats-1} : 0));
         assert(ar_bits_size == (rq_line[{n}] ? {lane_bits} : rq_size[{n}]));
         assert(ar_bits_prot == {{rq_fetch[{n}], 1'b0, rq_privileged[{n}]}});
         if (rq_bit < {parameters['physicalAddressBits']}) assert(ar_bits_addr[rq_bit] == rq_address[{n}]);
         if (ar_ready) rq_sent[{n}] <= 1;
       end
+      if (rq_take_{n}) begin
+        rq_count[{n}] <= rq_count[{n}] - 1; rq_data[{n}] <= rq_data[{n}] >> 1;
+        if (rq_terminal[{n}] && rq_count[{n}] == 1) rq_owned[{n}] <= 0;
+      end
       if (r_valid && r_ready && rq_matches[{n}]) begin
-        assert(rq_count[{n}] == 0);
+        assert(rq_count[{n}] == 0 || (rq_line[{n}] && !rq_terminal[{n}] && rq_beats[{n}] < {beats} && rq_count[{n}] == 1 && rq_take_{n}));
         rq_terminal[{n}] <= r_bits_last;
         rq_fault[{n}] <= rq_fault[{n}] || rq_poison || r_bits_resp != 0 ||
           (rq_line[{n}] ? r_bits_last != (rq_beats[{n}] == {beats-1}) : !r_bits_last);
@@ -8069,10 +8200,6 @@ def read_queue_case(parameters):
           rq_count[{n}] <= 1;
           rq_data[{n}] <= !rq_line[{n}] && rq_size[{n}] <= 3 && rq_bit < (7'd8 << rq_size[{n}]) && rq_offset[{n}] * 8 + rq_bit < {width} && r_bits_data[rq_offset[{n}] * 8 + rq_bit];
         end
-      end
-      if (rq_take_{n}) begin
-        rq_count[{n}] <= rq_count[{n}] - 1; rq_data[{n}] <= rq_data[{n}] >> 1;
-        if (rq_terminal[{n}] && rq_count[{n}] == 1) rq_owned[{n}] <= 0;
       end
 '''
         for port in range(2 * harts):
@@ -8090,15 +8217,15 @@ def read_queue_case(parameters):
         state, owner = 'state' + suffix, 'owner' + suffix
         body += f'''      assert(rq_owned[{n}] == ({state} != 0));
       if (rq_owned[{n}]) begin
-        if ({state} != 1) assert(rq_checked[{n}]);
-        assert(rq_sent[{n}] == ({state} >= 3 && ({state} != 4 || rq_allowed[{n}])));
+        if ({state} != 1 && {state} != 2) assert(rq_checked[{n}]);
+        assert(rq_sent[{n}] == ({state} >= 3 && ({state} != 4 || rq_is_allowed_{n})));
         assert(rq_owner[{n}] < {2*harts} && {owner} == rq_owner[{n}]);
         {f'assert(request_tag{suffix} == rq_tag[{n}]);' if dual else ''}
         assert(request_size{suffix} == rq_size[{n}] && request_fetch{suffix} == rq_fetch[{n}] && request_write{suffix} == rq_write[{n}] && request_atomic{suffix} == rq_atomic[{n}]);
         assert(request_address{suffix}[rq_bit] == rq_address[{n}] && request_address{suffix}[{lane_bits-1}:0] == rq_offset[{n}] && request_tag{suffix} == rq_tag[{n}]);
         assert(rq_line[{n}] == (!rq_write[{n}] && !rq_atomic[{n}] && rq_size[{n}] == 6 && (rq_fetch[{n}] ? {instruction_line} : {data_line})));
         if (rq_checked[{n}]) assert(rq_permission_{n} == rq_allowed[{n}]);
-        if ({state} >= 2 && {state} != 4) assert(rq_allowed[{n}] && rq_checked[{n}]);
+        if ({state} >= 2 && {state} != 4) assert(rq_is_allowed_{n});
         assert(fault{suffix} == rq_fault[{n}]);
         if ({state} == 1 || {state} == 2 || {state} == 3 || {state} == 6) assert(rq_count[{n}] == 0);
         if ({state} == 3 || {state} == 6) assert(rq_waiting[{n}]);
@@ -8225,6 +8352,7 @@ def partition_engine(name, mode, engine, bitwuzla):
         ('BitManipExecute', 'prove'),
         ('MulDiv', 'prove'),
         ('MulDiv', 'cover-long'),
+        ('MulDiv', 'cover-short'),
     }
     prove_prefixes = {
         'HypervisorTranslation': (
@@ -8237,7 +8365,7 @@ def partition_engine(name, mode, engine, bitwuzla):
     single_covers = {'DataCacheAssociativity', 'HypervisorBackend', 'CounterCsr'}
     mutations = {
         'CounterCsr', 'HypervisorCsr', 'HypervisorTranslation', 'Translation',
-        'DataCache', 'DataCacheAssociativity', 'ReadQueue', 'MemoryFabric',
+        'DataCache', 'DataCacheAssociativity', 'ReadQueue', 'MemoryFabric', 'MulDiv',
     }
     selected = (
         (name, mode) in proves
@@ -8948,9 +9076,15 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 if bits == 1:
                     body += f'  always @(posedge clock) if (!reset) assert(!{signal} || active);\n'
             if manifest['parameters'].get('dCacheBytes'):
-                files['DitDahA1Coherence.sv'] = files['DitDahA1Coherence.sv'].replace('endmodule', 'always @(posedge clock) if (!reset) begin assert(state <= 6); if (state == 0 || state >= 4) assert(pending == 0); end\nendmodule', 1)
+                files['DitDahA1Coherence.sv'] = files['DitDahA1Coherence.sv'].replace('endmodule', 'always @(posedge clock) if (!reset) begin assert(state <= 7); if (state == 0 || state >= 4) assert(pending == 0); end\nendmodule', 1)
                 if not manifest['parameters'].get('dCacheWriteback'):
-                    files['DitDahA1Coherence.sv'] = files['DitDahA1Coherence.sv'].replace('endmodule', 'always @(posedge clock) if (!reset) assert(state != 2 && state != 3);\nendmodule', 1)
+                    saved = re.findall(r'\breg\s+\[7:0\]\s+(savedMask\w*)\s*;', files['DitDahA1Coherence.sv'])
+                    extra = ''.join(f' && !(|{s})' for s in saved)
+                    if re.search(r'\breg\s+abort\s*;', files['DitDahA1Coherence.sv']):
+                        extra += ' && !abort'
+                    if re.search(r'\breg\s+recovering\s*;', files['DitDahA1Coherence.sv']):
+                        extra += ' && !recovering'
+                    files['DitDahA1Coherence.sv'] = files['DitDahA1Coherence.sv'].replace('endmodule', f'always @(posedge clock) if (!reset) assert(state != 2 && state != 3 && state != 7{extra});\nendmodule', 1)
                 for hart in range(manifest['parameters']['hartCount']):
                     probe = f'probe_{hart}'
                     environment = f'''
@@ -9013,6 +9147,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
 '''
             queue_invariants = ''.join(f'assert(!(state{a} != 0 && state{b} != 0) || owner{a} != owner{b} || ({int(manifest["parameters"].get("loadQueueEntries", 1) == 2)} && owner{a}[0] && request_tag{a} != request_tag{b}));\n' for n, a in enumerate(read_suffixes) for b in read_suffixes[:n])
             queue_invariants += 'assert($onehot0({' + ', '.join('state' + suffix + ' == 2' for suffix in read_suffixes) + '}));\n'
+            queue_invariants += ''.join(f'if (state{suffix} == 2) assert(addressSlot == {n});\n' for n, suffix in enumerate(read_suffixes))
             if manifest['parameters']['axiDataBits'] > 64 and (manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes') == 64):
                 queue_invariants += 'assert($onehot0({' + ', '.join('state' + suffix + ' == 5' for suffix in read_suffixes) + '}));\n'
             files['DitDahA1ReadQueue.sv'] = files['DitDahA1ReadQueue.sv'].replace('endmodule',
@@ -9065,6 +9200,10 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 match = re.fullmatch(r'(?:instructions|tags|data|dataTags|dataDirty|sharedData|sharedTags|mem)_\d+x(\d+)\.sv', filename)
                 if match:
                     files[filename] = license + header(sources[filename]) + f'\n(* anyseq *) reg [{int(match[1])-1}:0] arbitrary_read;\nassign R0_data = arbitrary_read;\nendmodule\n'
+        pmp_instances = instance_ports(sources[module + '.sv'], 'DitDahA1Pmp') if enabled and module + '.sv' in sources else []
+        pmp_allowed = pmp_instances[0][1]['allowed'] if len(pmp_instances) == 1 else '_pmp_allowed'
+        if pmp_allowed != '_pmp_allowed':
+            body = body.replace('_pmp_allowed', pmp_allowed)
         if enabled and unit in ('Fetch', 'Lsu', 'Backend', 'Frontend'):
             files['DitDahA1Pmp.sv'] = license + header(sources['DitDahA1Pmp.sv']) + '\n(* anyseq *) reg permit;\nassign allowed = permit;\nendmodule\n'
             if name == 'SupervisorFetch':
@@ -9094,7 +9233,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
             elif unit == 'Lsu':
                 for port, width, expected in (('address', 64, 'input_bits_address'), ('size', 3, 'input_bits_memorySize'),
                                               ('write', 1, 'input_bits_store'), ('fetch', 1, "1'b0"),
-                                              ('atomic', 1, 'input_bits_load && input_bits_store'), ('privilege', 2, 'privilege'),
+                                              ('atomic', 1, 'input_bits_atomic && input_bits_load && input_bits_store'), ('privilege', 2, 'privilege'),
                                               *((('state_config', 8 * manifest['parameters']['pmpEntries'], 'pmp_config'), ('state_address', (manifest['parameters']['physicalAddressBits'] - 2) * manifest['parameters']['pmpEntries'], 'pmp_address')) if name == 'LsuFragments' else ())):
                     observed = files[module + '.sv']
                     instances = instance_ports(observed, 'DitDahA1Pmp')
@@ -9105,7 +9244,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                     checking = 'input_valid && input_ready'
                     if manifest['parameters'].get('virtualAddressBits') in (39, 48):
                         checking = 'translation_response_valid && translation_response_ready'
-                        expected = {'address': 'translation_response_bits_address', 'size': 'word_size', 'write': 'word_store', 'fetch': "1'b0", 'atomic': 'word_load && word_store', 'privilege': 'word_privilege'}[port]
+                        expected = {'address': 'translation_response_bits_address', 'size': 'word_size', 'write': 'word_store', 'fetch': "1'b0", 'atomic': 'word_atomic && word_load && word_store', 'privilege': 'word_privilege'}[port]
                     if manifest['parameters'].get('dCacheBytes') and manifest['parameters'].get('dCacheRefillBytes', 8) == 64:
                         expected = {'address': 'word_probe_address', 'size': 'word_probe_size'}.get(port, expected)
                     if name == 'LsuFragments':
@@ -9433,8 +9572,8 @@ endmodule''', 1)
                 killed = re.search(r'killed <=[^;]+cancel[^;]+;', original).group()
                 checks.append(('mutation-killed', killed, "killed <= 1'h0;"))
             if enabled:
-                denial = next(d for d in re.findall(r'wire\s+\w+\s*=[^;]+;', original) if '~_pmp_allowed' in d)
-                checks.append(('mutation-permission', denial, denial.replace('~_pmp_allowed', "1'h0")))
+                denial = next(d for d in re.findall(r'wire\s+\w+\s*=[^;]+;', original) if f'~{pmp_allowed}' in d)
+                checks.append(('mutation-permission', denial, denial.replace(f'~{pmp_allowed}', "1'h0")))
                 for port, wrong in (('address', 'output_bits_address'), ('size', 'output_bits_memorySize'), ('privilege', 'privilege'), ('write', "1'b0"), ('state_config', '0'), ('state_address', '0')):
                     assignment = re.search(r'wire\s+\[[^]]+\]\s+formal_pmp_' + port + r'\s*=[^;]+;', files[module + '.sv']).group()
                     checks.append(('mutation-pmp-' + port, assignment, assignment.split('=')[0] + '= ' + wrong + ';'))
@@ -9443,9 +9582,14 @@ endmodule''', 1)
                       (mode + '-' + insn, 'assign output_bits_operation =', "assign output_bits_operation = 5'h0 &", 'DitDahA1Decode.sv')
                       for insn in rvfi_models for mode in ('prove', 'cover', 'mutation-value', 'mutation-decode')]
         if name == 'CsrBackend':
-            available = re.search(r'wire\s+available\s*=[^;]+;', sources[module + '.sv']).group()
-            released, count = re.subn(r'&\s*~\(issued(?:Valid|Count)[^;]*\|\s*commitCsr\)', '', available)
-            assert count == 1, 'Missing CSR issue exclusion driver'
+            avail_m = re.search(r'wire\s+available\s*=[^;]+;', sources[module + '.sv'])
+            if avail_m:
+                available = avail_m.group()
+                released, count = re.subn(r'&\s*~\(issued(?:Valid|Count)[^;]*\|\s*commitCsr\)', '', available)
+                assert count == 1, 'Missing CSR issue exclusion driver'
+            else:
+                available = re.search(r'wire\s+csrBlocked\s*=[^;]+;', sources[module + '.sv']).group()
+                released = "wire csrBlocked = 1'h0;"
             prepared = re.search(r'assign output_bits_csrData\s*=[^;]+;', sources['DitDahA1Execute.sv']).group()
             returned = re.search(r'assign output_bits_value\s*=[^;]+;', sources['DitDahA1Commit.sv']).group()
             flipped = lambda driver: driver.replace('=', "= 64'h1 ^ (", 1)[:-1] + ');'
@@ -9622,9 +9766,10 @@ endmodule''', 1)
             if manifest['parameters'].get('enableA', True):
                 checks += [('cover-atomic-retirement', before, after),
                            ('mutation-atomic-retirement', 'assign output_valid = input_valid;', "assign output_valid = input_valid & (input_bits_instruction_instruction[6:0] != 7'h2f);", 'DitDahA1Commit.sv')]
-            bindings = re.findall(r'\.rdata1\s*\([^()]*\)', sources[module + '.sv'])
-            assert len(bindings) == manifest['parameters']['issueWidth'], bindings
-            checks += [('mutation-forward', bindings[-1], f'.rdata1(_gpr_rdata1_{len(bindings)-1})')]
+            issue_instances = instance_ports(sources[module + '.sv'], 'DitDahA1Issue')
+            assert len(issue_instances) == manifest['parameters']['issueWidth'], issue_instances
+            last_rdata1 = re.search(r'\.rdata1\s*\(' + re.escape(issue_instances[-1][1]['rdata1']) + r'\)', sources[module + '.sv']).group()
+            checks += [('mutation-forward', last_rdata1, f'.rdata1(_gpr_rdata1_{len(issue_instances)-1})')]
             if manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 advance = re.search(r'wire\s+memoryAdvance\s*=[^;]+;', sources[module + '.sv']).group()
                 assert '~memoryFault | ~extraPending' in advance
@@ -9783,7 +9928,7 @@ endmodule''', 1)
             checks.append(('mutation-guest-metadata', implicit, 'assign ports_0_response_bits_implicitRead = 0;'))
             if enabled:
                 original = sources[module + '.sv']
-                checks += [('mutation-guest-permit', re.search(r'&\s+_pmp_allowed', original).group(), "& 1'h1"),
+                checks += [('mutation-guest-permit', re.search(rf'&\s+{re.escape(pmp_allowed)}', original).group(), "& 1'h1"),
                            ('mutation-guest-privilege', "wire [1:0] formal_pmp_privilege = 2'h1;", "wire [1:0] formal_pmp_privilege = 2'h3;")]
             if translation_banks(manifest['parameters']):
                 original = sources[module + '.sv']
@@ -9846,7 +9991,7 @@ endmodule''', 1)
                         'assign memory_request_valid = memory_request_valid_0 & ~cancelInstruction;'),
                        ('mutation-priority', 'next <= ~owner;', "next <= 1'h0;")]
             if enabled:
-                checks += [('mutation-permission', re.search(r'&\s+_pmp_allowed', original).group(), "& 1'h1"),
+                checks += [('mutation-permission', re.search(rf'&\s+{re.escape(pmp_allowed)}', original).group(), "& 1'h1"),
                            ('mutation-privilege', "wire [1:0] formal_pmp_privilege = 2'h1;", "wire [1:0] formal_pmp_privilege = 2'h3;")]
             if atomic_translation_entries(manifest['parameters']):
                 maintenance, = [update for update in re.findall(r'atomicValid <=[^;]+;', original) if 'maintenance_valid' in update]
@@ -9905,11 +10050,12 @@ endmodule''', 1)
         if name == 'SupervisorExecute':
             checks += [('mutation-return', 'assign output_bits_instruction_fault =', 'assign output_bits_instruction_fault = 0 &')]
         if name == 'InterruptBackend':
+            irq_sig = 'takeInterrupt_layerCapture' if re.search(r'\btakeInterrupt_layerCapture\b', sources[module + '.sv']) else 'takeInterrupt'
+            barrier = re.search(r'wire\s+(?:takeInterrupt_layerCapture|takeAnyInterrupt_layerCapture)\s*=[^;]+;', sources[module + '.sv']).group()
+            checks[2] = ('mutation', barrier, barrier.split('=', 1)[0] + '= _csr_interruptPending;')
             checks += [('mutation-pc', '? resumePc', "? 64'h0"),
-                       ('mutation-write', 'formal_write =', 'formal_write = takeInterrupt_layerCapture |')]
+                       ('mutation-write', 'formal_write =', f'formal_write = {irq_sig} |')]
             if manifest['parameters'].get('loadQueueEntries', 1) == 2:
-                barrier = re.search(r'wire\s+takeInterrupt_layerCapture\s*=[^;]+;', sources[module + '.sv']).group()
-                checks[2] = ('mutation', barrier, barrier.split('=', 1)[0] + '= _csr_interruptPending;')
                 if manifest['parameters'].get('enableMisaligned'): checks.insert(2, ('cover-fragments', before, after))
                 admission = re.search(r'(?:wire|assign)\s+(?:lsu_input_valid|resultLsuValid)\s*=[^;]*&\s*~_csr_interruptPending[^;]*;', sources[module + '.sv']).group()
                 checks.append(('mutation-admission', admission, re.sub(r'\s*&\s*~_csr_interruptPending', '', admission)))
@@ -9935,8 +10081,14 @@ endmodule''', 1)
             if manifest['parameters']['hartCount'] > 1:
                 checks += [('mutation-identity', 'assign hartId =', "assign hartId = 4'h0 &")]
         if unit == 'Memory' and manifest['parameters'].get('enableA', True) and any(region['atomic'] for region in manifest['parameters']['memoryRegions']):
-            shape = re.search(r'wire\s+atomicShape\w*\s*=\s*[^;]*upstream_request_bits_atomicOperation[^;]+;', sources[module + '.sv']).group()
-            checks += [('mutation-shape', shape, shape.split('=', 1)[0] + "= 1'h1;")]
+            shape = re.search(r'wire\s+atomicShape\w*\s*=\s*[^;]*upstream_request_bits_atomicOperation[^;]+;', sources[module + '.sv'])
+            if shape:
+                checks += [('mutation-shape', shape.group(), shape.group().split('=', 1)[0] + "= 1'h1;")]
+            else:
+                inlined = re.search(
+                    r'\(~upstream_request_bits_atomic\s*\|\s*~upstream_request_bits_fetch[\s\S]*?upstream_request_bits_atomicOperation[\s\S]*?upstream_request_bits_mask\s*==\s*\([^)]+\)\)\)',
+                    sources[module + '.sv']).group()
+                checks += [('mutation-shape', inlined, "1'h1")]
         if unit == 'Memory':
             original = sources[module + '.sv']
             terminal = re.search(r'& upstream_response_bits_last\w*', original).group()
@@ -10008,8 +10160,8 @@ endmodule''', 1)
             refill_assignment = re.search(r'assign memory_request_bits_refillSize\s*=\s*[^;]+;', sources[module + '.sv']).group()
             checks += [('mutation-refill-certificate', refill_assignment, "assign memory_request_bits_refillSize = 3'd6;")]
             if enabled:
-                denial = next(declaration for declaration in re.findall(r'wire\s+\w+\s*=[^;]+;', sources[module + '.sv']) if '~_pmp_allowed' in declaration)
-                checks += [('mutation-permission', denial, denial.replace('~_pmp_allowed', "1'h0"))]
+                denial = next(declaration for declaration in re.findall(r'wire\s+\w+\s*=[^;]+;', sources[module + '.sv']) if f'~{pmp_allowed}' in declaration)
+                checks += [('mutation-permission', denial, denial.replace(f'~{pmp_allowed}', "1'h0"))]
                 checks += [('mutation-pmp-direction', 'wire [0:0] formal_pmp_atomic =', "wire [0:0] formal_pmp_atomic = 1'h0 &")]
             original = sources[module + '.sv']
             updates = re.findall(r'\breserved <=\s*(?=[^;]*reservation_invalidate)[^;]+;', original)
@@ -10044,6 +10196,7 @@ endmodule''', 1)
             checks += [('mutation-size', 'assign output_bits_memorySize =',
                         "assign output_bits_memorySize = 3'h3 |")]
         if unit == 'LocalInterrupts':
+            time_write = re.search(r'if \(write & \w+\)(?=\s+time_0 <=)', sources[module + '.sv']).group()
             checks += [('mutation-tag', 'assign memory_response_bits_tag = response_tag;',
                         "assign memory_response_bits_tag = 8'h0;"),
                        ('mutation-software', 'assign interrupts_0_software =',
@@ -10051,7 +10204,7 @@ endmodule''', 1)
                        ('mutation-compare', 'assign interrupts_0_timer = time_0 >= compare;',
                         'assign interrupts_0_timer = time_0[31:0] >= compare[31:0];'),
                        ('mutation-tick', "time_0 <= time_0 + 64'h1;", 'time_0 <= time_0;'),
-                       ('mutation-priority', 'if (write & timeAccess)', 'if (write & timeAccess & ~timeTick)'),
+                       ('mutation-priority', time_write, time_write[:-1] + ' & ~timeTick)'),
                        ('mutation-warl', 'software <= memory_request_bits_data[0];',
                         'software <= memory_request_bits_data[1];'),
                        ('mutation-accept', 'accepted & permitted & memory_request_bits_write',
@@ -10104,7 +10257,7 @@ endmodule''', 1)
             original = sources[module + '.sv']
             store_update = re.search(r'wire\s+storeUpdating\s*=[^;]+;', original).group()
             store_data = re.search(r'\bdata & ~\(storeMask\[63:0\]\)[^\n]+', original).group()
-            store_failure = 'storeComplete & responseFault'
+            store_failure = re.search(r'storeComplete\s*&\s*responseFault', original).group()
             checks += [('mutation-store-update', store_update, store_update.replace('storeHit', "1'h0")),
                        ('mutation-store-mask', store_data, store_data.replace('storeMask[63:0]', "64'hffffffffffffffff")),
                        ('mutation-store-invalidate', store_update, store_update.replace('~invalidated', "1'h1")),
@@ -10121,17 +10274,18 @@ endmodule''', 1)
                        ('mutation-authorization', (re.search(r'wire\s+eligible\s*=', sources[module + '.sv']) or re.search(r'wire\s+eligible_layerCapture\s*=', sources[module + '.sv'])).group(),
                         (re.search(r'wire\s+eligible\s*=', sources[module + '.sv']) or re.search(r'wire\s+eligible_layerCapture\s*=', sources[module + '.sv'])).group() + " 1'h1 |"),
                        ('mutation-tag-lifetime', '{' + str(manifest['parameters']['dCacheBytes'] // 8) + '{sameTag}}',
-                        '{' + str(manifest['parameters']['dCacheBytes'] // 8) + '{hit_0}}'),
-                       ('mutation-valid-hit', 'readWordValid & hit', "1'h1 & hit")
-                       if 'readWordValid & hit' in sources[module + '.sv'] else
+                        '{' + str(manifest['parameters']['dCacheBytes'] // 8) + '{' + (re.search(r'\bsameTag\s*<=\s*(\w+);', original)[1] if re.search(r'\bsameTag\s*<=\s*(\w+);', original) else 'hit_0') + '}}'),
+                       ('mutation-valid-hit', re.search(r'readWordValid\s*&\s*\w+', original).group(), re.sub(r'^readWordValid', "1'h1", re.search(r'readWordValid\s*&\s*\w+', original).group()))
+                       if re.search(r'readWordValid\s*&\s*\w+', original) else
                        ('mutation-valid-hit', 'hit[0] & hit_0', "1'h1 & hit_0")]
             if manifest['parameters'].get('dCacheRefillBytes', 8) == 64:
                 checks.insert(2, ('cover-line', before, after))
                 original = sources[module + '.sv']
                 publish = re.search(r'wire\s+publish\s*=[^;]+;', original).group()
                 line_fill = re.search(r'wire\s+lineFilling\s*=[^;]+;', original).group()
-                line_candidate = re.search(r'wire\s+lineCandidate\s*=[^;]+;', original).group()
                 line_grant = re.search(r'wire\s+(\w+)\s*=\s*request_refillSize == 3\x27h6;', original).group(1)
+                line_candidate = (re.search(r'wire\s+lineCandidate\s*=[^;]+;', original) or
+                                  re.search(rf'wire\s+\w+\s*=[^;]*&\s*{re.escape(line_grant)}[^;]*;', original)).group()
                 write_address = re.search(r'\.W0_addr\s*\([^\n]+\)', data_ports[0][0]).group()
                 line_update = next(update for update in re.findall(r'line <=[^;]+;', original) if 'reading' in update)
                 checks += [('mutation-line-grant', line_candidate, line_candidate.replace('& ' + line_grant, "& 1'h1")),
@@ -10153,7 +10307,8 @@ endmodule''', 1)
                 checks[cover_index:cover_index+1] = [('cover-global', before, after)] + [(f'cover-harts-{hart}', before, after) for hart in range(0, manifest['parameters']['hartCount'], 4)]
             original = sources[module + '.sv']
             if read_slots > 1:
-                selected = re.findall(r'address(?:Next|Slot) <=[^;]+;', original)[-1]
+                selected = [m for m in re.findall(r'address(?:Next|Slot) <=[^;]+;', original)
+                            if not re.search(r"<=\s*(?:\d+'[hd])?0\s*;", m)][-1]
                 checks.append(('mutation-schedule', selected, selected.split('<=', 1)[0] + '<= 0;'))
             shifted = re.search(r'wire\s+\[[^]]+\]\s+shifted\s*=[^;]+;', original).group()
             offset = re.search(r'request_address\[[^]]+\]', shifted).group()
@@ -10530,7 +10685,8 @@ endmodule''', 1)
                         expected = f"(request_size{suffix} <= 3 && rq_bit < (7'd8 << request_size{suffix}) && {offset} < {manifest['parameters']['axiDataBits']} && r_bits_data[{offset}])"
                         if manifest['parameters'].get('enableBurstRefill') or manifest['parameters'].get('dCacheRefillBytes') == 64:
                             line = f"!request_write{suffix} && !request_atomic{suffix} && request_size{suffix} == 6 && (request_fetch{suffix} ? {int(bool(manifest['parameters'].get('enableBurstRefill')))} : {int(manifest['parameters'].get('dCacheRefillBytes') == 64)})"
-                            expected = f"(state{suffix} == 6 ? 1'b0 : (state{suffix} == 3 && {line}) ? r_bits_data[rq_bit] : {expected})"
+                            stream_take = f'rStreamTake_{slot}' if re.search(rf'\brStreamTake_{slot}\b', sources[module + '.sv']) else "1'b0"
+                            expected = f"(state{suffix} == 6 ? 1'b0 : ((state{suffix} == 3 || {stream_take}) && {line}) ? r_bits_data[rq_bit] : {expected})"
                         read_body += f'  always @* assert(rq_word_{slot}[rq_bit] == {expected});\n'
                     permission_body = '\n'.join(line for line in body.splitlines() if 'wire rq_permission_' in line or 'wire rq_dut_permission_' in line)
                     permission_body += '\n  always @* begin ' + ' '.join(f'assert(rq_dut_permission_{n} == rq_permission_{n});' for n in range(read_slots)) + ' end\n'
@@ -10543,6 +10699,7 @@ endmodule''', 1)
                         hold += '\n  reg permission_past = 0;\n  always @(posedge clock) begin\n    permission_past <= 1;\n    if (!permission_past) assume(reset); else assume(!reset);\n'
                         for slot, suffix in enumerate(read_suffixes):
                             hold += f'    if (permission_past && $past(!reset && state{suffix} != 0)) assert($stable(rq_dut_permission_{slot}));\n'
+                            hold += f'    if (permission_past && $past(!reset && state{suffix} == 0) && state{suffix} == 2) assert(rq_dut_permission_{slot});\n'
                         text = text.replace(body, hold + '  end\n')
                     elif mode in ('prove-read-data', 'mutation-lane'):
                         text = text.replace(body, read_body)
@@ -10564,7 +10721,7 @@ endmodule''', 1)
                                 text, changed = re.subn(r'wire\s+' + driver + r'\s*=[^;]+;',
                                     f'(* anyseq *) reg rq_grant_{slot}; wire {driver} = rq_grant_{slot} && {shape};', text)
                                 assert changed == 1
-                                text = text.replace('\nendmodule', f'\n  always @(posedge clock) if (rq_past && $past(!reset && state{suffix} != 0)) assume($stable(rq_dut_permission_{slot}));\nendmodule')
+                                text = text.replace('\nendmodule', f'\n  always @(posedge clock) if (rq_past && $past(!reset && state{suffix} != 0)) assume($stable(rq_dut_permission_{slot}));\n  always @(posedge clock) if (rq_past && $past(!reset && state{suffix} == 0) && state{suffix} == 2) assume(rq_dut_permission_{slot});\nendmodule')
                             def partition(match):
                                 expression = match.group()
                                 payload = any(token in expression for token in ('rq_address', 'rq_offset', 'rq_data', 'rq_bit',
@@ -10960,7 +11117,7 @@ endmodule''', 1)
     assume(!cancel && !invalidate && memory_request_ready && privilege == 3);
     assume(memory_response_valid == fetch_physical_owned && !memory_response_bits_fault && memory_response_bits_tag == 0 && memory_response_bits_data == 0);
     assume(memory_response_bits_last == (!fetch_physical_line || wide_beat == 7));
-    {'assume(_pmp_allowed);' if enabled else ''}
+    {f'assume({pmp_allowed});' if enabled else ''}
   end
 """
                         if manifest['parameters'].get('virtualAddressBits') in (39, 48):
@@ -11078,13 +11235,13 @@ endmodule''', 1)
                     if manifest['parameters'].get('virtualAddressBits') in (39, 48):
                         guidance += "  always @* begin assume(translation_request_ready && translation_response_valid == (word_translation_sent && !word_translated)); assume(!translation_response_bits_fault && translation_response_bits_address == word_address + 64'h1000); end\n"
                     if enabled:
-                        guidance += f"  always @* assume(_pmp_allowed == {int(mode != 'mutation-permission')});\n"
+                        guidance += f"  always @* assume({pmp_allowed} == {int(mode != 'mutation-permission')});\n"
                     text = text.replace('endmodule', guidance + '\nendmodule', 1)
                 if name == 'LsuFragments' and mutating and filename == module + '.sv':
                     store = mode in ('mutation-mask', 'mutation-shift', 'mutation-pmp-write')
                     permission_guidance = ''
                     if enabled:
-                        permission_guidance = f"    assume(_pmp_allowed == {'(f_offset == 0)' if mode == 'mutation-permission' else '1'});\n"
+                        permission_guidance = f"    assume({pmp_allowed} == {'(f_offset == 0)' if mode == 'mutation-permission' else '1'});\n"
                         if mode == 'mutation-pmp-privilege': permission_guidance += '    assume(privilege == (f_owned ? 0 : 3));\n'
                     text = text.replace('endmodule', f'''
   always @* begin
@@ -11120,7 +11277,7 @@ endmodule''', 1)
                 if unit == 'MulDiv' and mode in ('cover-short', 'cover-long') and filename == module + '.sv':
                     text = partition_covers(text, (5, 6, 7) if mode == 'cover-long' else (0, 1, 2, 3, 4), 8)
                 if unit == 'MulDiv' and mode == 'cover-long' and filename == module + '.sv':
-                    text = text.replace('endmodule', "  always @* assume(input_valid && output_ready && (input_bits_decoded_instruction_instruction == 32'h0220d333 || input_bits_decoded_instruction_instruction == 32'h0220d33b) && input_bits_operand1 == 0 && input_bits_operand2 == 0);\nendmodule", 1)
+                    text = text.replace('endmodule', "  always @* assume(input_valid && output_ready && (input_bits_decoded_instruction_instruction == 32'h0220d333 || input_bits_decoded_instruction_instruction == 32'h0220433b) && (input_bits_operand1 == 64'h8000000000000000 || input_bits_operand1 == 64'hffffffff80000000) && (input_bits_operand2 == 0 || input_bits_operand2 == 2));\nendmodule", 1)
                 if unit == 'MulDiv' and mode == 'cover-short' and filename == module + '.sv':
                     text = text.replace('endmodule', '''
   always @* begin
@@ -11128,7 +11285,7 @@ endmodule''', 1)
            input_bits_decoded_instruction_instruction == 32'h02005033 ||
            input_bits_decoded_instruction_instruction == 32'h0200503b);
     assume(input_bits_operand1 == 0 || input_bits_operand1 == 64'hffffffffffffffff);
-    assume(input_bits_operand2 == 0 || input_bits_operand2 == 1 || input_bits_operand2 == 64'hffffffffffffffff);
+    assume(input_bits_operand2 == 0 || input_bits_operand2 == 1 || input_bits_operand2 == 2 || input_bits_operand2 == 64'hffffffffffffffff);
   end
   always @(posedge clock) if (past_valid && $past(!reset && input_valid && !input_ready))
     assume(input_valid && $stable({input_bits_decoded_instruction_instruction, input_bits_operand1, input_bits_operand2}));
@@ -11463,9 +11620,11 @@ endmodule''', 1)
                         dual_irq = manifest['parameters'].get('loadQueueEntries', 1) == 2
                         if dual_irq and manifest['parameters'].get('enableMisaligned') and mode.startswith('cover'): text = partition_covers(text, 16 if mode == 'cover-fragments' else set(range(16)), 17)
                         text = text.replace(');', f', output [{5 if dual_irq else 4}:0] formal_events);', 1)
-                        text = text.replace('endmodule', '  assign formal_events = {' + ('backend_memory_owned == 2, ' if dual_irq else '') + "(issuedCount != 0 && issuedPackets_0_decoded_instruction_instruction[6:0] == 7'h0f), takeInterrupt_layerCapture, irq_memory_owned, _mulDiv_output_valid, owned};\nendmodule", 1)
+                        irq_ev = 'takeInterrupt_layerCapture' if re.search(r'\btakeInterrupt_layerCapture\b', text) else 'takeInterrupt'
+                        text = text.replace('endmodule', '  assign formal_events = {' + ('backend_memory_owned == 2, ' if dual_irq else '') + f"(issuedCount != 0 && issuedPackets_0_decoded_instruction_instruction[6:0] == 7'h0f), {irq_ev}, irq_memory_owned, _mulDiv_output_valid, owned}};\nendmodule", 1)
                 if name == 'PipelineBackend' and proving and filename in (module + '.sv', 'DitDahA1Execute.sv'):
                     text = re.sub(r'wire \[63:0\]\s+(alu(?:_\d+)?)\s*=[^;]+;', r'(* anyseq *) reg [63:0] \1;', text)
+                text = re.sub(r"(wire\s+\[\d+:\d+\]\[\d+:\d+\]\s+\w+\s*=\s*)'\{", r"\1{", text)
                 (work / filename).write_text(text)
             if name == 'HypervisorBackend' and proving and manifest['parameters'].get('loadQueueEntries', 1) == 2:
                 prepared = {filename: (work / filename).read_text() for filename in files}

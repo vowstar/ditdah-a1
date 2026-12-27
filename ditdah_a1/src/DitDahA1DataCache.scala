@@ -1892,7 +1892,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         !critBeatNow & (!writeAllocActive | singleHartWriteback.B)
     else false.B
     val earlyRespNow = (critBeatNow | earlyRespPending.getOrElse(false.B)) & !isPfActive
-    val singleNormalReady = ((state === 0.U(3)) | (!commitActive & up.response.valid & up.response.ready & ((state === 4.U(3)) | hitResponse | beat7Direct))) &
+    val singleNormalReady = ((state === 0.U(3)) | (!commitActive & up.response.valid & up.response.ready & ((state === 4.U(3)) | hitResponse))) &
       !commitConflict & !storeSameWord & !upWbbBlock & (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
     normalUpReadyWire := singleNormalReady
     up.request.ready := singleNormalReady
