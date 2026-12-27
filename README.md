@@ -12,10 +12,10 @@ It uses an eight-stage, in-order pipeline with one to three issue lanes.
 | Component | Current implementation |
 | --- | --- |
 | ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D, Zba/b/c/s, Zfh/min, Zfbfmin, Zfa, Zicond/Zimop/Zcb/Zcmop, Zawrs, Zicbo*, and RVV 1.0 (V, Zvfh/min, Zvfbfmin/wma, Zvbb, Zvkt) |
-| Execution | 1–3 issue in-order scalar core (FBTB/TAGE/RAS, RVC wide fetch, 0/4/8-entry STLF store buffer); optional chained RVV 1.0 (VLEN 128–2048, DLEN 64–2048, ELEN=64) |
-| Privilege | M, optional M/U, M/S/U, H (HS/VS/VU), Smrnmi, Sstc, Sscofpmf (17 HPM events); Bare, Sv39/Sv48, Svade, Sv39x4/Sv48x4 with I/D TLB and L2 STLB |
+| Execution | 1–3 issue in-order scalar core (FBTB/TAGE/loop/RAS, RVC 16B fetch, late ALU, non-blocking scoreboard, radix-16 divider, 0/4/8-entry STLF store buffer, native Zaozi FPU); optional chained RVV 1.0 (VLEN 128–2048, DLEN 64–2048, ELEN=64) |
+| Privilege | M, optional M/U, M/S/U, H (HS/VS/VU), Smrnmi, Sstc, Sscofpmf (17 HPM events); Bare, Sv39/Sv48, Svade, Sv39x4/Sv48x4 with L1 I/D TLB, up to 1024-entry SRAM L2 STLB and PWC |
 | Protection | 0, 16, or 32 PMP entries per hart (including internal memory and device paths); optional SECDED cache ECC, RERI 1.0, and per-hart reset fence |
-| Memory | Private L1I/L1D (MOESI WB/WA, 1–4 MSHRs), 4-bank L2 (optional stride prefetcher), and optional coherent cluster interconnect: standard AMBA 5 CHI Issue E (L-Credit pipelining, DCT, DMT) assembled via Syntheke, or ClusterCrossbar/ClusterRing + HomeNode/L3 |
+| Memory | Private VIPT L1I/L1D (MOESI WB/WA, coalescing MSHRs, 64B burst WBB, CWF refill, L1/L2 prefetchers), 4-bank L2, and optional coherent cluster interconnect: AMBA 5 CHI Issue E (L-Credit pipelining, DCT, DMT) via Syntheke, or ClusterCrossbar/ClusterRing + single/multi-cluster HomeNode/L3 |
 | Interfaces | 1–4× Memory AXI4 (64–512b) or optional AXI5 L1 (`AWATOP`/`AWAKEUP`/poison), optional external CHI-E port, split MMIO AXI4, Coherent DMA AXI4, ACLINT/PLIC 1.0, JTAG Debug 1.0, Q-Channel power |
 
 The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no caches, PMP, interrupts, vector unit or JTAG.
