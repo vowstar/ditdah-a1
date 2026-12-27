@@ -37,7 +37,6 @@ def make_valid_staged_files(
     profile: dict,
     spec: dict,
     version: str = "v0.1.0",
-    with_hardfloat: bool = False,
 ) -> dict[str, bytes]:
     top_sv = (
         "module DitDahA1(\n"
@@ -49,8 +48,6 @@ def make_valid_staged_files(
         "endmodule\n"
     ).encode("utf-8")
     sv_files = {"DitDahA1.sv": top_sv}
-    if with_hardfloat:
-        sv_files["DitDahA1FloatLibrary.sv"] = b"module HardFloatStub(input a, output y); assign y = a; endmodule\n"
     fl_entries = sorted(sv_files)
     params = dict(profile["config"])
     impl = {
@@ -95,8 +92,6 @@ def make_valid_staged_files(
     files["fpga_memory_manifest.json"] = (json.dumps(fpga_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     files["LICENSE"] = (ROOT / "LICENSE").read_bytes()
-    if with_hardfloat:
-        files["LICENSES/BSD-3-Clause.txt"] = (ROOT / "LICENSES" / "BSD-3-Clause.txt").read_bytes()
     return files
 
 
@@ -171,14 +166,22 @@ class AuditAndArchiveTests(unittest.TestCase):
     def test_valid_staged_files_pass(self) -> None:
         files = make_valid_staged_files(profile=self.minimal, spec=self.spec)
         release.audit_staged_files(files, "DitDahA1")
-        fp_files = make_valid_staged_files(profile=self.linux, spec=self.spec, with_hardfloat=True)
-        release.audit_staged_files(fp_files, "DitDahA1")
+        linux_files = make_valid_staged_files(profile=self.linux, spec=self.spec)
+        release.audit_staged_files(linux_files, "DitDahA1")
 
-    def test_hardfloat_requires_bsd_license(self) -> None:
-        files = make_valid_staged_files(profile=self.linux, spec=self.spec, with_hardfloat=True)
-        del files["LICENSES/BSD-3-Clause.txt"]
-        with self.assertRaisesRegex(ValueError, "BSD-3-Clause"):
-            release.audit_staged_files(files, "DitDahA1")
+    def test_legacy_float_library_and_bsd_rejected(self) -> None:
+        for bad_name in ("DitDahA1FloatLibrary.sv", "ieee754_stub.sv", "LICENSES/BSD-3-Clause.txt"):
+            files = make_valid_staged_files(profile=self.linux, spec=self.spec)
+            files[bad_name] = b"module Legacy; endmodule\n"
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaisesRegex(ValueError, "legacy floating-point or BSD"):
+                    release.audit_staged_files(files, "DitDahA1")
+        for token in ("DitDahA1FloatLibrary", "rtl/ieee754", "BSD-3-Clause"):
+            files = make_valid_staged_files(profile=self.linux, spec=self.spec)
+            files["DitDahA1.sv"] = files["DitDahA1.sv"] + f"// {token}\n".encode("utf-8")
+            with self.subTest(token=token):
+                with self.assertRaisesRegex(ValueError, "legacy floating-point or BSD"):
+                    release.audit_staged_files(files, "DitDahA1")
 
     def test_private_path_leaks_rejected(self) -> None:
         for token in ("/home/dev/proj", "/Users/dev/proj", "/tmp/x", "/var/tmp/x", "/nix/store/abc", "/github/workspace/a", "@[foo.scala:1]"):
@@ -257,7 +260,7 @@ class AuditAndArchiveTests(unittest.TestCase):
             release.audit_staged_files(files, "DitDahA1")
 
     def test_non_canonical_paths_and_non_sv_allowlist_rejected(self) -> None:
-        for bad_rel in ("./DitDahA1.sv", "LICENSES//BSD-3-Clause.txt", "sub/./foo.txt"):
+        for bad_rel in ("./DitDahA1.sv", "sub//LICENSE", "sub/./foo.txt"):
             files = make_valid_staged_files(profile=self.minimal, spec=self.spec)
             files[bad_rel] = b"x"
             with self.subTest(bad_rel=bad_rel):

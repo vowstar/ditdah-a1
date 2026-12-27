@@ -24,7 +24,7 @@ ASIC synthesis flows must replace every listed `StorageArray` module with matchi
 
 ## Preflight and verification
 
-Each built archive is unpacked into a fresh directory, audited for zero path/trace/SVA/StorageArray leaks, and checked with strict `verilator --lint-only` (using [release/hardfloat_lint.vlt](../release/hardfloat_lint.vlt) scoped exclusively to upstream `DitDahA1FloatLibrary.sv` width rules).
+Each built archive is unpacked into a fresh directory, audited for zero path/trace/SVA/StorageArray/legacy-license leaks, and checked with strict `verilator --lint-only` with zero waivers.
 Before tagging:
 
 1. Run `nix develop .#release --no-write-lock-file --command reuse lint` and `python3 -m unittest test.test_release`.

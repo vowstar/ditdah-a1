@@ -75,13 +75,12 @@ building the processor.
 python3 test/fpu_diff.py --rtl result/rtl --count 256
 ```
 
-The test compiles the reference wrappers and arithmetic library separately.
-It compares handshakes on every cycle and payloads whenever valid, including
-stalls, exception flags, masks and tags.
+The test checks handshakes, stalls, flushes, payloads, exception flags,
+masks, and tags against an independent IEEE 754 software golden model.
 
 ## License
 
-Project code uses [MIT](LICENSE); the arithmetic library retains BSD-3-Clause notices. See [REUSE.toml](REUSE.toml).
+Project code uses [MIT](LICENSE). See [REUSE.toml](REUSE.toml).
 
 ## Credits
 
@@ -91,6 +90,5 @@ Project code uses [MIT](LICENSE); the arithmetic library retains BSD-3-Clause no
 - [Zaozi](https://github.com/xinpian-tech/zaozi): hardware description framework, Syntheke SoC composition and pinned development tools.
 - [RISC-V specifications](https://riscv.org/specifications/ratified/): instruction and privilege contracts.
 - [LLVM](https://github.com/llvm/llvm-project), [CIRCT](https://github.com/llvm/circt) and [YosysHQ](https://github.com/YosysHQ): compiler and verification tools.
-- [Berkeley HardFloat](https://www.jhauser.us/arithmetic/HardFloat.html): IEEE 754 arithmetic reference for differential tests.
 - [RISC-V architectural tests](https://github.com/riscv-non-isa/riscv-arch-test), [Sail](https://github.com/riscv/sail-riscv), [Spike](https://github.com/riscv-software-src/riscv-isa-sim), [RVFI instruction models](https://github.com/YosysHQ/riscv-formal) and [herdtools7](https://github.com/herd/herdtools7): architectural and memory-model checks.
 - [Zephyr](https://github.com/zephyrproject-rtos/zephyr): multicore software tests.

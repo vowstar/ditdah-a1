@@ -24,7 +24,6 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES_PATH = ROOT / "release" / "profiles.json"
-HARDFLOAT_WAIVER = ROOT / "release" / "hardfloat_lint.vlt"
 
 VERSION_RE = re.compile(r"v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)")
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
@@ -49,6 +48,14 @@ FORBIDDEN_SVA_RE = re.compile(
 )
 FORBIDDEN_FILENAME_RE = re.compile(
     r"(?:^|/)(?:layers-|ref_)|(?:_DV|-DV|_Formal|-Formal)[.]sv$|(?:^|/)build-timing[.]json$"
+)
+FORBIDDEN_LEGACY_FLOAT_NAME_RE = re.compile(
+    r"(?i)(?:FloatLibrary[.]sv|ieee754|BSD-3-Clause)"
+)
+FORBIDDEN_LEGACY_FLOAT_TOKENS = (
+    "DitDahA1FloatLibrary",
+    "rtl/ieee754",
+    "BSD-3-Clause",
 )
 FORBIDDEN_PORT_RE = re.compile(r"\b(?:trace_|hwTrace_|rvfi_|eccInject_)")
 
@@ -243,6 +250,8 @@ def audit_staged_files(files: dict[str, bytes], top: str) -> None:
         validate_rel_path(rel_name)
         if FORBIDDEN_FILENAME_RE.search(rel_name):
             raise ValueError(f"Forbidden DV/formal/timing artifact in release: {rel_name}")
+        if FORBIDDEN_LEGACY_FLOAT_NAME_RE.search(rel_name):
+            raise ValueError(f"Forbidden legacy floating-point or BSD artifact in release: {rel_name}")
 
     for required in ("filelist.f", "ditdah_a1_config.json", "fpga_memory_manifest.json", "manifest.json", "LICENSE"):
         if required not in files:
@@ -264,9 +273,6 @@ def audit_staged_files(files: dict[str, bytes], top: str) -> None:
     if sv_files != fl_entries:
         raise ValueError("Staged SystemVerilog files do not match filelist.f")
 
-    if "DitDahA1FloatLibrary.sv" in fl_entries and "LICENSES/BSD-3-Clause.txt" not in files:
-        raise ValueError("DitDahA1FloatLibrary.sv requires LICENSES/BSD-3-Clause.txt")
-
     allowed_non_sv = {
         "filelist.f",
         "ditdah_a1_config.json",
@@ -274,8 +280,6 @@ def audit_staged_files(files: dict[str, bytes], top: str) -> None:
         "manifest.json",
         "LICENSE",
     }
-    if "DitDahA1FloatLibrary.sv" in fl_entries:
-        allowed_non_sv.add("LICENSES/BSD-3-Clause.txt")
     actual_non_sv = {name for name in files if not name.endswith(".sv")}
     if actual_non_sv != allowed_non_sv:
         extra = sorted(actual_non_sv - allowed_non_sv)
@@ -292,6 +296,9 @@ def audit_staged_files(files: dict[str, bytes], top: str) -> None:
         for token in FORBIDDEN_PATH_TOKENS:
             if token in text:
                 raise ValueError(f"Private path or location leak ({token}) in {rel_name}")
+        for token in FORBIDDEN_LEGACY_FLOAT_TOKENS:
+            if token in text:
+                raise ValueError(f"Forbidden legacy floating-point or BSD reference ({token}) in {rel_name}")
         if rel_name.endswith(".sv"):
             if UNPATCHED_X_RE.search(text) or BEHAVIORAL_BX_RE.search(text):
                 raise ValueError(f"Raw behavioral StorageArray X-read found in {rel_name}")
@@ -410,12 +417,7 @@ def verify_archive(
                 dest = extract_root / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
-            cmd = ["verilator", "--lint-only", "--top-module", top]
-            if "DitDahA1FloatLibrary.sv" in sv_files:
-                if not HARDFLOAT_WAIVER.is_file():
-                    raise FileNotFoundError(f"Missing HardFloat lint waiver: {HARDFLOAT_WAIVER}")
-                cmd.append(str(HARDFLOAT_WAIVER))
-            cmd.extend(["-f", "filelist.f"])
+            cmd = ["verilator", "--lint-only", "--top-module", top, "-f", "filelist.f"]
             proc = subprocess.run(cmd, cwd=extract_root, capture_output=True, text=True)
             combined = (proc.stdout or "") + (proc.stderr or "")
             if proc.returncode != 0 or "%Warning-" in combined or "%Error" in combined:
@@ -507,8 +509,6 @@ def build_profile(
             json.dumps(fpga_manifest, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
         files["LICENSE"] = (ROOT / "LICENSE").read_bytes()
-        if "DitDahA1FloatLibrary.sv" in fl_entries:
-            files["LICENSES/BSD-3-Clause.txt"] = (ROOT / "LICENSES" / "BSD-3-Clause.txt").read_bytes()
 
         manifest = {
             "version": version,
@@ -621,8 +621,7 @@ def release_notes(version: str, spec: dict[str, Any] | None = None) -> str:
         "**StorageArray replacement contract:** Each archive replaces CIRCT behavioral `StorageArray` modules with "
         "FPGA-safe `READ_FIRST` wrappers listed in `fpga_memory_manifest.json`. "
         "For ASIC synthesis, replace every listed `StorageArray` module with matching-port foundry SRAM compiler wrappers.\n\n"
-        "Each archive contains `filelist.f`, `ditdah_a1_config.json`, `fpga_memory_manifest.json`, `manifest.json`, and MIT `LICENSE` "
-        "(plus `LICENSES/BSD-3-Clause.txt` when `DitDahA1FloatLibrary.sv` is included).\n"
+        "Each archive contains `filelist.f`, `ditdah_a1_config.json`, `fpga_memory_manifest.json`, `manifest.json`, and MIT `LICENSE`.\n"
         "Download `SHA256SUMS` alongside the archives and run `sha256sum -c SHA256SUMS` to verify downloads.\n"
     )
 
