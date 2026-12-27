@@ -2778,7 +2778,8 @@ def data_cache_contract(parameters):
         body = '''    while (!upstream_response_valid) begin check(!downstream_request_valid, "Hit generated a physical request"); tick(); end
     repeat (3) begin
 '''
-        data = '' if fault else f" && upstream_response_bits_data == 64'h{value:x}"
+        expected = 0 if current['write'] and not current['atomic'] else value
+        data = '' if fault else f" && upstream_response_bits_data == 64'h{expected:x}"
         body += f'''      check(upstream_response_valid && upstream_response_bits_tag == {current['tag']} && upstream_response_bits_fault == {fault}{data} && !downstream_request_valid, "Data completion identity, value and retention"); tick();
     end
 '''

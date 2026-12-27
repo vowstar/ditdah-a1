@@ -491,15 +491,29 @@ class LocalInterrupts:
             value = registers[index]
             if kind == 'write':
                 registers[index] = data & 1
-        elif size == 8 and offset % 8 == 0 and 0x4000 <= offset < 0x4000 + 8 * self.harts:
+        elif ((size == 8 and offset % 8 == 0) or (size == 4 and offset % 4 == 0)) and 0x4000 <= offset < 0x4000 + 8 * self.harts:
             index, registers = (offset - 0x4000) // 8, self.compare
-            value = registers[index]
-            if kind == 'write':
-                registers[index] = data & MASK
-        elif size == 8 and offset == 0xbff8:
-            value = self.time
-            if kind == 'write':
-                self.time, self.time_written = data & MASK, True
+            current = registers[index]
+            if size == 4:
+                shift = 32 if (offset & 4) else 0
+                value = (current >> shift) & 0xffffffff
+                if kind == 'write':
+                    registers[index] = (current & ~(0xffffffff << shift)) | ((data & 0xffffffff) << shift)
+            else:
+                value = current
+                if kind == 'write':
+                    registers[index] = data & MASK
+        elif (size == 8 and offset == 0xbff8) or (size == 4 and offset in (0xbff8, 0xbffc)):
+            if size == 4:
+                shift = 32 if (offset & 4) else 0
+                value = (self.time >> shift) & 0xffffffff
+                if kind == 'write':
+                    self.time = (self.time & ~(0xffffffff << shift)) | ((data & 0xffffffff) << shift)
+                    self.time_written = True
+            else:
+                value = self.time
+                if kind == 'write':
+                    self.time, self.time_written = data & MASK, True
         else:
             raise Fault(5 if kind == 'read' else 7, address)
         return 0 if kind == 'write' else value

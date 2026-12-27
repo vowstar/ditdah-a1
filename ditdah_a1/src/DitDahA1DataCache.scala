@@ -378,8 +378,10 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     parkWire := park | (pfInject & waiting)
     switchWire := switch
     restoreWire := restore
-    val activeReqClearInv = down.request.valid & down.request.ready & offered & (offerTag === request.tag) &
-      !acquiring.getOrElse(false.B) & !storeHit & !releasing.getOrElse(false.B)
+    val activeReqClearInv = if parameter.dCacheWriteback then
+      down.request.valid & down.request.ready & offered & (offerTag === request.tag) &
+        !acquiring.getOrElse(false.B) & !storeHit & !releasing.getOrElse(false.B)
+    else false.B
     def saveContextInto(dst: Referable[DataCacheContext])(using Arena, Context, Block, InstanceContext): Unit =
       dst.request :<= request
       dst.fault := fault; dst.invalidated := (invalidated & !activeReqClearInv) | collision; dst.sameTag := sameTag; dst.expanded := expanded
@@ -439,12 +441,13 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       when(((reading & park) | (pfInject & waiting)) & freeSel(p)) { saveContextInto(parked(p)); parkedValid(p) := true.B }
       when(switch & matchSel(p)) { saveContextInto(parked(p)); restoreContextFrom(parked(p), extraCollisions(p)) }
       when(restore & firstSel(p)) { restoreContextFrom(parked(p), extraCollisions(p)); parkedValid(p) := false.B }
-      val parkedReqClearInv = down.request.valid & down.request.ready & offered & parkedValid(p) &
-        (offerTag === parked(p).request.tag) &
-        !parked(p).acquiring.getOrElse(false.B) & !parked(p).storeHit.getOrElse(false.B) & !parked(p).releasing.getOrElse(false.B)
-      when(parkedReqClearInv & !(switch & matchSel(p)) & !(restore & firstSel(p))) {
-        parked(p).invalidated := false.B
-      }
+      if parameter.dCacheWriteback then
+        val parkedReqClearInv = down.request.valid & down.request.ready & offered & parkedValid(p) &
+          (offerTag === parked(p).request.tag) &
+          !parked(p).acquiring.getOrElse(false.B) & !parked(p).storeHit.getOrElse(false.B) & !parked(p).releasing.getOrElse(false.B)
+        when(parkedReqClearInv & !(switch & matchSel(p)) & !(restore & firstSel(p))) {
+          parked(p).invalidated := false.B
+        }
       when(parkedValid(p) & extraCollisions(p) & !(switch & matchSel(p)) & !(restore & firstSel(p))) {
         parked(p).invalidated := true.B
       }
@@ -1987,8 +1990,9 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       }
     }
     when(capture) { state := 3.U(3); when(releaseActive) { fault := false.B } }
-    val activeDownReqFire = down.request.valid & down.request.ready & offered.map(_ => offerTag.get === request.tag).getOrElse(true.B)
-    when(activeDownReqFire & !acquireActive & !storeHit & !releaseActive) { invalidated := false.B }
+    if parameter.dCacheWriteback then
+      val activeDownReqFire = down.request.valid & down.request.ready & offered.map(_ => offerTag.get === request.tag).getOrElse(true.B)
+      when(activeDownReqFire & !acquireActive & !storeHit & !releaseActive) { invalidated := false.B }
     buildRespondingFsm(
       parameter, io, singleHartWriteback, hasEarlyRestart,
       state, request, data, fault, invalidated, sameTag, storeHit, expanded,

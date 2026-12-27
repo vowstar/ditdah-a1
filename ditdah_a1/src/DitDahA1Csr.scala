@@ -950,7 +950,7 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         Seq(13, 6, 2, 10, 5, 1, 9, 7, 3, 11).foldLeft[Referable[UInt]](BigInt("8000000000000007", 16).U(64)) { (cause, bit) =>
           bits.bit(bit).?((BigInt("8000000000000000", 16) | bit).U(64), cause)
         }
-      io.wakeup.get := active =/= 0.B(14)
+      io.wakeup.get := (enables.asBits & pending) =/= 0.B(14)
       io.sstcWake.foreach(_ := (stce.getOrElse(false.B) & stimeExpired & enables.asBits.bit(5)) |
         (virtualTimer & enables.asBits.bit(6)))
       io.interruptPending.get := (machineEnabled | supervisorEnabled | guestEnabled) & nmieWire
