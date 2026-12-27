@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
 #include "VFloat.h"
+#include "fpu_golden.hpp"
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <random>
+#include <string>
 #include <vector>
 
 static std::mt19937_64 randomBits(754);
@@ -38,27 +41,204 @@ static uint64_t cancellation(unsigned w, int arg, unsigned signs) {
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     VFloat dut;
-    int issued = 0, returned = 0, cycle = 0, stalls = 0, flushes = 0;
+    const int count = argc > 1 ? std::atoi(argv[1]) : 128;
+    const bool sweep = argc > 2 && std::atoi(argv[2]);
+    // mutate: 0=normal, 1=flip value/result bit on a response, 2=flip flags bit on a response
+    const int mutate = argc > 3 ? std::atoi(argv[3]) : 0;
+
+    int issued = 0, returned = 0, checked = 0, cycle = 0, stalls = 0, flushes = 0, errors = 0;
+
+#ifdef SCALAR
+    struct Pending {
+        fpu_golden::ScalarResult exp;
+        uint32_t ins;
+        uint8_t rm;
+        uint64_t a, b, c;
+    };
+    std::deque<Pending> queue;
+    bool stalled = false;
+    uint64_t stall_val = 0;
+    uint8_t stall_flags = 0;
+#else
+    struct Pending {
+        fpu_golden::VectorResult exp;
+        int op, sew, shape, rm, idx;
+        uint64_t vs1, vs2, vs2Hi, vd;
+        uint8_t mask, elemActive, byteMask, byteMaskHi, tag;
+    };
+    std::deque<Pending> queue;
+    bool stalled = false;
+    fpu_golden::VectorResult stall_out{};
+    int cur_op = 0, cur_sew = 0, cur_shape = 0, cur_rm = 0, cur_idx = 0;
+#endif
+
     auto tick = [&]() {
         dut.clock = 0;
         dut.eval();
 #ifdef SCALAR
         bool ready = dut.input_ready, valid = dut.output_valid;
-        bool send = ready && dut.input_valid;
-        bool receive = valid && dut.output_ready;
-        std::printf("%d%d", ready, valid);
-        if (valid) std::printf(" %016" PRIx64 " %02x", uint64_t(dut.output_bits_value), dut.output_bits_flags);
+        bool send = !dut.reset && ready && dut.input_valid;
+        bool receive = !dut.reset && valid && dut.output_ready;
+        uint64_t got_val = uint64_t(dut.output_bits_value);
+        uint8_t got_flags = uint8_t(dut.output_bits_flags);
+
+        if (dut.reset) {
+            queue.clear();
+            stalled = false;
+        } else {
+            if (stalled) {
+                if (!valid || got_val != stall_val || got_flags != stall_flags) {
+                    if (errors < 5) {
+                        std::fprintf(stderr,
+                            "Cycle %d: scalar output changed under stall (valid=%d val=%016" PRIx64
+                            " vs %016" PRIx64 ", flags=%02x vs %02x)\n",
+                            cycle, int(valid), got_val, stall_val, got_flags, stall_flags);
+                    }
+                    ++errors;
+                }
+            }
+            if (send) {
+                auto exp = fpu_golden::eval_scalar(
+                    FLEN, dut.input_bits_instruction, dut.input_bits_roundingMode,
+                    uint64_t(dut.input_bits_a), uint64_t(dut.input_bits_b), uint64_t(dut.input_bits_c));
+                queue.push_back({exp, dut.input_bits_instruction, uint8_t(dut.input_bits_roundingMode),
+                    uint64_t(dut.input_bits_a), uint64_t(dut.input_bits_b), uint64_t(dut.input_bits_c)});
+            }
+            if (valid && queue.empty()) {
+                if (errors < 5) {
+                    std::fprintf(stderr, "Cycle %d: spurious scalar output_valid\n", cycle);
+                }
+                ++errors;
+            }
+            if (receive) {
+                if (!queue.empty()) {
+                    const auto &p = queue.front();
+                    uint64_t cmp_val = got_val;
+                    uint8_t cmp_flags = got_flags;
+                    if (mutate == 1 && checked == 7) cmp_val ^= 1;
+                    if (mutate == 2 && checked == 7) cmp_flags ^= 1;
+                    if (cmp_val != p.exp.value || cmp_flags != p.exp.flags) {
+                        if (errors < 5) {
+                            std::fprintf(stderr,
+                                "Scalar mismatch at cycle %d (ins=%08x rm=%u a=%016" PRIx64
+                                " b=%016" PRIx64 " c=%016" PRIx64 "): "
+                                "expected val=%016" PRIx64 " flags=%02x, got val=%016" PRIx64 " flags=%02x\n",
+                                cycle, p.ins, p.rm, p.a, p.b, p.c,
+                                p.exp.value, p.exp.flags, cmp_val, cmp_flags);
+                        }
+                        ++errors;
+                    }
+                    queue.pop_front();
+                    ++checked;
+                }
+                stalled = false;
+            } else if (valid) {
+                stalled = true;
+                stall_val = got_val;
+                stall_flags = got_flags;
+            } else {
+                stalled = false;
+            }
+        }
 #else
         bool ready = dut.req_ready, valid = dut.resp_valid;
-        bool send = ready && dut.req_valid && !dut.flush;
-        bool receive = valid && dut.resp_ready;
-        std::printf("%d%d", ready, valid);
-        if (valid) std::printf(" %016" PRIx64 " %016" PRIx64 " %x %x %x %x %x",
-            uint64_t(dut.resp_bits_result), uint64_t(dut.resp_bits_resultHi), dut.resp_bits_fflags,
-            dut.resp_bits_maskResult, dut.resp_bits_tag, dut.resp_bits_byteMask, dut.resp_bits_byteMaskHi);
-        flushes += dut.flush;
+        bool flush = dut.flush != 0;
+        bool send = !dut.reset && ready && dut.req_valid && !flush;
+        bool receive = !dut.reset && valid && dut.resp_ready && !flush;
+        fpu_golden::VectorResult got{
+            uint64_t(dut.resp_bits_result),
+            uint64_t(dut.resp_bits_resultHi),
+            uint8_t(dut.resp_bits_fflags),
+            uint8_t(dut.resp_bits_maskResult),
+            uint8_t(dut.resp_bits_tag),
+            uint8_t(dut.resp_bits_byteMask),
+            uint8_t(dut.resp_bits_byteMaskHi)
+        };
+
+        if (dut.reset) {
+            queue.clear();
+            stalled = false;
+        } else if (flush) {
+            if (valid) {
+                if (errors < 5) {
+                    std::fprintf(stderr, "Cycle %d: resp_valid high during flush\n", cycle);
+                }
+                ++errors;
+            }
+            queue.clear();
+            stalled = false;
+        } else {
+            if (stalled) {
+                if (!valid || got.result != stall_out.result || got.resultHi != stall_out.resultHi ||
+                    got.fflags != stall_out.fflags || got.maskResult != stall_out.maskResult ||
+                    got.tag != stall_out.tag || got.byteMask != stall_out.byteMask ||
+                    got.byteMaskHi != stall_out.byteMaskHi) {
+                    if (errors < 5) {
+                        std::fprintf(stderr, "Cycle %d: vector response changed under stall\n", cycle);
+                    }
+                    ++errors;
+                }
+            }
+            if (send) {
+                auto exp = fpu_golden::eval_vector(
+                    cur_op, cur_sew, cur_shape, uint8_t(dut.req_bits_frm), dut.req_bits_masked != 0,
+                    uint64_t(dut.req_bits_vs1), uint64_t(dut.req_bits_vs2),
+                    uint64_t(dut.req_bits_vs2Hi), uint64_t(dut.req_bits_vd),
+                    uint8_t(dut.req_bits_mask), uint8_t(dut.req_bits_elemActive),
+                    uint8_t(dut.req_bits_byteMask), uint8_t(dut.req_bits_byteMaskHi),
+                    uint8_t(dut.req_bits_tag));
+                queue.push_back({exp, cur_op, cur_sew, cur_shape, cur_rm, cur_idx,
+                    uint64_t(dut.req_bits_vs1), uint64_t(dut.req_bits_vs2),
+                    uint64_t(dut.req_bits_vs2Hi), uint64_t(dut.req_bits_vd),
+                    uint8_t(dut.req_bits_mask), uint8_t(dut.req_bits_elemActive),
+                    uint8_t(dut.req_bits_byteMask), uint8_t(dut.req_bits_byteMaskHi),
+                    uint8_t(dut.req_bits_tag)});
+            }
+            if (valid && queue.empty()) {
+                if (errors < 5) {
+                    std::fprintf(stderr, "Cycle %d: spurious vector resp_valid\n", cycle);
+                }
+                ++errors;
+            }
+            if (receive) {
+                if (!queue.empty()) {
+                    const auto &p = queue.front();
+                    auto cmp = got;
+                    if (mutate == 1 && checked == 7) cmp.result ^= 1;
+                    if (mutate == 2 && checked == 7) cmp.fflags ^= 1;
+                    if (cmp.result != p.exp.result || cmp.resultHi != p.exp.resultHi ||
+                        cmp.fflags != p.exp.fflags || cmp.maskResult != p.exp.maskResult ||
+                        cmp.tag != p.exp.tag || cmp.byteMask != p.exp.byteMask ||
+                        cmp.byteMaskHi != p.exp.byteMaskHi) {
+                        if (errors < 5) {
+                            std::fprintf(stderr,
+                                "Vector mismatch at cycle %d (op=%d sew=%d shape=%d rm=%d idx=%d "
+                                "vs1=%016" PRIx64 " vs2=%016" PRIx64 " vs2Hi=%016" PRIx64 " vd=%016" PRIx64
+                                " mask=%x act=%x bm=%02x/%02x): "
+                                "exp=(%016" PRIx64 ",%016" PRIx64 ",fl=%02x,m=%x,t=%x,bm=%02x/%02x) "
+                                "got=(%016" PRIx64 ",%016" PRIx64 ",fl=%02x,m=%x,t=%x,bm=%02x/%02x)\n",
+                                cycle, p.op, p.sew, p.shape, p.rm, p.idx,
+                                p.vs1, p.vs2, p.vs2Hi, p.vd, p.mask, p.elemActive, p.byteMask, p.byteMaskHi,
+                                p.exp.result, p.exp.resultHi, p.exp.fflags, p.exp.maskResult, p.exp.tag,
+                                p.exp.byteMask, p.exp.byteMaskHi,
+                                cmp.result, cmp.resultHi, cmp.fflags, cmp.maskResult, cmp.tag,
+                                cmp.byteMask, cmp.byteMaskHi);
+                        }
+                        ++errors;
+                    }
+                    queue.pop_front();
+                    ++checked;
+                }
+                stalled = false;
+            } else if (valid) {
+                stalled = true;
+                stall_out = got;
+            } else {
+                stalled = false;
+            }
+        }
+        flushes += flush;
 #endif
-        std::puts("");
         issued += send;
         returned += receive;
         stalls += valid && !receive;
@@ -67,12 +247,11 @@ int main(int argc, char **argv) {
         ++cycle;
         return send;
     };
+
     dut.reset = 1;
     for (int i = 0; i < 3; ++i) tick();
     dut.reset = 0;
-    const int count = argc > 1 ? std::atoi(argv[1]) : 128;
 #ifdef SCALAR
-    const bool sweep = argc > 2 && std::atoi(argv[2]);
     for (int fmt : {0, 1, 2}) {
         int w = fmt == 0 ? 32 : fmt == 1 ? 64 : 16;
         if (w > FLEN) continue;
@@ -132,9 +311,6 @@ int main(int argc, char **argv) {
             dut.input_bits_roundingMode = rm;
             dut.input_bits_instruction = ins | ((i % 32) << 15);
             dut.input_valid = 1;
-            std::printf("S %08x %d %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
-                dut.input_bits_instruction, rm, uint64_t(dut.input_bits_a),
-                uint64_t(dut.input_bits_b), uint64_t(dut.input_bits_c));
             for (int wait = 0;; ++wait) {
                 if (wait > 128) return 2;
                 dut.output_ready = randomBits() % 4 != 0;
@@ -165,6 +341,7 @@ int main(int argc, char **argv) {
         } else if (shape && !(wide && (op <= 1 || op == 3 || (op >= 9 && op <= 12)))) continue;
         for (int rm = 0; rm < 5; ++rm) for (int i = 0; i < count; ++i) {
             int w = 8 << sew;
+            cur_op = op; cur_sew = sew; cur_shape = shape; cur_rm = rm; cur_idx = i;
             dut.req_valid = 1;
             dut.req_bits_tag = issued % 16;
             dut.req_bits_op = op;
@@ -209,9 +386,6 @@ int main(int argc, char **argv) {
             dut.req_bits_elemActive = i < 48 ? 15 : randomBits() & 15;
             dut.req_bits_byteMask = i < 48 ? 255 : randomBits() & 255;
             dut.req_bits_byteMaskHi = randomBits() & 255;
-            std::printf("V %d %d %d %d %d %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
-                op, sew, shape, rm, i, uint64_t(dut.req_bits_vs1), uint64_t(dut.req_bits_vs2),
-                uint64_t(dut.req_bits_vs2Hi), uint64_t(dut.req_bits_vd));
             for (int wait = 0;; ++wait) {
                 if (wait > 128) return 2;
                 dut.resp_ready = randomBits() % 4 != 0;
@@ -225,7 +399,11 @@ int main(int argc, char **argv) {
     dut.resp_ready = 1;
 #endif
     for (int i = 0; i < 128; ++i) tick();
-    std::fprintf(stderr, "issued=%d returned=%d cycles=%d stalls=%d flushes=%d\n",
-                 issued, returned, cycle, stalls, flushes);
-    return returned && (flushes || returned == issued) ? 0 : 1;
+    if (!queue.empty()) {
+        std::fprintf(stderr, "Drain finished with %zu unreturned transactions\n", queue.size());
+        ++errors;
+    }
+    std::fprintf(stderr, "issued=%d returned=%d checked=%d cycles=%d stalls=%d flushes=%d errors=%d\n",
+                 issued, returned, checked, cycle, stalls, flushes, errors);
+    return (errors == 0 && checked > 0 && (flushes || returned == issued)) ? 0 : 1;
 }
