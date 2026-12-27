@@ -8,38 +8,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def bundle_fpu_verilog(sv_dir: Path, cpu_params: dict) -> None:
-    need_scalar = bool(cpu_params.get("floatingPointBits", 0)) and (sv_dir / "DitDahA1Backend.sv").is_file()
-    need_vector = bool(cpu_params.get("enableVector", False)) and (
-        (sv_dir / "DitDahA1VectorFp.sv").is_file()
-        or (sv_dir / "DitDahA1VectorTop.sv").is_file()
-        or (sv_dir / "DitDahA1Backend.sv").is_file()
-    )
-    if not (need_scalar or need_vector):
-        return
-    library = REPO_ROOT / "rtl/ieee754"
-
-    def inline(path: Path) -> str:
-        def header(match: re.Match[str]) -> str:
-            inc = next((folder / match[1] for folder in (library / "RISCV", library) if (folder / match[1]).is_file()), None)
-            if inc is None:
-                raise FileNotFoundError(f"Missing arithmetic header {match[1]}")
-            return inline(inc)
-
-        return re.sub(r'`include "([^"]+)"', header, path.read_text())
-
-    if need_scalar:
-        (sv_dir / "DitDahA1Fpu.sv").write_bytes((REPO_ROOT / "rtl/DitDahA1Fpu.sv").read_bytes())
-    if need_vector:
-        (sv_dir / "DitDahA1VectorFpu.sv").write_bytes((REPO_ROOT / "rtl/DitDahA1VectorFpu.sv").read_bytes())
-    (sv_dir / "DitDahA1FloatLibrary.sv").write_text("\n".join(inline(p) for p in sorted(library.rglob("*.v"))))
+from fpu_ports import specialize_fpu_ports
 
 
 def build_syntheke_fpga(
@@ -153,7 +125,7 @@ def build_syntheke_fpga(
             (formal_dir / sub).write_text("\n".join(matched) + ("\n" if matched else ""))
 
     spec = json.loads((output / "syntheke_spec.json").read_text())
-    bundle_fpu_verilog(sv_dir, spec["cpuParameter"])
+    specialize_fpu_ports(sv_dir, spec["cpuParameter"])
 
     sv_files = sorted(p.name for p in sv_dir.glob("*.sv"))
     if f"{top_circuit}.sv" not in sv_files:

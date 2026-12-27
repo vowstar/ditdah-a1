@@ -389,36 +389,27 @@ object VectorFpDecode:
       isMerge    = isMerge
     )
 
-case class DitDahA1VectorFpuParameters(
-  ZVFHMIN: Int = 1,
-  ZVFH: Int = 0,
-  ZVFBFMIN: Int = 0,
-  ZVFBFWMA: Int = 0
-) extends VerilogParameter
-
 @generator
 object DitDahA1VectorFpu
-    extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe, DitDahA1VectorFpuParameters]:
-  def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFpu"
-  def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
-    DitDahA1VectorFpuParameters(
-      if parameter.enableZvfhmin || parameter.enableZvfh then 1 else 0,
-      if parameter.enableZvfh then 1 else 0,
-      if parameter.enableZvfbfmin then 1 else 0,
-      if parameter.enableZvfbfwma then 1 else 0
-    )
+    extends Generator[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe]:
+  override def moduleName(parameter: DitDahA1Parameter) = "DitDahA1VectorFpu"
+  def architecture(parameter: DitDahA1Parameter) =
+    val io = summon[Interface[DitDahA1VectorFpIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+    new VectorFloatingPoint(parameter, io, streamOnly = false)
+    ()
 
 @generator
 object DitDahA1VectorFmaOnly
-    extends VerilogWrapper[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe, DitDahA1VectorFpuParameters]:
-  def verilogModuleName(parameter: DitDahA1Parameter): String = "DitDahA1VectorFmaOnly"
-  def verilogParameter(parameter: DitDahA1Parameter): DitDahA1VectorFpuParameters =
-    DitDahA1VectorFpuParameters(
-      if parameter.enableZvfhmin || parameter.enableZvfh then 1 else 0,
-      if parameter.enableZvfh then 1 else 0,
-      if parameter.enableZvfbfmin then 1 else 0,
-      if parameter.enableZvfbfwma then 1 else 0
-    )
+    extends Generator[DitDahA1Parameter, DitDahA1NoLayers, DitDahA1VectorFpIO, DitDahA1NoProbe]:
+  override def moduleName(parameter: DitDahA1Parameter) = "DitDahA1VectorFmaOnly"
+  def architecture(parameter: DitDahA1Parameter) =
+    val io = summon[Interface[DitDahA1VectorFpIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+    new VectorFloatingPoint(parameter, io, streamOnly = true)
+    ()
 
 @generator
 object DitDahA1VectorFp

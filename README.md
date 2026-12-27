@@ -60,6 +60,25 @@ The campaign covers software, protocol checks, separated formal-layer SVA proper
 See [Verification](doc/verification.md) for external tool prerequisites, individual gates, reports and acceptance limits.
 Official RVA23 certification and physical signoff are tracked separately from RTL verification.
 
+### Floating-point RTL
+
+The scalar and vector floating-point units are generated from Scala. The
+named Verilog parameters describe the elaborated configuration. To change
+FLEN or the enabled extensions, regenerate the RTL with a matching JSON
+configuration.
+
+For a cycle-by-cycle comparison, enable all scalar and vector floating-point
+extensions with FLEN 64 and two vector FMA pipes. Run the following after
+building the processor.
+
+```bash
+python3 test/fpu_diff.py --rtl result/rtl --count 256
+```
+
+The test compiles the reference wrappers and arithmetic library separately.
+It compares handshakes on every cycle and payloads whenever valid, including
+stalls, exception flags, masks and tags.
+
 ## License
 
 Project code uses [MIT](LICENSE); the arithmetic library retains BSD-3-Clause notices. See [REUSE.toml](REUSE.toml).
@@ -72,6 +91,6 @@ Project code uses [MIT](LICENSE); the arithmetic library retains BSD-3-Clause no
 - [Zaozi](https://github.com/xinpian-tech/zaozi): hardware description framework, Syntheke SoC composition and pinned development tools.
 - [RISC-V specifications](https://riscv.org/specifications/ratified/): instruction and privilege contracts.
 - [LLVM](https://github.com/llvm/llvm-project), [CIRCT](https://github.com/llvm/circt) and [YosysHQ](https://github.com/YosysHQ): compiler and verification tools.
-- [Berkeley HardFloat](https://www.jhauser.us/arithmetic/HardFloat.html): IEEE 754 arithmetic.
+- [Berkeley HardFloat](https://www.jhauser.us/arithmetic/HardFloat.html): IEEE 754 arithmetic reference for differential tests.
 - [RISC-V architectural tests](https://github.com/riscv-non-isa/riscv-arch-test), [Sail](https://github.com/riscv/sail-riscv), [Spike](https://github.com/riscv-software-src/riscv-isa-sim), [RVFI instruction models](https://github.com/YosysHQ/riscv-formal) and [herdtools7](https://github.com/herd/herdtools7): architectural and memory-model checks.
 - [Zephyr](https://github.com/zephyrproject-rtos/zephyr): multicore software tests.

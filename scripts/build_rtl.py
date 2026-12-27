@@ -5,19 +5,20 @@
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 from time import monotonic
 
+from fpu_ports import specialize_fpu_ports
 from artifact_cache import artifact, cache_key, copy_file, digest, measure, tool, write_json
 
 
 def source_hashes():
-    paths = sorted(Path("ditdah_a1/src").rglob("*.scala")) + sorted(p for p in Path("rtl").rglob("*") if p.is_file()) + [
-        Path(name) for name in ("flake.nix", "flake.lock", "scripts/build_rtl.py", "scripts/artifact_cache.py")]
+    paths = sorted(Path("ditdah_a1/src").rglob("*.scala")) + [
+        Path("rtl/DitDahA1ClockMux.sv"), Path("scripts/fpu_ports.py"),
+        *(Path(name) for name in ("flake.nix", "flake.lock", "scripts/build_rtl.py", "scripts/artifact_cache.py"))]
     return {str(path): digest(path) for path in paths}
 
 
@@ -31,7 +32,7 @@ def main():
     formal_options = parser.add_mutually_exclusive_group()
     formal_options.add_argument("--formal-layers", action="store_true", default=None)
     formal_options.add_argument("--no-formal-layers", action="store_false", dest="formal_layers")
-    parser.add_argument("--top", choices=["DitDahA1", "DitDahA1Core", "DitDahA1Backend", "DitDahA1Gpr", "DitDahA1Frontend", "DitDahA1MulDiv", "DitDahA1BitManipUnit", "DitDahA1Axi", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue", "DitDahA1Fetch", "DitDahA1Lsu", "DitDahA1Translation", "DitDahA1LocalInterrupts", "DitDahA1Plic", "DitDahA1Csr", "DitDahA1Triggers", "DitDahA1DataCache", "DitDahA1Coherence", "DitDahA1CoherentLinkSlice", "DitDahA1ClusterL2Bank", "DitDahA1ClusterCrossbar", "DitDahA1Cluster", "DitDahA1ClusterRouter", "DitDahA1HomeNode", "DitDahA1ClusterRing", "DitDahA1CoherentLinkAxiBridge", "DitDahA1WriteCombiner", "DitDahA1DmaCoherenceBridge", "DitDahA1SingleClusterDmaCoord", "DitDahA1SharedCache", "DitDahA1JtagDtm", "DitDahA1DmiBridge", "DitDahA1DebugModule", "DitDahA1VectorVrf", "DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorTop", "DitDahA1Ecc64", "DitDahA1Ecc32", "DitDahA1Reri", "DitDahA1PowerCtrl", "DitDahA1HartResetFence"], default="DitDahA1")
+    parser.add_argument("--top", choices=["DitDahA1Fpu", "DitDahA1VectorFpu", "DitDahA1VectorFmaOnly", "DitDahA1", "DitDahA1Core", "DitDahA1Backend", "DitDahA1Gpr", "DitDahA1Frontend", "DitDahA1MulDiv", "DitDahA1BitManipUnit", "DitDahA1Axi", "DitDahA1MemoryFabric", "DitDahA1MemoryArbiter", "DitDahA1ReadQueue", "DitDahA1Fetch", "DitDahA1Lsu", "DitDahA1Translation", "DitDahA1LocalInterrupts", "DitDahA1Plic", "DitDahA1Csr", "DitDahA1Triggers", "DitDahA1DataCache", "DitDahA1Coherence", "DitDahA1CoherentLinkSlice", "DitDahA1ClusterL2Bank", "DitDahA1ClusterCrossbar", "DitDahA1Cluster", "DitDahA1ClusterRouter", "DitDahA1HomeNode", "DitDahA1ClusterRing", "DitDahA1CoherentLinkAxiBridge", "DitDahA1WriteCombiner", "DitDahA1DmaCoherenceBridge", "DitDahA1SingleClusterDmaCoord", "DitDahA1SharedCache", "DitDahA1JtagDtm", "DitDahA1DmiBridge", "DitDahA1DebugModule", "DitDahA1VectorVrf", "DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorTop", "DitDahA1Ecc64", "DitDahA1Ecc32", "DitDahA1Reri", "DitDahA1PowerCtrl", "DitDahA1HartResetFence"], default="DitDahA1")
     total_start = monotonic()
     args = parser.parse_args()
     hashes = source_hashes()
@@ -41,7 +42,7 @@ def main():
     scratch = scratch if scratch and Path(scratch).is_dir() and os.access(scratch, os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="ditdah-a1-", dir=scratch) as directory:
         work = Path(directory)
-        scope = {"DitDahA1Core": "core", "DitDahA1Backend": "backend", "DitDahA1Gpr": "gpr", "DitDahA1Frontend": "frontend", "DitDahA1MulDiv": "backend", "DitDahA1BitManipUnit": "backend", "DitDahA1Axi": "fabric", "DitDahA1MemoryFabric": "fabric", "DitDahA1MemoryArbiter": "fabric", "DitDahA1ReadQueue": "fabric", "DitDahA1LocalInterrupts": "localInterrupts", "DitDahA1Plic": "fabric", "DitDahA1Csr": "backend", "DitDahA1Triggers": "backend", "DitDahA1DataCache": "dataCache", "DitDahA1Coherence": "coherence", "DitDahA1CoherentLinkSlice": "fabric", "DitDahA1ClusterL2Bank": "fabric", "DitDahA1ClusterCrossbar": "fabric", "DitDahA1Cluster": "system", "DitDahA1ClusterRouter": "fabric", "DitDahA1HomeNode": "fabric", "DitDahA1ClusterRing": "system", "DitDahA1CoherentLinkAxiBridge": "fabric", "DitDahA1WriteCombiner": "fabric", "DitDahA1DmaCoherenceBridge": "fabric", "DitDahA1SingleClusterDmaCoord": "fabric", "DitDahA1SharedCache": "sharedCache", "DitDahA1VectorVrf": "vector", "DitDahA1VectorInt": "vector", "DitDahA1VectorFp": "vector", "DitDahA1VectorPerm": "vector", "DitDahA1VectorLsu": "vector", "DitDahA1VectorTop": "vector", "DitDahA1Ecc64": "ras", "DitDahA1Ecc32": "ras", "DitDahA1Reri": "ras", "DitDahA1PowerCtrl": "ras", "DitDahA1HartResetFence": "ras"}.get(args.top, "system")
+        scope = {"DitDahA1Fpu": "backend", "DitDahA1VectorFpu": "vector", "DitDahA1VectorFmaOnly": "vector", "DitDahA1Core": "core", "DitDahA1Backend": "backend", "DitDahA1Gpr": "gpr", "DitDahA1Frontend": "frontend", "DitDahA1MulDiv": "backend", "DitDahA1BitManipUnit": "backend", "DitDahA1Axi": "fabric", "DitDahA1MemoryFabric": "fabric", "DitDahA1MemoryArbiter": "fabric", "DitDahA1ReadQueue": "fabric", "DitDahA1LocalInterrupts": "localInterrupts", "DitDahA1Plic": "fabric", "DitDahA1Csr": "backend", "DitDahA1Triggers": "backend", "DitDahA1DataCache": "dataCache", "DitDahA1Coherence": "coherence", "DitDahA1CoherentLinkSlice": "fabric", "DitDahA1ClusterL2Bank": "fabric", "DitDahA1ClusterCrossbar": "fabric", "DitDahA1Cluster": "system", "DitDahA1ClusterRouter": "fabric", "DitDahA1HomeNode": "fabric", "DitDahA1ClusterRing": "system", "DitDahA1CoherentLinkAxiBridge": "fabric", "DitDahA1WriteCombiner": "fabric", "DitDahA1DmaCoherenceBridge": "fabric", "DitDahA1SingleClusterDmaCoord": "fabric", "DitDahA1SharedCache": "sharedCache", "DitDahA1VectorVrf": "vector", "DitDahA1VectorInt": "vector", "DitDahA1VectorFp": "vector", "DitDahA1VectorPerm": "vector", "DitDahA1VectorLsu": "vector", "DitDahA1VectorTop": "vector", "DitDahA1Ecc64": "ras", "DitDahA1Ecc32": "ras", "DitDahA1Reri": "ras", "DitDahA1PowerCtrl": "ras", "DitDahA1HartResetFence": "ras"}.get(args.top, "system")
         if args.top in ("DitDahA1JtagDtm", "DitDahA1DmiBridge"):
             scope = "debugTransport"
         if args.top == "DitDahA1DebugModule":
@@ -200,25 +201,7 @@ def main():
                 ):
                     if entries:
                         (formal_dir / fname).write_text("\n".join(entries) + "\n")
-            need_scalar_fpu = manifest["parameters"]["floatingPointBits"] and (generated / "DitDahA1Backend.sv").exists()
-            need_vector_fpu = manifest["parameters"]["enableVector"] and (
-                (generated / "DitDahA1VectorFp.sv").exists()
-                or (generated / "DitDahA1VectorTop.sv").exists()
-                or (generated / "DitDahA1Backend.sv").exists()
-            )
-            if need_scalar_fpu or need_vector_fpu:
-                library = Path("rtl/ieee754")
-                def inline(path):
-                    def header(match):
-                        include = next((folder / match[1] for folder in (library / "RISCV", library) if (folder / match[1]).is_file()), None)
-                        assert include is not None, "Missing arithmetic header"
-                        return inline(include)
-                    return re.sub(r'`include "([^"]+)"', header, path.read_text())
-                if need_scalar_fpu:
-                    (generated / "DitDahA1Fpu.sv").write_bytes(Path("rtl/DitDahA1Fpu.sv").read_bytes())
-                if need_vector_fpu:
-                    (generated / "DitDahA1VectorFpu.sv").write_bytes(Path("rtl/DitDahA1VectorFpu.sv").read_bytes())
-                (generated / "DitDahA1FloatLibrary.sv").write_text("\n".join(inline(path) for path in sorted(library.rglob("*.v"))))
+            specialize_fpu_ports(generated, manifest["parameters"])
             if manifest["parameters"].get("enableDft") and (
                 (generated / "DitDahA1JtagDtm.sv").exists()
                 or (generated / "DitDahA1DmiBridge.sv").exists()
