@@ -7684,7 +7684,7 @@ def verify(rtl, directory, modules=None):
 '''
             source = source.replace('  initial begin', paired + '\n  initial begin', 1)
         if name == 'DitDahA1Fpu':
-            source = bench(module, body, 150 * (directory / 'floating.hex').read_text().count('\n')).replace('DitDahA1Fpu dut(', f"DitDahA1Fpu #(.FLEN({parameters['floatingPointBits']}),.ZFA({int(parameters.get('enableZfa', False))}),.ZFHMIN({int(parameters.get('enableZfhmin', False))})) dut(")
+            source = bench(module, body, 150 * (directory / 'floating.hex').read_text().count('\n'))
 
         if name in ('DitDahA1Axi', 'DitDahA1ReadQueue'):
             prefix = 'axi_' if name == 'DitDahA1Axi' else ''
@@ -7728,7 +7728,9 @@ def verify(rtl, directory, modules=None):
         if name == 'DitDahA1Backend':
             dependencies = [rtl / ('DitDahA1' + child + '.sv') for child in ('Decode', 'Issue', 'Execute', 'Commit', 'Gpr', 'Csr', 'Lsu', *(('MulDiv',) if parameters.get('enableM', True) else ())) ]
         if name in ('DitDahA1Backend', 'DitDahA1Fpu') and parameters.get('floatingPointBits'):
-            dependencies += [rtl / (dep + '.sv') for dep in (('DitDahA1Fpu', 'DitDahA1FloatLibrary') if name == 'DitDahA1Backend' else ('DitDahA1FloatLibrary',))]
+            dependencies += sorted(rtl.glob('DitDahA1Float[0-9]*.sv'))
+            if name == 'DitDahA1Backend':
+                dependencies.append(rtl / 'DitDahA1Fpu.sv')
         if enabled and name in ('DitDahA1Fetch', 'DitDahA1Lsu', 'DitDahA1Frontend', 'DitDahA1Backend'):
             dependencies.append(rtl / 'DitDahA1Pmp.sv')
         if name == 'DitDahA1Translation':

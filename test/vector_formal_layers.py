@@ -151,9 +151,8 @@ def main() -> int:
     # VectorTop and VectorVrf (including its 4-bank grant arbiter) remain full RTL;
     # VectorLsu is proven standalone above with zero abstractions.
     vtop_stubs = {
-        "DitDahA1FloatLibrary.sv": "// Unused when leaf FPU modules are abstracted.\n",
         "DitDahA1VectorFpu.sv": _extract_anyseq_stub(
-            vtop_rtl / "DitDahA1VectorFpu.sv", ["DitDahA1VectorFpu", "DitDahA1VectorFmaOnly"]
+            vtop_rtl / "DitDahA1VectorFpu.sv", ["DitDahA1VectorFpu"]
         ),
         "DitDahA1VectorFp.sv": _extract_anyseq_stub(
             vtop_rtl / "DitDahA1VectorFp.sv", ["DitDahA1VectorFp"]
@@ -171,6 +170,9 @@ def main() -> int:
             vtop_rtl / "vrf_l_8x8.sv", ["vrf_l_8x8"]
         ),
     }
+    extra = "DitDahA1VectorFmaOnly.sv"
+    if (vtop_rtl / extra).is_file():
+        vtop_stubs[extra] = _extract_anyseq_stub(vtop_rtl / extra, ["DitDahA1VectorFmaOnly"])
 
     # Negative-control mutations (each must fail with rc==2 and a counterexample trace).
     vlsu_sv = vlsu_rtl / "DitDahA1VectorLsu.sv"

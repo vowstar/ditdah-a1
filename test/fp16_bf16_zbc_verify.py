@@ -1618,6 +1618,46 @@ int main(int argc, char** argv) {
 """
 
 
+# The vector datapaths are inlined. Specialize the operation and shape to
+# measure the same narrow paths, keeping operands, rounding and flow control
+# unconstrained. Encode is included in the fused and division paths.
+DEPTH_CASES = {
+    # Operation, SEW, widening, narrowing
+    "Int8ToFp16": (34, 0, 1, 0),
+    "Fp16ToInt8": (32, 0, 0, 1),
+    "Bf16ToFp32": (41, 1, 1, 0),
+    "Fp32ToBf16": (42, 1, 0, 1),
+    "Fp16Fma": (9, 1, 0, 0),
+    "Fp16Divide": (4, 1, 0, 0),
+    "Fp16Sqrt": (6, 1, 0, 0),
+    "Fp16Rsqrt7": (7, 1, 0, 0),
+    "Fp16Min": (19, 1, 0, 0),
+    "Fp16ToInt16": (32, 1, 0, 0),
+    "Int16ToFp16": (34, 1, 0, 0),
+    "Fp16ToInt32": (32, 1, 1, 0),
+}
+
+
+def depth_script(guard_prefix: str) -> str:
+    cases = " ".join(":".join(map(str, (name, *cfg))) for name, cfg in DEPTH_CASES.items())
+    return f"""
+for spec in {cases} DitDahA1Decode; do
+  IFS=: read -r mod op sew wide narrow <<< "$spec"
+  if [ "$mod" = DitDahA1Decode ]; then
+    setup="read_verilog -sv rtl_sys/$mod.sv"
+  else
+    setup="read_verilog -sv rtl_sys/DitDahA1VectorFpu.sv; proc; cd DitDahA1VectorFpu"
+    setup="$setup; connect -set req_bits_op $op; connect -set req_bits_sew $sew"
+    setup="$setup; connect -set req_bits_widening $wide; connect -set req_bits_narrowing $narrow"
+    setup="$setup; cd ..; rename DitDahA1VectorFpu $mod"
+  fi
+  {guard_prefix}yosys -p "$setup; synth -top $mod -flatten -noabc; write_rtlil $mod.il" >/dev/null
+  {guard_prefix}yosys -p "read_rtlil $mod.il; abc -g AND,NAND,OR,NOR,XOR,XNOR; clean; ltp -noff" | grep -E "Longest topological path"
+  {guard_prefix}yosys -p "read_rtlil $mod.il; abc -lut 6; clean; ltp -noff" | grep -E "Longest topological path"
+done
+"""
+
+
 def run_remote_suite(args, sys_rtl: Path, vfp_formal_rtl: Path) -> dict:
     host = args.remote_host
     rdir = args.remote_dir
@@ -1681,22 +1721,21 @@ bind DitDahA1VectorFp ditdah_formal_sync_reset u_ditdah_formal_sync_reset (.cloc
 """
         (stage / "ditdah_formal_sync_reset.sv").write_text(sync_reset_sv)
 
-        sby_bmc = """[options]
-mode bmc
+        sby_prove = """[options]
+mode prove
 depth 36
 vcd off
 
 [engines]
-smtbmc @SOLVER@
+abc pdr
 
 [script]
 plugin -i slang
-read_slang --top DitDahA1VectorFp -I . DitDahA1FloatLibrary.sv DitDahA1VectorFpu.sv DitDahA1VectorFp.sv DitDahA1VectorFp_Formal_Safety.sv layers-DitDahA1VectorFp-Formal-Safety.sv ditdah_formal_sync_reset.sv
+read_slang --top DitDahA1VectorFp -I . DitDahA1VectorFpu.sv DitDahA1VectorFp.sv DitDahA1VectorFp_Formal_Safety.sv layers-DitDahA1VectorFp-Formal-Safety.sv ditdah_formal_sync_reset.sv
 prep -top DitDahA1VectorFp
 chformal -cover -remove
 
 [files]
-rtl_vfp/DitDahA1FloatLibrary.sv
 rtl_vfp/DitDahA1VectorFpu.sv
 rtl_vfp/DitDahA1VectorFp.sv
 rtl_vfp/formal/DitDahA1VectorFp_Formal_Safety.sv
@@ -1704,7 +1743,7 @@ rtl_vfp/formal/layers-DitDahA1VectorFp-Formal-Safety.sv
 rtl_vfp/formal/layers-DitDahA1VectorFp-Formal.sv
 ditdah_formal_sync_reset.sv
 """
-        (stage / "vfp_zvkt_bmc.sby").write_text(sby_bmc)
+        (stage / "vfp_zvkt_prove.sby").write_text(sby_prove)
 
         sby_cover = """[options]
 mode cover
@@ -1716,11 +1755,10 @@ smtbmc @SOLVER@
 
 [script]
 plugin -i slang
-read_slang --top DitDahA1VectorFp -I . DitDahA1FloatLibrary.sv DitDahA1VectorFpu.sv DitDahA1VectorFp.sv DitDahA1VectorFp_Formal_Cover.sv layers-DitDahA1VectorFp-Formal-Cover.sv ditdah_formal_sync_reset.sv
+read_slang --top DitDahA1VectorFp -I . DitDahA1VectorFpu.sv DitDahA1VectorFp.sv DitDahA1VectorFp_Formal_Cover.sv layers-DitDahA1VectorFp-Formal-Cover.sv ditdah_formal_sync_reset.sv
 prep -top DitDahA1VectorFp
 
 [files]
-rtl_vfp/DitDahA1FloatLibrary.sv
 rtl_vfp/DitDahA1VectorFpu.sv
 rtl_vfp/DitDahA1VectorFp.sv
 rtl_vfp/formal/DitDahA1VectorFp_Formal_Cover.sv
@@ -1755,7 +1793,7 @@ echo "=== [1/5] Scalar DitDahA1Fpu (Zfh + Zfbfmin + Zfa) ==="
 {guard_prefix}verilator --cc --exe --build -j 8 --build-jobs 8 --x-assign fast --x-initial fast --noassert -O1 -CFLAGS -O1 -Wno-fatal -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND {ldflags} \\
   -GFLEN=64 -GZFA=1 -GZFHMIN=1 -GZFH=1 -GZFBFMIN=1 \\
   --top-module DitDahA1Fpu --Mdir obj_sfpu \\
-  rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1Fpu.sv tb_scalar_fpu.cpp
+  rtl_sys/DitDahA1Float[0-9]*.sv rtl_sys/DitDahA1Fpu.sv tb_scalar_fpu.cpp
 {guard_prefix}./obj_sfpu/VDitDahA1Fpu scalar_vecs.txt
 """)
         if "2" in stages:
@@ -1764,7 +1802,7 @@ echo "=== [2/5] Vector DitDahA1VectorFpu (Zvfh + Zvfbfmin + Zvfbfwma + Zvkt) ===
 {guard_prefix}verilator --cc --exe --build -j 8 --build-jobs 8 --x-assign fast --x-initial fast --noassert -O1 -CFLAGS -O1 -Wno-fatal -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND {ldflags} \\
   -GZVFHMIN=1 -GZVFH=1 -GZVFBFMIN=1 -GZVFBFWMA=1 \\
   --top-module DitDahA1VectorFpu --Mdir obj_vfpu \\
-  rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv tb_vector_fpu.cpp
+  rtl_sys/DitDahA1VectorFpu.sv tb_vector_fpu.cpp
 {guard_prefix}./obj_vfpu/VDitDahA1VectorFpu vector_vecs.txt
 """)
         if "3" in stages:
@@ -1776,33 +1814,14 @@ echo "=== [3/5] Full-Core DitDahA1 E2E (Zbc + Zfh + Zfbfmin + Zvfh + Zvfbfmin + 
 {guard_prefix}./obj_core/VDitDahA1 core_mem.bin core_expected.txt
 """)
         if "4" in stages:
-            parts.append(f"""
-echo "=== [4/5] Yosys Logic Depth Audit (2-input gates <= 40, LUT6 <= 11) ==="
-for mod_spec in "DitDahA1Int8ToFp16:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:" \\
-                "DitDahA1Fp16ToInt8:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:" \\
-                "DitDahA1Bf16ToRec32:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:" \\
-                "DitDahA1Fp32ToBf16:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:" \\
-                "DitDahA1FpEncode:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:chparam -set E 5 -set S 11 DitDahA1FpEncode;" \\
-                "DitDahA1VectorFmaPipe:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:chparam -set E 5 -set S 11 DitDahA1VectorFmaPipe;" \\
-                "DitDahA1FpDivSqrt:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:chparam -set E 5 -set S 11 DitDahA1FpDivSqrt;" \\
-                "DitDahA1VectorElemMisc:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:chparam -set W 16 DitDahA1VectorElemMisc;" \\
-                "DitDahA1FpConvertElement:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:chparam -set IW 16 -set OW 16 DitDahA1FpConvertElement;" \\
-                "DitDahA1FpToInt:rtl_sys/DitDahA1FloatLibrary.sv rtl_sys/DitDahA1VectorFpu.sv:chparam -set E 5 -set S 11 -set W 32 DitDahA1FpToInt;" \\
-                "DitDahA1Decode:rtl_sys/DitDahA1Decode.sv:"; do
-  IFS=':' read -r mod srcs chp <<< "$mod_spec"
-  echo "--- Yosys depth: $mod ---"
-  {guard_prefix}yosys -p "read_verilog -sv $srcs; $chp synth -top $mod -flatten -noabc; write_rtlil ${{mod}}.il" >/dev/null
-  {guard_prefix}yosys -p "read_rtlil ${{mod}}.il; abc -g AND,NAND,OR,NOR,XOR,XNOR; clean; ltp -noff" | grep -E "Longest topological path"
-  {guard_prefix}yosys -p "read_rtlil ${{mod}}.il; abc -lut 6; clean; ltp -noff" | grep -E "Longest topological path"
-done
-""")
+            parts.append(depth_script(guard_prefix))
         if "5" in stages:
             parts.append(f"""
 echo "=== [5/5] SBY Formal-Layer Proof (DitDahA1VectorFp Zvkt timing-invariance) ==="
 SOLVER=$(command -v bitwuzla >/dev/null 2>&1 && echo bitwuzla || (command -v yices >/dev/null 2>&1 && echo yices || echo z3))
 echo "Selected SMT solver: $SOLVER"
-sed -i "s/@SOLVER@/$SOLVER/g" vfp_zvkt_bmc.sby vfp_zvkt_cover.sby
-{guard_prefix}sby -f vfp_zvkt_bmc.sby
+sed -i "s/@SOLVER@/$SOLVER/g" vfp_zvkt_cover.sby
+{guard_prefix}sby -f vfp_zvkt_prove.sby
 {guard_prefix}sby -f vfp_zvkt_cover.sby
 """)
         remote_script = "\n".join(parts) + "\n"
@@ -1829,8 +1848,11 @@ sed -i "s/@SOLVER@/$SOLVER/g" vfp_zvkt_bmc.sby vfp_zvkt_cover.sby
             parsed.setdefault(mod, []).append(int(length_s))
         summary = {"scalar_vectors": len(scalar_vecs), "vector_vectors": len(vector_vecs), "core_checks": len(exp_qwords), "depths": parsed}
         print("SUMMARY:", json.dumps(summary, indent=2))
-        for mod, vals in parsed.items():
-            if len(vals) >= 2:
+        if "4" in stages:
+            for mod in (*DEPTH_CASES, "DitDahA1Decode"):
+                vals = parsed.get(mod, [])
+                if len(vals) != 2:
+                    raise SystemExit(f"Missing gate or LUT depth for {mod}")
                 gates, luts = vals[0], vals[1]
                 if gates > 40 or luts > 11:
                     raise SystemExit(f"Logic depth violation in {mod}: gates={gates} (limit 40), lut6={luts} (limit 11)")

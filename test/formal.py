@@ -4913,54 +4913,93 @@ def floating_csr_case(parameters):
 
 def floating_fpu_case(parameters):
     body = r'''
-  reg fp_past=0, fp_owned, fp_complete, fp_double;
-  reg [1:0] fp_kind;
-  reg [63:0] fp_value;
-  reg [4:0] fp_flags;
+  reg fp_past=0, fp_owned, fp_complete;
+  reg [1:0] fp_kind, fp_format;
+  reg [68:0] fp_result;
+  wire [4:0] fp_op = input_bits_instruction[31:27];
+  wire [4:0] fp_rs = input_bits_instruction[24:20];
+  wire [1:0] fp_fmt = input_bits_instruction[26:25];
+  wire fp_regular = input_bits_instruction[6:0] == 7'h53;
+  wire fp_cross = fp_regular && fp_op == 8 && (fp_rs <= 1 || fp_rs == 8);
+  wire fp_move = fp_regular && (fp_op == 30 || (fp_op == 28 && !input_bits_instruction[14:12]));
+  wire fp_half = ZFH && fp_fmt == 2 && !fp_cross && !fp_move;
+  wire fp_double = fp_fmt == 1 || (ZFHMIN && fp_fmt == 2 && fp_cross && fp_rs == 1);
+  wire [1:0] fp_target = fp_double ? 1 : fp_half ? 2 : 0;
+  wire fp_div = fp_regular && (fp_op == 3 || fp_op == 11);
+  wire [1:0] fp_next = fp_div ? 1 : (fp_double && FLEN == 32) ? 0 :
+    (!fp_regular || fp_op <= 2) ? 2 : (fp_op == 8 || fp_op == 24 || fp_op == 26) ? 3 : 0;
+  wire fp_take = input_valid && input_ready;
   always @(posedge clock) begin
-    fp_past<=1;
+    fp_past <= 1;
     if(!fp_past) assume(reset); else assume(!reset);
-    if(reset) begin fp_owned<=0;fp_complete<=0;fp_kind<=0;end
+    if(reset) begin fp_owned <= 0; fp_complete <= 0; end
     else begin
-      assert(!(busy && valid) && fp_owned==(busy || valid));
-      assert(fp_complete==valid && !singleReady==(busy && fp_kind==1 && !fp_double));
-      assert(arithmeticPending==(busy && fp_kind==2) && conversionPending==(busy && fp_kind==3));
-      if(FLEN==64) assert(!doubleReady==(busy && fp_kind==1 && fp_double));
-      assert(output_valid==(fp_owned && fp_complete));
-      if(output_valid) assert(output_bits_value==fp_value && output_bits_flags==fp_flags);
-      if(accept) begin
-        assert(!fp_owned);fp_owned<=1;fp_double<=doublePrecision;
-        fp_kind<=division?2'd1:arithmetic?2'd2:conversion?2'd3:2'd0;
-        fp_complete<=!(division||arithmetic||conversion);
-        fp_value<=doublePrecision?doubleResult:singleResult;
-        fp_flags<=doublePrecision?doubleFlags:singleFlags;
+      assert(!(busy && valid) && fp_owned == (busy || valid));
+      assert(fp_complete == valid && output_valid == (fp_owned && fp_complete));
+      assert(input_ready == (!fp_owned && !(fp_div && fp_double && FLEN == 32)));
+      if(output_valid) assert({output_bits_value, output_bits_flags} == fp_result);
+      if(fp_take) begin
+        assert(!fp_owned);
+        fp_owned <= 1;
+        fp_complete <= !fp_next;
+        fp_format <= fp_target;
+        fp_kind <= fp_next;
+        fp_result <= 0;
       end
-      if(busy && !arithmeticPending && !conversionPending && (singleDone || doubleDone)) begin
-        assert(fp_owned && !fp_complete && fp_kind==1 && (doubleDone==fp_double));
-        fp_complete<=1;fp_value<=fp_double?doubleDivide:singleDivide;
-        fp_flags<=fp_double?doubleDivideFlags:singleDivideFlags;
-      end
-      if(busy && arithmeticPending && (singleArithmeticDone || doubleArithmeticDone)) begin
-        assert(fp_owned && !fp_complete && fp_kind==2 && (doubleArithmeticDone==fp_double));
-        fp_complete<=1;fp_value<=fp_double?doubleArithmeticResult:{FLEN==64?32'hffffffff:32'h0,singleArithmeticResult};
-        fp_flags<=fp_double?doubleArithmeticFlags:singleArithmeticFlags;
-      end
-      if(busy && conversionPending && (singleConversionDone || doubleConversionDone)) begin
-        assert(fp_owned && !fp_complete && fp_kind==3 && (doubleConversionDone==fp_double));
-        fp_complete<=1;fp_value<=fp_double?doubleConversionResult:singleConversionResult;
-        fp_flags<=fp_double?doubleConversionFlags:singleConversionFlags;
-      end
-      if(output_valid && output_ready) begin fp_owned<=0;fp_complete<=0;end
-      if($past(!reset && output_valid && !output_ready)) begin
+      FORMAT_CHECKS
+      if(output_valid && output_ready) begin fp_owned <= 0; fp_complete <= 0; end
+      if($past(!reset && output_valid && !output_ready))
         assert(output_valid && $stable({output_bits_value,output_bits_flags}));
-      end
-      cover(accept && division);
-      cover(output_valid && !output_ready && fp_double);
-      cover(output_valid && output_ready && !fp_double);
+      cover(fp_take && fp_div);
+      cover(output_valid && !output_ready && fp_format == STALL_FORMAT);
+      cover(output_valid && output_ready && fp_format == 0);
     end
   end
 '''
-    return ('FloatingFpu', body, 'assign output_valid=valid;', 'assign output_valid=valid||busy;')
+    body = body.replace('STALL_FORMAT', str(int(parameters['floatingPointBits'] == 64)))
+    return ('FloatingFpu', body, 'assign output_valid = valid;', 'assign output_valid = valid | busy;')
+
+
+def floating_format_checks(files, sources, parameters):
+    checks = []
+    for index, width in enumerate((32, 64, 16)):
+        if width == 64 and parameters['floatingPointBits'] != 64 or width == 16 and not parameters.get('enableZfh'):
+            continue
+        name = f'DitDahA1Float{width}'
+        _, pins = instance_ports(files['DitDahA1Fpu.sv'], name)[0]
+        # Each abstract format may finish an accepted request at any later cycle.
+        model = [header(sources[name + '.sv'])]
+        for direction, size, pin in module_ports(sources[name + '.sv']):
+            if direction == 'output' and pin.endswith(('_value', '_flags')):
+                model.append(f'  (* anyseq *) reg {size} arbitrary_{pin};')
+                model.append(f'  assign {pin} = arbitrary_{pin};')
+        model.append('  assign divideReady = !dividePending;')
+        checks.append(f'''
+      assert(!({pins['divideReady']}) == (busy && fp_format == {index} && fp_kind == 1));
+      if(fp_take && fp_target == {index})
+        fp_result <= {{{pins['immediate_value']}, {pins['immediate_flags']}}};''')
+        for kind, resource in enumerate(('divide', 'arithmetic', 'conversion'), 1):
+            payload = 'division' if kind == 1 else resource
+            model.append(f'''
+  reg {resource}Pending;
+  (* anyseq *) reg {resource}Finish;
+  assign {resource}Done = {resource}Pending && {resource}Finish;
+  always @(posedge clock) begin
+    if(reset) {resource}Pending <= 0;
+    else begin
+      if({resource}Done) {resource}Pending <= 0;
+      if({resource}Valid) begin assert(!{resource}Pending); {resource}Pending <= 1; end
+    end
+  end''')
+            checks.append(f'''
+      assert(({pins[resource+'Valid']}) == (fp_take && fp_target == {index} && fp_next == {kind}));
+      if({pins[resource+'Done']}) begin
+        assert(busy && !fp_complete && fp_format == {index} && fp_kind == {kind});
+        fp_complete <= 1;
+        fp_result <= {{{pins[payload+'_value']}, {pins[payload+'_flags']}}};
+      end''')
+        files[name+'.sv'] = '\n'.join(model + ['endmodule', ''])
+    return '\n'.join(checks)
 
 
 def csr_backend_case(parameters, source, trace=None):
@@ -8872,33 +8911,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
 """
             files[module + '.sv'] = files[module + '.sv'].replace(marker, reservation + marker) if json.loads((rtl / 'manifest.json').read_text())['parameters']['ENABLE_A'] else files[module + '.sv']
         if unit == 'Fpu':
-            if manifest['parameters']['floatingPointBits'] == 32:
-                body = body.replace('!output_ready && fp_double', '!output_ready && !fp_double')
-            parameters = manifest['parameters']
-            files[module + '.sv'], configured = re.subn(r'module DitDahA1Fpu #\(parameter [^)]*\)', f"module DitDahA1Fpu #(parameter FLEN={parameters['floatingPointBits']}, ZFA={int(parameters.get('enableZfa', False))}, ZFHMIN={int(parameters.get('enableZfhmin', False))})", files[module + '.sv'])
-            assert configured == 1
-            abstract = header(sources[module + '.sv']) + r'''
-  reg pending, arithPending, convPending;
-  (* anyseq *) reg finish, finishArith, finishConv;
-  (* anyseq *) reg [63:0] arbitraryResult, arbitraryDivide, arbitraryArith, arbitraryConv;
-  (* anyseq *) reg [4:0] arbitraryFlags, arbitraryDivideFlags, arbitraryArithFlags, arbitraryConvFlags;
-  assign result=arbitraryResult, flags=arbitraryFlags;
-  assign divideResult=arbitraryDivide, divideFlags=arbitraryDivideFlags;
-  assign divideReady=!pending, divideDone=pending&&finish;
-  assign arithmeticDone=arithPending&&finishArith, arithmeticResult=arbitraryArith[W-1:0], arithmeticFlags=arbitraryArithFlags;
-  assign conversionDone=convPending&&finishConv, conversionResult=arbitraryConv, conversionFlags=arbitraryConvFlags;
-  always @(posedge clock) if(reset) begin pending<=0; arithPending<=0; convPending<=0; end
-  else begin
-    if(divideDone)pending<=0;
-    if(divideValid)begin assert(divideReady);pending<=1;end
-    if(arithmeticDone)arithPending<=0;
-    if(arithmeticValid)begin assert(!arithPending);arithPending<=1;end
-    if(conversionDone)convPending<=0;
-    if(conversionValid)begin assert(!convPending);convPending<=1;end
-  end
-endmodule
-'''
-            files[module + '.sv'] = re.sub(r'module DitDahA1FloatFormat\b.*?endmodule', lambda _: abstract, files[module + '.sv'], count=1, flags=re.S)
+            body = body.replace('FORMAT_CHECKS', floating_format_checks(files, sources, manifest['parameters']))
         if unit == 'MemoryFabric':
             count = 2 * manifest['parameters']['hartCount']
             slot_bits = (count - 1).bit_length() + 1
@@ -9305,7 +9318,8 @@ endmodule''', 1)
                     resource = RESOURCE.replace('[63:0]', '[68:0]').replace('assign output_bits = data;', 'assign output_bits_value=data[63:0]; assign output_bits_flags=data[68:64];')
                     resource = resource.replace('if (input_valid && input_ready) pending <= 1;', 'if(input_valid && input_ready)begin pending<=1;if(finish)begin valid<=1;data<=result;end end')
                     files['DitDahA1Fpu.sv'] = license + header('module DitDahA1Fpu'+sources['DitDahA1Fpu.sv'].split('module DitDahA1Fpu', 1)[1]) + resource + 'endmodule\n'
-                    files.pop('DitDahA1FloatLibrary.sv', None)
+                    for width in (16, 32, 64):
+                        files.pop(f'DitDahA1Float{width}.sv', None)
             if name == 'InterruptBackend':
                 observed = files[module + '.sv']
                 writes = [f'we_{lane}' for lane in range(manifest['parameters']['issueWidth'])]
@@ -11666,6 +11680,11 @@ endmodule''', 1)
             if name == 'HypervisorBackend' and mode in ('prove-queue-core', 'prove-queue'): depth = 3
             if name == 'HypervisorTranslation' and mutating and any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
                 engine, timeout = 'smtbmc --nopresat z3', 300
+            if name == 'FloatingBackend' and proving:
+                # Map variable bit selects before AIG export. Leave any
+                # out-of-range bits unconstrained for the ownership proof.
+                preparation += '\ntechmap t:$shiftx\nsetundef -anyseq'
+                timeout = max(timeout, 1200)
             engine = partition_engine(name, mode, engine, bitwuzla)
             task_files = reachable_sources({filename: (work / filename).read_text() for filename in files}, top)
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''
