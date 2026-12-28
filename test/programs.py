@@ -267,7 +267,7 @@ def cases(base, protection=False, interrupts=False, user=False, local_interrupt_
         p = Program(base)
         p.address(10, 0x1000)
         p.address(11, 0x1080)
-        p.emit(addi(30, 0, 4))
+        p.emit(addi(30, 0, 4), addi(0, 0, 0))
         p.memory[base + 0x1000] = 9
         loop = p.offset
         p.emit(ld(2, 10), addi(3, 3, 1), addi(4, 4, 1))
@@ -2158,7 +2158,7 @@ def atomic_multicore_cases(base, harts, interrupts, writeback=False, collision=F
     variants = [(size, shared, False, 0) for size in (2, 3) for shared in (True, False)]
     if writeback and harts == 2:
         variants.append((2, True, True, 0))
-        if collision: variants.append((2, True, False, 23))
+        if collision: variants.append((2, True, False, 42))
     for size, shared, window, padding in variants:
         p = Program(base)
         p.emit(csr(2, 0xf14, 0, True))

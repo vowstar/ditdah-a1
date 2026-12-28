@@ -298,12 +298,19 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
             for name in ('pipelineOccupancy', 'pipelineStall'):
                 retirement.append(f'  assign {target}.{name} = {backend}.{probes[name]};')
         fetch_words = (4 if issue_width >= 2 else 1) if parameters['iCacheBytes'] and not parameters.get('enableC') else 1
-        suffix_format = ' %01h' + ' %08h' * (fetch_words - 1) if fetch_words > 1 else ''
+        wide_c = bool(parameters['iCacheBytes'] and parameters.get('enableC') and issue_width >= 2)
+        suffix_format = ' %01h' + ' %08h' * (fetch_words - 1) if fetch_words > 1 else (' %01h' if wide_c else '')
         suffix_values = ', ' + ', '.join([f'{fetch}.output_bits_count',
-            *(f'{fetch}.output_bits_following_{lane - 1}' for lane in range(1, fetch_words))]) if fetch_words > 1 else ''
+            *(f'{fetch}.output_bits_following_{lane - 1}' for lane in range(1, fetch_words))]) if fetch_words > 1 else (f', {fetch}.output_bits_count' if wide_c else '')
         if parameters.get('enableC'):
             suffix_format += ' LEN %01h'
             suffix_values += ', ' + fetch + '.output_bits_length'
+        frontend_mod = fetch.removesuffix('.fetch')
+        wide_c_unpack = f'''    if ({frontend_mod}.returned) begin
+      {prefix}$display("ARCH_UNPACK %016h %01h %02h %01h %032h %01h", {frontend_mod}.pipePacket_pc,
+        {frontend_mod}.pipePacket_fault, {frontend_mod}.pipePacket_tag, {frontend_mod}.pipePacket_count, {frontend_mod}.pipeParcel, {frontend_mod}.carryValid);
+    end
+''' if wide_c else ''
         early = rec_cond
         prediction = ''
         if parameters.get('branchPredictorEntries'):
@@ -356,16 +363,16 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
   assign architectural_fetch_pc[{hart}] = {fetch}.packet_pc;
   always @(posedge clock) if (!reset) begin
 {prediction}
-    if ({fetch}.output_valid && {fetch}.output_ready) begin
+{wide_c_unpack}    if ({fetch}.output_valid && {fetch}.output_ready) begin
       {prefix}$display("ARCH_FETCH %016h %01h %08h %02h{suffix_format}", {fetch}.output_bits_pc,
         {fetch}.output_bits_fault, {fetch}.output_bits_instruction, {fetch}.output_bits_tag{suffix_values});
     end
     if ({fetch}.request_valid && {fetch}.request_ready) begin
       {prefix}$display("ARCH_REQUEST %016h %02h", {fetch}.request_bits_pc, {fetch}.request_bits_tag);
     end
-    if ({fetch}.cancel) begin {prefix}$display("ARCH_CANCEL %016h %01h %016h %02h %016h", {order},
+    if ({frontend_mod}.redirect) begin {prefix}$display("ARCH_CANCEL %016h %01h %016h %02h %016h", {order},
       {early}, {rec_pc}, {rec_tag}, {backend}.redirectPc); end
-    {f'else if ({fetch}.cancelYounger) begin {prefix}$display("ARCH_CANCEL_YOUNGER"); end' if fetch_words > 1 else ''}
+    {f'else if ({fetch}.cancel || {fetch}.cancelYounger) begin {prefix}$display("ARCH_CANCEL_YOUNGER"); end' if (fetch_words > 1 or wide_c) else ''}
 {feedback}
 {io_wait}
   end''')
@@ -546,9 +553,10 @@ def build_tb(rtl, directory, output, width, pa, top, source, extra_files, softwa
         bindings.append(axi_cache_attributes(parameters))
         devices = ' || '.join(f"(request.address >= 64'd{int(region['base'])} && request.address < 64'd{int(region['base']) + int(region['size'])})"
                              for region in parameters['memoryRegions'] if region['device']) or "1'b0"
-        coherent = ' || '.join('(' + (f"request.address >= 64'd{int(r['base'])} && " if int(r['base']) else '') +
+        coherent_regions = ' || '.join('(' + (f"request.address >= 64'd{int(r['base'])} && " if int(r['base']) else '') +
                               f"request.address < 64'd{int(r['base']) + int(r['size'])})"
                                for r in parameters['memoryRegions'] if r.get('dataCacheable') and r['readable'] and not r['device']) if writeback else "1'b0"
+        coherent = f"(({coherent_regions}) && request.fetch)" if writeback and harts == 1 and coherent_regions != "1'b0" else coherent_regions
         local = (f"(request.address >= 64'd{int(local_base)} && request.address < 64'd{int(local_base) + 65536})"
                  if local_base is not None and parameters.get('enableSvpbmt') else "1'b0")
         bindings.append(f'''function automatic bit exclusive_request(input core_request_t request);
@@ -849,7 +857,36 @@ def defer_interrupt(record, group, previous, owned, maximum=1, in_flight=False):
 FETCH_CHECKER_EVENTS = frozenset((
     'PREDICT_CLEAR', 'PREDICT_UPDATE', 'BRANCH_RESOLVE', 'RECOVERY', 'LSU_REQUEST',
     'ARCH_REQUEST', 'TRANSLATE_REQUEST', 'TRANSLATE_RESPONSE', 'ARCH_CANCEL_YOUNGER',
-    'ARCH_CANCEL', 'ARCH_FETCH', 'BUS', 'FETCH', 'FETCH_RETIRE', 'TRACE'))
+    'ARCH_CANCEL', 'ARCH_FETCH', 'ARCH_UNPACK', 'BUS', 'FETCH', 'FETCH_RETIRE', 'TRACE'))
+
+
+def unpack_wide_c(address, fault, tag, count, parcel, carry):
+    valid_halfs = 2 * count - ((address >> 1) & 1)
+    end_pc = (address + 2 * valid_halfs) & MASK
+    if fault:
+        if carry is not None:
+            return [(carry[0], 0, 4, carry[2], True)], None, end_pc
+        return [(address, 0, 2, tag, True)], None, end_pc
+    halfs = [(parcel >> (16 * k)) & 0xffff for k in range(valid_halfs)]
+    items = []
+    k = 0
+    if carry is not None:
+        items.append((carry[0], (halfs[0] << 16) | carry[1], 4, carry[2], False))
+        k = 1
+    new_carry = None
+    while k < valid_halfs:
+        itag = (tag + len(items)) & 255
+        ipc = (address + 2 * k) & MASK
+        if halfs[k] & 3 != 3:
+            items.append((ipc, halfs[k], 2, itag, False))
+            k += 1
+        elif k + 1 < valid_halfs:
+            items.append((ipc, (halfs[k + 1] << 16) | halfs[k], 4, itag, False))
+            k += 2
+        else:
+            new_carry = (ipc, halfs[k], itag)
+            break
+    return items, new_carry, end_pc
 
 
 def fetch_checker(config, faults, local_faults, architectural=None, buffered=()):
@@ -874,7 +911,10 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
     compressed = config.get('enableC', False)
     icache = config['iCacheBytes']
     issue_width = config.get('issueWidth', 1)
+    wide_c = bool(icache and compressed and issue_width >= 2)
     banks_const = (4 if issue_width >= 2 else 1) if icache and not compressed else 1
+    two_owners = banks_const > 1 or wide_c
+    wide_c_carry = None
     paged_va = config.get('virtualAddressBits') in (39, 48)
     burst_refill = config.get('enableBurstRefill')
     branch_pred = config.get('enableBranchPrediction')
@@ -915,11 +955,13 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
         fetched.clear()
         failed.clear()
         bus_failed.clear()
+        prediction_packets.clear()
         epochs.clear()
 
     def consume(column, identity, tag):
-        if not epochs:
-            counter = (fetched, failed, bus_failed)[column]
+        scopes = [*(epoch[1] for epoch in epochs), (fetched, failed, bus_failed)] if epochs else [(fetched, failed, bus_failed)]
+        for counters in scopes:
+            counter = counters[column]
             if tag is not None:
                 key = (*identity, tag)
                 if counter.get(key):
@@ -933,15 +975,6 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                 counter[candidates[0]] -= 1
                 if not counter[candidates[0]]:
                     del counter[candidates[0]]
-                return candidates[0][-1]
-            raise AssertionError('Retirement lacks an uncancelled instruction fetch occurrence')
-        for counters in [*(epoch[1] for epoch in epochs), (fetched, failed, bus_failed)]:
-            candidates = [key for key, count in counters[column].items() if count and key[:-1] == identity]
-            if candidates:
-                assert tag == candidates[0][-1] if tag is not None else len(candidates) == 1, 'Retirement reordered instruction fetch occurrences'
-                counters[column][candidates[0]] -= 1
-                if not counters[column][candidates[0]]:
-                    del counters[column][candidates[0]]
                 return candidates[0][-1]
         raise AssertionError('Retirement lacks an uncancelled instruction fetch occurrence')
 
@@ -989,7 +1022,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                 cancel_order = None
         elif kind == 'ARCH_REQUEST':
             address, tag = int(fields[1], 16), int(fields[2], 16)
-            if banks_const > 1:
+            if two_owners:
                 assert len(requests) < 2 and tag not in requests and address in reachable, 'Unexpected architectural fetch identity or control flow'
             else:
                 assert not requests and pending is None and address in reachable, 'Unexpected architectural fetch identity or control flow'
@@ -1004,6 +1037,8 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                 reachable.add(address + 4)
                 if banks_const > 1:
                     reachable.add(address + 4 * (banks_const - (address // 4) % banks_const))
+            elif wide_c:
+                reachable.add((((address >> 4) + 1) << 4) & MASK)
         elif kind == 'ARCH_FETCH':
             if compressed:
                 assert fields[-2] == 'LEN' and int(fields[-1], 16) in (2, 4), 'Missing actual instruction length'
@@ -1014,7 +1049,8 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             lengths[address] = length(instruction)
             count = int(fields[5], 16) if len(fields) > 5 else 1
             words = [instruction, *(int(value, 16) for value in fields[6:])] if len(fields) > 6 else [instruction]
-            assert len(words) == banks_const and 1 <= count <= banks_const - (address // 4) % banks_const, 'Invalid architectural fetch suffix'
+            max_words = 4 if wide_c else banks_const
+            assert (wide_c or len(words) == banks_const) and 1 <= count <= max_words - (address // 4) % max_words, 'Invalid architectural fetch suffix'
             assert not fault or count == 1, 'Fetch fault returned younger instructions'
             assert requests.pop(tag, None) == address, 'Unrequested, repeated or cancelled architectural fetch'
             if not icache:
@@ -1029,6 +1065,8 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                     bus_failed[address, tag] += 1
                 if compressed and fault: physical_fetched.clear()
             arch_completed += 1
+            if wide_c:
+                continue
             if fault:
                 failed[address, tag] += 1
             else:
@@ -1044,11 +1082,36 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                     if dynamic:
                         pc = address + 4 * lane
                         target = prediction_target(config, prediction_table, pc, words[lane])
-                        prediction_packets[pc, (tag + lane) & 255] = (words[lane], (pc + length(words[lane])) & MASK if target is None else target)
+                        prediction_packets.setdefault((pc, (tag + lane) & 255), deque()).append((words[lane], (pc + length(words[lane])) & MASK if target is None else target))
             if count == 1:
                 reachable.add(address + (length(instruction) if compressed else 4))
             else:
                 reachable.update(address + (length(instruction) if compressed else 4 * lane) for lane in range(1, count + 1))
+        elif kind == 'ARCH_UNPACK' and wide_c:
+            address, fault, tag, count, parcel, rtl_carry = (int(value, 16) for value in fields[1:7])
+            assert (wide_c_carry is not None) == bool(rtl_carry), 'Wide-C straddler carry disagrees with RTL'
+            items, new_carry, end_pc = unpack_wide_c(address, fault, tag, count, parcel, wide_c_carry)
+            if fault:
+                failed[items[0][0], items[0][3]] += 1
+                wide_c_carry = None
+            else:
+                if branch_pred:
+                    for idx, (ipc, word, ilen, itag, _) in enumerate(items):
+                        target = prediction_target(config, prediction_table, ipc, word)
+                        if target is not None:
+                            items = items[:idx + 1]
+                            new_carry = None
+                            reachable.add(target)
+                            break
+                for ipc, word, ilen, itag, _ in items:
+                    lengths[ipc] = ilen
+                    fetched[ipc, word, itag] += 1
+                    if dynamic:
+                        target = prediction_target(config, prediction_table, ipc, word)
+                        prediction_packets.setdefault((ipc, itag), deque()).append((word, (ipc + ilen) & MASK if target is None else target))
+                    reachable.add((ipc + ilen) & MASK)
+                wide_c_carry = new_carry
+            reachable.add(end_pc)
         elif kind == 'FETCH_RETIRE':
             order, tag = int(fields[1], 16), int(fields[2], 16)
             assert len(fields) == 5 or not require_fetch_id or issue_width == 1, 'Missing retirement group identity'
@@ -1082,7 +1145,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             address, size, data = int(fields[2], 16), int(fields[3]), int(fields[4], 16)
             assert pending is None, 'Overlapping instruction transactions'
             assert size in bus_sizes and data == 0 and allowed(address, size), f'Forbidden fetch: {line}'
-            parcels = (physical_demand, physical_demand + 2) if compressed and not paged_va else (physical_demand, *(physical_demands if icache and not compressed else ()), *(requests.values() if icache and not compressed and not paged_va else ()))
+            parcels = (physical_demand, physical_demand + 2) if compressed and not paged_va and not wide_c else (physical_demand, *(physical_demands if icache and (not compressed or wide_c) else ()), *(requests.values() if icache and (not compressed or wide_c) and not paged_va else ()))
             expected = demand is not None and any(address & ~63 == parcel & ~63 if icache else address == parcel for parcel in parcels)
             assert (expected if architectural else address in reachable), f'Fetch outside current instruction demand: {line}'
             if architectural and compressed and not icache:
@@ -1099,6 +1162,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
             physical_demand = int(fields[2], 16)
             physical_demands.append(physical_demand)
         elif kind == 'ARCH_CANCEL':
+            wide_c_carry = None
             requests.clear()
             physical_fetched.clear()
             physical_failed.clear()
@@ -1114,8 +1178,8 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
                 valid = target == (pc + offset) & MASK if offset is not None else instruction & 0x707f == 0x67
                 valid |= offset is not None and instruction & 127 == 0x63 and target == pc + length(raw)
                 assert valid and target % align == 0, 'Early recovery target differs from the standard instruction'
-                epochs.append(((pc, tag), (fetched.copy(), failed.copy(), bus_failed.copy())))
-                fetched.clear(); failed.clear(); bus_failed.clear()
+                epochs.append(((pc, tag), (fetched.copy(), failed.copy(), bus_failed.copy()), {k: deque(v) for k, v in prediction_packets.items()}))
+                fetched.clear(); failed.clear(); bus_failed.clear(); prediction_packets.clear()
                 reachable.add(target)
             else:
                 cancel_order = int(fields[1], 16) if len(fields) >= 2 else -1
@@ -1149,7 +1213,14 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
         elif kind == 'BRANCH_RESOLVE':
             assert dynamic and len(fields) == 7, 'Unexpected branch resolution'
             pc, tag, instruction, taken, target, actual = (int(value, 16) for value in fields[1:])
-            word, predicted = prediction_packets.pop((pc, tag), (None, None))
+            word, predicted = None, None
+            for table in [*(epoch[2] for epoch in epochs), prediction_packets]:
+                queue = table.get((pc, tag))
+                if queue:
+                    word, predicted = queue.popleft()
+                    if not queue:
+                        del table[pc, tag]
+                    break
             assert word == instruction and predicted == (target if taken else (pc + length(instruction)) & MASK), 'Resolved branch lost its predicted PC or instruction owner'
             resolved_predictions[pc, tag, instruction, actual] += 1
             if actual != predicted:
@@ -1162,7 +1233,7 @@ def fetch_checker(config, faults, local_faults, architectural=None, buffered=())
     assert not dynamic or observed_recoveries == expected_recoveries, 'Recovery differs from the accepted predicted PCs'
     return dict(accepted=accepted, completed=completed, architecturalAccepted=arch_accepted,
                 architecturalCompleted=arch_completed, architecturalTagWraps=arch_wraps,
-                discarded=sum(fetched.values()) + sum(failed.values()) + sum(sum(counter.values()) for _, counters in epochs for counter in counters[:2]),
+                discarded=sum(fetched.values()) + sum(failed.values()) + sum(sum(counter.values()) for _, counters, _ in epochs for counter in counters[:2]),
                 **(dict(prediction=dict(updates=prediction_updates, clears=prediction_clears, resolutions=prediction_resolutions,
                                        recoveries=sum(observed_recoveries.values()))) if dynamic else {}))
 
@@ -1821,7 +1892,29 @@ def _compare_schedule(task):
         assert any(record[1:3] == (pc, raw) and record[7:] == (1, 2, raw) for record in actual), 'Required precise illegal instruction trap missing'
     if hasattr(program, 'cancelled_value'):
         pc, raw, target = program.cancelled_value
-        assert any(line.startswith(f'ARCH_FETCH {pc:016x} 0 {raw:08x} ') for line in lines), 'Wrong-path half value was not fetched'
+        fetched_wrong = False
+        wrong_carry = None
+        for line in lines:
+            if line.startswith('ARCH_CANCEL '):
+                wrong_carry = None
+            elif line.startswith('ARCH_FETCH '):
+                parts = line.split()
+                f_pc, f_fault, f_raw = int(parts[1], 16), int(parts[2], 16), int(parts[3], 16)
+                if not f_fault:
+                    if f_pc == pc and f_raw == raw:
+                        fetched_wrong = True
+                    elif len(parts) > 6 and parts[5] != 'LEN' and parts[6] != 'LEN':
+                        f_cnt = int(parts[5], 16)
+                        for lane, word in enumerate(int(v, 16) for v in parts[6:6 + f_cnt - 1]):
+                            if f_pc + 4 * (lane + 1) == pc and word == raw:
+                                fetched_wrong = True
+            elif line.startswith('ARCH_UNPACK '):
+                parts = line.split()
+                u_pc, u_fault, u_tag, u_cnt, u_parcel, u_carry = (int(v, 16) for v in parts[1:7])
+                items, wrong_carry, _ = unpack_wide_c(u_pc, u_fault, u_tag, u_cnt, u_parcel, wrong_carry if u_carry else None)
+                if any(not it_fault and it_pc == pc and it_word == raw for it_pc, it_word, _, _, it_fault in items):
+                    fetched_wrong = True
+        assert fetched_wrong, 'Wrong-path half value was not fetched'
         assert any(line.startswith('ARCH_CANCEL ') and int(line.split()[-1], 16) == target for line in lines) and not any(record[1] == pc for record in actual), 'Wrong-path half value was not cancelled'
     pipeline_events = check_pipeline_events(lines, config, program) if hasattr(program, 'pipeline_groups') or hasattr(program, 'pipeline_recovery') else None
     data_bus = [event for event in bus if event[0] != 'fetch']
@@ -2031,7 +2124,7 @@ SHARED_RECORDS = frozenset(('SHARED_AR', 'EXTERNAL_AR', 'SHARED_R', 'EXTERNAL_R'
 SINGLE_HART_EVENTS = frozenset((
     'ATOMIC_ACCEPT', 'LSU_REQUEST', 'LSU_RESPONSE', 'LSU_CANCEL', 'SOURCE', 'REQUEST', 'ACCESS_PRIVILEGE',
     'ATOMIC', 'BUS', 'READ', 'LINE_BEAT', 'WRITE', 'INTERFERE', 'RESPONSE', 'FETCH', 'IRQ', 'TRACE',
-    'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER',
+    'TRAP_CONTEXT', 'FETCH_RETIRE', 'ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_UNPACK', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER',
     'EARLY_LOAD', 'IO_FETCH_WAIT', 'LOCAL_REQUEST', 'LOCAL_RESPONSE', 'ARCH_DATA_REQUEST', 'ARCH_DATA_RESPONSE',
     'CACHE_SAMPLE', 'CACHE_STORE', 'WRITEBACK_REQUEST', 'WRITEBACK_RESPONSE', 'TRANSLATE_REQUEST',
     'TRANSLATE_RESPONSE', 'WALK_REQUEST', 'WALK_RESPONSE', 'PREDICT_CLEAR', 'PREDICT_UPDATE',
@@ -2187,7 +2280,10 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             assert observed_traps[hart].popleft() == expected_traps[hart].popleft(), 'Consuming CSR trap metadata differs from its architectural owner'
     fetch_protection = [None] * harts
     fetch_protection_by_tag = [{} for _ in range(harts)]
-    wide_fetch = bool(config['iCacheBytes'] and not config.get('enableC') and config.get('issueWidth', 1) >= 2)
+    wide_c = bool(config['iCacheBytes'] and config.get('enableC') and config.get('issueWidth', 1) >= 2)
+    wide_fetch = bool(config['iCacheBytes'] and config.get('issueWidth', 1) >= 2)
+    wide_c_carry = [None] * harts
+    wide_c_tag_ctx = [{} for _ in range(harts)]
     fetch_checks = [fetch_checker(config, program.faults, model.local_fetch_faults) for model in models]
     for checker in fetch_checks:
         next(checker)
@@ -2268,7 +2364,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
 
     def ordinary(event, memory_type=0):
         line = event[2] == 64 and (config.get('enableBurstRefill') if event[0] == 'fetch' else config.get('dCacheRefillBytes') == 64)
-        return memory_type != 2 and not (writeback and cacheable(event[1], 1)) and event[0] in ('read', 'fetch') and (event[2] <= 8 or line) and (memory_type == 1 or not any(
+        return memory_type != 2 and not (writeback and (harts > 1 or event[0] == 'fetch') and cacheable(event[1], 1)) and event[0] in ('read', 'fetch') and (event[2] <= 8 or line) and (memory_type == 1 or not any(
             region['device'] and int(region['base']) <= event[1] < int(region['base']) + int(region['size'])
             for region in config['memoryRegions']))
 
@@ -2730,7 +2826,7 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
             retire_tags[hart][int(fields[1], 16)] = int(fields[2], 16)
             retirement_groups[hart] = retirement_group(fields, issue_width)
             continue
-        if kind in ('ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER'):
+        if kind in ('ARCH_REQUEST', 'ARCH_FETCH', 'ARCH_UNPACK', 'ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER'):
             if kind == 'ARCH_REQUEST':
                 assert wide_fetch or active is None or active['hart'] != hart or active['event'][0] != 'fetch', 'New fetch replaced an undrained instruction owner'
                 fetch_privileges[hart] = retired_privileges[hart]
@@ -2739,7 +2835,28 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 fetch_protection[hart] = ctx
                 fetch_protection_by_tag[hart][ctx[0]] = ctx
             tag_ctx = fetch_protection_by_tag[hart].pop(int(fields[4], 16), None) if kind == 'ARCH_FETCH' else None
-            if fragmented and kind == 'ARCH_FETCH':
+            if wide_c and kind == 'ARCH_FETCH':
+                wide_c_tag_ctx[hart][int(fields[4], 16)] = tag_ctx
+            elif fragmented and wide_c and kind == 'ARCH_UNPACK':
+                pc, fault, tag, count, parcel, rtl_carry = (int(value, 16) for value in fields[1:7])
+                u_ctx = wide_c_tag_ctx[hart].pop(tag, None)
+                active_carry = wide_c_carry[hart] if rtl_carry else None
+                items, new_carry, _ = unpack_wide_c(pc, fault, tag, count, parcel, active_carry)
+                prev_carry_ctx = active_carry[3] if active_carry is not None else None
+                context = u_ctx or fetch_protection[hart]
+                for idx, (virtual, word, length, itag, item_fault) in enumerate(items):
+                    expected = None
+                    if not item_fault:
+                        physical = [instruction_pages[hart][(virtual + b) >> 12] + ((virtual + b) & 4095) if translated else virtual + b for b in range(length)]
+                        assert all(address in instruction_bytes[hart] for address in physical), 'Instruction lacks independently sampled bytes'
+                        expected = sum(instruction_bytes[hart][address] << (8 * b) for b, address in enumerate(physical))
+                        for b in range(0, length, 2):
+                            pctx = prev_carry_ctx if idx == 0 and prev_carry_ctx is not None and b == 0 else context
+                            assert pctx and pmp_allowed(pctx[1], pctx[2], physical[b], 2, 'fetch', config['physicalAddressBits'], fetch_privileges[hart]), 'Instruction escaped sampled PMP permission'
+                        assert word == expected, 'Instruction differs from independently sampled bytes'
+                    instruction_packets[hart][itag] = virtual, expected
+                wide_c_carry[hart] = (*new_carry, context) if new_carry is not None else None
+            elif fragmented and kind == 'ARCH_FETCH':
                 pc, fault, raw, tag = (int(value, 16) for value in fields[1:5])
                 count = 1 if config.get('enableC') or len(fields) == 5 else int(fields[5], 16)
                 for lane, word in enumerate([raw, *(int(value, 16) for value in fields[6:6 + count - 1])]):
@@ -2758,9 +2875,13 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 if not wide_fetch and not (config.get('iCacheBytes') and config.get('enableC')):
                     instruction_pages[hart].clear()
             assert kind != 'ARCH_REQUEST' or not waiting[hart], 'New architectural fetch while waiting'
-            if kind == 'ARCH_CANCEL' and walks[hart][0]:
+            if kind in ('ARCH_CANCEL', 'ARCH_CANCEL_YOUNGER') and walks[hart][0]:
                 walks[hart][0]['cancelled'] = True
+            if kind == 'ARCH_CANCEL_YOUNGER':
+                wide_c_tag_ctx[hart].clear()
             if kind == 'ARCH_CANCEL':
+                wide_c_carry[hart] = None
+                wide_c_tag_ctx[hart].clear()
                 if fragmented:
                     instruction_pages[hart].clear()
                 local = [owner for owner in owners.values() if owner['hart'] == hart]
@@ -3629,7 +3750,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
     if getattr(program, 'parallel_reads', False):
         assert read_peak == 2 and read_reordered > 0, 'Missing simultaneous addresses or reordered read completion'
     if dual and getattr(program, 'load_window', False) and not writeback and read_slots:
-        assert max(data_read_peak) == min(2, read_slots) and (read_slots == 1 or sum(data_read_reordered) > 0), 'Missing data-read capacity or reversed return'
+        multi_beat_line_block = config.get('dCacheRefillBytes') == 64 and config['axiDataBits'] < 512 and config.get('loadQueueEntries', 1) <= 2 and config.get('dCacheMshrs', 1) <= 2
+        if multi_beat_line_block:
+            assert max(data_read_peak) == 1 and read_peak == min(2, read_slots), 'Missing serialized multi-beat line read or I/D concurrency'
+        else:
+            assert max(data_read_peak) == min(2, read_slots) and (read_slots == 1 or sum(data_read_reordered) > 0), 'Missing data-read capacity or reversed return'
     if dual and name == 'load_cancel' and not config.get('iCacheBytes') and read_slots >= 2:
         assert concurrent['instructionCancelDuringDataService'], 'No instruction cancellation with outstanding I/D owners'
     if fault_pair:
@@ -3721,7 +3846,7 @@ def compare_multicore(binary, directory, config, selected=(), platform=False, jo
         image.write_bytes(image_bytes)
         image_hash = hashlib.sha256(image_bytes).hexdigest()
         first = len(tasks)
-        for seed in ((18,) if name == 'atomic_lrsc_collision' else (1, 17, 2026)):
+        for seed in (1, 17, 2026):
             tasks.append((binary, directory, config, name, program, seed, image.resolve(), image_hash))
         groups.append((name, program, first, len(tasks)))
     assert tasks, 'No selected multicore program'

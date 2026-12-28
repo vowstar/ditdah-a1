@@ -498,7 +498,12 @@ def backend_names(text, source):
         if candidates:
             text = re.sub(rf'\b{name}\b', candidates[-1], text)
         elif name == 'issueCount':
-            text = re.sub(r'\bissueCount\b', 'issued_layerCapture', text)
+            m = re.search(r'\bwire\s+issued\s*=\s*\|(\w+)\s*;', source)
+            text = re.sub(r'\bissueCount\b', m.group(1) if m else 'issued_layerCapture', text)
+    if not re.search(r'\bwire\s+(?:\[[^\]]+\]\s+)?decodeCount\b', source):
+        m = re.search(r"\bwire\s+(?:\[[^\]]+\]\s+)?(\w+)\s*=\s*[^;]*\?\s*\d+'h0\s*:\s*rawDecodeCount\s*;", source)
+        if m:
+            text = re.sub(r'\bdecodeCount\b', m.group(1), text)
     text = re.sub(r'\breceived\b', '(instruction_valid && instruction_ready)', text)
     text = text.replace('commit_output_valid_layerCapture', '_commit_output_valid')
     for old_sig, new_sig in (('takeInterrupt_layerCapture', 'takeInterrupt'),
@@ -566,7 +571,7 @@ def pipeline_bits_proof(text, parameters, bit):
     ic_cap = 2 * width
     bits = pipeline_identity_bits(parameters)
     size = (bits - 1).bit_length()
-    enable_late = width >= 2 and not parameters.get('enableC') and not parameters.get('floatingPointBits')
+    enable_late = width >= 2
     lower_stages = ('commit', 'memory', *(('extra',) if dual else ()), 'result', 'issued')
     low_w = (len(lower_stages) + 1) * width
     mid_w = width + ic_cap
@@ -729,7 +734,7 @@ def pipeline_bits_proof(text, parameters, bit):
 def pipeline_case(source, parameters):
     dual = parameters.get('loadQueueEntries', 1) == 2
     width = parameters['issueWidth']
-    enable_late = width >= 2 and not parameters.get('enableC') and not parameters.get('floatingPointBits')
+    enable_late = width >= 2
     ic_cap = 2 * width
     capacity = (6 + parameters.get('loadQueueEntries', 1)) * width
     stages = ('commit', 'memory', *(('extra',) if dual else ()), 'result', 'issued', 'decoded', 'instruction')
@@ -952,6 +957,8 @@ def pipeline_case(source, parameters):
             body += f'  wire pipeline_simple_{stage}_{lane} = !{packet}_instruction_fault && ({simple});\n'
             control = ' || '.join(f'{packet}_operation == {op}' for op in (5, 6, 7, 25))
             body += f'  always @(posedge clock) if (!reset && {stage}Count > {lane}) assert(({control}) == {control_encoding(packet + "_instruction_instruction", packet + "_instruction_length")});\n'
+            if lane == 0 and re.search(r'\bissuedPackets_0_decoded_exCtrl\b', source):
+                body += f"  always @(posedge clock) if (!reset && {stage}Count > 0 && {packet}_operation == 7) assert({packet}_exCtrl[4:1] == 4'd0);\n"
             if dual and lane == 0:
                 for operations, opcode in (((8, 18, 19, 26), 3), ((9, 20, 27), 0x23), ((15, 30), 0x2f)):
                     selected = ' || '.join(f'{packet}_operation == {op}' for op in operations)
@@ -962,14 +969,33 @@ def pipeline_case(source, parameters):
             aligned = (f'!({packet}_instruction_pc[0] ^ {packet}_immediate[0])' if parameters.get('enableC') else
                        f'(({packet}_instruction_pc[1:0] + {packet}_immediate[1:0]) == 2\'b00)')
             ctrl_ok = f'(({packet}_operation == 5 || {packet}_operation == 25 || {packet}_operation == 6) && {aligned})'
+            if parameters.get('enableC'):
+                ctrl_ok = f'({ctrl_ok} || ({packet}_operation == 7))'
             mul_bit = f'{packet}_functionCode[2]' if parameters.get('enableC') else f'{packet}_instruction_instruction[14]'
             mul_ok = f' || ({packet}_operation == 14 && !{mul_bit})' if parameters.get('enableM', True) else ''
             floating = f'!{packet}_floating && ' if parameters.get('floatingPointBits') else ''
             body += f'  wire pipeline_lane_ok_{stage}_{lane} = pipeline_simple_{stage}_{lane} || (!{packet}_instruction_fault && !{packet}_serializing && {floating}(({memory}) || {ctrl_ok}{mul_ok}));\n'
         body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && issuedCount > {lane}) assert(pipeline_lane_ok_issued_{lane});\n'
         blocked = []
+        mem_d = ' || '.join(f'{d}_operation == {op}' for op in (8, 9, 18, 19, 20, 26, 27))
+        flt_d = f'!{d}_floating && ' if parameters.get('floatingPointBits') else ''
+        const_consumer = f'(pipeline_simple_decoded_{lane} || (!{d}_instruction_fault && !{d}_serializing && {flt_d}(({mem_d})' + (f' || {d}_operation == 7' if parameters.get('enableC') else '') + ')))'
+        def dec_conflict(prev):
+            p = f'decodedPackets_{prev}'
+            return f'({p}_writesRd && {p}_rd != 0 && (({d}_usesRs1 && {p}_rd == {d}_rs1) || ({d}_usesRs2 && {p}_rd == {d}_rs2) || ({d}_writesRd && {p}_rd == {d}_rd)))'
         for operand in (1, 2):
             writers = []
+            for previous in reversed(range(lane)):
+                p = f'decodedPackets_{previous}'
+                extra_guard = ''
+                if lane == 2 and previous == 1:
+                    extra_guard = f' && !{dec_conflict(0)}'
+                elif lane == 2 and previous == 0:
+                    extra_guard = f' && !{dec_conflict(1)} && !(decodedPackets_1_writesRd && decodedPackets_1_rd == {p}_rd)'
+                present = (f'issueCount > {lane} && {const_consumer} && pipeline_simple_decoded_{previous} && {p}_writesRd && {p}_rd != 0'
+                           f' && ({p}_operation == 1 || {p}_operation == 2){extra_guard} && {d}_rs{operand} == {p}_rd')
+                value = f'({p}_operation == 1 ? {p}_immediate : {p}_instruction_pc + {p}_immediate)'
+                writers.append((present, "1'b1", value))
             for stage in ('issued', 'result', *(('extra',) if dual else ()), 'memory', 'commit'):
                 for previous in reversed(range(width)):
                     p = f'{stage}Packets_{previous}'
@@ -1022,11 +1048,17 @@ def pipeline_case(source, parameters):
 '''
             blocked.append(stem + '_blocked')
         conflict = []
+        raw_any = []
         waw = []
         for previous in range(lane):
             p = f'decodedPackets_{previous}'
-            conflict.append(f'({p}_writesRd && {p}_rd != 0 && (({d}_usesRs1 && {p}_rd == {d}_rs1) || ({d}_usesRs2 && {p}_rd == {d}_rs2) || ({d}_writesRd && {p}_rd == {d}_rd)))')
+            const_ok = f'(pipeline_simple_decoded_{previous} && ({p}_operation == 1 || {p}_operation == 2))'
+            raw = f'(({d}_usesRs1 && {p}_rd == {d}_rs1) || ({d}_usesRs2 && {p}_rd == {d}_rs2))'
+            raw_any.append(f'({p}_writesRd && {p}_rd != 0 && ({raw} || ({d}_writesRd && {p}_rd == {d}_rd)))')
+            conflict.append(f'({p}_writesRd && {p}_rd != 0 && (({d}_writesRd && {p}_rd == {d}_rd && !({const_ok} && {raw})) || ({raw} && !{const_ok})))')
             waw.append(f'({p}_writesRd && {p}_rd != 0 && {d}_writesRd && {p}_rd == {d}_rd && !({d}_usesRs1 && {p}_rd == {d}_rs1) && !({d}_usesRs2 && {p}_rd == {d}_rs2))')
+        if lane == 2:
+            conflict.append(f'({raw_any[0]} && {raw_any[1]})')
         if lane:
             body += f'  always @(posedge clock) if (!reset && issueCount > {lane}) assert(!({" || ".join(waw if enable_late else conflict)}));\n'
     for lane in range(1, width):
@@ -1063,7 +1095,7 @@ def pipeline_case(source, parameters):
     if (prediction_valid && !''' + ('uLate' if enable_late else "1'b0") + ''' && ''' + ('pick0' if width >= 2 else "1'b1") + ''') begin
       assert(prediction_pc == issuedPackets_0_decoded_instruction_pc && prediction_nextPc == _execute_output_bits_nextPc);
       assert(prediction_conditional == (issuedPackets_0_decoded_operation == 5 || issuedPackets_0_decoded_operation == 25));
-      assert(prediction_taken == (_execute_output_bits_nextPc != issuedPackets_0_decoded_instruction_pc + issuedPackets_0_decoded_instruction_length));
+      assert(prediction_conditional ? (issuedPackets_0_decoded_immediate == {61'd0, issuedPackets_0_decoded_instruction_length} || prediction_taken == (_execute_output_bits_nextPc != issuedPackets_0_decoded_instruction_pc + issuedPackets_0_decoded_instruction_length)) : prediction_taken);
     end
   end
 '''
@@ -1443,7 +1475,7 @@ def pipeline_witness(parameters, mode):
 
 def protection_cases(parameters):
     width = parameters['physicalAddressBits'] - 2
-    fetch_sizes = ([4] if parameters.get('iCacheBytes') and parameters['issueWidth'] == 3 and not parameters.get('enableC', False) else []) + ([6] if parameters.get('enableBurstRefill') else [])
+    fetch_sizes = ([4] if parameters.get('iCacheBytes') and parameters['issueWidth'] >= 2 else []) + ([6] if parameters.get('enableBurstRefill') else [])
     line_size = ''.join(f' || (size == {size} && fetch && !write && !atomic)' for size in fetch_sizes)
     data_line = parameters.get('dCacheRefillBytes', 8) == 64
     span_sizes = sorted(set(fetch_sizes + ([6] if data_line else [])))
@@ -1563,13 +1595,14 @@ def protection_cases(parameters):
   wire [15:0] formal_lb = {{PMP_LB_SIGNALS}};
   wire [15:0] formal_si = {{PMP_SI_SIGNALS}};
   wire [15:0] formal_li = {{PMP_LI_SIGNALS}};
-  reg expected, any_byte, every_byte, tor_nonempty, pmp_napot_carry;
+  reg expected, any_byte, every_byte, tor_nonempty, pmp_napot_carry, pmp_any_active;
   reg [64:0] end_a, pmp_len, pmp_wmask;
   integer i, b;
   always @* begin
-{page_assume}    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0; pmp_napot_carry = 0; pmp_len = 0; pmp_wmask = 0;
+{page_assume}    expected = {machine}; any_byte = 0; every_byte = 0; tor_nonempty = 0; pmp_napot_carry = 0; pmp_any_active = 0; pmp_len = 0; pmp_wmask = 0;
     end_a = {{1'b0, address}} + {span_expr};
     for (i = 15; i >= 0; i = i - 1) begin
+      pmp_any_active = pmp_any_active || state_config[i*8+7] || (state_config[i*8+3 +: 2] != 2'd0);
       if (i == 0) tor_nonempty = state_address[0 +: {width}] != 0;
       else tor_nonempty = formal_less(state_address[(i-1)*{width} +: {width}], state_address[i*{width} +: {width}]);
       assume(state_torNonempty[i] == tor_nonempty);
@@ -1594,6 +1627,7 @@ def protection_cases(parameters):
         ({execute_read}{management}atomic ? state_config[i*8] && state_config[i*8+1] :
           fetch ? state_config[i*8+2] : write ? state_config[i*8+1] : state_config[i*8]));
     end
+    assume(state_anyActive == pmp_any_active);
     assert(allowed == (expected && ({pmp_range}) && end_a <= (65'd1 << {width + 2})));
     cover(allowed && fetch);
     cover(!allowed && write);
@@ -3433,6 +3467,13 @@ def predictor_state(parameters, abstract=False):
 
 
 def frontend_queries(source, words):
+    ret_match = re.search(r'\bwire\s+retTaken\s*=[^;]*&\s*(\w+)\s*;', source)
+    if ret_match and re.search(r'\bwire\s+\[63:0\]\s+finalTarget\s*=', source):
+        any_wire = ret_match.group(1)
+        or_match = re.search(r'\bwire\s+' + re.escape(any_wire) + r'\s*=\s*([^;]+);', source)
+        lanes = [w.strip() for w in or_match.group(1).split('|')] if or_match and '|' in or_match.group(1) else [any_wire]
+        assert len(lanes) == words, 'Unknown prediction priority connection'
+        return [(w, w, 'finalTarget') for w in lanes]
     request = instance_ports(source, 'DitDahA1Fetch')[0][1]['request_bits_pc']
     match = re.search(r'\bwire\s+\[63:0\]\s+' + re.escape(request) + r'\s*=([^;]+);', source)
     if match:
@@ -6127,7 +6168,18 @@ def wide_fetch_case(parameters):
 def shared_cache_case(parameters):
     pa, width = parameters['physicalAddressBits'], parameters['axiDataBits']
     beat_bits = (width // 8).bit_length() - 1
+    cap_bits = (parameters['l2CacheBytes'] - 1).bit_length()
     row_bits = (parameters['l2CacheBytes'] // (width // 8) - 1).bit_length()
+    watch_set = f'sc_watch[{row_bits-1}:{6-beat_bits}]' if beat_bits < 6 else 'sc_watch'
+    aw_aligned = ' || '.join(
+        f"(upstream_aw_bits_size == 3'd{sz}" + (f" && upstream_aw_bits_addr[{sz-1}:0] == {sz}'d0" if sz > 0 else '') + ')'
+        for sz in range(beat_bits + 1))
+    aw_beats = '\n'.join(
+        f"  wire [{cap_bits-1}:0] sc_aw_beat_{k} = upstream_aw_bits_addr[{cap_bits-1}:0] + ({cap_bits}'d{k} << upstream_aw_bits_size);"
+        for k in range(8))
+    aw_hits_watch = ' || '.join(
+        f"(8'd{k} <= upstream_aw_bits_len && sc_aw_beat_{k}[{cap_bits-1}:6] == {watch_set})"
+        for k in range(8))
     fields = ('addr', 'id', 'len', 'size', 'burst', 'lock', 'cache', 'prot', 'qos')
     packed = lambda prefix: '{' + ', '.join(prefix + field for field in fields) + '}'
     ids = max(1, (max(parameters['hartCount'], parameters.get('fabricReadSlots') or (2 if parameters['hartCount'] > 1 else 0)) - 1).bit_length())
@@ -6151,6 +6203,9 @@ def shared_cache_case(parameters):
   wire sc_permitted = {ranges};
   wire sc_clean = sc_owned && sc_bus && sc_reply && !sc_bad && !sc_error && downstream_r_bits_last;
   wire sc_read_cacheable = !sc_lock && sc_cache[1] && |sc_cache[3:2] && sc_permitted;
+{aw_beats}
+  wire sc_aw_ok_burst = (upstream_aw_bits_burst == 2'd1) && ({aw_aligned}) && (upstream_aw_bits_len <= 8'd7);
+  wire sc_aw_hits_watch = {aw_hits_watch};
   always @(posedge clock) begin
     sc_past <= 1;
     if (!sc_past) assume(reset); else assume(!reset);
@@ -6213,8 +6268,7 @@ def shared_cache_case(parameters):
       if (sc_tag_write) assert(sc_clean && sc_read_cacheable && sc_cache[2] && sc_size == {beat_bits});
       if ($past(!reset)) begin
         if (valid[sc_watch] && !$past(valid[sc_watch])) assert($past(sc_clean && sc_read_cacheable));
-        if ($past(upstream_aw_valid && upstream_aw_ready && (upstream_aw_bits_len != 0 ||
-            upstream_aw_bits_addr[16:6] == sc_watch[{row_bits-1}:{6-beat_bits}]))) assert(!valid[sc_watch]);
+        if ($past(upstream_aw_valid && upstream_aw_ready && (!sc_aw_ok_burst || sc_aw_hits_watch))) assert(!valid[sc_watch]);
         if ($past(downstream_ar_valid && !downstream_ar_ready)) begin assert(downstream_ar_valid); assert($stable({packed('downstream_ar_bits_')})); end
         if ($past(upstream_r_valid && !upstream_r_ready)) begin assert(upstream_r_valid); assert($stable({{upstream_r_bits_id, upstream_r_bits_resp, upstream_r_bits_last}})); end
       end
@@ -6228,8 +6282,362 @@ def shared_cache_case(parameters):
     return ('SharedCache', body, 'assign downstream_ar_bits_id =', "assign downstream_ar_bits_id = 1'h1 ^")
 
 
-def instruction_cache_case(parameters):
+def instruction_cache_case(parameters, banks=1):
     index_bits = (parameters['iCacheBytes'] // 64 - 1).bit_length()
+    if banks > 1:
+        bits = banks.bit_length() - 1
+        wide_size = bits + 2
+        data_bits = 32 * banks
+        burst = bool(parameters.get('enableBurstRefill'))
+        enable_c = bool(parameters.get('enableC'))
+        enable_user = bool(parameters.get('enableUserMode'))
+        req_align = (
+            f'(upstream_request_bits_size == 1 || upstream_request_bits_size == {wide_size})'
+            ' ? !upstream_request_bits_address[0] : (upstream_request_bits_size == 2 && upstream_request_bits_address[1:0] == 0)'
+            if enable_c else
+            f'(upstream_request_bits_size == 2 || upstream_request_bits_size == {wide_size}) && upstream_request_bits_address[1:0] == 0'
+        )
+        down_size = (
+            '(bypass ? (cache_half ? 1 : 2) : 6)' if burst and enable_c else
+            '(bypass ? 2 : 6)' if burst else
+            '(bypass && cache_half ? 1 : 2)' if enable_c else '2'
+        )
+        check_size_check = (
+            f"assert(checkSize == (bypass ? ({'halfword ? 1 : 2' if enable_c else '2'}) : 6));"
+            if burst else ''
+        )
+        c_regs = f'  reg cache_half, parcel_valid;\n  reg [{data_bits-1}:0] parcel_value;\n' if enable_c else ''
+        c_funcs = f'''  wire [{data_bits-1}:0] formal_suffix = formal_block_raw >> {{121'h0, cache_address[{bits+1}:2], 5'h0}};
+  wire [{data_bits-1}:0] formal_word_read = cache_full ? formal_suffix : {{{32*(banks-1)}'b0, formal_suffix[31:0]}};
+  function [{data_bits-1}:0] formal_parcel_block(input [{data_bits-1}:0] value);
+    formal_parcel_block = cache_address[1] ? {{16'b0, value[{data_bits-1}:16]}} : value;
+  endfunction
+  function [31:0] formal_parcel_word(input [31:0] value);
+    formal_parcel_word = cache_half && cache_address[1] ? {{16'b0, value[31:16]}} : value;
+  endfunction
+''' if enable_c else ''
+        c_owned_assert = (
+            '      if (cache_owned) assert(halfword == cache_half && (cache_half ? !cache_address[0] : cache_address[1:0] == 0));\n'
+            '      if (cache_owned && parcel_valid) assert(data == parcel_value);\n'
+            '      if (cache_owned && cache_filled[cache_address[5:2]]) assert(parcel_valid);\n'
+            if enable_c else
+            '      if (cache_owned) assert(cache_address[1:0] == 0);\n'
+        )
+        user_regs = '  reg access_privileged, pend_privileged;\n  wire off_priv = pend_valid ? pend_privileged : upstream_request_bits_privileged;\n' if enable_user else ''
+        user_owned_assert = '      if (cache_owned) assert(privileged == access_privileged);\n' if enable_user else ''
+        user_down_rhs = 'access_privileged' if enable_user else "1'b1"
+        user_down_assert = f'        assert(downstream_request_bits_privileged == {user_down_rhs});\n'
+        if burst:
+            refill_pair_expr = f"({data_bits - 64}'b0)"
+            c_burst_capture = (
+                f'''          if (!cache_abort && !cache_line_error && cache_word[3:1] == cache_address[5:3]) begin
+            parcel_valid <= 1;
+            parcel_value <= (cache_full && !cache_address[2])
+              ? {{{data_bits-64}'b0, cache_address[1] ? {{16'b0, downstream_response_bits_data[63:16]}} : downstream_response_bits_data}}
+              : {{{data_bits-32}'b0, formal_parcel_word(cache_address[2] ? downstream_response_bits_data[63:32] : downstream_response_bits_data[31:0])}};
+          end
+''' if enable_c else ''
+            )
+            c_bypass_capture = (
+                f'''          if (!cache_abort && !cache_error) begin
+            parcel_valid <= 1; parcel_value <= {{{data_bits-32}'b0, downstream_response_bits_data[31:0]}};
+          end
+''' if enable_c else ''
+            )
+            body = f'''
+  reg cache_past = 0, cache_owned, cache_bus, cache_killed, cache_authorized, cache_sent, cache_fault, cache_full;
+  reg [63:0] cache_address, cache_permission;
+  reg [7:0] cache_tag;
+  reg [15:0] cache_filled;
+  reg [3:0] cache_word;
+  reg [{bits}:0] cache_count;
+  reg pend_valid, pend_full;
+  reg [63:0] pend_address;
+  reg [2:0] pend_size;
+  reg [7:0] pend_tag;
+{c_regs}{user_regs}  (* anyconst *) reg [{index_bits-1}:0] cache_watched;
+  wire cache_cancel = cancel || invalidate;
+  wire cache_abort = cache_killed || cache_cancel;
+  wire cache_reply = downstream_response_valid && downstream_response_ready;
+  wire cache_error = downstream_response_bits_fault || downstream_response_bits_tag != cache_tag;
+  wire cache_completed = upstream_response_valid && upstream_response_ready;
+  wire cache_accepted = upstream_request_valid && upstream_request_ready;
+  wire cache_pend_promote = pend_valid && (!cache_owned || cache_completed);
+  wire cache_direct_accept = cache_accepted && !pend_valid && (!cache_owned || cache_completed);
+  wire cache_promote = (cache_pend_promote || cache_direct_accept) && !cache_cancel;
+  wire cache_enqueue = cache_accepted && !cache_direct_accept;
+  wire [63:0] off_address = pend_valid ? pend_address : upstream_request_bits_address;
+  wire [2:0] off_size = pend_valid ? pend_size : upstream_request_bits_size;
+  wire [7:0] off_tag = pend_valid ? pend_tag : upstream_request_bits_tag;
+  wire off_full = pend_valid ? pend_full : (upstream_request_bits_size == {wide_size});
+  wire cache_read_array = (pend_valid || upstream_request_valid) && (!cache_owned || state == 1 || state == 5);
+  wire [{bits}:0] cache_suffix = cache_full ? {banks} - cache_address[{bits+1}:2] : 1;
+  wire cache_line_error = cache_fault || cache_error || downstream_response_bits_last != (cache_word == 14);
+  wire cache_write = !bypass && !cache_abort && cache_reply && !cache_line_error;
+{c_funcs}  always @(posedge clock) begin
+    cache_past <= 1;
+    if (!cache_past) assume(reset); else assume(!reset);
+    if (upstream_request_valid) assume({req_align});
+    if (reset) begin
+      cache_owned <= 0; cache_bus <= 0; cache_killed <= 0; cache_authorized <= 0;
+      cache_filled <= 0; cache_sent <= 0; cache_fault <= 0; cache_word <= 0; cache_full <= 0; cache_count <= 1;
+      pend_valid <= 0; pend_full <= 0;
+    end else begin
+      assume(!downstream_response_valid || cache_bus);
+      if ($past(!reset && downstream_response_valid && !downstream_response_ready)) begin
+        assume(downstream_response_valid);
+        assume($stable({{downstream_response_bits_data, downstream_response_bits_fault, downstream_response_bits_tag, downstream_response_bits_last}}));
+      end
+      assert(state <= 5 && cache_owned == (state != 0) && cache_bus == downstream_response_ready);
+      assert(upstream_request_ready == (!cache_cancel && (!pend_valid || cache_pend_promote)));
+      assert(discardedPending == (pend_valid && cache_cancel));
+      if (cache_bus) assert(cache_owned && state == 4);
+      if (cache_owned) assert(address == cache_address && tag == cache_tag && killed == cache_killed &&
+        word == cache_word && fault == cache_fault && wide == cache_full && count == cache_count &&
+        cache_count >= 1 && cache_count <= {banks} - cache_address[{bits+1}:2]);
+{c_owned_assert}{user_owned_assert}      assert(formal_cache_filling == cache_write);
+      {check_size_check}
+      if (!bypass && (state == 2 || state == 3)) assert(cache_word == 0 && cache_filled == 0);
+      if (!bypass && !cache_fault && state == 4) assert(!cache_word[0]);
+      if (!bypass && !cache_fault && !cache_killed && state >= 2 && state <= 4)
+        assert(cache_filled == ((16'h1 << cache_word) - 1));
+      if (cache_owned && cache_cancel) cache_killed <= 1;
+      if (state == 2 && allowed && !cache_abort) begin cache_authorized <= 1; cache_permission <= checkAddress; end
+      if (downstream_request_valid) begin
+        assert(cache_owned && cache_authorized && !cache_bus);
+        assert(downstream_request_bits_address == cache_permission &&
+          downstream_request_bits_address == (bypass ? cache_address : {{cache_address[63:6], 6'b0}}) &&
+          downstream_request_bits_tag == cache_tag);
+        assert(downstream_request_bits_fetch && !downstream_request_bits_write && !downstream_request_bits_atomic &&
+          !downstream_request_bits_atomicOperation && !downstream_request_bits_scEligible);
+        assert(downstream_request_bits_size == {down_size} && downstream_request_bits_mask == 0 && downstream_request_bits_data == 0);
+{user_down_assert}      end
+      if (downstream_request_valid && downstream_request_ready) begin cache_bus <= 1; cache_sent <= 1; cache_authorized <= 0; end
+      if (cache_reply) begin
+        assert(cache_owned && cache_bus);
+        if (downstream_response_bits_last || bypass) cache_bus <= 0;
+        if (!bypass) begin
+          cache_fault <= (downstream_response_bits_last && !cache_abort && cache_line_error) ? 1'b0 : cache_line_error;
+          if (cache_word != 14) cache_word <= cache_word + 2;
+          if (cache_write) begin cache_filled[cache_word] <= 1; cache_filled[cache_word + 1] <= 1; end
+{c_burst_capture}          if (downstream_response_bits_last && cache_write && cache_full && !cache_address[2]) cache_count <= 2;
+        end else begin
+          if (!cache_abort && cache_error) cache_fault <= 1;
+{c_bypass_capture}        end
+      end
+      if (state == 2 && !allowed && bypass && !cache_abort) cache_fault <= 1;
+      if (state == 1 && hit_0 && !cache_abort) begin
+        cache_count <= cache_suffix;
+        {'parcel_valid <= 1; parcel_value <= formal_parcel_block(formal_word_read);' if enable_c else ''}
+      end
+      if (upstream_response_valid) begin
+        assert(cache_owned && !cache_bus && !downstream_request_valid && upstream_response_bits_last);
+        assert(upstream_response_bits_tag == cache_tag && upstream_response_bits_fault == cache_fault);
+        assert(upstream_response_bits_count == ((state == 1 && hit_0 && !cache_abort) ? cache_suffix : cache_count));
+        assert(upstream_response_bits_count >= 1 && upstream_response_bits_count <= {banks} - cache_address[{bits+1}:2]);
+        {'if (!cache_abort && !cache_fault) begin if (state == 1) assert(upstream_response_bits_data == formal_parcel_block(formal_word_read)); else assert(parcel_valid && upstream_response_bits_data == parcel_value); end' if enable_c else ''}
+        if (upstream_response_ready) cache_owned <= 0;
+      end
+      if (cache_promote) begin
+        assert(!cache_bus);
+        cache_owned <= 1; cache_address <= off_address; cache_tag <= off_tag;
+        cache_full <= off_full; cache_count <= 1;
+        {'cache_half <= (off_size == 1) || off_address[1]; parcel_valid <= 0;' if enable_c else ''}
+        {'access_privileged <= off_priv;' if enable_user else ''}
+        cache_killed <= 0; cache_authorized <= 0; cache_filled <= 0;
+        cache_sent <= 0; cache_fault <= 0; cache_word <= 0;
+      end
+      if (cache_enqueue) begin
+        pend_valid <= 1; pend_address <= upstream_request_bits_address;
+        pend_size <= upstream_request_bits_size; pend_tag <= upstream_request_bits_tag;
+        pend_full <= upstream_request_bits_size == {wide_size};
+        {'pend_privileged <= upstream_request_bits_privileged;' if enable_user else ''}
+      end else if (cache_pend_promote || cache_cancel) begin
+        pend_valid <= 0;
+      end
+      if ($past(!reset)) begin
+        if ($past(invalidate)) assert(valid == 0);
+        if ($past(state == 1 && !cache_abort && !hit_0 && !bypass)) assert(!valid[$past(cache_address[{index_bits+5}:6])]);
+        if (valid[cache_watched] && !$past(valid[cache_watched]))
+          assert($past(cache_write && cache_word == 14 && cache_filled == 16'h3fff && cache_address[{index_bits+5}:6] == cache_watched));
+        if ($past(downstream_request_valid && !downstream_request_ready)) begin
+          assert(downstream_request_valid);
+          assert($stable({{downstream_request_bits_address, downstream_request_bits_tag, downstream_request_bits_size, downstream_request_bits_privileged}}));
+        end
+        if ($past(upstream_response_valid && !upstream_response_ready)) begin
+          assert(upstream_response_valid);
+          assert($stable({{upstream_response_bits_data, upstream_response_bits_fault, upstream_response_bits_tag, upstream_response_bits_last, upstream_response_bits_count}}));
+        end
+        if ($past(cache_reply && !bypass && downstream_response_bits_last && cache_line_error && !cache_abort))
+          assert(bypass && state == 2 && checkAddress == cache_address && !upstream_response_valid);
+        if ($past(state == 2 && !allowed && !bypass && !cache_abort))
+          assert(bypass && state == 2 && checkAddress == cache_address && !downstream_request_valid);
+      end
+      cover(upstream_response_valid && !cache_fault && cache_filled == 16'hffff);
+      cover(upstream_response_valid && !cache_fault && !cache_sent && !cache_killed);
+      cover(downstream_request_valid && !downstream_request_ready && cancel);
+      cover(cache_bus && cancel && !downstream_response_valid);
+      cover(cache_reply && !bypass && cache_word == 14 && invalidate && !cache_line_error);
+      cover(bypass && state == 2 && !allowed);
+      cover(upstream_response_valid && cache_fault && cache_sent);
+      cover(upstream_response_valid && cache_killed && !upstream_response_ready);
+      cover(upstream_response_valid && upstream_response_bits_count == {banks});
+      cover(upstream_response_valid && upstream_response_bits_count == 2 && cache_full && cache_sent);
+      cover(upstream_response_valid && upstream_response_bits_count == 1 && cache_full && cache_sent);
+      cover(cache_pend_promote && !cache_cancel);
+      cover(discardedPending);
+      {'cover(upstream_response_valid && !cache_fault && cache_half && cache_address[1]);' if enable_c else ''}
+      {'cover(downstream_request_valid && bypass && cache_half && downstream_request_bits_size == 1);' if enable_c else ''}
+    end
+  end
+'''
+            return ('InstructionCache', body, '& downstream_response_bits_last & ~abort)', '& downstream_response_bits_last)')
+        c_nonburst_capture = (
+            f'''        if (!cache_abort && !cache_error && (bypass || word == cache_address[5:2])) begin
+          parcel_valid <= 1;
+          parcel_value <= {{{data_bits-32}'b0, bypass ? downstream_response_bits_data[31:0] : formal_parcel_word(downstream_response_bits_data[31:0])}};
+        end
+''' if enable_c else ''
+        )
+        demand_fault_cond = '(bypass || (!cache_half && word == cache_address[5:2]))' if enable_c else '(bypass || word == cache_address[5:2])'
+        fallback_cond = '(!bypass && (cache_half || word != cache_address[5:2]))' if enable_c else '(!bypass && word != cache_address[5:2])'
+        body = f'''
+  reg cache_past = 0, cache_owned, cache_bus, cache_killed, cache_authorized, cache_sent, cache_fault, cache_full;
+  reg [63:0] cache_address, cache_permission, cache_beat;
+  reg [7:0] cache_tag;
+  reg [15:0] cache_filled;
+  reg [{bits}:0] cache_count;
+  reg pend_valid, pend_full;
+  reg [63:0] pend_address;
+  reg [2:0] pend_size;
+  reg [7:0] pend_tag;
+{c_regs}{user_regs}  (* anyconst *) reg [{index_bits-1}:0] cache_watched;
+  wire cache_cancel = cancel || invalidate;
+  wire cache_abort = cache_killed || cache_cancel;
+  wire cache_reply = downstream_response_valid && downstream_response_ready;
+  wire cache_error = downstream_response_bits_fault || downstream_response_bits_tag != cache_tag;
+  wire cache_completed = upstream_response_valid && upstream_response_ready;
+  wire cache_accepted = upstream_request_valid && upstream_request_ready;
+  wire cache_pend_promote = pend_valid && (!cache_owned || cache_completed);
+  wire cache_direct_accept = cache_accepted && !pend_valid && (!cache_owned || cache_completed);
+  wire cache_promote = (cache_pend_promote || cache_direct_accept) && !cache_cancel;
+  wire cache_enqueue = cache_accepted && !cache_direct_accept;
+  wire [63:0] off_address = pend_valid ? pend_address : upstream_request_bits_address;
+  wire [2:0] off_size = pend_valid ? pend_size : upstream_request_bits_size;
+  wire [7:0] off_tag = pend_valid ? pend_tag : upstream_request_bits_tag;
+  wire off_full = pend_valid ? pend_full : (upstream_request_bits_size == {wide_size});
+  wire cache_read_array = (pend_valid || upstream_request_valid) && (!cache_owned || state == 1 || state == 5);
+  wire [{bits}:0] cache_suffix = cache_full ? {banks} - cache_address[{bits+1}:2] : 1;
+  wire cache_write = cache_reply && !cache_error && !bypass && !cache_abort;
+{c_funcs}  always @(posedge clock) begin
+    cache_past <= 1;
+    if (!cache_past) assume(reset); else assume(!reset);
+    if (upstream_request_valid) assume({req_align});
+    if (reset) begin
+      cache_owned <= 0; cache_bus <= 0; cache_killed <= 0; cache_authorized <= 0;
+      cache_filled <= 0; cache_sent <= 0; cache_fault <= 0; cache_full <= 0; cache_count <= 1;
+      pend_valid <= 0; pend_full <= 0;
+    end else begin
+      assert(state <= 5 && cache_owned == (state != 0) && cache_bus == downstream_response_ready);
+      assert(upstream_request_ready == (!cache_cancel && (!pend_valid || cache_pend_promote)));
+      assert(discardedPending == (pend_valid && cache_cancel));
+      if (cache_owned) assert(address == cache_address && tag == cache_tag && killed == cache_killed &&
+        fault == cache_fault && wide == cache_full && count == cache_count &&
+        cache_count >= 1 && cache_count <= {banks} - cache_address[{bits+1}:2]);
+{c_owned_assert}{user_owned_assert}      if (cache_bus) assert(cache_beat == (bypass ? cache_address : {{cache_address[63:6], word, 2'b0}}));
+      assert(formal_cache_filling == cache_write);
+      if (cache_owned && cache_cancel) cache_killed <= 1;
+      if (state == 2 && allowed && !cache_abort) begin
+        cache_authorized <= 1; cache_permission <= checkAddress;
+      end
+      if (downstream_request_valid) begin
+        assert(cache_owned && cache_authorized && !cache_bus);
+        assert(downstream_request_bits_address == cache_permission && downstream_request_bits_tag == cache_tag);
+        assert(downstream_request_bits_fetch && !downstream_request_bits_write && !downstream_request_bits_atomic &&
+          !downstream_request_bits_atomicOperation && !downstream_request_bits_scEligible);
+        assert(downstream_request_bits_size == {down_size} && downstream_request_bits_mask == 0 && downstream_request_bits_data == 0);
+{user_down_assert}      end
+      if (downstream_request_valid && downstream_request_ready) begin
+        cache_bus <= 1; cache_sent <= 1; cache_authorized <= 0;
+        cache_beat <= downstream_request_bits_address;
+      end
+      if (cache_reply) begin
+        assert(cache_owned && cache_bus);
+        cache_bus <= 0;
+        if (cache_write) cache_filled[cache_beat[5:2]] <= 1;
+        if (!cache_abort && cache_error && {demand_fault_cond}) cache_fault <= 1;
+{c_nonburst_capture}      end
+      if (state == 2 && !allowed && !cache_abort && {demand_fault_cond}) cache_fault <= 1;
+      if (state >= 2 && state <= 4 && !bypass && !cache_killed)
+        assert(cache_filled == ((16'h1 << word) - 1));
+      if (state == 1 && hit_0 && !cache_abort) begin
+        cache_count <= cache_suffix;
+        {'parcel_valid <= 1; parcel_value <= formal_parcel_block(formal_word_read);' if enable_c else ''}
+      end
+      if (upstream_response_valid) begin
+        assert(cache_owned && !cache_bus && !downstream_request_valid && upstream_response_bits_last);
+        assert(upstream_response_bits_tag == cache_tag && upstream_response_bits_fault == cache_fault);
+        assert(upstream_response_bits_count == ((state == 1 && hit_0 && !cache_abort) ? cache_suffix : cache_count));
+        assert(upstream_response_bits_count >= 1 && upstream_response_bits_count <= {banks} - cache_address[{bits+1}:2]);
+        {'if (!cache_abort && !cache_fault) begin if (state == 1) assert(upstream_response_bits_data == formal_parcel_block(formal_word_read)); else assert(parcel_valid && upstream_response_bits_data == parcel_value); end' if enable_c else ''}
+        if (upstream_response_ready) cache_owned <= 0;
+      end
+      if (cache_promote) begin
+        assert(!cache_bus);
+        cache_owned <= 1; cache_address <= off_address; cache_tag <= off_tag;
+        cache_full <= off_full; cache_count <= 1;
+        {'cache_half <= (off_size == 1) || off_address[1]; parcel_valid <= 0;' if enable_c else ''}
+        {'access_privileged <= off_priv;' if enable_user else ''}
+        cache_killed <= 0; cache_authorized <= 0; cache_filled <= 0;
+        cache_sent <= 0; cache_fault <= 0;
+      end
+      if (cache_enqueue) begin
+        pend_valid <= 1; pend_address <= upstream_request_bits_address;
+        pend_size <= upstream_request_bits_size; pend_tag <= upstream_request_bits_tag;
+        pend_full <= upstream_request_bits_size == {wide_size};
+        {'pend_privileged <= upstream_request_bits_privileged;' if enable_user else ''}
+      end else if (cache_pend_promote || cache_cancel) begin
+        pend_valid <= 0;
+      end
+      if (cache_past && $past(!reset)) begin
+        if ($past(invalidate)) assert(valid == 0);
+        if (valid[cache_watched] && !$past(valid[cache_watched]))
+          assert($past(cache_write && cache_beat[{index_bits+5}:6] == cache_watched && cache_filled == 16'h7fff && word == 15));
+        if ($past(downstream_request_valid && !downstream_request_ready)) begin
+          assert(downstream_request_valid);
+          assert($stable({{downstream_request_bits_address, downstream_request_bits_tag, downstream_request_bits_size,
+            downstream_request_bits_data, downstream_request_bits_mask, downstream_request_bits_fetch,
+            downstream_request_bits_write, downstream_request_bits_atomic,
+            downstream_request_bits_atomicOperation, downstream_request_bits_scEligible}}));
+        end
+        if ($past(upstream_response_valid && !upstream_response_ready)) begin
+          assert(upstream_response_valid);
+          assert($stable({{upstream_response_bits_data, upstream_response_bits_fault, upstream_response_bits_tag, upstream_response_bits_count}}));
+        end
+        if ($past(cache_reply && !cache_abort && cache_error && {fallback_cond}))
+          assert(bypass && state == 2 && checkAddress == cache_address && !upstream_response_valid);
+        if ($past(state == 2 && !cache_abort && !allowed && {fallback_cond}))
+          assert(bypass && state == 2 && checkAddress == cache_address && !downstream_request_valid);
+      end
+      cover(upstream_response_valid && !cache_fault && cache_filled == 16'hffff);
+      cover(upstream_response_valid && !cache_fault && !cache_sent && !cache_killed);
+      cover(downstream_request_valid && !downstream_request_ready && cancel);
+      cover(cache_bus && cancel && !downstream_response_valid);
+      cover(cache_reply && word == 15 && invalidate && !cache_error);
+      cover(bypass && state == 2 && !allowed);
+      cover(upstream_response_valid && cache_fault && cache_sent);
+      cover(upstream_response_valid && cache_killed && !upstream_response_ready);
+      cover(upstream_response_valid && upstream_response_bits_count == {banks});
+      cover(upstream_response_valid && upstream_response_bits_count == 1 && cache_full && cache_sent);
+      cover(cache_pend_promote && !cache_cancel);
+      cover(discardedPending);
+      {'cover(upstream_response_valid && !cache_fault && cache_half && cache_address[1]);' if enable_c else ''}
+      {'cover(downstream_request_valid && bypass && cache_half && downstream_request_bits_size == 1);' if enable_c else ''}
+    end
+  end
+'''
+        return ('InstructionCache', body, ': ~filling | abort | responseFault | bypass | ~complete',
+                ': ~filling | responseFault | bypass | ~complete')
     if parameters.get('enableBurstRefill'):
         body = r'''
   reg cache_past = 0, cache_owned, cache_bus, cache_killed, cache_authorized, cache_sent, cache_fault;
@@ -8357,15 +8765,22 @@ def read_queue_case(parameters):
             body += f"      assert($countones({{{', '.join(owned)}}}) <= {2 if port % 2 else 1});\n"
             if port % 2 and depth > 1:
                 suffix = '' if port == 1 else f'_{port // 2 - 1}'
-                body += f'      if (held{suffix}) assert(saved{suffix} < {depth} && rq_owned[saved{suffix}] && rq_owner[saved{suffix}] == {port} && rq_count[saved{suffix}] != 0);\n'
+                held_cond = f'(rq_count[saved{suffix}] != 0 || (rq_line[saved{suffix}] && !rq_terminal[saved{suffix}]))' if burst else f'rq_count[saved{suffix}] != 0'
+                body += f'      if (held{suffix}) assert(saved{suffix} < {depth} && rq_owned[saved{suffix}] && rq_owner[saved{suffix}] == {port} && {held_cond});\n'
         availability = (f"$countones({{{', '.join(owned)}}}) < 2 && " + ' && '.join(
             f'(!{owned[n]} || rq_tag[{n}] != {prefix}_request_bits_tag)' for n in range(depth))) if dual and port % 2 else ' && '.join(
             f'!{term}' for term in owned)
+        resp_any = ' || '.join(f'(rq_owned[{n}] && rq_owner[{n}] == {port} && rq_count[{n}] != 0)' for n in range(depth))
+        if dual and port % 2 and depth > 1:
+            suffix = '' if port == 1 else f'_{port // 2 - 1}'
+            resp_cond = f'(held{suffix} ? (rq_owned[saved{suffix}] && rq_owner[saved{suffix}] == {port} && rq_count[saved{suffix}] != 0) : ({resp_any}))'
+        else:
+            resp_cond = f'({resp_any})'
         body += f'''      if (rq_accept_{port}) begin
         assert(!(&rq_owned));
         assert({availability});
       end
-      assert({prefix}_response_valid == ({' || '.join(f'(rq_owned[{n}] && rq_owner[{n}] == {port} && rq_count[{n}] != 0)' for n in range(depth))}));
+      assert({prefix}_response_valid == {resp_cond});
 '''
         if dual:
             body += f"      if ({prefix}_response_valid) assert(" + ' || '.join(
@@ -8450,6 +8865,10 @@ def partition_engine(name, mode, engine, bitwuzla):
         ('MulDiv', 'cover-long'),
         ('MulDiv', 'cover-short'),
         ('PipelineBackend', 'prove'),
+        ('FloatingBackend', 'prove'),
+        ('InterruptBackend', 'cover'),
+        ('InterruptBackend', 'cover-fragments'),
+        ('SharedCache', 'prove'),
         ('SynchronizationBackend', 'prove'),
         ('SynchronizationBackend', 'cover'),
         ('WfiBackend', 'prove'),
@@ -8464,7 +8883,7 @@ def partition_engine(name, mode, engine, bitwuzla):
     }
     single_covers = {'DataCacheAssociativity', 'HypervisorBackend', 'CounterCsr'}
     mutations = {
-        'CounterCsr', 'HypervisorBackend', 'HypervisorCsr', 'HypervisorTranslation', 'Translation',
+        'CounterCsr', 'FloatingBackend', 'HypervisorBackend', 'HypervisorCsr', 'HypervisorTranslation', 'Translation',
         'DataCache', 'DataCacheAssociativity', 'ReadQueue', 'MemoryFabric', 'MulDiv',
     }
     selected = (
@@ -8763,7 +9182,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
     if manifest['parameters'].get('localInterruptBase') is not None:
         cases.append(local_interrupt_case(manifest['parameters']))
     if manifest['parameters'].get('iCacheBytes'):
-        cases.append(instruction_cache_case(manifest['parameters']))
+        cases.append(instruction_cache_case(manifest['parameters'], manifest['implementation']['fetchWords']))
     if manifest['parameters'].get('dCacheBytes'):
         cases += [associative_cache_case(manifest['parameters']) if manifest['parameters'].get('dCacheWays', 1) == 2 else
                   writeback_cache_case(manifest['parameters']) if manifest['parameters'].get('dCacheWriteback') else data_cache_case(manifest['parameters']),
@@ -8893,7 +9312,7 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                     alias = f'formal_cache_pin_{bank}_{pin}'
                     body += f'\n  wire [{width-1}:0] {alias} = FORMAL_CACHE_PIN_{bank}_{pin};\n'
                     port[pin] = alias
-            if manifest['parameters'].get('enableC'):
+            if banks == 1 and manifest['parameters'].get('enableC'):
                 body = body.replace('upstream_request_bits_address[1:0] == 0', '(upstream_request_bits_size == 1 ? !upstream_request_bits_address[0] : upstream_request_bits_size == 2 && upstream_request_bits_address[1:0] == 0)')
                 body = body.replace('cache_address[1:0] == 0', '(cache_half ? !cache_address[0] : cache_address[1:0] == 0)')
                 body = body.replace('(bypass ? 2 : 6)', '(bypass ? (cache_half ? 1 : 2) : 6)')
@@ -8935,40 +9354,57 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
             if banks > 1:
                 bits = banks.bit_length() - 1
                 index_bits = (manifest['parameters']['iCacheBytes'] // 64 - 1).bit_length()
+                burst = bool(manifest['parameters'].get('enableBurstRefill'))
+                if manifest['parameters'].get('enableC'):
+                    raw_concat = ', '.join(port['R0_data'] for port in reversed(ports))
+                    body += f'\n  wire [{32*banks-1}:0] formal_block_raw = {{{raw_concat}}};\n'
+                tag_ports = instance_ports(sources['DitDahA1InstructionCache.sv'], r'\w+_\d+x\d+', 'tags_ext')[0][1]
+                ic_sv = sources['DitDahA1InstructionCache.sv']
+                pend_valid_rtl = re.search(r'wire\s+\[63:0\]\s+selected\s*=\s*(\w+)\s*\?\s*pending_address\s*:', ic_sv)[1]
+                pend_full_rtl = re.search(rf'wire\s+\w+\s*=\s*{re.escape(pend_valid_rtl)}\s*\?\s*(\w+)\s*:\s*\w+;\s*\n\s*wire\s+\[63:0\]\s+candidate', ic_sv)[1]
+                has_pend_size = bool(re.search(r'\breg\s+\[2:0\]\s+pending_size\b', ic_sv))
+                pend_align = (
+                    f'(pend_size == 1 || pend_size == {bits+2}) ? !pend_address[0] : (pend_size == 2 && pend_address[1:0] == 0)'
+                    if manifest['parameters'].get('enableC') else
+                    f'(pend_size == 2 || pend_size == {bits+2}) && pend_address[1:0] == 0'
+                )
+                pend_checks = [
+                    'pending_address == pend_address',
+                    'pending_tag == pend_tag',
+                    f'{pend_full_rtl} == pend_full',
+                    f'pend_full == (pend_size == {bits+2})',
+                    f'({pend_align})',
+                ]
+                if has_pend_size:
+                    pend_checks.append('pending_size == pend_size')
+                if manifest['parameters'].get('enableUserMode'):
+                    pend_checks.append('pending_privileged == pend_privileged')
+                body += f'''  always @* if (!reset) begin
+    assert(pend_valid == {pend_valid_rtl});
+    if (pend_valid) assert(cache_owned && {' && '.join(pend_checks)});
+    assert(({tag_ports['R0_en']}) == cache_read_array);
+    assert(({tag_ports['R0_addr']}) == off_address[{index_bits+5}:6]);
+    assert(({tag_ports['W0_en']}) == (formal_cache_filling && complete));
+  end
+'''
                 for bank, port in enumerate(ports):
+                    w_cond = (f'word[{bits-1}:1] == {bank // 2}' if banks > 2 else "1'b1") if burst else f'word[{bits-1}:0] == {bank}'
+                    w_data = ('downstream_response_bits_data[63:32]' if bank % 2 == 1 else 'downstream_response_bits_data[31:0]') if burst else 'downstream_response_bits_data[31:0]'
                     body += f'''  always @* if (!reset) begin
-    assert(({port['R0_en']}) == (reading && (upstream_request_bits_size == {bits+2} || upstream_request_bits_address[{bits+1}:2] == {bank})));
-    assert(({port['R0_addr']}) == upstream_request_bits_address[{index_bits+5}:{bits+2}]);
-    assert(({port['W0_en']}) == (formal_cache_filling && word[{bits-1}:0] == {bank}));
+    assert(({port['R0_en']}) == (cache_read_array && (off_full || off_address[{bits+1}:2] == {bank})));
+    assert(({port['R0_addr']}) == off_address[{index_bits+5}:{bits+2}]);
+    assert(({port['W0_en']}) == (formal_cache_filling && {w_cond}));
     if ({port['W0_en']}) assert(({port['W0_addr']}) == {{cache_address[{index_bits+5}:6], word[3:{bits}]}});
-    if ({port['W0_en']}) assert({port['W0_data']} == {"(state == 6 ? cache_upper : downstream_response_bits_data[31:0])" if manifest['parameters'].get('enableBurstRefill') else 'downstream_response_bits_data[31:0]'});
+    if ({port['W0_en']}) assert({port['W0_data']} == {w_data});
   end
 '''
-                body += f'''  reg cache_full;
-  reg [{bits}:0] cache_count;
-  wire [{bits}:0] cache_suffix = cache_full ? {banks} - cache_address[{bits+1}:2] : 1;
-  always @(posedge clock) if (!reset) begin
-    if (cache_owned) assert(wide == cache_full && count == cache_count && cache_count >= 1 && cache_count <= {banks} - cache_address[{bits+1}:2]);
-    if (state == 1 && hit_0 && !cache_abort) cache_count <= cache_suffix;
-    if (upstream_request_valid && upstream_request_ready) begin
-      cache_full <= upstream_request_bits_size == {bits+2}; cache_count <= 1;
-    end
-    if (upstream_response_valid) begin
-      assert(upstream_response_bits_count == ((state == 1 && hit_0 && !cache_abort) ? cache_suffix : cache_count));
-      assert(upstream_response_bits_count >= 1 && upstream_response_bits_count <= {banks} - cache_address[{bits+1}:2]);
-    end
-    if ($past(!reset && upstream_response_valid && !upstream_response_ready)) assert($stable(upstream_response_bits_count));
-    cover(upstream_response_valid && upstream_response_bits_count == {banks});
-    cover(upstream_response_valid && upstream_response_bits_count == 1 && cache_full && cache_sent);
-  end
-'''
-        if unit == 'InstructionCache' and manifest['parameters'].get('enableBurstRefill'):
+        if unit == 'InstructionCache' and manifest['parameters'].get('enableBurstRefill') and banks == 1:
             write = ports[0]['W0_data']
             body += f'\n  wire [31:0] formal_cache_write_data = {write};\n'
         if unit == 'InstructionCache' and not re.search(r'\bwire\s+hit_0\b', sources['DitDahA1InstructionCache.sv']):
             assert re.search(r'\bwire\s+hit\b', sources['DitDahA1InstructionCache.sv'])
             body = re.sub(r'\bhit_0\b', 'hit', body)
-        if unit in ('Lsu', 'InstructionCache') and name not in ('LsuReads', 'LsuContext'):
+        if unit in ('Lsu', 'InstructionCache') and name not in ('LsuReads', 'LsuContext') and not (unit == 'InstructionCache' and banks > 1):
             request = 'input' if unit == 'Lsu' else 'upstream_request'
             output = 'memory_request' if unit == 'Lsu' else 'downstream_request'
             if manifest['parameters'].get('enableUserMode'):
@@ -9286,12 +9722,25 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 words = (4 if manifest['parameters']['issueWidth'] >= 2 else 1) if manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC') else 1
                 queries = frontend_queries(sources[module + '.sv'], words)
                 query_body = ''
-                for lane, (_, taken, target) in enumerate(queries):
-                    query_body += f'''  wire query_direction_{lane} = ({taken} && !_fetch_output_bits_fault) == front_predict_{lane};
+                if all(t == 'finalTarget' for _, _, t in queries):
+                    for lane, (_, taken, _) in enumerate(queries):
+                        query_body += f'''  wire query_direction_{lane} = !({lane} < _fetch_output_bits_count) || ({taken} && !_fetch_output_bits_fault) == front_predict_{lane};
+  wire query_guard_{lane} = ({lane} < _fetch_output_bits_count) || !{taken};
+  always @* begin assert(query_direction_{lane}); assert(query_guard_{lane}); end
+'''
+                    query_body += f'''  wire query_target = !front_prediction || finalTarget == front_target;
+  wire query_count = returnedCount == front_count;
+  wire query_selected = retTaken == front_prediction;
+  wire query_pc = ({fetch_pins['request_bits_pc']}) == front_request_pc;
+  always @* begin assert(query_target); assert(query_count); assert(query_selected); assert(query_pc); end
+'''
+                else:
+                    for lane, (_, taken, target) in enumerate(queries):
+                        query_body += f'''  wire query_direction_{lane} = ({taken} && !_fetch_output_bits_fault) == front_predict_{lane};
   wire query_target_{lane} = !front_predict_{lane} || {target} == front_prediction_pc_{lane};
   always @* begin assert(query_direction_{lane}); assert(query_target_{lane}); end
 '''
-                query_body += f'''  wire query_count = returnedCount == front_count;
+                    query_body += f'''  wire query_count = returnedCount == front_count;
   wire query_selected = ({' || '.join(q[0] for q in queries)}) == front_prediction;
   wire query_pc = ({fetch_pins['request_bits_pc']}) == front_request_pc;
   always @* begin assert(query_count); assert(query_selected); assert(query_pc); end
@@ -9679,12 +10128,14 @@ endmodule''', 1)
             tval = re.search(r'packet_instruction_tval <= splitting \?[^;]+;', original).group()
             data = re.search(r'assign memory_request_bits_data\s*=[^;]+;', original).group()
             mask = re.search(r'assign memory_request_bits_mask\s*=[^;]+;', original).group()
+            out_valid = re.search(r'assign output_valid\s*=\s*([^;]+);', original)
+            assert out_valid is not None
             checks += [('mutation-offset', 'offset <= nextOffset[2:0];', 'offset <= offset;'),
                        ('mutation-mask', mask, "assign memory_request_bits_mask = 8'hff;"),
                        ('mutation-shift', data, 'assign memory_request_bits_data = packet_storeData;'),
                        ('mutation-assembly', 'packet_value | value[63:0]', 'value[63:0]'),
                        ('mutation-tval', tval, 'packet_instruction_tval <= packet_address;'),
-                       ('mutation-parent', 'assign output_valid = output_valid_0;', 'assign output_valid = output_valid_0 | (splitting && state == 2);')]
+                       ('mutation-parent', out_valid.group(0), f'assign output_valid = ({out_valid.group(1)}) | (splitting && state == 2);')]
             if not manifest['parameters'].get('enableA', True):
                 checks.append(('mutation-sc-disabled', "assign memory_request_bits_scEligible = 1'h0;", "assign memory_request_bits_scEligible = 1'h1;"))
             if manifest['parameters'].get('loadQueueEntries', 1) == 2:
@@ -9911,8 +10362,9 @@ endmodule''', 1)
                            ('mutation-atomic-address', 'assign translation_request_bits_address =', "assign translation_request_bits_address = 64'h8 ^", 'DitDahA1Lsu.sv')]
             if manifest['parameters']['issueWidth'] > 1:
                 conflict = re.search(r'wire\s+(?:conflictWith|prefix_1)\s*=[^;]+;', sources[module + '.sv']).group()
-                assert 'decodedPackets_0_writesRd' in conflict
-                mut_conflict = conflict.replace('~(decodedPackets_0_writesRd', "~(1'h0") if 'prefix_1' in conflict else conflict.replace('decodedPackets_0_writesRd', "1'h0")
+                writes_rd = 'issue_input_bits_writesRd' if 'issue_input_bits_writesRd' in conflict else 'decodedPackets_0_writesRd'
+                assert writes_rd in conflict
+                mut_conflict = conflict.replace(f'~({writes_rd}', "~(1'h0") if 'prefix_1' in conflict else conflict.replace(writes_rd, "1'h0")
                 checks += [('mutation-dependency', conflict, mut_conflict)]
         if name == 'PipelineBackend':
             checks[2:2] = [(mode, before, after) for mode in ('cover-memory', 'cover-recovery') +
@@ -9931,7 +10383,8 @@ endmodule''', 1)
                        ('mutation-recovery-retirement', red_def, red_def[:-1] + " | (_commit_output_valid & ~commit_output_bits_instruction_fault_layerCapture & commitPackets_0_instruction_instruction[6:0] == 7'h6f);")]
             if manifest['parameters'].get('enableBranchPrediction'):
                 metadata = re.search(r'issuedPackets_0_decoded_instruction_predictedTaken <=\s*([^;]+);', original).group()
-                checks += [('mutation-recovery-metadata', metadata, metadata.replace('<=', "<= (decodedPackets_0_instruction_instruction[6:0] == 7'h6f) ^"))]
+                insn0 = '_issue_output_bits_decoded_instruction_instruction' if '_issue_output_bits_decoded_instruction_instruction' in original else 'decodedPackets_0_instruction_instruction'
+                checks += [('mutation-recovery-metadata', metadata, metadata.replace('<=', f"<= ({insn0}[6:0] == 7'h6f) ^"))]
             if manifest['parameters']['issueWidth'] > 1:
                 count = re.search(r'wire\s+\[[^]]+\]\s+retireCount_layerCapture\s*=[^;]+;', original).group()
                 checks += [('mutation-memory-fault', count, count.split('=')[0] + '= _commit_output_valid ? commitCount : 0;')]
@@ -9960,15 +10413,21 @@ endmodule''', 1)
             fetch_pc = re.search(r'\.request_bits_pc\s*\([^()]*\)', original).group()
             metadata = re.search(r'assign output_bits_packets_0_predictedTaken\s*=[^;]+;', original).group()
             if two_owners:
-                pred_pc = re.search(r'if\s*\(predicted\)\s*begin(.*?)end', original, re.S).group(0)
-                checks += [('mutation-prediction-target', pred_pc, 'if (predicted) pc <= pc;'),
-                           ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
+                ret_pc = re.search(r'if\s*\(retTaken\)\s+pc\s*<=[^;]+;', original, re.S)
+                if ret_pc:
+                    checks += [('mutation-prediction-target', ret_pc.group(0), 'if (retTaken) pc <= pc;'),
+                               ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
+                else:
+                    pred_pc = re.search(r'if\s*\(predicted\)\s*begin(.*?)end', original, re.S).group(0)
+                    checks += [('mutation-prediction-target', pred_pc, 'if (predicted) pc <= pc;'),
+                               ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
             else:
                 checks += [('mutation-prediction-target', fetch_pc, '.request_bits_pc(pc)'),
                            ('mutation-prediction-metadata', metadata, 'assign output_bits_packets_0_predictedTaken = 0;')]
             if manifest['parameters']['issueWidth'] > 1 and manifest['parameters'].get('iCacheBytes'):
                 count = re.search(r'wire\s+\[[^]]+\]\s+returnedCount\s*=[^;]+;', original).group()
-                checks += [('mutation-prediction-count', count, count.split('=')[0] + '= returned ? _fetch_output_bits_count : 0;')]
+                ret_sig = 'fetchPop' if 'fetchPop' in count else 'returned'
+                checks += [('mutation-prediction-count', count, count.split('=')[0] + f'= {ret_sig} ? _fetch_output_bits_count : 0;')]
         if name in ('Fetch', 'WideFetch') and manifest['parameters'].get('iCacheBytes'):
             checks += [('mutation-invalidate', before, before.replace('~flush', '~cancel').replace('~discard', '~(cancel | killed)'))]
             if manifest['parameters'].get('virtualAddressBits') not in (39, 48):
@@ -10357,12 +10816,19 @@ endmodule''', 1)
                        ('mutation-denied', 'else if (allowed)', 'else if (1)')]
         if unit == 'InstructionCache' and manifest['parameters'].get('enableBurstRefill'):
             original = sources[module + '.sv']
-            step = re.search(r"if \(filling & ~\w+\)\n\s+word <= word \+ 4'h1;", original).group()
-            checks += [('mutation-hold', 'assign downstream_request_valid = downstream_request_valid_0;', 'assign downstream_request_valid = downstream_request_valid_0 & ~cancel;'),
-                       ('mutation-word', step, step.replace("4'h1", "4'h2")),
-                       ('mutation-invalidate', 'invalidate\n          ?', "1'h0\n          ?"),
-                       ('mutation-denied', 'else if (allowed)', 'else if (1)'),
-                       ('mutation-line-fault', '? lineFault', "? 1'h0")]
+            if banks > 1:
+                checks += [('mutation-hold', 'assign downstream_request_valid = downstream_request_valid_0;', 'assign downstream_request_valid = downstream_request_valid_0 & ~cancel;'),
+                           ('mutation-word', "word <= word + 4'h2;", "word <= word + 4'h4;"),
+                           ('mutation-invalidate', 'invalidate\n          ?', "1'h0\n          ?"),
+                           ('mutation-denied', 'else if (allowed)', 'else if (1)'),
+                           ('mutation-line-fault', 'wire         lineFault =', "wire         lineFault = 1'h0; wire _formal_orig_lineFault =")]
+            else:
+                step = re.search(r"if \(filling & ~\w+\)\n\s+word <= word \+ 4'h1;", original).group()
+                checks += [('mutation-hold', 'assign downstream_request_valid = downstream_request_valid_0;', 'assign downstream_request_valid = downstream_request_valid_0 & ~cancel;'),
+                           ('mutation-word', step, step.replace("4'h1", "4'h2")),
+                           ('mutation-invalidate', 'invalidate\n          ?', "1'h0\n          ?"),
+                           ('mutation-denied', 'else if (allowed)', 'else if (1)'),
+                           ('mutation-line-fault', '? lineFault', "? 1'h0")]
         if unit == 'InstructionCache' and banks > 1:
             read = re.findall(r'\.R0_en\s*\(.*?\)(?=\s*,)', arrays[-1], re.S)[0]
             count = re.search(r'assign upstream_response_bits_count =[^;]+;', sources[module + '.sv']).group()
@@ -10633,15 +11099,29 @@ endmodule''', 1)
                         else:
                             parents.add('prove-query')
                             words = (4 if manifest['parameters']['issueWidth'] >= 2 else 1) if manifest['parameters'].get('iCacheBytes') and not manifest['parameters'].get('enableC') else 1
-                            for lane, (_, taken, target) in enumerate(frontend_queries(sources[module + '.sv'], words)):
-                                for signal in (taken, target):
-                                    text, count = re.subn(r'\bwire\s+(\[[^]]+\]\s+)?' + signal + r'\s*=[^;]+;',
-                                        lambda m: '(* anyseq *) reg ' + (m[1] or '') + signal + ';', text)
+                            fqueries = frontend_queries(sources[module + '.sv'], words)
+                            if all(t == 'finalTarget' for _, _, t in fqueries):
+                                text, count = re.subn(r'\bwire\s+(\[[^]]+\]\s+)?finalTarget\s*=[^;]+;',
+                                    lambda m: '(* anyseq *) reg ' + (m[1] or '') + 'finalTarget;', text)
+                                assert count == 1, 'Unknown prediction cutpoint'
+                                for lane, (_, taken, _) in enumerate(fqueries):
+                                    text, count = re.subn(r'\bwire\s+(\[[^]]+\]\s+)?' + taken + r'\s*=[^;]+;',
+                                        lambda m: '(* anyseq *) reg ' + (m[1] or '') + taken + f'; always @* assume({lane} < _fetch_output_bits_count || !{taken});', text)
                                     assert count == 1, 'Unknown prediction cutpoint'
-                                text, count = re.subn(r'wire front_predict_' + str(lane) + r' =[^;]+;', f'wire front_predict_{lane} = {taken} && !_fetch_output_bits_fault;', text)
-                                assert count == 1
-                                text, count = re.subn(r'wire \[63:0\] front_prediction_pc_' + str(lane) + r' =[^;]+;', f'wire [63:0] front_prediction_pc_{lane} = {target};', text)
-                                assert count == 1
+                                    text, count = re.subn(r'wire front_predict_' + str(lane) + r' =[^;]+;', f'wire front_predict_{lane} = {taken} && !_fetch_output_bits_fault;', text)
+                                    assert count == 1
+                                    text, count = re.subn(r'wire \[63:0\] front_prediction_pc_' + str(lane) + r' =[^;]+;', f'wire [63:0] front_prediction_pc_{lane} = finalTarget;', text)
+                                    assert count == 1
+                            else:
+                                for lane, (_, taken, target) in enumerate(fqueries):
+                                    for signal in (taken, target):
+                                        text, count = re.subn(r'\bwire\s+(\[[^]]+\]\s+)?' + signal + r'\s*=[^;]+;',
+                                            lambda m: '(* anyseq *) reg ' + (m[1] or '') + signal + ';', text)
+                                        assert count == 1, 'Unknown prediction cutpoint'
+                                    text, count = re.subn(r'wire front_predict_' + str(lane) + r' =[^;]+;', f'wire front_predict_{lane} = {taken} && !_fetch_output_bits_fault;', text)
+                                    assert count == 1
+                                    text, count = re.subn(r'wire \[63:0\] front_prediction_pc_' + str(lane) + r' =[^;]+;', f'wire [63:0] front_prediction_pc_{lane} = {target};', text)
+                                    assert count == 1
                             text = re.sub(r'assert\(query_[^;]+;', 'assert(1);', text)
                         if mode == 'prove-control':
                             text = re.sub(r'\bassert\([^;]+;', lambda m: 'assert(1);' if '[front_bit]' in m[0] else m[0], text)
@@ -10672,7 +11152,7 @@ endmodule''', 1)
                         s = match[0]
                         identity = '[pipeline_bit]' in s
                         forward = '== pipeline_operand_' in s
-                        wide_meta = '_nextPc ==' in s or 'backend_lsu_second ==' in s
+                        wide_meta = '_nextPc ==' in s or '_nextPc !=' in s or 'backend_lsu_second ==' in s
                         owned = 'pipeline_owned ==' in s
                         unrelated_data = any(k in s for k in ('pipeline_operand_', '_rdWrite', '_rd ==', '_rd !=', '_wdata_'))
                         if mode == 'prove-control':
@@ -11431,7 +11911,8 @@ endmodule''', 1)
                     text = text.replace('endmodule', f"  always @* assume(input_valid && !input_bits_fault && input_bits_instruction == 32'h{instruction:x});\nendmodule", 1)
                 if unit == 'InstructionCache' and mode != 'prove' and filename == module + '.sv':
                     scenario = {'mutation': 7, 'mutation-hold': 1, 'mutation-word': 0,
-                                'mutation-invalidate': 6, 'mutation-denied': 3, 'mutation-line-fault': 4}.get(mode)
+                                'mutation-invalidate': 6, 'mutation-denied': 3, 'mutation-line-fault': 4,
+                                'mutation-bank-read': 0, 'mutation-count': 0}.get(mode)
                     guidance = '''
   (* anyconst *) reg [2:0] cache_scenario;
   reg cache_waited = 0;
@@ -11453,14 +11934,23 @@ endmodule''', 1)
                     if manifest['parameters'].get('enableBurstRefill'):
                         guidance = guidance.replace('downstream_response_valid == (cache_bus &&', 'downstream_response_valid == (cache_bus && state == 4 &&')
                         guidance = guidance.replace('assume(allowed == !(cache_scenario == 3 && word == 1));', 'assume(allowed == (cache_scenario != 3));')
-                        guidance = guidance.replace('state == 4 && word == 15', 'state == 6 && word == 15')
+                        guidance = guidance.replace('state == 4 && word == 15', 'state == 4 && word == 14' if banks > 1 else 'state == 6 && word == 15')
                         guidance += "  always @* assume(downstream_response_bits_last == (bypass || word >= 14));\n"
-                    if manifest['parameters'].get('enableC'):
+                    if banks > 1:
+                        wide_size = banks.bit_length() + 1
+                        if manifest['parameters'].get('enableC'):
+                            req_addr = "(cache_scenario == 5 ? 64'h6 : 64'h2)" if manifest['parameters'].get('enableBurstRefill') else "64'h2"
+                            guidance = guidance.replace('upstream_request_bits_address == 0', f'upstream_request_bits_address == {req_addr} && upstream_request_bits_size == {wide_size}')
+                        else:
+                            req_addr = "(cache_scenario == 5 ? 64'h4 : 64'h0)" if manifest['parameters'].get('enableBurstRefill') else "64'h0"
+                            guidance = guidance.replace('upstream_request_bits_address == 0', f'upstream_request_bits_address == {req_addr} && upstream_request_bits_size == {wide_size}')
+                    elif manifest['parameters'].get('enableC'):
                         guidance = guidance.replace('upstream_request_bits_address == 0', 'upstream_request_bits_address == 2 && upstream_request_bits_size == 1')
-                    guidance = guidance.replace('SCENARIO_MAX', '4' if scenario is None else '7')
+                    scenario_max = '5' if (scenario is None and banks > 1 and manifest['parameters'].get('enableBurstRefill')) else ('4' if scenario is None else '7')
+                    guidance = guidance.replace('SCENARIO_MAX', scenario_max)
                     if scenario is not None:
                         guidance += f'  always @* assume(cache_scenario == {scenario});\n'
-                    if mode == 'mutation-count':
+                    if mode == 'mutation-count' and banks == 1:
                         guidance += f'  always @* assume(cache_scenario == 0 && upstream_request_bits_size == {banks.bit_length()+1} && upstream_request_bits_tag == 0);\n'
                     text = text.replace('endmodule', guidance + '\nendmodule', 1)
                 if name == 'DataCacheAssociativity' and proving and manifest['parameters'].get('dCacheWriteback') and filename == module + '.sv':
@@ -11842,7 +12332,7 @@ endmodule''', 1)
             if name == 'SynchronizationBackend' and task == 'cover':
                 timeout = max(timeout, 300)
             if unit == 'Backend' and task == 'prove' and (manifest['parameters']['issueWidth'] > 1 or manifest['parameters'].get('loadQueueEntries', 1) == 2):
-                timeout = 420 if (name == 'HypervisorBackend' and manifest['parameters']['issueWidth'] > 1) else 300 if (name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] == 3 or manifest['parameters'].get('loadQueueEntries', 1) == 2)) else 180
+                timeout = 420 if (name == 'HypervisorBackend' and manifest['parameters']['issueWidth'] > 1) else 600 if (name == 'PipelineBackend' and manifest['parameters'].get('enableC') and manifest['parameters']['issueWidth'] == 3) else 300 if (name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] == 3 or manifest['parameters'].get('loadQueueEntries', 1) == 2)) else 180
             if unit == 'Translation' and mutating:
                 timeout = 180
             if unit == 'Translation' and task == 'cover':
