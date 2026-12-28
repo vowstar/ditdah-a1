@@ -1214,6 +1214,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         for i <- 0 until words do
           val direction = Wire(Bool()); direction := staticDirVec(i)
           val indHit = Wire(Bool()); indHit := false.B
+          nonTageIndTgt.foreach(_(i) := 0.U(64))
           predictor.foreach { (bhtValid, bhtHigh, _, _, _, btbValid, tags, targets, _, _, _, btbCond) =>
             val bhtIdx = incoming(i).pc.asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
             val bhtHit = bitAt(bhtValid, bhtEntries, bhtIdx)

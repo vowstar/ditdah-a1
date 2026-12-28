@@ -90,21 +90,24 @@ object DitDahA1SharedCache extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     val sectorsValid = (valid & requested) === requested
     val hit = cacheable & sameTag & sectorsValid
     val maintaining = io.maintenance.map(_.valid).getOrElse(false.B)
-    val fastArLock = RegInit(false.B)
     val awLock = RegInit(false.B)
     val wLock = RegInit(false.B)
     val allowWrite = !maintaining | writing | awLock | wLock
     val fastNative = parameter.hasNativeVectorMemory && sectors == 1
+    val fastArLockReg = Option.when(fastNative)(RegInit(false.B))
+    val fastArLock: Referable[Bool] = fastArLockReg.getOrElse(false.B)
     val fastBurstRaw = fastNative.B & idle & !writing & !up.aw.valid & !up.w.valid & !maintaining & (up.ar.bits.len =/= 0.U(8))
     val fastBurst = fastArLock | fastBurstRaw
     val fastHit = fastNative.B & (state === 1.U(3)) & hit & (address.len === 0.U(8))
     up.ar.ready := (fastArLock | (idle & !writing & !up.aw.valid & !up.w.valid & !maintaining)) & (!fastBurst | down.ar.ready)
     down.ar.valid := (state === 2.U(3)) | (fastBurst & up.ar.valid)
     down.ar.bits :<= fastBurst.?(up.ar.bits, address)
-    when(fastBurst & up.ar.valid) {
-      fastArLock := !down.ar.ready
-    }.otherwise {
-      fastArLock := false.B
+    fastArLockReg.foreach { r =>
+      when(fastBurst & up.ar.valid) {
+        r := !down.ar.ready
+      }.otherwise {
+        r := false.B
+      }
     }
     up.r.valid := (state === 4.U(3)) | fastHit | ((state === 3.U(3)) & down.r.valid)
     up.r.bits :<= down.r.bits

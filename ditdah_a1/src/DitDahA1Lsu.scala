@@ -1241,7 +1241,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     allowedWire: Wire[Bool],
     bareCanIssueWire: Wire[Bool],
     normalReqValidWire: Wire[Bool],
-    bareFastIssue: Wire[Bool]
+    bareFastIssue: Wire[Bool],
+    scAcceptWaitVal: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext): Unit =
     val request = io.memory.request
     val response = io.memory.response
@@ -1365,7 +1366,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val lmbOrderBlock = if hasLmb then
       (!lmbEmptyVal & (device | currentAtomic | block | split)) | (currentStore & lmbStoreBlockWire)
     else false.B
-    val normalReqValid = (state === 1.U(stateBits)) & bareCanIssue & (offered |
+    val normalReqValid = (state === 1.U(stateBits)) & bareCanIssue & !scAcceptWaitVal & (offered |
       (!cancelled & !poisoned & !alias & !lmbOrderBlock & (!(device | currentStore) | ((owner === head) & (allowed | io.storeAllowed)))))
     normalReqValidWire := normalReqValid
     if fastBareMode then
@@ -1375,7 +1376,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val fastDevice = DitDahA1Memory.device(parameter, inputAddress, 0.U(2))
       val bareStoreOk = if hasStoreBuffer then !io.input.bits.store & sbEmpty else true.B
       bareFastIssue := bareAdmitHere & bareStoreOk & !io.input.bits.atomic & (io.privilege === 3.U(2)) & !pmpAnyLocked & !fastAlias &
-        (!(fastDevice | io.input.bits.store) | ((!busy | (headRespBypass & io.output.ready)) & io.storeAllowed))
+        (!(fastDevice | io.input.bits.store) | (!busy & io.storeAllowed))
       request.valid := normalReqValid | bareFastIssue
     else
       request.valid := normalReqValid | (if fastVipt && parameter.enableTranslation then m1FastMemReqValidWire else false.B)
@@ -1607,6 +1608,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val reservedWord = Option.when(parameter.enableA)(Reg(UInt(parameter.physicalAddressBits - 2)))
     val reservedDoubleword = Option.when(parameter.enableA)(Reg(Bool()))
     val scEligible = Option.when(parameter.enableA)(Reg(Bool()))
+    val scAcceptWait = Option.when(parameter.enableA && parameter.hartCount > 1 && !parameter.clusterInterconnect)(RegInit(false.B))
+    val scAcceptWaitVal: Referable[Bool] = scAcceptWait.getOrElse(false.B)
     val reservedAddress = reservedWord.map(word => (0.B(64 - parameter.physicalAddressBits) ## word.asBits ## 0.B(2)).asUInt).getOrElse(0.U(64))
     val inputOperation = io.input.bits.instruction.instruction.asBits.bits(31, 27).asUInt
     val operation = activeOperation.getOrElse(current.instruction.instruction.asBits.bits(31, 27).asUInt)
@@ -1711,7 +1714,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     io.output.valid := state === 3.U(stateBits)
     io.output.bits :<= packet
     val normalReqValidWire = Wire(Bool())
-    normalReqValidWire := state === 1.U(stateBits)
+    normalReqValidWire := (state === 1.U(stateBits)) & !scAcceptWaitVal
     val demandReqSelected = Wire(Bool())
     demandReqSelected := true.B
     val demandFireWire = Wire(Bool())
@@ -1767,7 +1770,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         m1FastMemReqValidWire, m1FastStoreFireWire, m1FastStlfFireWire, m1DoneWire,
         m1FastMemFireWire, m1ViptRespWire, m1OutputBypassTakenWire, canAdmitInM1Wire,
         headRespBypass, cancelledWire, aliasWire, allowedWire, bareCanIssueWire,
-        normalReqValidWire, bareFastIssue
+        normalReqValidWire, bareFastIssue, scAcceptWaitVal
       )
     val inputMask = Wire(UInt(8))
     inputMask := 0.U(8)
@@ -1888,6 +1891,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       stlfPartialIssueWire, stlfShiftedMaskWire, stlfShiftedDataWire, sbDrainRespWire, headRespBypass,
       currentSize, serviceSize, split, management, zero, finalFragment, nextOffset, faultAddress
     )
+    scAcceptWait.foreach(_ := admitted & io.input.bits.atomic & (inputOperation === 3.U(5)))
     if hasStoreBuffer then
       buildStoreBuffer(
         parameter, io, concurrent, fastBareMode, stateBits, sbN, sbBits,

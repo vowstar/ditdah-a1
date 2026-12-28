@@ -148,6 +148,60 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       }
     when(transmitFault) { req.refillSize := 0.U(3) }
 
+  private def driveUpstreamResponse(
+    parameter: DitDahA1Parameter,
+    up: Ref[MemoryPort],
+    hasCoal: Boolean,
+    coalN: Int,
+    coalBits: Int,
+    coalValid: Option[Seq[Reg[Bool]]],
+    coalReady: Option[Seq[Reg[Bool]]],
+    coalData: Option[Seq[Reg[UInt]]],
+    coalTag: Option[Seq[Reg[UInt]]],
+    coalFault: Option[Seq[Reg[Bool]]],
+    coalAnyReady: Referable[Bool],
+    state: Referable[UInt],
+    request: Referable[MemoryRequest],
+    data: Referable[UInt],
+    fault: Referable[Bool],
+    beat: Option[Reg[UInt]],
+    isPfActive: Referable[Bool],
+    hitResponse: Referable[Bool],
+    hitData: Referable[UInt],
+    viptHitNow: Referable[Bool],
+    viptHitData: Referable[UInt],
+    critBeatNow: Referable[Bool],
+    earlyRespNow: Referable[Bool],
+    beat7Direct: Referable[Bool],
+    refillData: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext): (Referable[Bool], Referable[UInt]) =
+    val primaryRespValid = ((state === 4.U(3)) & !isPfActive) | hitResponse | viptHitNow | earlyRespNow | beat7Direct
+    val coalRespTake = if hasCoal then !primaryRespValid & coalAnyReady else false.B
+    val coalRespSel = if !hasCoal then 0.U(1) else
+      (0 until coalN).reverse.foldLeft[Referable[UInt]](0.U(coalBits)) { (acc, c) =>
+        (coalValid.get(c) & coalReady.get(c)).?(c.U(coalBits), acc)
+      }
+    val coalRespData = Wire(UInt(64)); coalRespData := 0.U(64)
+    val coalRespTag = Wire(UInt(8)); coalRespTag := 0.U(8)
+    val coalRespFault = Wire(Bool()); coalRespFault := false.B
+    if hasCoal then
+      for c <- 0 until coalN do
+        when(coalRespSel === c.U(coalBits)) {
+          coalRespData := coalData.get(c)
+          coalRespTag := coalTag.get(c)
+          coalRespFault := coalFault.get(c)
+        }
+    up.response.valid := primaryRespValid | coalAnyReady
+    val normalRespData = (request.write & !request.atomic).?(0.U(64),
+      hitResponse.?(hitData,
+        critBeatNow.?(refillData,
+          beat7Direct.?((beat.getOrElse(0.U(3)) === request.address.asBits.bits(5, 3).asUInt).?(refillData, data), data))))
+    up.response.bits.data := coalRespTake.?(coalRespData, if parameter.enableViptFast then viptHitNow.?(viptHitData, normalRespData) else normalRespData)
+    up.response.bits.fault := coalRespTake.?(coalRespFault, !(hitResponse | viptHitNow | earlyRespNow | beat7Direct) & fault)
+    up.response.bits.tag := coalRespTake.?(coalRespTag, if parameter.enableViptFast then viptHitNow.?(up.request.bits.tag, request.tag) else request.tag)
+    up.response.bits.last := true.B
+    (coalRespTake, coalRespSel)
+
   private def buildWritebackBuffer(
     parameter: DitDahA1Parameter,
     ways: Int,
@@ -424,7 +478,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       !commitConflict & !replayValid.getOrElse(false.B) & !storeSameWord & !poisoned & !upWbbBlock & !coalAnyReady &
       (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
     normalUpReadyWire := multiNormalReady
-    up.request.ready := viptHitNow.?(up.response.ready, multiNormalReady | coalCanAccept)
+    up.request.ready := (if parameter.enableViptFast then viptHitNow.?(up.response.ready, multiNormalReady | coalCanAccept) else multiNormalReady | coalCanAccept)
     if concurrent then
       when(pipeMiss) { replayValid.get := true.B; replayReq.get :<= up.request.bits }
       when(replayFire) { replayValid.get := false.B }
@@ -1896,31 +1950,11 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       !commitConflict & !storeSameWord & !upWbbBlock & (if parameter.dCacheWriteback then !probeActive & !io.probe.request.valid else true.B)
     normalUpReadyWire := singleNormalReady
     up.request.ready := singleNormalReady
-    val primaryRespValid = ((state === 4.U(3)) & !isPfActive) | hitResponse | viptHitNow | earlyRespNow | beat7Direct
-    val coalRespTake = if hasCoal then !primaryRespValid & coalAnyReady else false.B
-    val coalRespSel = if !hasCoal then 0.U(1) else
-      (0 until coalN).reverse.foldLeft[Referable[UInt]](0.U(coalBits)) { (acc, c) =>
-        (coalValid.get(c) & coalReady.get(c)).?(c.U(coalBits), acc)
-      }
-    val coalRespData = Wire(UInt(64)); coalRespData := 0.U(64)
-    val coalRespTag = Wire(UInt(8)); coalRespTag := 0.U(8)
-    val coalRespFault = Wire(Bool()); coalRespFault := false.B
-    if hasCoal then
-      for c <- 0 until coalN do
-        when(coalRespSel === c.U(coalBits)) {
-          coalRespData := coalData.get(c)
-          coalRespTag := coalTag.get(c)
-          coalRespFault := coalFault.get(c)
-        }
-    up.response.valid := primaryRespValid | coalAnyReady
-    val normalRespData = (request.write & !request.atomic).?(0.U(64),
-      hitResponse.?(hitData,
-        critBeatNow.?(refillData,
-          beat7Direct.?((beat.getOrElse(0.U(3)) === request.address.asBits.bits(5, 3).asUInt).?(refillData, data), data))))
-    up.response.bits.data := coalRespTake.?(coalRespData, viptHitNow.?(viptHitData, normalRespData))
-    up.response.bits.fault := coalRespTake.?(coalRespFault, !(hitResponse | viptHitNow | earlyRespNow | beat7Direct) & fault)
-    up.response.bits.tag := coalRespTake.?(coalRespTag, viptHitNow.?(up.request.bits.tag, request.tag))
-    up.response.bits.last := true.B
+    val (coalRespTake, coalRespSel) = driveUpstreamResponse(
+      parameter, up, hasCoal, coalN, coalBits, coalValid, coalReady, coalData, coalTag, coalFault, coalAnyReady,
+      state, request, data, fault, beat, isPfActive, hitResponse, hitData, viptHitNow, viptHitData,
+      critBeatNow, earlyRespNow, beat7Direct, refillData
+    )
     val transmit = if !hasMultiMshr then request else
       val selected = Wire(new MemoryRequest(parameter))
       selected :<= request

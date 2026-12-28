@@ -2168,7 +2168,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     lsu.io.input.bits :<= execActiveMem
     when(resultValid) { lsu.io.input.bits :<= resultActiveMem }
     val execDirectFire = execDirectMem & lsu.io.input.ready
-    lsu.io.storeAllowed := (if concurrent then !memoryValid | memoryPending | memoryClear else memoryClear) & commitClear & !redirect & !memoryFaultReg
+    lsu.io.storeAllowed := (if concurrent then !memoryValid | memoryPending else memoryClear) & commitClear & !redirect & !memoryFaultReg
     lsu.io.output.ready := (if concurrent then true.B else memoryValid & memoryPending & commitReady) & !redirect
     if parameter.enableJtag then
       when((debugging | stopDispatch) & !memoryPending & !extraPending.getOrElse(false.B) & !redirect) { lsu.io.output.ready := true.B }
