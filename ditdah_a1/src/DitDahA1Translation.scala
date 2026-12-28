@@ -172,15 +172,15 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
     def rootLevel(root: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
       if sv48 then (1.B(1) ## root.asBits.bit(60).asBits).asUInt else 2.U(2)
     def pagedMode(root: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
-      root.asBits.bits(63, 61) === 4.B(3)
+      if sv48 then root.asBits.bits(63, 61) === 4.B(3) else root.asBits.bits(63, 60) === 8.B(4)
     def canonicalForMode(va: Referable[UInt], root: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
       def signExtended(width: Int) = va.asBits.bits(63, width) ===
         va.asBits.bit(width - 1).?(((BigInt(1) << (64 - width)) - 1).B(64 - width), 0.B(64 - width))
-      root.asBits.bit(60).?(signExtended(48), signExtended(39))
+      if sv48 then root.asBits.bit(60).?(signExtended(48), signExtended(39)) else signExtended(39)
     def invalidGuestAddress(va: Referable[UInt], root: Referable[UInt])
       (using Arena, Context, Block, InstanceContext): Referable[Bool] =
       val high = va.asBits.bits(63, 41) =/= 0.B(23)
-      val outOfRange = root.asBits.bit(60).?(va.asBits.bits(63, 50) =/= 0.B(14), high)
+      val outOfRange = if sv48 then root.asBits.bit(60).?(va.asBits.bits(63, 50) =/= 0.B(14), high) else high
       outOfRange | !pagedMode(root) | (root.asBits.bits(1, 0) =/= 0.B(2))
     def rootAddress(root: Referable[UInt], va: Referable[UInt], guest: Boolean)
       (using Arena, Context, Block, InstanceContext): Referable[UInt] =

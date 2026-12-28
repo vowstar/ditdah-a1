@@ -1308,7 +1308,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       val barePmpSafe = if !parameter.enableTranslation && parameter.pmpEntries != 0 then (io.privilege === 3.U(2)) & !pmpAnyLocked else true.B
       (state === m1State.U(stateBits)) & !m1QueuedVal & !bareCheck & barePmpSafe & available & !split & !block & !currentAtomic &
         (if hasStoreBuffer then true.B else !currentStore) &
-        inputOrdinary & !io.cancel.get & !poisoned & !abandoned &
+        inputOrdinary & !executeLoad(parameter, io.input.bits.instruction.instruction) & !io.cancel.get & !poisoned & !abandoned &
         (!io.input.bits.store | (hasStoreBuffer.B & io.storeAllowed))
     else false.B
     canAdmitInM1Wire := canAdmitInM1
