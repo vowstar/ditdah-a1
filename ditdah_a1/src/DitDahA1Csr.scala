@@ -951,6 +951,13 @@ object DitDahA1Csr extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           bits.bit(bit).?((BigInt("8000000000000000", 16) | bit).U(64), cause)
         }
       io.wakeup.get := (enables.asBits & pending) =/= 0.B(14)
+      DitDahA1Formal.safety(parameter):
+        DitDahA1Formal.assertActive(io.wakeup.get === (enables.asBits & mipPendingWire).orR, "csr_wakeup_current_mip")
+      DitDahA1Formal.cover(parameter):
+        DitDahA1Formal.coverActive(io.wakeup.get, "csr_wakeup_enabled")
+        if parameter.enableSstc then
+          DitDahA1Formal.coverActive(io.wakeup.get & !(enables.asBits & irqPendingWire).orR, "csr_wakeup_before_irq")
+          DitDahA1Formal.coverActive(!io.wakeup.get & (enables.asBits & irqPendingWire).orR, "csr_wakeup_before_irq_drop")
       io.sstcWake.foreach(_ := (stce.getOrElse(false.B) & stimeExpired & enables.asBits.bit(5)) |
         (virtualTimer & enables.asBits.bit(6)))
       io.interruptPending.get := (machineEnabled | supervisorEnabled | guestEnabled) & nmieWire

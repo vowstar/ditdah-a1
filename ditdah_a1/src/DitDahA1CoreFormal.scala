@@ -50,6 +50,11 @@ object DitDahA1CoreFormal:
     restoreSignal: Option[Referable[Bool]],
     matchSelVec: Seq[Referable[Bool]],
     firstSelVec: Seq[Referable[Bool]],
+    beat7Direct: Referable[Bool],
+    acquireActive: Referable[Bool],
+    storeHit: Referable[Bool],
+    releaseActive: Referable[Bool],
+    collision: Referable[Bool],
     wbbValid: Option[Seq[Referable[Bool]]] = None,
     wbbAddr: Option[Seq[Referable[UInt]]] = None,
     wbbHead: Option[Referable[UInt]] = None,
@@ -66,6 +71,21 @@ object DitDahA1CoreFormal:
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
     val ways = parameter.dCacheWays
+    if parkedValidVec.isEmpty then
+      DitDahA1Formal.safety(parameter):
+        if parameter.enableDataBurstRefill then
+          DitDahA1Formal.assertActive(!beat7Direct | !io.upstream.request.ready, "dcache_direct_blocks_accept")
+        val checkNext = RegInit(false.B)
+        val expected = RegInit(false.B)
+        checkNext := (state === 2.U(3)) & io.downstream.request.valid & io.downstream.request.ready &
+          !acquireActive & !storeHit & !releaseActive
+        expected := collision | (activeInvalidated & (!parameter.dCacheWriteback).B)
+        DitDahA1Formal.assertActive(!checkNext | (activeInvalidated === expected), "dcache_invalidation_on_accept")
+      DitDahA1Formal.cover(parameter):
+        if parameter.enableDataBurstRefill then
+          DitDahA1Formal.coverActive(beat7Direct & io.upstream.response.ready & io.upstream.request.valid, "dcache_direct_contended")
+        DitDahA1Formal.coverActive((state === 2.U(3)) & io.downstream.request.valid & io.downstream.request.ready &
+          !acquireActive & !storeHit & !releaseActive & activeInvalidated & !collision, "dcache_accept_after_inv")
     // READ_FIRST SRAM zero-RUW invariants across all ways and arrays.
     DitDahA1Formal.safety(parameter):
       for w <- 0 until ways do

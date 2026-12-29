@@ -2142,6 +2142,7 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       parkedValid, parked, request, hitResponse, waSingleCommit | (storeUpdating & acquireActive),
       parkWire, offered, probeMshrInvalidating, probeMatch, invalidateIndex,
       invalidated, switchWire, restoreWire, matchSelWires, firstSelWires,
+      beat7Direct, acquireActive, storeHit, releaseActive, collision,
       wbbValid, wbbAddr, wbbHead, wbbCount, wbbInFlight, Option.when(hasWbb)(wbbCopyFinish),
       isPrefetch, coalValid, coalTag, coalReady, Option.when(hasCoal)(coalRespTake)
     )

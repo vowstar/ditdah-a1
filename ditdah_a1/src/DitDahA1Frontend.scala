@@ -190,6 +190,8 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val fbtbAlignBits = alignBits
     val fbtbBlockBits = Integer.numberOfTrailingZeros(parameter.fetchWords) + 2
     val fbtbOffBits = math.max(1, fbtbBlockBits - fbtbAlignBits)
+    if !parameter.enableC && parameter.issueWidth == 1 then
+      require(fbtbOffBits == 1 && !useFbtb)
     val fbtbSets = if fullBpu then 128 else 32
     val fbtbIndexBits = Integer.numberOfTrailingZeros(fbtbSets)
     val fbtbTagBits = 12
