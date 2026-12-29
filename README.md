@@ -18,7 +18,7 @@ It uses an eight-stage, in-order pipeline with one to three issue lanes.
 | Memory | Private VIPT L1I/L1D (MOESI WB/WA, coalescing MSHRs, 64B burst WBB, CWF refill, L1/L2 prefetchers), 4-bank L2, and optional coherent cluster interconnect: AMBA 5 CHI Issue E (L-Credit pipelining, DCT, DMT) via Syntheke, or ClusterCrossbar/ClusterRing + single/multi-cluster HomeNode/L3 |
 | Interfaces | 1–4× Memory AXI4 (64–512b) or optional AXI5 L1 (`AWATOP`/`AWAKEUP`/poison), optional external CHI-E port, split MMIO AXI4, Coherent DMA AXI4, ACLINT/PLIC 1.0, JTAG Debug 1.0, Q-Channel power |
 
-The default uses one single-issue, M-mode hart with M/A, Bare addressing, and no caches, PMP, interrupts, vector unit or JTAG.
+The default CLI configuration uses one single-issue M/S/U hart with M/A, interrupts, and Sv39/Sv48 translation (resetting in M-mode/Bare), without caches, PMP, vector unit, or JTAG.
 Optional Svnapot, Svpbmt, Svinval and host/guest pointer masking extend supervisor memory; atomic accesses require a qualified region with end-to-end exclusive monitoring.
 Mandatory RVA23S64 ISA extensions are verified in a single unified configuration (Sv39 and Sv48 implemented; Sv57 is not implemented).
 
