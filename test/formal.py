@@ -957,7 +957,7 @@ def pipeline_case(source, parameters):
             body += f'  wire pipeline_simple_{stage}_{lane} = !{packet}_instruction_fault && ({simple});\n'
             control = ' || '.join(f'{packet}_operation == {op}' for op in (5, 6, 7, 25))
             body += f'  always @(posedge clock) if (!reset && {stage}Count > {lane}) assert(({control}) == {control_encoding(packet + "_instruction_instruction", packet + "_instruction_length")});\n'
-            if lane == 0 and re.search(r'\bissuedPackets_0_decoded_exCtrl\b', source):
+            if lane == 0 and re.search(rf'\b{packet}_exCtrl\b', source):
                 body += f"  always @(posedge clock) if (!reset && {stage}Count > 0 && {packet}_operation == 7) assert({packet}_exCtrl[4:1] == 4'd0);\n"
             if dual and lane == 0:
                 for operations, opcode in (((8, 18, 19, 26), 3), ((9, 20, 27), 0x23), ((15, 30), 0x2f)):
