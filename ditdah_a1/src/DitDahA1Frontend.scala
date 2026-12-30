@@ -752,7 +752,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       wideCUnpackedCount := popSum(has0 +: (1 until 8).map(comp))
       rawUnpackedCount := pPkt.fault.?(1.U(packetCountBits), wideCUnpackedCount)
 
-      // Per-halfword instruction and compact predecode (shared target adder runs once on rawFirstHot).
+      // Per-halfword instruction and compact predecode.
       val slotCInsn = (h(0).asBits ## carryHalf.get.asBits).asUInt
       val rawInsn = (0 until 8).map(k =>
         if k < 7 then is32(k).?((h(k + 1).asBits ## h(k).asBits).asUInt, (0.B(16) ## h(k).asBits).asUInt)
@@ -1038,32 +1038,36 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         val retTaken = returned & !activeFault & anyTaken
         val locTaken = localReturned & !activeFault & anyTaken
 
-        // Compute final target & link address ONCE directly from rawFirstHot (zero compaction on pc path!).
-        val firstIndirect = balOr((0 until 9).map(r => rawFirstHot(r) & rIndirect(r)))
+        // Compute candidates in parallel with direction prediction. Only the
+        // one-hot select depends on which halfword wins, including the carry.
+        val slots = 0 until 9
+        val targets = slots.map { r =>
+          val direct = fastAddOff21(rPc(r), rOff21(r),
+            if r == 0 then wcCHi43.get else wcHi43.get,
+            if r == 0 then wcCHi43Inc.get else wcHi43Inc.get,
+            if r == 0 then wcCHi43Dec.get else wcHi43Dec.get)
+          rIndirect(r).?(rIndTgt(r), direct)
+        }
+        val links = slots.map { r =>
+          fastAddLen(rPc(r), rLen(r),
+            if r == 0 then wcCHi52.get else wcHi52.get,
+            if r == 0 then wcCHi52Inc.get else wcHi52Inc.get)
+        }
+        val finalTarget = balOrBits(slots.map(r => rawFirstHot(r).?(targets(r).asBits, 0.B(64)))).asUInt
+        val firstLinkAddr = balOrBits(slots.map(r => rawFirstHot(r).?(links(r).asBits, 0.B(64)))).asUInt
+        val targetMatchesHead = balOr(slots.map(r => rawFirstHot(r) & (headPredPc === targets(r))))
+        DitDahA1Formal.safety(parameter):
+          DitDahA1Formal.assertActive(!anyTaken | (targetMatchesHead === (finalTarget === headPredPc)),
+            "frontend_parallel_target_match")
         val firstRet = balOr((0 until 9).map(r => rawFirstHot(r) & rRet(r)))
         val firstCall = balOr((0 until 9).map(r => rawFirstHot(r) & rCall(r)))
         val firstBranch = balOr((0 until 9).map(r => rawFirstHot(r) & rBranch(r)))
-        val firstPc = balOrBits((0 until 9).map(r => rawFirstHot(r).?(rPc(r).asBits, 0.B(64)))).asUInt
-        val firstLen = balOrBits((0 until 9).map(r => rawFirstHot(r).?(rLen(r).asBits, 0.B(3)))).asUInt
-        val fOff21 = balOrBits((0 until 9).map(r => rawFirstHot(r).?(rOff21(r), 0.B(21))))
-        val fIsCarry = rawFirstHot(0)
-        val firstDirectTarget = fastAddOff21(
-          firstPc, fOff21,
-          fIsCarry.?(wcCHi43.get, wcHi43.get),
-          fIsCarry.?(wcCHi43Inc.get, wcHi43Inc.get),
-          fIsCarry.?(wcCHi43Dec.get, wcHi43Dec.get)
-        )
-        val firstIndTarget = balOrBits((0 until 9).map(r => rawFirstHot(r).?(rIndTgt(r).asBits, 0.B(64)))).asUInt
-        val finalTarget = firstIndirect.?(firstIndTarget, firstDirectTarget)
-        val firstLinkAddr = fastAddLen(firstPc, firstLen, fIsCarry.?(wcCHi52.get, wcHi52.get), fIsCarry.?(wcCHi52Inc.get, wcHi52Inc.get))
-
         val takenCount = balOrBits((0 until 9).map(r => rawFirstHot(r).?((rSlot(r) + 1.U(4)).asBits.bits(packetCountBits - 1, 0), 0.B(packetCountBits)))).asUInt
-        val targetMatchesHead = headPredPc === finalTarget
         predicted := retTaken
         localPredicted := locTaken
         predMatchedTarget := targetMatchesHead & retTaken
         localPredMatchedTarget := targetMatchesHead & locTaken
-        predIsCarry := fIsCarry
+        predIsCarry := rawFirstHot(0)
         predSlotOff := balOrBits((0 until 9).map(r => rawFirstHot(r).?(rOff3(r).asBits, 0.B(fbtbOffBits)))).asUInt
         predKind := firstRet.?(2.U(2), firstCall.?(3.U(2), firstBranch.?(1.U(2), 0.U(2))))
         when(retTaken) {
@@ -1075,15 +1079,16 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         }
         when(locTaken) { localReturnedCount := takenCount }
 
-        // Speculative GHR progression on raw positions, compacted into incoming(0..7).
+        // Every branch before a reachable slot fell through. Shift in zeros
+        // independently of the predictor and append a one for a taken branch.
         var rGhrStep: Referable[UInt] = curGhr
         val rGhrPre = new Array[Referable[UInt]](9)
-        val rGhrPost = new Array[Referable[UInt]](9)
+        val takenHistory = new Array[Referable[UInt]](9)
         for r <- 0 until 9 do
           rGhrPre(r) = rGhrStep
-          val sh = (rGhrStep.asBits.bits(62, 0) ## rDir(r).asBits).asUInt
-          rGhrStep = rValidBr(r).?(sh, rGhrStep)
-          rGhrPost(r) = rGhrStep
+          val prefix = rGhrStep.asBits.bits(62, 0)
+          takenHistory(r) = rValidBr(r).?((prefix ## 1.B(1)).asUInt, rGhrStep)
+          rGhrStep = rValidBr(r).?((prefix ## 0.B(1)).asUInt, rGhrStep)
 
         for i <- 0 until words do
           val sm = wcSlotSels.get(i)
@@ -1100,8 +1105,8 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
         predictor.foreach { (_, _, specGhr, retGhr, nextRetGhr, _, _, _, _, _, loopPred, _) =>
           val update = io.prediction.get
-          val gNextTaken = balOrBits((0 until 9).map(r => rawFirstHot(r).?(rGhrPost(r).asBits, 0.B(64)))).asUInt
-          val gNext = anyTaken.?(gNextTaken, rGhrPost(8))
+          val gNextTaken = balOrBits((0 until 9).map(r => rawFirstHot(r).?(takenHistory(r).asBits, 0.B(64)))).asUInt
+          val gNext = anyTaken.?(gNextTaken, rGhrStep)
           when(returned & !flush & !activeFault) { specGhr := gNext }
           when(io.redirect & !update.clear) {
             specGhr := (update.valid & update.conditional).?(nextRetGhr, retGhr)
@@ -1436,7 +1441,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     }
 
     // Decoupled I-Queue with 0-cycle empty/near-empty bypass for BOTH wideC and !wideC!
-    val available = (queued + returnedCount).asBits.bits(countBits - 1, 0).asUInt
+    val available = (queued + (if wideC then localReturnedCount else returnedCount)).asBits.bits(countBits - 1, 0).asUInt
     val offered = Wire(UInt(32 - Integer.numberOfLeadingZeros(width)))
     val take = Wire(UInt(countBits))
     val remaining = Wire(UInt(countBits))
@@ -1450,11 +1455,21 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         when(fromBuf) { outPackets(i) :<= buffer(i) }
       offered := (held =/= 0.U).?(held, (available >= width.U).?(width.U, available))
         .asBits.bits(31 - Integer.numberOfLeadingZeros(width), 0).asUInt
-      io.output.valid := (available =/= 0.U) & !flush
+      // A taken branch always keeps at least one instruction.
+      io.output.valid := !flush & ((queued =/= 0.U) | (pipeCanRetire & (rawUnpackedCount =/= 0.U)))
       io.output.bits.count := offered
       for i <- 0 until width do io.output.bits.packets(i) :<= outPackets(i)
-      take := (io.output.valid & io.output.ready).?(offered, 0.U(countBits))
-      remaining := (available - take).asBits.bits(countBits - 1, 0).asUInt
+      // A short, unheld transfer empties the queue. Its shift amount
+      // cannot affect a live entry, so select the sources before prediction.
+      val shift = (held =/= 0.U).?(held, width.U(countBits))
+      take := io.output.ready.?(shift, 0.U(countBits))
+      remaining := (available > take).?((available - take).asBits.bits(countBits - 1, 0).asUInt, 0.U(countBits))
+      DitDahA1Formal.safety(parameter):
+        val consumed = (io.output.valid & io.output.ready).?(offered, 0.U(countBits))
+        DitDahA1Formal.assertActive(flush | (remaining === (available - consumed).asBits.bits(countBits - 1, 0).asUInt),
+          "frontend_queue_balance")
+        DitDahA1Formal.assertActive(flush | (remaining === 0.U) | (take === consumed),
+          "frontend_live_shift")
     else
       for i <- 0 until capacity + words do
         view.get(i) :<= incoming.ref((i.U(countBits) - queued).asBits.bits(countBits - 1, 0).asUInt)

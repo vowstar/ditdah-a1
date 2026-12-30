@@ -403,7 +403,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       parameter, io, vArr, aArr, dArr, mArr, headIdx, countReg, draining, snoopDrain,
       demandLocked, demandReqSelected, demandFireWire, stlfFire, stlfPartialHit,
       sbEnqFire, sbCoalesceFire, sbDrainFire, ldDw, ldReqMask, fwdMask, fwdData,
-      currentAtomic, block, curDevice, curPbmt
+      currentAtomic, block
     )
   private def buildLmbResponse(
     hasStoreBuffer: Boolean,
@@ -616,13 +616,21 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     m1FastLoadReadyWire: Wire[Bool],
     m1FastStoreReadyWire: Wire[Bool],
     m1FastMemReqValidWire: Wire[Bool],
-    m1DoneWire: Wire[Bool]
+    m1DoneWire: Wire[Bool],
+    staged: Option[Reg[TranslationResponse]],
+    stagedValid: Option[Reg[Bool]],
+    m1BareCheck: Wire[Bool]
   )(using Arena, Context, Block, InstanceContext): Unit =
     io.translation.foreach { t =>
+      val reply = staged.getOrElse(t.response.bits)
+      val replyValid = stagedValid.getOrElse(t.response.valid)
       if fastVipt then
         val m1Active = state === 4.U(stateBits)
         val m1Cancelled = m1Active & !offered.get & (cancelledWire | poisoned.get)
-        t.request.valid := m1Active & !m1Cancelled
+        // M-mode uses the captured effective privilege (including MPRV).
+        // Other accesses keep their slot until the registered hit or walk returns.
+        val machine = (privilege.get === 3.U(2)) & !virtualMode.getOrElse(false.B)
+        t.request.valid := m1Active & !m1Cancelled & !machine & !replyValid
         t.request.bits.address := activeTransAddress.getOrElse(block.?(currentAddress, serviceAddress))
         t.request.bits.privilege := privilege.get
         t.request.bits.virtualMode.foreach(_ := virtualMode.get)
@@ -631,13 +639,14 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         t.request.bits.write := currentStore
         t.request.bits.atomic := currentAtomic
         t.request.bits.management.foreach(_ := management)
-        val tSameCycle = m1Active & !m1Cancelled & t.response.valid
-        val m1Pa = t.response.bits.address
-        val m1Fault = t.response.bits.fault
-        val m1Pbmt = t.response.bits.pbmt.getOrElse(0.U(2))
-        val m1Translated = t.response.bits.translated.getOrElse(true.B)
-        val m1DataReadOk = t.response.bits.dataReadOk.getOrElse(false.B)
-        val m1DataWriteOk = t.response.bits.dataWriteOk.getOrElse(false.B)
+        val m1Ready = m1Active & !m1Cancelled & (machine | replyValid)
+        val m1Pa = machine.?(activeTransAddress.get, reply.address)
+        val m1Fault = !machine & reply.fault
+        val m1Pbmt = machine.?(0.U(2), reply.pbmt.getOrElse(0.U(2)))
+        val m1Translated = !machine & reply.translated.get
+        val m1DataReadOk = reply.dataReadOk.get
+        val m1DataWriteOk = reply.dataWriteOk.get
+        m1BareCheck := m1Ready & !m1Translated & !m1Fault
         val m1Cache64 = DitDahA1Memory.dataCacheable(parameter, (m1Pa.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
         val m1WrCache64 = {
           val wr = parameter.copy(memoryRegions = parameter.memoryRegions.filter(_.writable))
@@ -651,20 +660,20 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           m1FastGrantWire := m1PagePfSafe.?(7.U(3), 6.U(3))
         val m1Alias = (0 until 2).map(n => pending.get(n) & (owner.get =/= n.U(1)) &
           (address.get(n) === m1Pa.asBits.bits(63, 3).asUInt)).reduce(_ | _)
-        val m1FastOrdLoad = tSameCycle & !m1Fault & !offered.get & currentLoad & !currentStore & !currentAtomic &
+        val m1FastOrdLoad = m1Ready & !m1Fault & !offered.get & currentLoad & !currentStore & !currentAtomic &
           !block & !split & !executeRead & (currentSize <= 3.U(3)) & (m1Pbmt === 0.U(2)) & m1ReadOk & !m1Alias & !olderStoreLive
-        val m1FastOrdStore = tSameCycle & !m1Fault & !offered.get & hasStoreBuffer.B & currentStore & !currentLoad &
+        val m1FastOrdStore = m1Ready & !m1Fault & !offered.get & hasStoreBuffer.B & currentStore & !currentLoad &
           !currentAtomic & !block & !split & (currentSize <= 3.U(3)) & (m1Pbmt === 0.U(2)) & m1WriteOk
-        m1UseTransPaWire := tSameCycle & !m1Fault
+        m1UseTransPaWire := m1Active
         m1TransPaWire := m1Pa
         m1FastLoadReadyWire := m1FastOrdLoad
         m1FastStoreReadyWire := m1FastOrdStore
         m1FastMemReqValidWire := m1FastOrdLoad & !stlfFullHitWire
-        val m1FastFault = tSameCycle & m1Fault
+        val m1FastFault = m1Ready & m1Fault
         val m1FastMemStall = m1FastMemReqValidWire & !sbDrainBlockingWire & !request.ready
         val m1FastCompleted = m1FastFault | m1FastStoreFireWire | m1FastStlfFireWire | m1FastMemFireWire | m1Cancelled
         m1DoneWire := m1FastCompleted
-        t.response.ready := (state === 5.U(stateBits)) | tSameCycle
+        t.response.ready := ((state === 5.U(stateBits)) & !replyValid) | (t.request.valid & t.request.ready)
         when(m1Cancelled) {
           state := 0.U(stateBits)
           for n <- 0 until 2 do when(owner.get === n.U(1)) { contexts.get(n) := 3.U(2) }
@@ -674,15 +683,15 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           }
         }
         when(t.request.valid & t.request.ready & !t.response.valid) { state := 5.U(stateBits) }
-        when(tSameCycle) {
+        when(m1Ready) {
           when(m1FastFault) {
             faultUpdate.foreach(_ := true.B)
             guestUpdate.foreach(_ := true.B)
             updated.instruction.fault := true.B
-            updated.instruction.cause := t.response.bits.cause
+            updated.instruction.cause := reply.cause
             updated.instruction.tval := faultAddress
-            updated.instruction.guestValue.foreach(_ := t.response.bits.guestValue.get)
-            updated.instruction.implicitRead.foreach(_ := t.response.bits.implicitRead.get)
+            updated.instruction.guestValue.foreach(_ := reply.guestValue.get)
+            updated.instruction.implicitRead.foreach(_ := reply.implicitRead.get)
             state := 0.U(stateBits)
             for n <- 0 until 2 do when(owner.get === n.U(1)) { contexts.get(n) := 3.U(2) }
           }.otherwise { when(m1FastStoreFireWire | m1FastStlfFireWire | m1FastMemFireWire) {
@@ -715,33 +724,6 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             }
           } } }
         }
-        when((state === 5.U(stateBits)) & t.response.valid & t.response.ready) {
-          faultUpdate.foreach(_ := true.B)
-          guestUpdate.foreach(_ := true.B)
-          pbmt.foreach(_ := t.response.bits.pbmt.get)
-          physicalAddress.get := t.response.bits.address
-          scEligible.foreach(value => value := value & (t.response.bits.address === reservedAddress))
-          updated.instruction.fault := t.response.bits.fault
-          updated.instruction.cause := t.response.bits.fault.?(t.response.bits.cause, 0.U(64))
-          updated.instruction.tval := t.response.bits.fault.?(faultAddress, 0.U(64))
-          updated.instruction.guestValue.foreach(_ := t.response.bits.fault.?(t.response.bits.guestValue.get, 0.U(62)))
-          updated.instruction.implicitRead.foreach(_ := t.response.bits.fault & t.response.bits.implicitRead.get)
-          state := block.?((if parameter.pmpEntries != 0 then 7 else 6).U(stateBits), initialState)
-          val walkPfSafe = if parameter.enableL1DPrefetch && lineRefill then
-            t.response.bits.dataReadOk.getOrElse(false.B) & !currentStore & !currentAtomic & !block & !split &
-              !executeRead & (currentSize <= 3.U(3)) & (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2)) &
-              !t.response.bits.fault & !denied &
-              DitDahA1Memory.dataCacheable(parameter, (t.response.bits.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
-          else false.B
-          refillSize.foreach(_ := walkPfSafe.?(7.U(3), initialGrant))
-          when(!t.response.bits.fault & denied) {
-            updated.instruction.fault := true.B
-            updated.instruction.cause := currentStore.?(7.U(64), 5.U(64))
-            updated.instruction.tval := faultAddress
-            state := 3.U(stateBits)
-          }
-          when(t.response.bits.fault) { state := 3.U(stateBits) }
-        }
       else
         t.request.valid := state === 4.U(stateBits)
         t.request.bits.address := activeTransAddress.getOrElse(block.?(currentAddress, serviceAddress))
@@ -754,33 +736,33 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         t.request.bits.management.foreach(_ := management)
         t.response.ready := state === 5.U(stateBits)
         when(t.request.valid & t.request.ready) { state := 5.U(stateBits) }
-        when(t.response.valid & t.response.ready) {
-          faultUpdate.foreach(_ := true.B)
-          guestUpdate.foreach(_ := true.B)
-          pbmt.foreach(_ := t.response.bits.pbmt.get)
-          physicalAddress.get := t.response.bits.address
-          scEligible.foreach(value => value := value & (t.response.bits.address === reservedAddress))
-          updated.instruction.fault := t.response.bits.fault
-          updated.instruction.cause := t.response.bits.fault.?(t.response.bits.cause, 0.U(64))
-          updated.instruction.tval := t.response.bits.fault.?(faultAddress, 0.U(64))
-          updated.instruction.guestValue.foreach(_ := t.response.bits.fault.?(t.response.bits.guestValue.get, 0.U(62)))
-          updated.instruction.implicitRead.foreach(_ := t.response.bits.fault & t.response.bits.implicitRead.get)
-          state := block.?((if parameter.pmpEntries != 0 then 7 else 6).U(stateBits), initialState)
-          val walkPfSafe = if parameter.enableL1DPrefetch && lineRefill then
-            t.response.bits.dataReadOk.getOrElse(false.B) & !currentStore & !currentAtomic & !block & !split &
-              !executeRead & (currentSize <= 3.U(3)) & (t.response.bits.pbmt.getOrElse(0.U(2)) === 0.U(2)) &
-              !t.response.bits.fault & !denied &
-              DitDahA1Memory.dataCacheable(parameter, (t.response.bits.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
-          else false.B
-          refillSize.foreach(_ := walkPfSafe.?(7.U(3), initialGrant))
-          when(!t.response.bits.fault & denied) {
-            updated.instruction.fault := true.B
-            updated.instruction.cause := currentStore.?(7.U(64), 5.U(64))
-            updated.instruction.tval := faultAddress
-            state := 3.U(stateBits)
-          }
-          when(t.response.bits.fault) { state := 3.U(stateBits) }
+      when((state === 5.U(stateBits)) & replyValid) {
+        faultUpdate.foreach(_ := true.B)
+        guestUpdate.foreach(_ := true.B)
+        pbmt.foreach(_ := reply.pbmt.get)
+        physicalAddress.get := reply.address
+        scEligible.foreach(value => value := value & (reply.address === reservedAddress))
+        updated.instruction.fault := reply.fault
+        updated.instruction.cause := reply.fault.?(reply.cause, 0.U(64))
+        updated.instruction.tval := reply.fault.?(faultAddress, 0.U(64))
+        updated.instruction.guestValue.foreach(_ := reply.fault.?(reply.guestValue.get, 0.U(62)))
+        updated.instruction.implicitRead.foreach(_ := reply.fault & reply.implicitRead.get)
+        state := block.?((if parameter.pmpEntries != 0 then 7 else 6).U(stateBits), initialState)
+        val walkPfSafe = if parameter.enableL1DPrefetch && lineRefill then
+          reply.dataReadOk.getOrElse(false.B) & !currentStore & !currentAtomic & !block & !split &
+            !executeRead & (currentSize <= 3.U(3)) & (reply.pbmt.getOrElse(0.U(2)) === 0.U(2)) &
+            !reply.fault & !denied &
+            DitDahA1Memory.dataCacheable(parameter, (reply.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
+        else false.B
+        refillSize.foreach(_ := walkPfSafe.?(7.U(3), initialGrant))
+        when(!reply.fault & denied) {
+          updated.instruction.fault := true.B
+          updated.instruction.cause := currentStore.?(7.U(64), 5.U(64))
+          updated.instruction.tval := faultAddress
+          state := 3.U(stateBits)
         }
+        when(reply.fault) { state := 3.U(stateBits) }
+      }
     }
 
   private def mergePartialStlf(memData: Referable[UInt], mask: Referable[UInt], sbData: Referable[UInt])
@@ -1655,13 +1637,23 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val fastCacheable8 = DitDahA1Memory.dataCacheable(parameter, (inputAddress.asBits.bits(63, 3) ## 0.B(3)).asUInt, 8)
     val heldAddress = physicalAddress.map(a => if cacheBlocks then
       block.?(((a.asBits.bits(63, 6) ## 0.B(6)).asUInt + offset.get).asBits.bits(63, 0).asUInt, a) else a).getOrElse(serviceAddress)
-    val translatedAddress = io.translation.map(t => block.?((t.response.bits.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, t.response.bits.address))
+    // Register the whole response, including walk results used by PMP.
+    // State 4 consumes hits and state 5 consumes delayed responses.
+    val staged = Option.when(fastVipt && parameter.enableTranslation)(Reg(new TranslationResponse(parameter)))
+    val stagedValid = Option.when(staged.isDefined)(RegInit(false.B))
+    staged.foreach { bits =>
+      val response = io.translation.get.response
+      stagedValid.get := response.valid & response.ready
+      when(response.valid & response.ready) { bits :<= response.bits }
+    }
+    val translationReply = io.translation.map(t => staged.getOrElse(t.response.bits))
+    val translatedAddress = translationReply.map(r => block.?((r.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, r.address))
     val m1PmpCheckBare = if fastVipt && parameter.enableTranslation then state === 4.U(stateBits) else false.B
     val demandAddress = translatedAddress.map(a =>
       (bareCheck | preparing).?(heldAddress, (if fastVipt then m1PmpCheckBare.?(currentAddress, a) else a))
     ).getOrElse(split.?(serviceAddress, inputAddress))
     val demandPbmt = if parameter.enableSvpbmt then
-      (bareCheck | preparing | refilling | exact).?(pbmt.get, (if fastVipt then m1PmpCheckBare.?(0.U(2), io.translation.get.response.bits.pbmt.get) else io.translation.get.response.bits.pbmt.get))
+      (bareCheck | preparing | refilling | exact).?(pbmt.get, (if fastVipt then m1PmpCheckBare.?(0.U(2), translationReply.get.pbmt.get) else translationReply.get.pbmt.get))
     else 0.U(2)
     val demandSize = if parameter.enableTranslation then serviceSize else preparing.?(serviceSize, io.input.bits.memorySize)
     val demandStore = if parameter.enableTranslation then currentStore else (preparing | exact).?(currentStore, io.input.bits.store)
@@ -1694,10 +1686,12 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val blockPermissions = Option.when(cacheBlocks && parameter.pmpEntries != 0)(Reg(UInt(3)))
     val pmpPermissions = Wire(UInt(3))
     pmpPermissions := 7.U(3)
+    val m1BareCheck = Wire(Bool())
+    m1BareCheck := false.B
     val pmpPermitted = wirePmp(
       parameter, io, state, stateBits, checkRefill, fragments, refilling, exact, preparing,
       split, block, offset, offsetBits, currentSize, demandAddress, checkedAddress, checkedSize,
-      demandStore, demandLoad, demandAtomic, demandManagement, executeRead, privilege, pmpPermissions, scalarCrossesPage
+      demandStore, demandLoad, demandAtomic, demandManagement, executeRead, privilege, pmpPermissions, scalarCrossesPage, m1BareCheck, staged, stagedValid
     )
     val debugging = if parameter.enableTranslation then debugOrigin.getOrElse(false.B)
       else if checkRefill || fragments then (refilling | exact | preparing).?(debugOrigin.getOrElse(false.B), io.debugMode.getOrElse(false.B))
@@ -1845,7 +1839,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       m1FastStoreFireWire, m1FastStlfFireWire, m1FastMemFireWire,
       faultUpdate, guestUpdate, updated,
       m1FastGrantWire, m1UseTransPaWire, m1TransPaWire, m1FastLoadReadyWire,
-      m1FastStoreReadyWire, m1FastMemReqValidWire, m1DoneWire
+      m1FastStoreReadyWire, m1FastMemReqValidWire, m1DoneWire, staged, stagedValid, m1BareCheck
     )
     if fastVipt && !parameter.enableTranslation then
       val m1BareCancelled = (state === 1.U(stateBits)) & !offered.get & (cancelledWire | poisoned.get)
@@ -1927,6 +1921,26 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         stlfValueWire, stlfFullHitWire, stlfPartialHitWire, sbDrainBlockingWire, m1OutputBypassTakenWire,
         lmbStoreBlockWire, lmbEmptyVal, activeLmbDetachWire
       )
+    staged.foreach { reply =>
+      val port = io.translation.get
+      val valid = stagedValid.get
+      val machine = (privilege.get === 3.U(2)) & !virtualMode.getOrElse(false.B)
+      val bypass = m1FastMemFireWire | m1FastStlfFireWire | m1FastStoreFireWire
+      DitDahA1Formal.safety(parameter):
+        val lastOwner = Reg(UInt(1))
+        lastOwner := owner.get
+        DitDahA1Formal.assertActive(!valid | (lastOwner === owner.get), "lsu_translation_keeps_owner")
+        DitDahA1Formal.assertActive(!valid | (!port.request.valid & !port.response.ready),
+          "lsu_translation_no_reissue")
+        DitDahA1Formal.assertActive(!bypass | machine | (valid & !reply.fault),
+          "lsu_vipt_requires_translation")
+        DitDahA1Formal.assertActive(!m1FastMemFireWire |
+          (io.memory.request.bits.address === machine.?(activeTransAddress.get, reply.address)),
+          "lsu_vipt_request_address")
+      DitDahA1Formal.cover(parameter):
+        DitDahA1Formal.coverActive(valid & m1FastMemFireWire & reply.translated.get, "lsu_vipt_translated_load")
+        DitDahA1Formal.coverActive(valid & cancelledWire, "lsu_cancel_staged_translation")
+    }
     if fastVipt then
       buildFastViptTail(
         parameter, io, hasStoreBuffer, lineRefill, stateBits, m1State, offsetBits,
@@ -1993,7 +2007,10 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     executeRead: Referable[Bool],
     privilege: Option[Reg[UInt]],
     pmpPermissions: Wire[UInt],
-    scalarCrossesPage: Referable[Bool]
+    scalarCrossesPage: Referable[Bool],
+    m1BareCheck: Referable[Bool],
+    staged: Option[Reg[TranslationResponse]],
+    stagedValid: Option[Reg[Bool]]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -2018,10 +2035,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       if parameter.enableMisaligned then
         val splitPmpActive = if parameter.enableTranslation then
           val response = io.translation.get.response
-          val sameCycleBare = if parameter.enableViptFast then
-            (state === 4.U(stateBits)) & !response.bits.translated.getOrElse(true.B)
-          else false.B
-          ((state === 5.U(stateBits)) | sameCycleBare) & response.valid & !response.bits.fault
+          m1BareCheck | ((state === 5.U(stateBits)) & stagedValid.getOrElse(response.valid) &
+            !staged.getOrElse(response.bits).fault)
         else preparing
         DitDahA1CoreFormal.lsuMisalignedPmp(
           parameter, io.pmp.get, split & !block, splitPmpActive,

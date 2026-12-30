@@ -1421,9 +1421,7 @@ object DitDahA1CoreFormal:
     fwdMask: Referable[UInt],
     fwdData: Referable[UInt],
     currentAtomic: Referable[Bool],
-    block: Referable[Bool],
-    curDevice: Referable[Bool],
-    curPbmt: Referable[UInt]
+    block: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -1460,6 +1458,11 @@ object DitDahA1CoreFormal:
           s"lsu_stlf_byte_${b}_youngest_data")
 
       // Drain-before-AMO / LR-SC / cbo / Device / NC and full-vs-partial STLF invariants.
+      // A VIPT hit can issue before the held PBMT register is written.
+      // Check ordering against the attributes of the actual bus transfer.
+      val request = io.memory.request.bits
+      val curPbmt = request.pbmt.getOrElse(0.U(2))
+      val curDevice = DitDahA1Memory.device(parameter, request.address, curPbmt)
       val orderedDemand = demandFire & (currentAtomic | block | curDevice | (curPbmt =/= 0.U(2)))
       DitDahA1Formal.assertActive(!orderedDemand | sbEmpty, "lsu_sb_drained_before_ordered_op")
       val loadDemand = demandFire & !io.memory.request.bits.write & !io.memory.request.bits.atomic & (io.memory.request.bits.cacheOperation === 0.U(2))
