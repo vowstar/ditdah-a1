@@ -701,7 +701,7 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     val sequential = !seen | (!saved.write &
       (nextRow === incoming.bits.address.asBits.bits(11, 4)))
     val partial = incoming.bits.mask =/= 65535.U(16)
-    when(cancel) { seen := false.B }
+    // Keep the history across redirects. It grants no access or ownership.
     when(issue & port.ready) {
       phase := readLine.?(filling, lookup)
       when(first) {
