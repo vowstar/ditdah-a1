@@ -334,13 +334,18 @@ def misaligned_lsu_contract(parameters):
     translated = parameters.get('virtualAddressBits') in (39, 48)
     body = r"""    reset = 1; tick(); reset = 0; tick();
     begin
-      integer width, displacement, writing, extension, progress, bytes, fragments, tag, failure, failed, boundary, fault_cause;
+      integer width, displacement, writing, extension, progress, bytes,
+              fragments, tag, failure, failed, boundary, fault_cause;
+      integer first_boundary, past_boundary;
       reg [63:0] address, physical, expected, returned, source, expected_data;
+      first_boundary=0; past_boundary=2;
+      if ($test$plusargs("within_page")) past_boundary=1;
+      else if ($test$plusargs("page_end")) first_boundary=1;
       storeAllowed = 1; input_bits_instruction_fault = 0; input_bits_atomic = 0;
       input_bits_instruction_pc = 'h120; input_bits_instruction_tag = 81;
       input_bits_rd = 9; input_bits_instruction_instruction = 'h0000b483;
       for (failure=-1; failure<FAILURES; failure=failure+1)
-      for (boundary=0; boundary<2; boundary=boundary+1)
+      for (boundary=first_boundary; boundary<past_boundary; boundary++)
       for (width=0; width<4; width=width+1)
         for (displacement=0; displacement<8; displacement=displacement+1)
           for (writing=0; writing<2; writing=writing+1)
@@ -405,9 +410,18 @@ TRANSLATE
     body = body.replace('EXTENSIONS', '3' if parameters.get('floatingPointBits') else '2').replace('FAILURES', '5' if translated else '4')
     if parameters['pmpEntries']:
         body = body.replace('      storeAllowed = 1;', f"      pmp_config='h1f; pmp_address='h{(1 << (parameters['physicalAddressBits']-2))-1:x};\n      storeAllowed = 1;")
+    if translated:
+        # The preceding queue checks leave the effective privilege in M.
+        # Use S for the translated fragments, including the page crossing.
+        body = body.replace('      storeAllowed = 1;',
+                            '      privilege = 1; storeAllowed = 1;')
     translation = r"""                translation_response_bits_fault=failure==4 && fragments==1; translation_response_bits_cause=writing ? 15 : 13;
                 while (!translation_request_valid) begin check(!memory_request_valid && !output_valid,"Child translation precedes demand"); tick(); end
-                check(translation_request_bits_address==address+progress && translation_request_bits_write==writing && !translation_request_bits_atomic,"Each child uses its own virtual address");
+                check(translation_request_bits_privilege==1 &&
+                  translation_request_bits_address==address+progress &&
+                  translation_request_bits_write==writing &&
+                  !translation_request_bits_atomic,
+                  "Each child uses its own virtual address");
                 translation_request_ready=1; tick(); translation_request_ready=0;
                 translation_response_bits_address=address+progress+PA_OFFSET;
                 translation_response_valid=1; while (!translation_response_ready) tick(); tick(); translation_response_valid=0;
@@ -416,7 +430,7 @@ TRANSLATE
     return body.replace('TRANSLATE', translation if translated else '').replace('PA_OFFSET', "((address+progress<RAM_BASE+'h1000) ? 'h1000 : 'h2000)" if translated else '0').replace('RAM_BASE', f"64'h{int(ram['base']):x}")
 
 
-def cache_zero_lsu_contract(parameters):
+def cache_zero_lsu_contract(parameters, fast_vipt):
     translated = parameters.get('virtualAddressBits') in (39, 48)
     ram = next(r for r in parameters['memoryRegions'] if r['readable'] and r['writable'] and not r['device'])
     body = '''    reset = 1; tick(); reset = 0; tick();
@@ -478,19 +492,22 @@ TRANSLATE
     if translated:
         body = body.replace('          tag = memory_request_bits_tag;',
             '          check(!translation_request_valid, "Zero reuses its block translation");\n          tag = memory_request_bits_tag;')
-    def rejected(address, physical, setup):
+    def rejected(address, physical, setup, bypass=False):
         result = f'''    reset = 1; tick(); reset = 0; tick(); {setup}
     input_bits_address = 64'h{address:x}; input_valid = 1;
     #1; while (!input_ready) tick(); tick(); input_valid = 0;
 '''
-        if translated:
+        if translated and not bypass:
             result += f'''    while (!translation_request_valid) begin check(!memory_request_valid, "Rejected zero has no writes"); tick(); end
     translation_request_ready = 1; tick(); translation_request_ready = 0;
     translation_response_bits_address = 64'h{physical:x}; translation_response_valid = 1;
     while (!translation_response_ready) tick(); tick(); translation_response_valid = 0;
 '''
-        return result + f'''    while (!output_valid) begin check(!memory_request_valid, "Entire zero block is checked before writing"); tick(); end
-    check(!memory_request_valid && output_bits_instruction_fault && output_bits_instruction_cause == 7 &&
+        idle = '!translation_request_valid && ' if bypass else ''
+        return result + f'''    while (!output_valid) begin
+      check({idle}!memory_request_valid, "Entire zero block is checked before writing"); tick();
+    end
+    check({idle}!memory_request_valid && output_bits_instruction_fault && output_bits_instruction_cause == 7 &&
       output_bits_instruction_tval == 64'h{address:x}, "Rejected zero preserves its original address without effects");
     output_ready = 1; tick(); output_ready = 0;
 '''
@@ -504,10 +521,14 @@ TRANSLATE
                 f"privilege = 0; pmp_config = 'h{control:x}; pmp_address = 'h{entries:x};")
     device = next((r for r in parameters['memoryRegions'] if r['device'] and int(r['size']) >= 64), None)
     if device:
-        setup = 'privilege = 3;'
+        address = int(device['base']) + 7
+        setup = ''
         if parameters['pmpEntries']:
-            setup += f" pmp_config = 'h1f; pmp_address = 'h{(1 << (parameters['physicalAddressBits'] - 2)) - 1:x};"
-        body += rejected(int(device['base']) + 7, int(device['base']) + 7, setup)
+            setup = f" pmp_config = 'h1f; pmp_address = 'h{(1 << (parameters['physicalAddressBits'] - 2)) - 1:x};"
+        if translated and fast_vipt:
+            body += rejected(address, address, 'privilege = 1;' + setup)
+        body += rejected(address, address, 'privilege = 3;' + setup,
+                         bypass=translated and fast_vipt)
     return body.replace('TRANSLATE', translation if translated else '').replace('RAM_BASE', str(int(ram['base']))).replace('PA_OFFSET', '4096' if translated else '0')
 
 
@@ -7597,8 +7618,11 @@ def verify(rtl, directory, modules=None):
                         if name in ('DitDahA1Fetch', 'DitDahA1Frontend') else body) for name, body in suites)
     if parameters.get('enableMisaligned'):
         suites = tuple((name, body + (misaligned_lsu_contract(parameters) if name == 'DitDahA1Lsu' and want(name) else '')) for name, body in suites)
-    if parameters.get('enableZicboz'):
-        suites = tuple((name, body + (cache_zero_lsu_contract(parameters) if name == 'DitDahA1Lsu' and want(name) else '')) for name, body in suites)
+    if parameters.get('enableZicboz') and want('DitDahA1Lsu'):
+        # TranslationResponse exposes dataWriteOk only on the fast VIPT path.
+        fast_vipt = 'translation_response_bits_dataWriteOk' in emitted_source('DitDahA1Lsu')
+        suites = tuple((name, body + (cache_zero_lsu_contract(parameters, fast_vipt)
+                        if name == 'DitDahA1Lsu' else '')) for name, body in suites)
     if parameters.get('enableZicboz') or parameters.get('enableZicbom'):
         suites = tuple((name, body + (cache_environment_csr_contract(parameters) if name == 'DitDahA1Csr' and want(name) else '')) for name, body in suites)
     if parameters.get('enableZicbom'):
@@ -7754,9 +7778,21 @@ def verify(rtl, directory, modules=None):
             dependencies.append(rtl / 'DitDahA1Pmp.sv')
         subprocess.run(['iverilog', '-g2012', '-s', 'contract_tb', '-o', str(binary),
                         str(module), *map(str, dependencies), str(test)], check=True)
-        result = subprocess.run(['vvp', str(binary)], capture_output=True, text=True, timeout=30)
-        (directory / (name + '.log')).write_text(result.stdout + result.stderr)
-        assert result.returncode == 0 and 'PASS' in result.stdout, result.stdout + result.stderr
+        # Registered translation adds a cycle to every fragment. Run both
+        # address ranges independently under the original watchdog.
+        runs = [()]
+        if (name == 'DitDahA1Lsu' and parameters.get('enableMisaligned')
+                and parameters.get('virtualAddressBits') in (39, 48)):
+            runs = [('+within_page',), ('+page_end',)]
+        with (directory / (name + '.log')).open('w') as log:
+            for args in runs:
+                result = subprocess.run(
+                    ['vvp', str(binary), *args], capture_output=True,
+                    text=True, timeout=30)
+                output = result.stdout + result.stderr
+                log.write(output)
+                assert result.returncode == 0, output
+                assert 'PASS' in result.stdout, output
         if name == 'DitDahA1Lsu' and parameters.get('enableA', True):
             original = module.read_text()
             update = re.search(r'reserved <=\s*\n[^;]+;', original).group()

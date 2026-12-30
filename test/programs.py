@@ -2189,10 +2189,14 @@ def synchronization_program(base, harts, writeback=False):
 
 def atomic_multicore_cases(base, harts, interrupts, writeback=False, collision=False):
     assert not collision or writeback and harts == 2, 'SC collision requires two writeback harts'
+    delays = {26: 'atomic_lrsc_collision', 42: 'atomic_lrsc_delayed'}
     variants = [(size, shared, False, 0) for size in (2, 3) for shared in (True, False)]
     if writeback and harts == 2:
         variants.append((2, True, True, 0))
-        if collision: variants.append((2, True, False, 42))
+        if collision:
+            # With three-wide forwarding, 26 delay instructions align the
+            # peer write with SC acceptance. Also exercise the longer gap.
+            variants.extend((2, True, False, pad) for pad in delays)
     for size, shared, window, padding in variants:
         p = Program(base)
         p.emit(csr(2, 0xf14, 0, True))
@@ -2218,7 +2222,7 @@ def atomic_multicore_cases(base, harts, interrupts, writeback=False, collision=F
         p.lrsc = dict(shared=shared, rounds=2, counter=base + (0x1804 if size == 2 else 0x1800), size=1 << size, witnesses=base + 0x2000, stride=32)
         if window: p.lrsc['neighborWindow'] = True
         name = 'atomic_lrsc_neighbor' if window else 'atomic_lrsc_' + ('shared' if shared else 'private') + ('_word' if size == 2 else '')
-        yield ('atomic_lrsc_collision' if padding else name), p.finish()
+        yield delays.get(padding, name), p.finish()
     for name in ('atomic', *(('atomic_interrupt',) if interrupts else ())):
         p = Program(base)
         p.emit(csr(2, 0xf14, 0, True), addi(3, 0, 64), mul(3, 2, 3), addi(4, 2, 1), addi(5, 0, 1))

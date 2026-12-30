@@ -349,7 +349,13 @@ async def system(dut):
                     assert server.poll() is None and time.monotonic() < deadline
                     await Timer(2000, unit='ns')
                 debugger = subprocess.Popen([os.environ['A1_PLATFORM_GDB'], '-q', '-nx', '-batch', '-x', root / 'gdb.commands'], stdout=debug_log, stderr=subprocess.STDOUT)
-                deadline = time.monotonic()+180+60*harts
+                setup_seconds = 180 + 60 * harts
+                if virtual:
+                    # Both load and compare-sections cross the simulated JTAG
+                    # link. Budget host time independently of software execution.
+                    setup_seconds = max(setup_seconds, int(os.getenv(
+                        'DITDAH_PLATFORM_LOAD_TIMEOUT', '0')))
+                deadline = time.monotonic() + setup_seconds
                 if virtual:
                     last_gdb_size = -1
                     while True:
@@ -507,7 +513,10 @@ def main():
     assert len(selected) == 1
     if args.mutation:
         failure = selected[0].find('failure')
-        assert failure is not None and failure.get('error_msg', '').startswith('External debug tool exited 1')
+        assert failure is not None
+        # cocotb 2.1 uses the JUnit message attribute for assertion failures.
+        message = failure.get('error_msg', failure.get('message', ''))
+        assert message.splitlines()[:1] == ['External debug tool exited 1']
         output = (root / 'gdb.log').read_text()
         assert 'hart 0 result=2' in output and 'ALL_HART_RESULTS_MATCHED' not in output
     else:

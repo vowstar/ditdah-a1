@@ -468,7 +468,9 @@ main:
     csrw mstatus, s3
     j .Lfailure
 #endif
-.balign 4
+# mtvec requires a word boundary. Use explicit fill so that norvc
+# assemblers can pad a halfword after the compressed instruction.
+.balign 4, 0
 .Ltrap:
     addi sp, sp, -64
     sd t0, 0(sp)

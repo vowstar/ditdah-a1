@@ -2225,6 +2225,16 @@ def check_memory_outcome(values, allowed):
     return list(values)
 
 
+def direct_machine_access(config, model, word, privilege):
+    # The queued hypervisor LSU uses the fast VIPT path. A machine
+    # instruction may still target a guest or use MPRV for this access.
+    return (config.get('enableHypervisorMode', False)
+            and config.get('dCacheBytes', 0) > 0
+            and config.get('loadQueueEntries', 1) >= 2
+            and privilege == 3 and model.data_privilege(word) == 3
+            and not model.data_virtual_mode(word))
+
+
 def check_multicore(lines, config, program, name, atomic_metadata=False, software_output=False):
     harts, base = config['hartCount'], int(config['resetVector'])
     read_slots = config.get('fabricReadSlots') or (2 if harts > 1 else 0)
@@ -2492,6 +2502,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
         parts = parent.get('parts', [])
         translations = deque(parent['translations'])
         def translate(address, kind, privilege):
+            if direct_machine_access(config, models[hart], parent['word'], privilege):
+                assert parent['privilege'] == privilege, 'Machine access changed privilege'
+                assert not translations, 'Machine access unexpectedly translated'
+                models[hart].translation_pbmt = 0
+                return address
             if (not translations and config.get('loadQueueEntries', 1) == 2 and not config.get('enableHypervisorMode')
                     and (privilege == 3 or not (models[hart].csrs[0x180] >> 60)) and not parent.get('block') and parent['address'] % parent['width'] == 0):
                 models[hart].translation_pbmt = 0
@@ -3036,6 +3051,11 @@ def check_multicore(lines, config, program, name, atomic_metadata=False, softwar
                 bare_fast = (translated and config.get('loadQueueEntries', 1) == 2 and not config.get('enableHypervisorMode')
                              and (privilege == 3 or not (models[hart].csrs.get(0x180, 0) >> 60))
                              and not block and access['address'] % access['width'] == 0 and not access['translations'])
+                if translated and direct_machine_access(config, models[hart], word, privilege):
+                    assert not access['translations'], 'Machine access unexpectedly translated'
+                    assert not (walks[hart][1] and walks[hart][1].get('parent') is access), 'Machine access started a walk'
+                    bare_fast = True
+                    concurrent['machineDirectChildren'] += 1
                 assert not translated or bare_fast or access['translations'] and access['translations'][-1][0] == virtual, 'Child translation sequence differs from parent'
                 physical = access['translations'][-1][5] if translated and not bare_fast else virtual
                 assert size == expected_size and address == ((physical & -64) + offset if block else physical), 'Child range differs from parent'
@@ -3808,7 +3828,7 @@ def _compare_multicore_schedule(task):
         else:
             raise AssertionError('Memory outcome constraint was not consumed')
         report['memoryOutcomeGuardRejected'] = True
-    if (seed == 1 or name == 'atomic_lrsc_collision') and any('ATOMIC_ACCEPT ' in line for line in lines):
+    if (seed == 1 or name in ('atomic_lrsc_collision', 'atomic_lrsc_delayed')) and any('ATOMIC_ACCEPT ' in line for line in lines):
         targets = [(i, event_fields(line)[0]) for i, line in enumerate(lines) if event_fields(line)]
         controls = [('parentAddress', next(i for i, event in targets if event == 'ATOMIC_ACCEPT'), 3, 8, 'Atomic parent operand differs from independent instruction'), ('cycleGap', [i for i, event in targets if event == 'RESERVATION_STEP'][1], None, 0, 'Reservation cycle gap')]
         controls.append(('parentFault', next(i for i, event in targets if event == 'ATOMIC_ACCEPT'), 5, 1, 'Invalid accepted atomic instruction'))
@@ -3830,7 +3850,8 @@ def compare_multicore(binary, directory, config, selected=(), platform=False, jo
     harts, base = config['hartCount'], int(config['resetVector'])
     programs = ((name, platform_program(base, harts, local_interrupt_base(config), wait=name == 'platform_wait'))
                 for name in ('platform', 'platform_wait')) if platform else multicore_cases(
-        base, harts, bool(config['pmpEntries']), config['enableInterrupts'], config.get('enableUserMode', False), config.get('dCacheWriteback', False), collision='atomic_lrsc_collision' in selected)
+        base, harts, bool(config['pmpEntries']), config['enableInterrupts'], config.get('enableUserMode', False), config.get('dCacheWriteback', False),
+        collision=any(n in selected for n in ('atomic_lrsc_collision', 'atomic_lrsc_delayed')))
     if harts == 1 and config.get('enableMisaligned') and config.get('loadQueueEntries') == 2 and config.get('issueWidth', 1) == 1 and (config.get('fabricReadSlots') or 0) >= 2 and not any(config.get(key) for key in ('iCacheBytes', 'dCacheBytes', 'virtualAddressBits', 'pmpEntries')):
         programs = chain(programs, [('load_fault', load_fault_program(base))])
     if platform and config.get('enableUserMode'):

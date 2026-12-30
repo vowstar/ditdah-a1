@@ -59,6 +59,26 @@ class TraceTest(unittest.TestCase):
             self.assertEqual(results[0], result)
         return results[0]
 
+    def test_direct_machine_access(self):
+        config = dict(verify.configuration(64), hartCount=2, dCacheBytes=8192,
+                      virtualAddressBits=39, enableSupervisorMode=True,
+                      enableUserMode=True, enableHypervisorMode=True,
+                      loadQueueEntries=2)
+        model = verify.Model(config, {}, {})
+        model.csrs[0x180] = 8 << 60
+        direct = verify.direct_machine_access
+        load = 0x00003003
+        self.assertTrue(direct(config, model, load, 3))
+        self.assertFalse(direct(config, model, load, 1))
+        self.assertFalse(direct(config, model, 0x6c004073, 3))  # HLV.D
+        self.assertFalse(direct(dict(config, dCacheBytes=0), model, load, 3))
+        self.assertFalse(direct(dict(config, loadQueueEntries=1), model, load, 3))
+        model.csrs[0x300] |= (1 << 17) | (1 << 11)  # MPRV, MPP=S
+        self.assertFalse(direct(config, model, load, 3))
+        model.csrs[0x300] |= 1 << 39  # MPV
+        self.assertFalse(direct(config, model, load, 3))
+        self.assertFalse(direct(config, model, load, 1))
+
     def test_software(self):
         config, program, lines = software_fixture()
         with tempfile.TemporaryDirectory() as temp:
