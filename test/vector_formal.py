@@ -1601,6 +1601,92 @@ def run_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[dict[str, A
     return [fn() for _, fn in prepare_vector_interrupt_retire(rtl_dir, output)]
 
 
+def check_vector_rows(rtl: Path, work: Path, mode: str) -> dict[str, Any]:
+    """Check the real banked cache, including probe and writeback exclusion."""
+    top = "DitDahA1DataCache"
+    source = rtl / f"{top}.sv"
+    text = source.read_text()
+    negative = mode == "bmc"
+    task = "row_neg_stale_store" if negative else "row_" + mode
+    if negative:
+        old = "rowStore = rowHit & request_write;"
+        assert text.count(old) == 1
+        text = text.replace(old, """
+        rowStore = (rowHit || (row_cancel && request_wide &&
+          state == 3'd1)) && request_write;""")
+    checks = """
+  wire checking = state == 3'd1 && request_wide;
+  reg check_store;
+  wire [127:0] incoming_data = {upper, request_data};
+  reg [127:0] expected_data;
+  always @(posedge clock) begin
+    // The bridge owns the response until the lookup completes.
+    if (upstream_request_valid && upstream_request_bits_wide) begin
+      assume(row_ready);
+      assume(upstream_request_bits_size == 4);
+      assume(upstream_request_bits_address[3:0] == 0);
+      assume(!upstream_request_bits_atomic);
+      assume(!upstream_request_bits_fetch);
+      assume(upstream_request_bits_cacheOperation == 0);
+    end
+    if (checking) assume(upstream_response_ready);
+    check_store <= !reset && rowStore;
+    for (integer i = 0; i < 16; i = i + 1)
+      expected_data[8*i+:8] <= enables[i] ?
+          incoming_data[8*i+:8] : row_data[8*i+:8];
+    if (!reset) begin
+      if (checking) begin
+        row_response: assert(upstream_response_valid);
+        row_abort: assert(!row_cancel || !row_hit);
+        row_no_stale_store: assert(!writeEvent_valid ||
+          (!row_cancel && row_hit && request_write));
+        row_no_bypass: assert(!downstream_request_valid);
+        if (rowStore) begin
+          row_event: assert(writeEvent_valid && writeEvent_mask == enables);
+          row_no_probe: assert(!probe_request_ready);
+        end
+      end
+      if (check_store) begin
+        row_pending: assert(commitValid);
+        row_merge: assert({HIGH_DATA, commitData} == expected_data);
+        row_mask_merge: assert(({HIGH_MASK, commitDirty} &
+                                $past(enables)) == $past(enables));
+      end
+      row_abort_fill: assert(!row_cancel || !publish);
+      row_exclusive: assert(!rowDrain || !dataRdEn);
+      row_probe_wait: assert(!rowDrain || !probe_request_ready);
+      row_load_hit: cover(row_hit && !request_write);
+      row_write_hit: cover(rowStore && enables == 16'h0ff0);
+      row_snoop: cover(rowDrain && probe_request_valid);
+      row_irq_abort: cover(checking && row_cancel && request_write);
+      row_fill_abort: cover(lineFilling && row_cancel &&
+                            downstream_response_bits_last);
+    end
+  end
+"""
+    # Identify the two upper bank registers by their write port muxes.
+    for name, port in (("HIGH_DATA", "data"), ("HIGH_MASK", "dirty")):
+        matches = re.findall(
+            rf"rowDrain\s*\?\s*(\w+)\s*:\s*{port}WriteVal", text)
+        assert len(matches) == 1, (port, matches)
+        checks = checks.replace(name, matches[0])
+    assert text.count("endmodule") == 1
+    design = text.replace("endmodule", checks + "endmodule")
+    leaves = sorted(rtl.glob("data*.sv")) + sorted(rtl.glob("mem_*.sv"))
+    result = run_slang_sby_task(
+        work_dir=work, rtl_dir=rtl, top=top, tag=task, mode=mode,
+        depth=20 if mode == "cover" else 5, expect_pass=not negative,
+        include_safety=False, include_assume=False,
+        mutated_files={source.name: design},
+        rtl_files_override=[source, *leaves],
+    )
+    scope = {"prove": "unbounded", "cover": "cover",
+             "bmc": "bounded(depth=5)"}[mode]
+    return dict(result, task=task, solver="bitwuzla", scope=scope,
+                passed=result["solver_status"] == "PASS",
+                expect_pass=not negative, ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rtl-128", type=Path, help="RTL dir for 128/64 config")
@@ -1978,6 +2064,26 @@ endmodule
             return {"build": "native_rtl", "seconds": perf_counter() - build_start}
 
         add_task("native_rtl_build", build_native_rtl)
+        row_rtl = args.output / "row_rtl"
+
+        def build_row_rtl() -> dict[str, Any]:
+            params = dict(cfg, vectorVlen=128, vectorDlen=128,
+                          vectorMemBits=128, axiDataBits=128,
+                          dCacheBytes=32768, dCacheWays=4,
+                          dCacheWriteAllocate=True, loadQueueEntries=1,
+                          dCacheMshrs=1)
+            path = args.output / "row_config.json"
+            path.write_text(json.dumps(params))
+            subprocess.run(["build-ditdah-a1", "--no-trace", "--config",
+                            str(path), "--output", str(row_rtl)], check=True)
+            return {"build": "row_rtl"}
+
+        add_task("row_rtl_build", build_row_rtl)
+        for mode in ("prove", "cover", "bmc"):
+            name = "row_neg_stale_store" if mode == "bmc" else "row_" + mode
+            add_task(name, partial(check_vector_rows, row_rtl,
+                                   args.output, mode),
+                     parents=("row_rtl_build",))
         native_lsu_wrap = make_lsu_wrapper(native=True)
 
         def run_native_lsu() -> dict[str, Any]:

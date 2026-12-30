@@ -623,6 +623,121 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
     io.hwTrace.foreach(_ :<>= cluster.io.hwTrace.get)
     io.status :<= cluster.io.status
 
+  private def connectVectorRows(
+    parameter: DitDahA1Parameter,
+    scalar: Ref[MemoryPort],
+    cache: Ref[MemoryPort],
+    vector: Ref[VectorWideMemPort],
+    bus: Ref[VectorWideMemPort],
+    row: Ref[VectorCacheRow]
+  )(using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context,
+    org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext, ClockScope,
+    ResetScope): Unit =
+    // Reserve the scalar response channel only after older requests drain.
+    // The wide bit denotes a lookup only. Misses cannot escape as scalar
+    // stores. An authorized read may refill and retry the lookup once.
+    val idle = 0.U(3)
+    val lookup = 1.U(3)
+    val refill = 2.U(3)
+    val filling = 3.U(3)
+    val retry = 4.U(3)
+    val send = 5.U(3)
+    val waitBus = 6.U(3)
+    val held = 7.U(3)
+    val phase = RegInit(0.U(3))
+    val saved = Reg(new VectorWideMemRequest(parameter))
+    val heldData = Reg(UInt(128))
+    val first = phase === idle
+    val incoming = vector.request
+    val active = first.?(incoming.bits, saved)
+    val port = cache.request
+    val out = vector.response
+    val cancel = vector.cancel.get
+    val useRow = first & incoming.valid & !scalar.request.valid &
+      row.ready & !cancel
+    val pending = (phase === retry) | (phase === refill)
+    val issue = useRow | (pending & row.ready & !cancel)
+    // The refill may return its critical word before the final beat.
+    // Retain ownership until the cache is idle again, even on a flush.
+    row.cancel := cancel & ((phase === filling) | (phase === retry) |
+      (phase === lookup))
+    bus.cancel.get := false.B
+    row.busy := !first
+    val readLine = phase === refill
+    port.valid := (first & scalar.request.valid) | issue
+    port.bits :<= scalar.request.bits
+    scalar.request.ready := first & port.ready
+    scalar.response.valid := first & cache.response.valid
+    scalar.response.bits :<= cache.response.bits
+    cache.response.ready := !first | scalar.response.ready
+    incoming.ready := first & !scalar.request.valid & row.ready &
+      port.ready & !cancel
+    row.upper := active.data.asBits.bits(127, 64).asUInt
+    row.mask := active.mask
+    when(issue) {
+      val req = port.bits
+      req.wide.get := !readLine
+      req.address := active.address
+      req.data := active.data.asBits.bits(63, 0).asUInt
+      req.mask := active.mask.asBits.bits(7, 0).asUInt
+      req.size := readLine.?(3.U(3), 4.U(3))
+      req.refillSize := readLine.?(6.U(3), 0.U(3))
+      req.tag := active.tag
+      req.privileged := active.privileged
+      req.pbmt.foreach(_ := active.pbmt.get)
+      req.debug.foreach(_ := active.debug.get)
+      req.write := active.write & !readLine
+      req.fetch := false.B
+      req.atomic := false.B
+      req.scEligible := false.B
+      req.atomicOperation := 0.U(5)
+      req.cacheOperation := 0.U(2)
+    }
+    // Keep sequential, full-row reads from displacing resident lines.
+    // The page offset is only a prediction. Every row still checks tags.
+    val seen = RegInit(false.B)
+    val nextRow = (saved.address.asBits.bits(11, 4).asUInt + 1.U(8))
+      .asBits.bits(7, 0)
+    val sequential = !seen | (!saved.write &
+      (nextRow === incoming.bits.address.asBits.bits(11, 4)))
+    val partial = incoming.bits.mask =/= 65535.U(16)
+    when(cancel) { seen := false.B }
+    when(issue & port.ready) {
+      phase := readLine.?(filling, lookup)
+      when(first) {
+        saved :<= incoming.bits
+        saved.lineAllowed.get := incoming.bits.lineAllowed.get &
+          (partial | !sequential)
+        seen := true.B
+      }
+    }
+    val result = (phase === lookup) & cache.response.valid
+    val hit = result & row.hit
+    val discard = (result & cancel) | (pending & row.ready & cancel)
+    val miss = result & !row.hit & !cancel
+    val allocate = miss & saved.lineAllowed.get & row.canRefill
+    val forward = (phase === send) | (miss & !allocate)
+    bus.request.valid := forward
+    bus.request.bits :<= saved
+    bus.response.ready := (phase === waitBus) & out.ready
+    when(miss) { phase := allocate.?(refill, send) }
+    when(forward & bus.request.ready) { phase := waitBus }
+    when((phase === filling) & cache.response.valid) {
+      saved.lineAllowed.get := false.B
+      phase := (cache.response.bits.fault & !cancel).?(send, retry)
+    }
+    out.valid := hit | discard | (phase === held) |
+      ((phase === waitBus) & bus.response.valid)
+    out.bits.data := (phase === waitBus).?(bus.response.bits.data,
+      hit.?(row.data, heldData))
+    out.bits.tag := saved.tag
+    out.bits.fault := (phase === waitBus) & bus.response.bits.fault
+    when((hit | discard) & !out.ready) {
+      heldData := row.data
+      phase := held
+    }
+    when(out.valid & out.ready) { phase := idle }
+
   private def architectureLegacy(parameter: DitDahA1Parameter, io: Interface[DitDahA1IO])
     (using java.lang.foreign.Arena, org.llvm.mlir.scalalib.capi.ir.Context, org.llvm.mlir.scalalib.capi.ir.Block, InstanceContext): Unit =
     val aonClock = io.clkAlwaysOn.getOrElse(io.clock.clock)
@@ -770,7 +885,8 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
           f.io.upWide.foreach(_ :<>= core.io.wideMem.get)
           fabric.io.wideMem.foreach(_(hart) :<>= f.io.downWide.get)
         case None =>
-          fabric.io.wideMem.foreach(_(hart) :<>= core.io.wideMem.get)
+          if !parameter.vectorCacheRows then
+            fabric.io.wideMem.foreach(_(hart) :<>= core.io.wideMem.get)
           fabric.io.instruction(hart) :<>= core.io.instruction
       core.io.fetchLine.foreach(_ := fabric.io.fetchLine.get)
       if parameter.dCacheBytes == 0 then
@@ -808,7 +924,13 @@ object DitDahA1Module extends Generator[DitDahA1Parameter, DitDahA1Layers, DitDa
               vh.word := uh.word
             }
           case None =>
-            cache.io.upstream :<>= core.io.data
+            if parameter.vectorCacheRows then
+              given ClockScope = ClockScope.posedge(io.clock.clock)
+              given ResetScope = ResetScope.syncActiveHigh(processorReset)
+              connectVectorRows(parameter, core.io.data, cache.io.upstream,
+                core.io.wideMem.get, fabric.io.wideMem.get(hart),
+                cache.io.row.get)
+            else cache.io.upstream :<>= core.io.data
             cache.io.earlyLoad.foreach(_ :<>= core.io.earlyLoad.get)
             cache.io.viptHint.foreach(_ :<= core.io.viptHint.get)
         cache.io.idle.foreach(legacyCacheIdles += _)

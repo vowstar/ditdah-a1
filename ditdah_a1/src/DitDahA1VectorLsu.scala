@@ -855,6 +855,18 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     when(vtlbFlush | (io.req.valid & io.req.ready)) { checkedValid := false.B }
     val grantedPage = translationCurrent & checkedValid & (checkedPage === lsuPa.asBits.bits(63, 12).asUInt) &
       (lsuPbmt.getOrElse(0.U(2)) === 0.U(2))
+    // Only a checked page can authorize fetching the rest of a line.
+    io.wideMem.cancel.foreach(_ := io.flush | flushed)
+    io.wideMem.request.bits.lineAllowed.foreach { allow =>
+      allow := !reqBuf.isStore & grantedPage & io.storeAllowed
+      when(!reqBuf.isStore) {
+        val enables = secondRead.map(_.?(
+          secondMask, windowMask.get.bits(wideBytes - 1, 0))
+        ).getOrElse(wideMask.get.asBits)
+        io.wideMem.request.bits.mask := (state === sWideMemReq).?(
+          shiftedWindow.?(enables.asUInt, wideMask.get), wideFullMask)
+      }
+    }
     val lengths = Seq(2, 4, 8)
     def fitsVector(required: Referable[UInt]): Referable[Bool] =
       val limit = Reg(UInt(vlBits + 4))
@@ -1392,6 +1404,12 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       go(sElemRoute)
     }
 
+    // The first row has no previous page grant to reuse.
+    def beginWide()(using Block, Transition): Unit =
+      if wideWords == 1 then go(sWidePerm)
+      else if parameter.vectorCacheRows then
+        go((elem === 0.U(vlBits)).?(sWidePerm, sWidePrep))
+      else go(sWidePrep)
     step(sElemRoute) {
       wideMask.foreach { mask =>
         val elements = rowMask.get
@@ -1437,7 +1455,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                 wideBasePa := alignWide(wideMaskedVa)
                 lsuPbmt.foreach(_ := 0.U(2))
                 wideSubIdx := 0.U(wideSubBits)
-                go(if wideWords == 1 then sWidePerm else sWidePrep)
+                beginWide()
             }.otherwise {
               fieldIdx := 0.U(3)
               when(isIndexed) { go(sIdxRdReq) }.otherwise {
@@ -1472,7 +1490,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           wideBasePa := alignWide(pageAddress)
           lsuPbmt.foreach(_ := pagePbmt)
           wideSubIdx := 0.U(wideSubBits)
-          go(if wideWords == 1 then sWidePerm else sWidePrep)
+          beginWide()
         }
         when(!validHit) { go(sWideXlatMiss) }
       }
@@ -1499,7 +1517,7 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
                 wideBasePa := alignWide(r.address)
                 lsuPbmt.foreach(_ := r.pbmt.get)
                 wideSubIdx := 0.U(wideSubBits)
-                go(if wideWords == 1 then sWidePerm else sWidePrep)
+                beginWide()
               }
             }
           }
@@ -1562,16 +1580,18 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       }
 
     step(sWidePerm) {
+      val uniform = if parameter.vectorCacheRows then uniformPage
+        else uniformChecked
       if wideWords == 1 then go(sWidePermResult)
       else
         when((wideSubIdx =/= 0.U(wideSubBits)) & !permOk) {
           wideFallback()
         }.otherwise {
-          when(uniformChecked | (wideSubIdx === (wideWords - 1).U(wideSubBits))) {
+          when(uniform | (wideSubIdx === (wideWords - 1).U(wideSubBits))) {
             go(sWidePermResult)
           }
         }
-        when(!uniformChecked & (wideSubIdx =/= (wideWords - 1).U(wideSubBits))) {
+        when(!uniform & (wideSubIdx =/= (wideWords - 1).U(wideSubBits))) {
           val next = (wideSubIdx + 1.U(wideSubBits)).asBits.bits(wideSubBits - 1, 0)
           val offset = (next ## 0.B(3)).asUInt
           val lowAddress = wideBasePa.asBits.bits(wideBytesShift - 1, 0).asUInt + offset
@@ -1671,7 +1691,11 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
           wideBuf(w) := io.vrfRead(l).resp.bits.data
           wideRdGot(w) := true.B
         }
-      val allGot = wideRdGot.reduce[Referable[Bool]](_ & _)
+      val allGot = if parameter.vectorCacheRows && lanes == wideWords then
+        (0 until lanes).map { l =>
+          wideRdGot(l) | io.vrfRead(l).resp.valid
+        }.reduce(_ & _)
+      else wideRdGot.reduce[Referable[Bool]](_ & _)
       when(allGot) {
         when(flushed) {
           flushed := false.B
@@ -2114,6 +2138,15 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       }.reduce(_ & _)
       when(allWrDone) {
         advanceWide()
+        // Launch the next full row as the last VRF lane accepts this one.
+        if parameter.vectorCacheRows then
+          when(followingLineReady & translationCurrent & !io.flush &
+              !flushed & !lastLineReady) {
+            io.wideMem.request.valid := true.B
+            io.wideMem.request.bits.address := nextWideBlock
+            io.wideMem.request.bits.mask := wideFullMask
+            when(io.wideMem.request.ready) { go(sWideMemResp) }
+          }
         gather.foreach { active =>
           when(active) {
             when(gatherBeatIdx.get < gatherBeats.get) {

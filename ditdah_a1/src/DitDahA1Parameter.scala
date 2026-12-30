@@ -407,6 +407,9 @@ case class DitDahA1Parameter(
   def vectorGroupBeatBits: Int = if enableVector then 3 + Integer.numberOfTrailingZeros(vectorWordsPerRegPerLane) else 1
   def vectorQueueIdBits: Int = if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorQueueEntries))) else 1
   def hasNativeVectorMemory: Boolean = enableVector && vectorMemBits > 64 && vectorMemBits <= axiDataBits
+  def vectorCacheRows: Boolean = hasNativeVectorMemory &&
+    vectorMemBits == 128 && dCacheBytes != 0 && dCacheWriteback &&
+    enableDataBurstRefill && !clusterInterconnect && !enablePerHartReset
   def vectorReadBursts: Boolean = !clusterInterconnect && hasNativeVectorMemory && vectorMemBits == axiDataBits && (!dCacheWriteback || vectorMemBits == 512)
   def wideUncachedFetch: Boolean = !clusterInterconnect && iCacheBytes == 0 && hasNativeVectorMemory && !enableC && axiDataBits == 512
   def fabricRequesters: Int = hartCount * (if hasNativeVectorMemory then 3 else 2)

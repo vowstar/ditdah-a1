@@ -237,6 +237,7 @@ class DitDahA1VectorPermIO(parameter: DitDahA1Parameter) extends HWBundle(parame
 // ============================================================================
 
 class VectorWideMemRequest(parameter: DitDahA1Parameter) extends Bundle:
+  val lineAllowed = Option.when(parameter.vectorCacheRows)(Aligned(Bool()))
   val readLen = Option.when(parameter.vectorReadBursts)(Aligned(UInt(3)))
   val writeLen = Option.when(parameter.vectorReadBursts)(Aligned(UInt(3)))
   val address = Aligned(UInt(64))
@@ -255,6 +256,7 @@ class VectorWideMemResponse(parameter: DitDahA1Parameter) extends Bundle:
   val tag = Aligned(UInt(8))
 
 class VectorWideMemPort(parameter: DitDahA1Parameter) extends Bundle:
+  val cancel = Option.when(parameter.vectorCacheRows)(Aligned(Bool()))
   val request = Aligned(new Decoupled(new VectorWideMemRequest(parameter)))
   val writeBeat = Option.when(parameter.vectorReadBursts)(Aligned(new Decoupled(UInt(parameter.vectorMemBits))))
   val response = Flipped(new Decoupled(new VectorWideMemResponse(parameter)))
