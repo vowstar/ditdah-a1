@@ -497,9 +497,19 @@ def backend_names(text, source):
         candidates = re.findall(rf'\bwire\s+(?:\[[^\]]+\]\s+)?({name}(?:_layerCapture|_\d+)?)\s*=', source)
         if candidates:
             text = re.sub(rf'\b{name}\b', candidates[-1], text)
-        elif name == 'issueCount':
-            m = re.search(r'\bwire\s+issued\s*=\s*\|(\w+)\s*;', source)
-            text = re.sub(r'\bissueCount\b', m.group(1) if m else 'issued_layerCapture', text)
+        elif name == 'issued' and re.search(r'\bwire\s+issueCount(?:_layerCapture)?\s*=', source):
+            # For a single lane the gated prefix and the count are the
+            # same bit. FIRRTL can inline the handshake into its users.
+            text = re.sub(r'\bissued\b', '(issueCount != 0)', text)
+        elif name == 'issueCount' and re.search(r'\bissueCount\b', text):
+            # Issue now tests the first lane of the prefix directly. Bind
+            # the count to the full-width value loaded on that handshake.
+            counts = re.findall(r'\bissuedCount\s*<=\s*(\w+)\s*;', source)
+            if not counts:
+                counts = re.findall(r'\bwire\s+issued\s*=\s*\|(\w+)\s*;',
+                                    source)
+            count, = counts
+            text = re.sub(r'\bissueCount\b', count, text)
     if not re.search(r'\bwire\s+(?:\[[^\]]+\]\s+)?decodeCount\b', source):
         m = re.search(r"\bwire\s+(?:\[[^\]]+\]\s+)?(\w+)\s*=\s*[^;]*\?\s*\d+'h0\s*:\s*rawDecodeCount\s*;", source)
         if m:
@@ -976,10 +986,37 @@ def pipeline_case(source, parameters):
             floating = f'!{packet}_floating && ' if parameters.get('floatingPointBits') else ''
             body += f'  wire pipeline_lane_ok_{stage}_{lane} = pipeline_simple_{stage}_{lane} || (!{packet}_instruction_fault && !{packet}_serializing && {floating}(({memory}) || {ctrl_ok}{mul_ok}));\n'
         body += f'  always @(posedge clock) if (!reset && issuedCount > 1 && issuedCount > {lane}) assert(pipeline_lane_ok_issued_{lane});\n'
+        # Compute same-group results from the reference operands, independent
+        # of the RTL bypass selects and issue outputs. Only the head can
+        # forward a logical result. A copy must read an independent source.
+        if lane < width - 1:
+            a, b = (f'pipeline_operand_{lane}_{n}' for n in (1, 2))
+            copy2 = f'({d}_operation == 4 && {d}_rs1 == 0)'
+            copy = (f'({copy2} || ({d}_operation == 4 && {d}_rs2 == 0)'
+                    f' || ({d}_operation == 3 && {d}_immediate == 0))')
+            if lane:
+                src = f'({copy2} ? {d}_rs2 : {d}_rs1)'
+                copy += (f' && (!decodedPackets_0_writesRd || {src} == 0'
+                         f' || {src} != decodedPackets_0_rd)')
+            value = f'({copy2} ? {b} : {a})'
+            if lane == 0:
+                fn = (f'{d}_functionCode[2:0]' if parameters.get('enableC')
+                      else f'{d}_instruction_instruction[14:12]')
+                plain = (' && decodedPackets_0_exCtrl == 0'
+                         if re.search(r'\bdecoded(?:Packets|Ring)_0_exCtrl\b', source) else '')
+                logical = (f'({d}_operation == 22{plain} && '
+                           f'({fn} == 4 || {fn} == 6 || {fn} == 7))')
+                copy = f'({copy} || {logical})'
+                bits = f'({fn} == 4 ? {a} ^ {b} : {fn} == 6 ? {a} | {b} : {a} & {b})'
+                value = f'({logical} ? {bits} : {value})'
+            body += f"""  wire pipeline_early_{lane} = {d}_operation == 1 || {d}_operation == 2 || ({copy});
+  wire [63:0] pipeline_value_{lane} = {d}_operation == 1 ? {d}_immediate :
+    {d}_operation == 2 ? {d}_instruction_pc + {d}_immediate : {value};
+"""
         blocked = []
         mem_d = ' || '.join(f'{d}_operation == {op}' for op in (8, 9, 18, 19, 20, 26, 27))
         flt_d = f'!{d}_floating && ' if parameters.get('floatingPointBits') else ''
-        const_consumer = f'(pipeline_simple_decoded_{lane} || (!{d}_instruction_fault && !{d}_serializing && {flt_d}(({mem_d})' + (f' || {d}_operation == 7' if parameters.get('enableC') else '') + ')))'
+        early_consumer = f'(pipeline_simple_decoded_{lane} || (!{d}_instruction_fault && !{d}_serializing && {flt_d}(({mem_d})' + (f' || {d}_operation == 7' if parameters.get('enableC') else '') + ')))'
         def dec_conflict(prev):
             p = f'decodedPackets_{prev}'
             return f'({p}_writesRd && {p}_rd != 0 && (({d}_usesRs1 && {p}_rd == {d}_rs1) || ({d}_usesRs2 && {p}_rd == {d}_rs2) || ({d}_writesRd && {p}_rd == {d}_rd)))'
@@ -992,9 +1029,9 @@ def pipeline_case(source, parameters):
                     extra_guard = f' && !{dec_conflict(0)}'
                 elif lane == 2 and previous == 0:
                     extra_guard = f' && !{dec_conflict(1)} && !(decodedPackets_1_writesRd && decodedPackets_1_rd == {p}_rd)'
-                present = (f'issueCount > {lane} && {const_consumer} && pipeline_simple_decoded_{previous} && {p}_writesRd && {p}_rd != 0'
-                           f' && ({p}_operation == 1 || {p}_operation == 2){extra_guard} && {d}_rs{operand} == {p}_rd')
-                value = f'({p}_operation == 1 ? {p}_immediate : {p}_instruction_pc + {p}_immediate)'
+                present = (f'issueCount > {lane} && {early_consumer} && pipeline_simple_decoded_{previous} && {p}_writesRd && {p}_rd != 0'
+                           f' && pipeline_early_{previous}{extra_guard} && {d}_rs{operand} == {p}_rd')
+                value = f'pipeline_value_{previous}'
                 writers.append((present, "1'b1", value))
             for stage in ('issued', 'result', *(('extra',) if dual else ()), 'memory', 'commit'):
                 for previous in reversed(range(width)):
@@ -6370,7 +6407,7 @@ def instruction_cache_case(parameters, banks=1):
   wire [2:0] off_size = pend_valid ? pend_size : upstream_request_bits_size;
   wire [7:0] off_tag = pend_valid ? pend_tag : upstream_request_bits_tag;
   wire off_full = pend_valid ? pend_full : (upstream_request_bits_size == {wide_size});
-  wire cache_read_array = (pend_valid || upstream_request_valid) && (!cache_owned || state == 1 || state == 5);
+  wire cache_read_array = (pend_valid || probe) && (!cache_owned || state == 1 || state == 5);
   wire [{bits}:0] cache_suffix = cache_full ? {banks} - cache_address[{bits+1}:2] : 1;
   wire cache_line_error = cache_fault || cache_error || downstream_response_bits_last != (cache_word == 14);
   wire cache_write = !bypass && !cache_abort && cache_reply && !cache_line_error;
@@ -6526,7 +6563,7 @@ def instruction_cache_case(parameters, banks=1):
   wire [2:0] off_size = pend_valid ? pend_size : upstream_request_bits_size;
   wire [7:0] off_tag = pend_valid ? pend_tag : upstream_request_bits_tag;
   wire off_full = pend_valid ? pend_full : (upstream_request_bits_size == {wide_size});
-  wire cache_read_array = (pend_valid || upstream_request_valid) && (!cache_owned || state == 1 || state == 5);
+  wire cache_read_array = (pend_valid || probe) && (!cache_owned || state == 1 || state == 5);
   wire [{bits}:0] cache_suffix = cache_full ? {banks} - cache_address[{bits+1}:2] : 1;
   wire cache_write = cache_reply && !cache_error && !bypass && !cache_abort;
 {c_funcs}  always @(posedge clock) begin
@@ -8846,7 +8883,7 @@ def partition_covers(text, selected, count):
     return re.sub(pattern, lambda match: match[0] if next(positions) in selected else 'begin end', text)
 
 
-def partition_engine(name, mode, engine, bitwuzla):
+def partition_engine(name, mode, engine, bitwuzla, *, refill_bytes=8):
     if not (bitwuzla and engine.startswith('smtbmc ') and engine.endswith(' z3')):
         return engine
     proves = {
@@ -8858,15 +8895,18 @@ def partition_engine(name, mode, engine, bitwuzla):
         ('DataCacheAssociativity', 'prove-victims'),
         ('DataCacheAssociativity', 'prove-last'),
         ('DataCacheWriteback', 'prove'),
-        ('DataCacheWriteback', 'cover-storage'),
         ('Coherence', 'prove'),
         ('BitManipExecute', 'prove'),
         ('MulDiv', 'prove'),
         ('MulDiv', 'cover-long'),
         ('MulDiv', 'cover-short'),
         ('PipelineBackend', 'prove'),
+        ('PipelineBackend', 'prove-forward'),
+        ('PipelineBackend', 'cover-recovery'),
+        ('PipelineBackend', 'mutation-recovery-owner'),
         ('PipelineBackend', 'cover-atomic-retirement'),
         ('FloatingBackend', 'prove'),
+        ('FloatingBackend', 'cover-0'),
         ('InterruptBackend', 'cover'),
         ('InterruptBackend', 'cover-fragments'),
         ('SharedCache', 'prove'),
@@ -8890,6 +8930,8 @@ def partition_engine(name, mode, engine, bitwuzla):
     }
     selected = (
         (name, mode) in proves
+        or (name == 'DataCacheWriteback' and mode.startswith('cover-')
+            and (mode != 'cover-storage' or refill_bytes == 64))
         or mode.startswith(prove_prefixes.get(name, ()))
         or (name in single_covers and mode.startswith('cover-'))
         or (name in mutations and mode.startswith('mutation')
@@ -8924,6 +8966,14 @@ def reachable_sources(files, top):
             if filename not in needed and module_name in tokens:
                 pending.append(filename)
     return {filename: text for filename, text in files.items() if filename in needed}
+
+
+def formal_timeout(default):
+    """Allow extra wall time for model preparation, solving and witness output."""
+    minimum = int(os.environ.get('DITDAH_FORMAL_MIN_TIMEOUT', '0'))
+    if minimum < 0:
+        raise ValueError('Negative formal timeout')
+    return max(default, minimum)
 
 
 def formal_workers(jobs):
@@ -9384,10 +9434,14 @@ def verify(rtl, directory, modules=None, mutations=None, jobs=None, rvfi_dir=Non
                 body += f'''  always @* if (!reset) begin
     assert(pend_valid == {pend_valid_rtl});
     if (pend_valid) assert(cache_owned && {' && '.join(pend_checks)});
+    // Speculative probes read the selected banks without accepting a request.
     assert(({tag_ports['R0_en']}) == cache_read_array);
     assert(({tag_ports['R0_addr']}) == off_address[{index_bits+5}:6]);
     assert(({tag_ports['W0_en']}) == (formal_cache_filling && complete));
   end
+  always @(posedge clock) if (cache_past && !reset &&
+      $past(!reset && state == 0 && probe && !upstream_request_valid && !pend_valid))
+    assert(state == 0 && !{pend_valid_rtl});
 '''
                 for bank, port in enumerate(ports):
                     w_cond = (f'word[{bits-1}:1] == {bank // 2}' if banks > 2 else "1'b1") if burst else f'word[{bits-1}:0] == {bank}'
@@ -10623,8 +10677,16 @@ endmodule''', 1)
         if unit == 'MulDiv':
             assert body.count('cover(') == 8
             checks[1:2] = [('cover-short', before, after), ('cover-long', before, after)]
-            checks += [('mutation-mode', re.search(r'functionCode <= [^;]+;', sources[module + '.sv']).group(), "functionCode <= 3'h0;"),
-                       ('mutation-word', '{{32{value[31]}}, value[31:0]}', "{32'h0, value[31:0]}")]
+            # Match the selected result, including FIRRTL's numeric suffix.
+            source = sources[module + '.sv']
+            (extension, value), = re.findall(
+                r'assign output_bits\s*=\s*wordOperation\s*\?\s*'
+                r'(\{\{32\{(\w+)\[31\]\}\}, \2\[31:0\]\})\s*:\s*\2;',
+                source)
+            mode = re.search(r'functionCode <= [^;]+;', source).group()
+            checks += [('mutation-mode', mode, "functionCode <= 3'h0;"),
+                       ('mutation-word', extension,
+                        "{32'h0, " + value + "[31:0]}")]
             completion = re.search(r'\bwire\s+mulStage2\s*=\s*busy\s*&\s*~\(functionCode\[2\]\);', sources[module + '.sv']).group()
             checks += [(mode, completion, completion.replace(';', " & (factor != 128'h1);")) for mode in
                        ('prove-latency', 'cover-latency', 'mutation-latency', 'mutation-latency-word')]
@@ -12317,6 +12379,8 @@ endmodule''', 1)
             if name in ('WfiBackend', 'SynchronizationBackend') and task == 'prove':
                 engine = 'smtbmc --syn --unroll z3'
             timeout = 120 if name == 'CounterBackend' and task != 'prove' else 90 if name == 'FloatingBackend' and task != 'prove' else 180 if name in ('SharedCache', 'InterruptBackend', 'SynchronizationBackend') and task == 'cover' else 60
+            if name == 'LsuFragments' and task == 'prove' and engine == 'abc pdr':
+                timeout = 180
             if unit == 'MulDiv' and mode == 'cover-long':
                 timeout = 180
             if name == 'PipelineBackend' and mode == 'cover-recovery' and manifest['parameters']['issueWidth'] >= 2:
@@ -12335,6 +12399,10 @@ endmodule''', 1)
                 timeout = max(timeout, 300)
             if unit == 'Backend' and task == 'prove' and (manifest['parameters']['issueWidth'] > 1 or manifest['parameters'].get('loadQueueEntries', 1) == 2):
                 timeout = 420 if (name == 'HypervisorBackend' and manifest['parameters']['issueWidth'] > 1) else 600 if (name == 'PipelineBackend' and manifest['parameters'].get('enableC') and manifest['parameters']['issueWidth'] == 3) else 300 if (name == 'PipelineBackend' and (manifest['parameters']['issueWidth'] == 3 or manifest['parameters'].get('loadQueueEntries', 1) == 2)) else 180
+            if (name == 'PipelineBackend' and mode == 'prove-control'
+                    and manifest['parameters'].get('enableC')
+                    and manifest['parameters']['issueWidth'] == 3):
+                timeout = 2400
             if unit == 'Translation' and mutating:
                 timeout = 180
             if unit == 'Translation' and task == 'cover':
@@ -12461,12 +12529,20 @@ endmodule''', 1)
             if name == 'HypervisorBackend' and mode in ('prove-queue-core', 'prove-queue'): depth = 3
             if name == 'HypervisorTranslation' and mutating and any(bank[4] is not None for bank in translation_banks(manifest['parameters'])):
                 engine, timeout = 'smtbmc --nopresat z3', 300
-            if name == 'FloatingBackend' and proving:
+            floating_proof = name == 'FloatingBackend' and proving
+            if floating_proof or engine == 'abc pdr':
                 # Map variable bit selects before AIG export. Leave any
-                # out-of-range bits unconstrained for the ownership proof.
+                # out-of-range bits unconstrained, including queue indices.
                 preparation += '\ntechmap t:$shiftx\nsetundef -anyseq'
+                if name == 'WfiFrontend':
+                    # Remove redundant predictor muxes before model export.
+                    preparation += '\nopt -fast -keepdc'
+            if floating_proof:
                 timeout = max(timeout, 1200)
-            engine = partition_engine(name, mode, engine, bitwuzla)
+            timeout = formal_timeout(timeout)
+            engine = partition_engine(
+                name, mode, engine, bitwuzla,
+                refill_bytes=manifest['parameters'].get('dCacheRefillBytes', 8))
             task_files = reachable_sources({filename: (work / filename).read_text() for filename in files}, top)
             multiclock = 'multiclock on\n' if name == 'DmiBridge' else ''
             model_defines = '-D RISCV_FORMAL_XLEN=64 -D RISCV_FORMAL_ILEN=32 ' if name == 'RvfiExecute' else ''

@@ -206,6 +206,10 @@ def run_sby(
         prep_lines += ["chformal -cover -remove", "opt -fast", "opt_clean -purge"]
     else:
         prep_lines += ["opt -fast", "opt_clean -purge"]
+    if task_name == "vector_irq_prove" and engine == "abc pdr":
+        # Lower backend variable selects before AIG export. Keep bits
+        # outside the selected range unconstrained.
+        prep_lines += ["techmap t:$shiftx", "setundef -anyseq"]
     sby_text = "\n".join([
         "[options]",
         f"mode {mode}",

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from dag_runner import Task
 from formal import (
     critical_path_estimates,
+    formal_timeout,
     formal_workers,
     partition_engine,
     reachable_sources,
@@ -39,6 +40,7 @@ class SolverTest(unittest.TestCase):
             ('DataCacheAssociativity', 'cover-3', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('DataCacheAssociativity', 'mutation-way-victim', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('DataCacheWriteback', 'prove', 'smtbmc z3', 'smtbmc bitwuzla'),
+            ('DataCacheWriteback', 'cover-3', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('Coherence', 'prove', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('CounterCsr', 'cover-4', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('ReadQueue', 'prove-control', 'smtbmc --syn --unroll z3', 'smtbmc --unroll bitwuzla'),
@@ -48,8 +50,16 @@ class SolverTest(unittest.TestCase):
             ('ReadQueue', 'mutation-data', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('MemoryFabric', 'mutation-response-tag', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('PipelineBackend', 'prove', 'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
+            ('PipelineBackend', 'prove-forward',
+             'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
+            ('PipelineBackend', 'cover-recovery',
+             'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
+            ('PipelineBackend', 'mutation-recovery-owner',
+             'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
             ('PipelineBackend', 'cover-atomic-retirement', 'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
             ('FloatingBackend', 'prove', 'smtbmc z3', 'smtbmc bitwuzla'),
+            ('FloatingBackend', 'cover-0',
+             'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
             ('FloatingBackend', 'mutation', 'smtbmc z3', 'smtbmc bitwuzla'),
             ('InterruptBackend', 'cover', 'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
             ('InterruptBackend', 'cover-fragments', 'smtbmc --unroll z3', 'smtbmc --unroll bitwuzla'),
@@ -63,6 +73,13 @@ class SolverTest(unittest.TestCase):
                 self.assertEqual(partition_engine(name, mode, engine, True), expected)
                 self.assertEqual(partition_engine(name, mode, engine, False), engine)
 
+    def test_writeback_storage_refill(self):
+        for available, size, solver in ((True, 8, 'z3'), (True, 64, 'bitwuzla'),
+                                        (False, 64, 'z3')):
+            self.assertEqual(partition_engine(
+                'DataCacheWriteback', 'cover-storage', 'smtbmc z3',
+                available, refill_bytes=size), 'smtbmc ' + solver)
+
     def test_preserved(self):
         for name, mode, engine in (
             ('HypervisorBackend', 'prove-queue-core', 'abc pdr'),
@@ -71,6 +88,7 @@ class SolverTest(unittest.TestCase):
             ('Backend', 'prove', 'abc pdr'),
             ('PipelineBackend', 'prove-control', 'abc pdr'),
             ('DataCacheAssociativity', 'prove', 'abc pdr'),
+            ('DataCacheWriteback', 'cover-storage', 'smtbmc z3'),
             ('DataCacheWriteback', 'prove-storage', 'smtbmc --syn --unroll z3'),
             ('HypervisorCsr', 'cover-0', 'smtbmc z3'),
             ('DataCache', 'cover', 'smtbmc z3'),
@@ -91,6 +109,17 @@ class SolverTest(unittest.TestCase):
         }
         self.assertEqual(list(reachable_sources(files, 'Top')), ['top.sv', 'mid.sv', 'leaf.sv'])
         self.assertEqual(list(reachable_sources(files, 'Missing')), list(files))
+
+    def test_formal_timeout(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(formal_timeout(60), 60)
+            os.environ['DITDAH_FORMAL_MIN_TIMEOUT'] = '600'
+            self.assertEqual(formal_timeout(60), 600)
+            self.assertEqual(formal_timeout(1200), 1200)
+            for invalid in ('-1', 'invalid'):
+                os.environ['DITDAH_FORMAL_MIN_TIMEOUT'] = invalid
+                with self.assertRaises(ValueError):
+                    formal_timeout(60)
 
     def test_formal_workers(self):
         with patch.dict(os.environ, {}, clear=False):
