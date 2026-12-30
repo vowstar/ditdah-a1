@@ -152,6 +152,13 @@ def run_slang_sby_task(
         else:
             staged_rtl.append(src)
 
+    # Child layers can reference shared captures through the parent bind.
+    # Retain the top bind while filtering out submodule includes below.
+    if top_only:
+        for name in (f"{top}_Formal.sv", f"layers-{top}-Formal.sv"):
+            parent = formal_dir / name
+            if parent.is_file() and parent not in formal_files:
+                formal_files.append(parent)
     staged_formal: list[Path] = []
     for src in formal_files:
         if top_only and src.name.startswith(f"layers-{top}-"):
@@ -196,6 +203,8 @@ def run_slang_sby_task(
 
     # Also copy parent Formal include headers (layers-*-Formal.sv) into SBY src dir.
     header_files = sorted(formal_dir.glob("layers-*-Formal.sv")) if formal_dir.is_dir() else []
+    staged_names = {src.name for src in staged_formal}
+    header_files = [src for src in header_files if src.name not in staged_names]
     sby_files = list(dict.fromkeys([*all_inputs, *extra_layer_headers, *header_files]))
 
     slang_flags = [
@@ -239,7 +248,7 @@ def run_slang_sby_task(
     yosys_bin = shutil.which("yosys")
     if yosys_bin:
         sby_cmd.extend(["--yosys", yosys_bin])
-    sby_cmd.append(str(sby_path))
+    sby_cmd.append(str(sby_path.resolve()))
 
     solver_bin = engine.split()[-1] if engine.startswith("smtbmc ") else engine.split()[0]
     tools_fp = {

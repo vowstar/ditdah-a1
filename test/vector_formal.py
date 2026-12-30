@@ -825,7 +825,10 @@ endmodule
     ]
     disp_w = sum_w(disp_fields)
     cb_w = widths["commitBuf_tag"]
-    cs_w = widths["commitSlots_0_tag"] + widths["commitSlots_0_fault"]
+    # A slot always receives its own index as tag. Elaboration can
+    # constant-fold the tag while retaining the per-slot fault register.
+    tag_w = widths["commitHeadTag"]
+    cs_w = tag_w + widths["commitSlots_0_fault"]
 
     direct_ctrl = [
         "state", "isBeatStreamReg", "activeLoaded", "faulted", "curStreamClass",
@@ -837,7 +840,7 @@ endmodule
         "fpKindReg", "fpWidReg", "fpNarReg", "fpWideVs2Reg", "fpRdVs1Reg",
         "fpRdVs2Reg", "fpRdVdReg", "fpWrMaskReg", "fpWidenRedReg",
         "fpIsMergeReg", "fpRedPhase", "fpSlidePhase", "fpSlideEdgeReg",
-        "fpSlideSrcOdd", "commitSlotValid", "commitSlotValid_0",
+        "fpSlideSrcIdx", "fpUnitIdleReg", "commitSlotValid", "commitSlotValid_0",
         "commitSlotValid_1", "commitSlotValid_2", "commitSlotValid_3",
         "commitSlotValid_4", "commitSlotValid_5", "commitSlotValid_6",
         "commitHeadTag", "lsuActive", "permActive", "d1Valid", "d1IsVset",
@@ -868,8 +871,11 @@ endmodule
     extra_lines.append(f"  wire [{cb_w - 1}:0] _f_cb = (state == 6'd16) ? {{commitBuf_tag}} : {cb_w}'d0;")
     cs_valids = ["commitSlotValid"] + [f"commitSlotValid_{i}" for i in range(7)]
     for i, cv in enumerate(cs_valids):
+        tag = f"commitSlots_{i}_tag"
+        if tag not in widths:
+            tag = f"{tag_w}'d{i}"
         extra_lines.append(
-            f"  wire [{cs_w - 1}:0] _f_cs_{i} = {cv} ? {{commitSlots_{i}_tag, commitSlots_{i}_fault}} : {cs_w}'d0;"
+            f"  wire [{cs_w - 1}:0] _f_cs_{i} = {cv} ? {{{tag}, commitSlots_{i}_fault}} : {cs_w}'d0;"
         )
 
     ctrl_terms = (
@@ -895,6 +901,9 @@ endmodule
         for i in range(8)
     )
     dom_terms = [
+        # A slide-only stream cannot own a fault-only-first dispatch hold.
+        "!fofPending",
+        "!permAuxPending",
         "!lsuActive",
         "!permActive",
         "!isBeatStreamReg",
@@ -1270,6 +1279,9 @@ module formal_vector_lsu(
   (* anyseq *) reg [7:0] wide_resp_tag;
   (* anyseq *) reg [127:0] pmp_cfg;
   (* anyseq *) reg [479:0] pmp_addr;
+  (* anyseq *) reg [495:0] pmp_napot;
+  (* anyseq *) reg [15:0] pmp_tor;
+  (* anyseq *) reg pmp_active;
   (* anyseq *) reg wide_last;
   (* anyseq *) reg wide_write_beat_ready, pre_read_valid, store_beat_req_ready, store_beat_resp_valid;
   (* anyseq *) reg [{64*lanes-1}:0] pre_read_data, store_beat_resp_bits;
@@ -1305,6 +1317,9 @@ module formal_vector_lsu(
 {lane_ports}
 {native_ports}
     .pmp_config({"pmp_cfg" if native else "128'd0"}), .pmp_address({"pmp_addr" if native else "480'd0"}),
+    .pmp_napotMask({"pmp_napot" if native else "496'd0"}),
+    .pmp_torNonempty({"pmp_tor" if native else "16'd0"}),
+    .pmp_anyActive({"pmp_active" if native else "1'b0"}),
     .translation_request_ready(xlat_req_ready), .translation_request_valid(xlat_req_valid),
     .translation_response_valid(xlat_resp_valid), .tlbInvalidate(1'b0),
     .translation_response_bits_address(xlat_resp_addr),
@@ -1372,7 +1387,10 @@ def make_vector_irq_wrapper(rtl_dir: Path, backend: str) -> str:
     vector = (rtl_dir / "DitDahA1VectorTop.sv").read_text()
     vector_header = module_header(vector, "DitDahA1VectorTop")[0]
     zero = "'0"
+    tag_width = next(width for _, width, name in module_ports(vector, "DitDahA1VectorTop")
+                     if name == "dispatch_bits_tag")
     vector_outputs = {
+        "commit_bits_tag": "pending_tag",
         "idle": "!in_flight",
         "dispatch_ready": "!in_flight && !flush && ready",
         "commit_valid": "in_flight && (respond || stalled)",
@@ -1400,6 +1418,7 @@ def make_vector_irq_wrapper(rtl_dir: Path, backend: str) -> str:
 {vector_header}
   (* anyseq *) reg ready, respond, fault;
   reg in_flight, stalled, stalled_fault;
+  reg {tag_width} pending_tag;
 {vector_assigns}
 
   // One accepted dispatch owns the unit until completion is accepted or flushed.
@@ -1409,7 +1428,10 @@ def make_vector_irq_wrapper(rtl_dir: Path, backend: str) -> str:
       stalled <= 1'b0;
       stalled_fault <= 1'b0;
     end else begin
-      if (dispatch_valid && dispatch_ready) in_flight <= 1'b1;
+      if (dispatch_valid && dispatch_ready) begin
+        in_flight <= 1'b1;
+        pending_tag <= dispatch_bits_tag;
+      end
       if (commit_valid && commit_ready) in_flight <= 1'b0;
       stalled <= commit_valid && !commit_ready;
       stalled_fault <= commit_bits_fault;
@@ -1471,6 +1493,11 @@ def prepare_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[tuple[s
     backend = backend_sv.read_text()
     take_irq = re.search(r"\b(takeInterrupt(?:_layerCapture)?)\s*=\s*([^;]+);", backend)
     assert take_irq is not None, "Missing takeInterrupt assignment in DitDahA1Backend.sv"
+    # Some configurations factor the shared entry condition out of takeInterrupt.
+    shared = re.search(r"\b(takeAnyInterrupt(?:_layerCapture)?)\b", take_irq[2])
+    if shared:
+        take_irq = re.search(rf"\b({shared[1]})\s*=\s*([^;]+);", backend)
+        assert take_irq is not None, "Missing shared interrupt entry condition"
     interrupt_eligible = "interruptEligible" if re.search(r"\binterruptEligible\b", backend) else "_csr_interruptPending"
     redirect_sig = "redirect_layerCapture" if re.search(r"\bredirect_layerCapture\b", backend) else "redirect_0"
     commit_valid_sig = (
@@ -1494,11 +1521,13 @@ def prepare_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[tuple[s
   wire vector_retired = {commit_valid_sig} && commitPackets_0_vector && !commitPackets_0_instruction_fault;
   reg vec_mutated_unretired;
   reg irq_waiting, irq_after_retire;
+  reg [2:0] drain_cycles;
   always @(posedge clock) begin
     if (reset) begin
       vec_mutated_unretired <= 1'b0;
       irq_waiting <= 1'b0;
       irq_after_retire <= 1'b0;
+      drain_cycles <= 0;
     end else begin
       if (vector_retired) vec_mutated_unretired <= 1'b0;
       if (commitConsume && !{commit_fault_sig}) begin
@@ -1509,6 +1538,18 @@ def prepare_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[tuple[s
         no_vector_flush: assert(!{take_irq[1]} && !{redirect_sig});
       end
 
+      // Bound backend delay only. The abstract unit can take arbitrary time
+      // before responding. Once ready, a blocked response keeps counting.
+      if ({interrupt_eligible}) begin
+        stop_dispatch: assert(!{disp_valid_sig} && !vecEnqueue);
+        retire_with_irq: cover(commitConsume && !{commit_fault_sig});
+      end
+      if (!{interrupt_eligible} || {redirect_sig} || (!_vector_idle && !_vector_commit_valid))
+        drain_cycles <= 0;
+      else begin
+        bounded_drain: assert(drain_cycles < 6);
+        drain_cycles <= drain_cycles + 1'b1;
+      end
       irq_waiting <= vec_mutated_unretired && {interrupt_eligible} && !vector_retired;
       irq_after_retire <= irq_waiting && vector_retired && {interrupt_eligible} && !{redirect_sig};
       irq_after_clean_retire: cover(irq_after_retire && !vec_mutated_unretired && {take_irq[1]});
@@ -1539,8 +1580,8 @@ def prepare_vector_interrupt_retire(rtl_dir: Path, output: Path) -> list[tuple[s
     depth = 20
     # Firtool can inline vecInPipe and use stage counts directly for single issue.
     guard = re.search(
-        r"\s*&\s*~(?:vecInPipe\b|\(result(?:Valid|Count)\s*&\s*resultPackets_0_vector"
-        r"\s*\|\s*memory(?:Valid|Count)\s*&\s*memoryPackets_0_vector"
+        r"\s*&\s*~(?:vecInPipe\b|\((?:result(?:Valid|Count)\s*&\s*resultPackets_0_vector\s*\|\s*)?"
+        r"memory(?:Valid|Count)\s*&\s*memoryPackets_0_vector"
         r"(?:\s*\|\s*\w+\s*&\s*extraPackets_0_vector)?"
         r"\s*\|\s*commit(?:Valid|Count)\s*&\s*commitPackets_0_vector\s*\))",
         take_irq[2],
@@ -1761,6 +1802,7 @@ endmodule
   input vrfWrite_0_req_ready, output vrfWrite_0_req_valid, output [5:0] vrfWrite_0_req_bits_addr,
   output [63:0] vrfWrite_0_req_bits_data, output [7:0] vrfWrite_0_req_bits_byteMask,
   input [127:0] pmp_config, input [479:0] pmp_address,
+  input [495:0] pmp_napotMask, input [15:0] pmp_torNonempty, input pmp_anyActive,
   input translation_request_ready, output translation_request_valid,
   output [63:0] translation_request_bits_address, output [1:0] translation_request_bits_privilege,
   output translation_request_bits_fetch, translation_request_bits_write, translation_request_bits_atomic,
@@ -1919,7 +1961,10 @@ endmodule
         add_task("lsu_prove", partial(run_sby, args.output, "lsu_prove", "formal_vector_lsu", "prove", 8, lsu_svs, lsu_wrap))
         add_task("lsu_cover", partial(run_sby, args.output, "lsu_cover", "formal_vector_lsu", "cover", 15, lsu_svs, lsu_wrap))
         cfg = json.loads((args.rtl_128 / "ditdah_a1_config.json").read_text())["parameters"]
+        # Pair the writeback data cache with a registered fetch path.
+        # Uncached fetch feeds the probe set back through the data response.
         cfg.update(vectorVlen=512, vectorDlen=512, vectorMemBits=512, axiDataBits=512,
+                   iCacheBytes=8192,
                    hartCount=1, issueWidth=3, dCacheBytes=8192, dCacheWays=2, dCacheWriteback=True,
                    dCacheRefillBytes=64, loadQueueEntries=2, fabricReadSlots=2)
         cfg_path = args.output / "native_config.json"
@@ -1950,13 +1995,17 @@ endmodule
             mut_block, n_sub = re.subn(r"\s*&\s*wideMem_response_ready(?:_\d+)?\b", "", m_fb.group(0), count=1)
             assert n_sub == 1, f"wideMem_response_ready not found in: {m_fb.group(0)}"
             mut.write_text(txt.replace(m_fb.group(0), mut_block, 1))
-            return run_sby(args.output, "native_lsu_neg_bypass", "formal_vector_lsu", "bmc", 16,
+            return run_sby(args.output, "native_lsu_neg_bypass", "formal_vector_lsu", "bmc", 24,
                            [mut, wide_rtl / "DitDahA1Pmp.sv"], native_lsu_wrap, expect_pass=False)
 
         add_task("native_lsu_neg_bypass", run_native_lsu_neg_bypass, parents=("native_rtl_build",))
 
-        def make_vtop_stubs() -> list[Path]:
-            stub_dir = args.output / "vtop_ctrl_stubs"
+        def make_vtop_stubs(tag: str, design: str) -> tuple[list[Path], str]:
+            # Give each instance independent primary inputs. An undriven
+            # register can lower to X, allowing inconsistent values at
+            # different consumers of the very same ready or valid signal.
+            stub_dir = args.output / "vtop_ctrl_stubs" / tag
+            ports = []
             stub_dir.mkdir(parents=True, exist_ok=True)
             stubs: list[Path] = []
             for mod in ("DitDahA1VectorInt", "DitDahA1VectorFp", "DitDahA1VectorPerm", "DitDahA1VectorLsu", "DitDahA1VectorVrf"):
@@ -1969,23 +2018,43 @@ endmodule
                     for direction, width, name in module_ports(src_p.read_text(), mod)
                     if direction == "output"
                 ]
-                body = "\n".join(
-                    f"  (* anyseq *) reg {width} __any_{name}; assign {name} = __any_{name};"
-                    for width, name in outs
-                )
+                offset = 0
+                lines = []
+                for width, name in outs:
+                    bits = int(width[1:-3]) + 1 if width else 1
+                    if name == "resp_bits_tag" and mod in ("DitDahA1VectorPerm", "DitDahA1VectorLsu"):
+                        # These engines have one active request. Completion
+                        # must return its accepted tag, including after stalls.
+                        lines.extend([
+                            f"  reg {width} saved_tag;",
+                            "  always @(posedge clock) if (req_valid && req_ready) saved_tag <= req_bits_tag;",
+                            "  assign resp_bits_tag = saved_tag;",
+                        ])
+                        continue
+                    lines.append(f"  assign {name} = symbolic[{offset} +: {bits}];")
+                    offset += bits
+                body = "\n".join(lines)
+                hdr = hdr[:-2] + f", input [{offset - 1}:0] symbolic);"
+                instances = re.findall(rf"^  {mod} (\w+) \(", design, re.M)
+                assert instances, mod
+                for inst in instances:
+                    ports.append(f"input [{offset - 1}:0] symbolic_{inst}")
+                    marker = f"  {mod} {inst} ("
+                    design = design.replace(marker, marker + f"\n    .symbolic(symbolic_{inst}),", 1)
                 out_p = stub_dir / f"{mod}.sv"
                 out_p.write_text(f"{hdr}\n{body}\nendmodule\n")
                 stubs.append(out_p)
-            return stubs
+            header = module_header(design, "DitDahA1VectorTop").group(0)
+            extended = header[:-2] + ",\n  " + ",\n  ".join(ports) + "\n);"
+            return stubs, design.replace(header, extended, 1)
 
         def run_vtop_ctrl(tag: str, mut_fn: Any = None, expect_pass: bool = True, depth: int = 8) -> dict[str, Any]:
-            stubs = make_vtop_stubs()
             design = (wide_rtl / "DitDahA1VectorTop.sv").read_text()
-            mut_map: dict[str, str] = {}
             if mut_fn is not None:
                 mutated = mut_fn(design)
                 assert mutated != design, f"Mutation {tag} had no effect"
-                mut_map["DitDahA1VectorTop.sv"] = mutated
+                design = mutated
+            stubs, design = make_vtop_stubs(tag, design)
             res = run_slang_sby_task(
                 work_dir=args.output / "vtop_ctrl_slang",
                 rtl_dir=wide_rtl,
@@ -1996,7 +2065,7 @@ endmodule
                 expect_pass=expect_pass,
                 top_only=True,
                 rtl_files_override=[wide_rtl / "DitDahA1VectorTop.sv", *stubs],
-                mutated_files=mut_map,
+                mutated_files={"DitDahA1VectorTop.sv": design},
             )
             return {
                 "task": tag,
@@ -2049,7 +2118,30 @@ endmodule
 
         def run_native_unit(unit: str, leaf_glob: str | None, mode: str) -> dict[str, Any]:
             leaves = sorted(wide_rtl.glob(leaf_glob)) if leaf_glob else []
+            instrumented = {}
+            if unit == "DitDahA1DataCache":
+                # Strengthen induction with proved invariants. In this
+                # two-MSHR configuration only reads can be parked, and
+                # a stalled offer must have a live owner across a swap.
+                invariants = """
+  always @(posedge clock) begin
+    if (!reset && parkedValid) begin
+      cache_parked_read: assert(!parked_request_write);
+      cache_parallel_read: assert(!request_write && !acquiring);
+      cache_busy: assert(state != 0);
+    end
+    if (!reset && offered) begin
+      cache_offer_owner: assert((parkedValid && offerTag == parked_request_tag && !parked_draining)
+         || (offerTag == request_tag && state == 3));
+    end
+  end
+"""
+                source = wide_rtl / f"{unit}.sv"
+                design = source.read_text()
+                assert design.count("endmodule") == 1
+                instrumented[source.name] = design.replace("endmodule", invariants + "endmodule")
             res = run_slang_sby_task(
+                mutated_files=instrumented,
                 work_dir=args.output / "native_unit_slang",
                 rtl_dir=wide_rtl,
                 top=unit,

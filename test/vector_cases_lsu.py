@@ -1003,7 +1003,7 @@ static RunResult run_op(bool enable_wide, const LsuOp& op, const std::vector<uin
 
     // Configure PMP: either allow all, or deny 0x80000110..0x80000117 inside a 32B-aligned block!
     for (int i = 0; i < 4; i++) dut.pmp_config[i] = 0;
-    for (int i = 0; i < 16; i++) dut.pmp_address[i] = 0;
+    for (int i = 0; i < 15; i++) dut.pmp_address[i] = 0;
     if (op.pmp_deny_mid) {
         // Entry 0: NAPOT 8-byte deny at 0x80000110 (base=0x80000110, size=8 => addr=(base>>2)|0)
         // NAPOT size 8 => bit 0 = 0? No: NAPOT mask=(a ^ (a+1))<<2 | 3. For a=...0 (even), size=8!
@@ -1210,6 +1210,7 @@ static RunResult run_op(bool enable_wide, const LsuOp& op, const std::vector<uin
 }
 
 int main(int argc, char** argv) {
+    Verilated::defaultContextp()->threads(1);
     Verilated::commandArgs(argc, argv);
     std::vector<uint8_t> init_ram(RAM_SIZE, 0);
     for (size_t i = 0; i < RAM_SIZE; i++) init_ram[i] = uint8_t((i * 29 + 3) & 0xffu);
@@ -1457,6 +1458,18 @@ def run_standalone_wide_equiv(rtl_dir: Path, work_dir: Path, build_jobs: int = 4
 {chr(10).join(lane_wires)}
   wire [511:0] v0Full;
 
+  // Supply the decoded protection state normally provided by the CSR unit.
+  wire [495:0] napot_mask;
+  wire [15:0] tor_nonempty, pmp_active;
+  for (genvar i = 0; i < 16; i++) begin : pmp_decode
+    wire [30:0] point = {{1'b0, pmp_address[30*i +: 30]}};
+    assign napot_mask[31*i +: 31] = pmp_config[8*i+3] ?
+        ~(point ^ (point + 31'd1)) : 31'h7fffffff;
+    if (i == 0) assign tor_nonempty[i] = |point;
+    else assign tor_nonempty[i] = point > pmp_address[30*(i-1) +: 30];
+    assign pmp_active[i] = |pmp_config[8*i+3 +: 3];
+  end
+
   DitDahA1VectorVrf vrf (
     .clock(clock),
     .reset(reset),
@@ -1505,6 +1518,9 @@ def run_standalone_wide_equiv(rtl_dir: Path, work_dir: Path, build_jobs: int = 4
 {",\n".join(lsu_conns)},
     .pmp_config(pmp_config),
     .pmp_address(pmp_address),
+    .pmp_napotMask(napot_mask),
+    .pmp_torNonempty(tor_nonempty),
+    .pmp_anyActive(|pmp_active),
     .wideMem_request_valid(wideMem_request_valid),
     .wideMem_request_ready(wideMem_request_ready),
     .wideMem_request_bits_address(wideMem_request_bits_address),
@@ -2400,6 +2416,136 @@ def lint_rtl_dir(rtl_dir: Path, top: str = "DitDahA1") -> float:
     return sec
 
 
+def native_row_program() -> str:
+    """Check masked shifted loads, restart and both halves of split stores."""
+    text = r"""
+.option norvc
+.section .text.init
+.globl _start
+_start:
+    li t0, 0x200
+    csrs mstatus, t0
+    la t0, fail
+    csrw mtvec, t0
+"""
+    for size, scalar in [(1, "lbu"), (2, "lhu"), (4, "lwu"), (8, "ld")]:
+        bits = size * 8
+        sentinel = int("55" * size, 16)
+        value = int("11" * size, 16)
+        text += f"""
+    li s0, 0
+1:  la a0, source
+    la a1, target
+    add a0, a0, s0
+    add a1, a1, s0
+    vsetvli a2, zero, e{bits}, m2, tu, mu
+    vid.v v8
+    vse{bits}.v v8, (a1)
+    vle{bits}.v v4, (a1)
+    vadd.vi v6, v4, 3
+    vse{bits}.v v6, (a1)
+    mv t0, a1
+    li t1, 0
+4:  {scalar} t2, 0(t0)
+    addi t3, t1, 3
+    bne t2, t3, fail
+    addi t0, t0, {size}
+    addi t1, t1, 1
+    bne t1, a2, 4b
+    li t0, {sentinel}
+    vmv.v.x v4, t0
+    vse{bits}.v v4, (a1)
+    vand.vi v8, v8, 1
+    vmseq.vi v0, v8, 0
+    vle{bits}.v v4, (a0), v0.t
+    vadd.vi v6, v4, 3
+    vse{bits}.v v6, (a1), v0.t
+    mv t0, a1
+    li t1, 0
+2:  {scalar} t2, 0(t0)
+    li t3, {value + 3}
+    bne t2, t3, fail
+    {scalar} t2, {size}(t0)
+    li t3, {sentinel}
+    bne t2, t3, fail
+    addi t0, t0, {2 * size}
+    addi t1, t1, 2
+    bne t1, a2, 2b
+    vle{bits}ff.v v4, (a0)
+    csrr t0, vl
+    bne t0, a2, fail
+    vadd.vi v6, v4, 5
+    li t0, {16 // size}
+    csrw vstart, t0
+    vse{bits}.v v6, (a1)
+    csrr t0, vstart
+    bnez t0, fail
+    {scalar} t2, 0(a1)
+    li t3, {value + 3}
+    bne t2, t3, fail
+    {scalar} t2, 16(a1)
+    li t3, {value + 5}
+    bne t2, t3, fail
+    {scalar} t2, {32 - size}(a1)
+    bne t2, t3, fail
+    addi s0, s0, {size}
+    li t0, 32
+    bne s0, t0, 1b
+"""
+    return text + r"""
+    li a0, 1
+    j finish
+fail:
+    li a0, 3
+finish:
+    la t0, tohost
+    sd a0, 0(t0)
+3:  j 3b
+.data
+.balign 4096
+.space 4080
+source:
+    .fill 64, 1, 0x11
+.balign 4096
+.space 4080
+target:
+    .space 64
+"""
+
+
+def verify_native_rows(base_config: Path, work: Path, build_jobs: int) -> dict[str, Any]:
+    work.mkdir(parents=True, exist_ok=True)
+    base = json.loads(base_config.read_text())
+    cfg = base.get("parameters", base)
+    # Keep the completion word outside the writeback cache.
+    ram = dict(readable=True, writable=True, executable=True, device=False,
+               atomic=True, dataCacheable=True)
+    cfg.update(
+        axiDataBits=128, issueWidth=3, localInterruptBase=None,
+        enableVector=True, vectorVlen=128, vectorDlen=128, vectorMemBits=128,
+        vectorQueueEntries=8, floatingPointBits=64, enableMisaligned=True,
+        iCacheBytes=8192, dCacheBytes=32768, dCacheWriteback=True, dCacheWriteAllocate=True,
+        memoryRegions=[
+            dict(ram, base=str(vd.RAM_BASE), size="4096"),
+            dict(base=str(vd.TOHOST_ADDR), size="4096", readable=True, writable=True,
+                 executable=False, device=True, atomic=False, dataCacheable=False),
+            dict(ram, base=str(vd.TOHOST_ADDR + 4096), size=str(vd.RAM_SIZE - 8192)),
+        ],
+    )
+    config = work / "config.json"
+    config.write_text(json.dumps(cfg, indent=2) + "\n")
+    rtl = work / "rtl"
+    vd.run_cmd(["build-ditdah-a1", "--trace", "--config", str(config), "--output", str(rtl)], timeout=300)
+    sim, _ = vd.compile_dut_sim(rtl, work / "sim", build_jobs)
+    _, image = vd.assemble_elf(native_row_program(), work / "elf")
+    events = vd.run_dut_trace(sim, image, work / "trace.jsonl", max_cycles=400000)
+    assert events and not any(e["trap"] for e in events)
+    result = {"commits": len(events), "element_bits": [8, 16, 32, 64], "offset_cases": 60}
+    (work / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"NATIVE_ROWS_PASS commits={len(events)} offset_cases=60")
+    return result
+
+
 def main() -> None:
     t_total = monotonic()
     parser = argparse.ArgumentParser()
@@ -2409,12 +2555,17 @@ def main() -> None:
     parser.add_argument("--skip-sail", action="store_true")
     parser.add_argument("--skip-2048", action="store_true")
     parser.add_argument("--skip-wide", action="store_true")
+    parser.add_argument("--only-native-rows", action="store_true")
     parser.add_argument("--only-vstart-megapage", action="store_true")
     parser.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args()
 
     workers = _resolve_jobs(args.jobs)
     build_jobs = min(4, workers)
+
+    if args.only_native_rows:
+        verify_native_rows(args.base_config, args.output, build_jobs)
+        return
 
     if args.only_vstart_megapage:
         rtl_root = args.rtl_root or (args.output / "rtl")
@@ -2565,6 +2716,7 @@ def main() -> None:
         summary["lint_2048_seconds"] = lint_sec
     if wide_summary is not None:
         summary["wide_equiv"] = wide_summary
+        summary["native_rows"] = verify_native_rows(args.base_config, args.output / "native_rows", build_jobs)
     summary["vstart_megapage"] = run_vstart_megapage_regression(
         rtl_root, args.base_config, args.output / "vstart_megapage", build_jobs, not args.skip_sail,
     )

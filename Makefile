@@ -643,6 +643,7 @@ endif
 
 VECTOR_IRQ_OUTPUT ?= result/vector-irq
 verify-vector-irq:
+	python3 test/vector_diff.py --irq-loop --output $(VECTOR_IRQ_OUTPUT)/loop
 	python3 test/vector_rva23_profile.py --only-timer-irq --output $(VECTOR_RVA23_OUTPUT)
 	python3 test/vector_formal.py --only vector-irq --output $(VECTOR_IRQ_OUTPUT)/formal
 

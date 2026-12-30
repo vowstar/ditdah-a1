@@ -2118,7 +2118,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       robScalarCanEnqueue, robScalarEnqueue, isVsetDirect, vsetVal, robDests) =
       DitDahA1BackendHelpers.connectVector(parameter, vector, vp,
         csr, execute, execution, issuedValid, issuedCount, execCountRaw, issuedPacket, isVector, retryStore,
-        resultValid, memoryValid, commitValid, commitPacket, commitSafeScalar, retired, extraValid,
+        resultValid, memoryValid, memorySafeScalar, commitValid, commitPacket, commitSafeScalar, retired, extraValid,
         redirect, lateRedirect, interruptEligible, stepping, debugging, triggersActive)
     robScalarCanEnqueueWire := robScalarCanEnqueue
     val lane0Mispred = executed & lane0MispredRaw
@@ -2174,7 +2174,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     // Back-to-back vector ops with stable VL and vstart stream into the vector queue.
     val (vectorOverlap, vecBlockScalar) = DitDahA1BackendHelpers.computeVectorOverlap(parameter, decodedPackets(0), csr, vp,
       issuedValid, issuedCount, issuedPacket, isVector, execution(0), execDirectCommit, earlyRedirect,
-      vecEnqueue, robScalarEnqueue, vecCanPipeAfter, vecCommitConsume, vecCommitResults(0),
+      vecEnqueue, robScalarEnqueue, vecCanPipeAfter, vecCommitConsume, vecCommitCount, vecCommitResults(0),
       resultValid, memoryValid, memorySafeScalar, extraValid, commitValid, commitPacket, commitSafeScalar, retired,
       interruptEligible, stepping, debugging)
     val allowSerialOverlap = (independentFma | vectorOverlap) & sbEmpty & lmbEmpty

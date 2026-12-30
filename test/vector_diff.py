@@ -806,6 +806,7 @@ struct SlotRec {{
 
 int main(int argc, char** argv) {{
     Verilated::commandArgs(argc, argv);
+    Verilated::defaultContextp()->threads(1);
     if (argc < 4) {{
         std::fprintf(stderr, "Usage: %s <image.bin> <max_cycles> <trace.jsonl>\\n", argv[0]);
         return 2;
@@ -874,6 +875,10 @@ int main(int argc, char** argv) {{
     uint32_t wr_id = 0, wr_beat = 0, b_id = 0;
     uint64_t timer_cnt = 0;
     bool timer_irq = false;
+    uint64_t loop_pc = argc >= 7 ? std::strtoull(argv[5], nullptr, 0) : 0;
+    unsigned irq_count = argc >= 7 ? std::strtoul(argv[6], nullptr, 0) : 0;
+    unsigned delivered = 0;
+    uint64_t assert_at = UINT64_MAX;
     uint64_t tohost_val = 0;
     bool tohost_written = false;
     int drain_after_tohost = -1;
@@ -885,7 +890,10 @@ int main(int argc, char** argv) {{
                 timer_cnt = 0;
             }}
         }}
-        dut.interrupts_0_timer = timer_irq ? 1 : 0;
+        bool pending = cyc >= assert_at;
+        dut.interrupts_0_software = pending && delivered % 3 == 0;
+        dut.interrupts_0_timer = timer_irq || (pending && delivered % 3 == 1);
+        dut.interrupts_0_external = pending && delivered % 3 == 2;
         dut.axi_ar_ready = !rd_pending;
         dut.axi_r_valid = rd_pending;
         if (rd_pending) {{
@@ -979,6 +987,13 @@ int main(int argc, char** argv) {{
             for (size_t idx = 0; idx < retired.size(); idx++) {{
                 const auto& r = retired[idx];
                 bool mem_here = (idx == mem_slot);
+                if (irq_count && r.trap) {{
+                    if (!pending) return 3;
+                    delivered++;
+                }} else if (delivered < irq_count && r.pc == loop_pc && assert_at == UINT64_MAX) {{
+                    // Sweep the load, arithmetic, store and loop back edge.
+                    assert_at = cyc + 1 + (delivered * 7) % 32;
+                }}
                 std::fprintf(
                     tf,
                     "{{\\"order\\":%llu,\\"pc\\":%llu,\\"insn\\":%u,\\"priv\\":%u,\\"trap\\":%s,\\"cause\\":%llu,\\"tval\\":%llu,"
@@ -1011,7 +1026,12 @@ int main(int argc, char** argv) {{
                     dirty_vregs = 0;
                 }}
                 if (r.trap) dirty_vregs = 0;
-                std::fprintf(tf, "}},\\"mem\\":[");
+                std::fputs("}},", tf);
+                if (irq_count && r.trap) {{
+                    std::fprintf(tf, "\\"irq_latency\\":%llu,", (unsigned long long)(cyc - assert_at));
+                    assert_at = UINT64_MAX;
+                }}
+                std::fputs("\\"mem\\":[", tf);
                 if (mem_here) {{
                     for (size_t m = 0; m < pending_mem.size(); m++) {{
                         if (m) std::fputc(',', tf);
@@ -1670,6 +1690,133 @@ def verify_asm_case(
     return stats
 
 
+IRQ_LOOP_ASM = r"""
+.option norvc
+.section .text.init
+.globl _start, loop, handler, output, samples
+_start:
+    la t0, handler
+    csrw mtvec, t0
+    li t0, (1 << 9)
+    csrs mstatus, t0
+    vsetivli zero, 2, e64, m1, tu, mu
+    vmv.v.i v1, 0
+    vmv.v.i v2, 0
+    la a0, input
+    la a1, output
+    la a2, samples
+    li a3, 512
+    li t0, (1 << 3) | (1 << 7) | (1 << 11)
+    csrw mie, t0
+    csrsi mstatus, 8
+loop:
+    vsetivli zero, 2, e64, m1, tu, mu
+    vle64.v v1, (a0)
+    vadd.vi v2, v1, 3
+    vse64.v v2, (a1)
+    addi a0, a0, 16
+    addi a1, a1, 16
+    addi a3, a3, -1
+    bnez a3, loop
+    csrci mstatus, 8
+    li t0, 1
+    la t1, tohost
+    sd t0, 0(t1)
+1:  j 1b
+handler:
+    csrr t2, mepc
+    csrr t3, vstart
+    vse64.v v1, (a2)
+    addi a2, a2, 16
+    vse64.v v2, (a2)
+    addi a2, a2, 16
+    mret
+
+.section .data
+.balign 64
+input:
+    .set i, 1
+    .rept 512
+    .dword i, 4096 + i
+    .set i, i + 1
+    .endr
+output:
+    .zero 8192
+samples:
+    .zero 4096
+"""
+
+
+def verify_irq_loop(base_config: Path, work: Path, build_jobs: int) -> None:
+    """Hold each interrupt until taken and sample real VRF contents in the handler."""
+    work.mkdir(parents=True, exist_ok=True)
+    base = json.loads(base_config.read_text())
+    cfg = base.get("parameters", base)
+    cfg.update(localInterruptBase=None, issueWidth=3, iCacheBytes=8192,
+               enableBranchPrediction=True, branchPredictorEntries=16,
+               enableVector=True, vectorVlen=128, vectorDlen=128, vectorMemBits=64,
+               vectorQueueEntries=8, floatingPointBits=64, enableInterrupts=True)
+    config = work / "config.json"
+    config.write_text(json.dumps(cfg, indent=2) + "\n")
+    rtl = work / "rtl"
+    run_cmd(["build-ditdah-a1", "--trace", "--config", str(config), "--output", str(rtl)], timeout=300)
+    sim, _ = compile_dut_sim(rtl, work / "sim", build_jobs)
+    elf, image = assemble_elf(IRQ_LOOP_ASM, work, "irq_loop")
+    with elf.open("rb") as f:
+        symbols = ELFFile(f).get_section_by_name(".symtab")
+        loop, handler, output, samples = [
+            symbols.get_symbol_by_name(name)[0]["st_value"]
+            for name in ("loop", "handler", "output", "samples")
+        ]
+    trace = work / "irq_loop.jsonl"
+    count = 96
+    run_cmd([str(sim), str(image), "200000", str(trace), "0", str(loop), str(count)])
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    latencies = []
+    # Predict the next unretired PC independently, including each loop back edge.
+    steps = 0
+    v1 = v2 = (0, 0)
+    expected = []
+    for idx, event in enumerate(events):
+        pc = event["pc"]
+        if event["trap"]:
+            cause = (3, 7, 11)[len(latencies) % 3]
+            assert event["cause"] == (1 << 63) | cause, event
+            assert event["vl"] == 2 and event["vtype"] == 0x18 and event["vs"] == 3, event
+            assert event["vstart"] == event["vxsat"] == 0, event
+            assert 0 < steps < 512 * 8 and pc == loop + 4 * (steps % 8), (steps, event)
+            service = events[idx + 1:idx + 8]
+            assert [e["pc"] for e in service] == list(range(handler, handler + 28, 4)), service
+            assert service[0]["rd_val"] == pc and service[1]["rd_val"] == 0, service
+            assert events[idx + 8]["pc"] == pc, (pc, events[idx + 8])
+            # Maximum on this deterministic RAM model with the original queue.
+            assert event["irq_latency"] <= 164, event
+            addr = samples + 32 * len(latencies)
+            expected.extend((addr + i * 8, word) for i, word in enumerate(v1 + v2))
+            latencies.append(event["irq_latency"])
+        elif loop <= pc < loop + 32:
+            iteration, op = divmod(steps, 8)
+            assert pc == loop + 4 * op, (steps, event)
+            if op == 1:
+                v1 = (iteration + 1, iteration + 4097)
+            elif op == 2:
+                v2 = tuple(word + 3 for word in v1)
+            elif op == 3:
+                addr = output + iteration * 16
+                expected.extend((addr + i * 8, word) for i, word in enumerate(v2))
+            steps += 1
+    assert steps == 512 * 8 and len(latencies) == count, (steps, latencies)
+    writes = [(t["a"], t["m"], t["d"]) for e in events for t in e["mem"]
+              if t["w"] and t["a"] != TOHOST_ADDR]
+    assert len(writes) == len(expected), (len(writes), len(expected))
+    for index, (actual, (addr, value)) in enumerate(zip(writes, expected)):
+        assert actual == (addr, 0xff, value), (index, actual, addr, value)
+    result = {"interrupts": count, "cycles": latencies, "max_cycles": max(latencies),
+              "checked_store_beats": len(writes)}
+    (work / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"IRQ_LOOP_PASS interrupts={count} max_latency={max(latencies)} stores={len(writes)}")
+
+
 def main() -> None:
     t_total = monotonic()
     parser = argparse.ArgumentParser()
@@ -1678,7 +1825,11 @@ def main() -> None:
     parser.add_argument("--base-config", type=Path, default=Path("software/platform.json"))
     parser.add_argument("--skip-sail", action="store_true")
     parser.add_argument("--jobs", type=int, default=None)
+    parser.add_argument("--irq-loop", action="store_true")
     args = parser.parse_args()
+    if args.irq_loop:
+        verify_irq_loop(args.base_config, args.output, resolve_jobs(args.jobs))
+        return
 
     workers = resolve_jobs(args.jobs)
     build_jobs = min(4, workers)

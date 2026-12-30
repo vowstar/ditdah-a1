@@ -1215,17 +1215,24 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val d1FpCont = (d1FpOp <= VectorFpOp.Mul.U(6)) |
       ((d1FpOp >= VectorFpOp.Macc.U(6)) & (d1FpOp <= VectorFpOp.Nmsub.U(6)))
 
-    // Fast unit-stride load/store beat shape (matches LSU fastLaunch burst shape)
-    val d1LsuAlZ = (d1LsuDataEew === 0.U(2)).?(d1E0Z, (d1LsuDataEew === 1.U(2)).?(d1E1Z, (d1LsuDataEew === 2.U(2)).?(d1E2Z, d1E3Z)))
+    // Native, non-burst rows use the same per-beat dependency tracking
+    // as bursts. The row width sets both alignment and the beat count.
+    val nativeRows = parameter.hasNativeVectorMemory && !parameter.vectorReadBursts &&
+      parameter.vectorDlen == parameter.vectorMemBits && parameter.vectorDlen == parameter.vectorVlen
+    val rowShift = if nativeRows then Integer.numberOfTrailingZeros(parameter.vectorMemBytes) else 6
+    def rowAligned(eew: Int): Referable[Bool] =
+      val shift = rowShift - eew
+      d1VlB.bits(shift - 1, 0) === 0.B(shift)
+    val d1LsuAlZ = (d1LsuDataEew === 0.U(2)).?(rowAligned(0), (d1LsuDataEew === 1.U(2)).?(rowAligned(1), (d1LsuDataEew === 2.U(2)).?(rowAligned(2), rowAligned(3))))
     def d1VlSlice(sh: Int): Referable[UInt] =
       val rem = vlBits - sh
       if rem >= 4 then d1VlB.bits(sh + 3, sh).asUInt else (0.B(4 - rem) ## d1VlB.bits(vlBits - 1, sh)).asUInt
     def d1VlHiZ(sh: Int): Referable[Bool] =
       if vlBits > sh + 4 then d1VlB.bits(vlBits - 1, sh + 4) === 0.B(vlBits - sh - 4) else true.B
-    val d1LsuB4 = (d1LsuDataEew === 0.U(2)).?(d1VlSlice(6),
-      (d1LsuDataEew === 1.U(2)).?(d1VlSlice(5), (d1LsuDataEew === 2.U(2)).?(d1VlSlice(4), d1VlSlice(3))))
-    val d1LsuHiOk = (d1LsuDataEew === 0.U(2)).?(d1VlHiZ(6),
-      (d1LsuDataEew === 1.U(2)).?(d1VlHiZ(5), (d1LsuDataEew === 2.U(2)).?(d1VlHiZ(4), d1VlHiZ(3))))
+    val d1LsuB4 = (d1LsuDataEew === 0.U(2)).?(d1VlSlice(rowShift - 0),
+      (d1LsuDataEew === 1.U(2)).?(d1VlSlice(rowShift - 1), (d1LsuDataEew === 2.U(2)).?(d1VlSlice(rowShift - 2), d1VlSlice(rowShift - 3))))
+    val d1LsuHiOk = (d1LsuDataEew === 0.U(2)).?(d1VlHiZ(rowShift - 0),
+      (d1LsuDataEew === 1.U(2)).?(d1VlHiZ(rowShift - 1), (d1LsuDataEew === 2.U(2)).?(d1VlHiZ(rowShift - 2), d1VlHiZ(rowShift - 3))))
     val d1LsuB4Lo = d1LsuB4.asBits.bits(2, 0).asUInt
     val d1LsuB4Hi = d1LsuB4.asBits.bit(3)
     val d1LsuBeatsOk = d1LsuAlZ & d1LsuHiOk & d1LsuB4Hi.?(d1LsuB4Lo === 0.U(3), d1LsuB4Lo =/= 0.U(3))
@@ -1233,11 +1240,11 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val d1LsuFitsPg = (d1Disp.scalar1.asBits.bits(11, 9) =/= 7.B(3)) |
       (((0.B(1) ## d1Disp.scalar1.asBits.bits(8, 6)).asUInt + (0.B(1) ## d1LsuLen3.asBits).asUInt) < 8.U(4))
     val fast512Burst = parameter.vectorReadBursts && parameter.vectorMemBits == 512 && parameter.vectorDlen == 512
-    val d1FastUnitOk = fast512Burst.B & (nextEngine === EngLsu.U(3)) & !noBody &
+    val d1FastUnitOk = (fast512Burst || nativeRows).B & (nextEngine === EngLsu.U(3)) & !noBody &
       d1LsuIsUnitNorm & (d1LsuNf === 0.U(3)) & !d1LsuMasked & d1VstartZero & !d1Disp.pointerMask.getOrElse(false.B) &
-      (d1Disp.scalar1.asBits.bits(5, 0) === 0.B(6)) & d1LsuBeatsOk
+      (d1Disp.scalar1.asBits.bits(rowShift - 1, 0) === 0.B(rowShift)) & d1LsuBeatsOk
     val d1IsFastUnitLoad = d1FastUnitOk & !d1LsuIsStore & !d1LsuFof
-    val d1IsFastUnitStore = d1FastUnitOk & d1LsuIsStore
+    val d1IsFastUnitStore = fast512Burst.B & d1FastUnitOk & d1LsuIsStore
     val d1LsuLastBeat = if groupBeatBits > 3 then (0.B(groupBeatBits - 3) ## d1LsuLen3.asBits).asUInt
       else d1LsuLen3.asBits.bits(groupBeatBits - 1, 0).asUInt
 
@@ -2176,7 +2183,14 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     val storeBeat0Busy = muxTreeBool(headVdBeat0Key, (0 until numBusy).map(sqBusyOut.bit))
     val lsuFastStChainOk = fast512Burst.B &
       decQOnlyHead.isFastUnitStore & !storeBeat0Busy & preValidForHead
-    val lsuStoreHaz = lsuFastStChainOk.?(false.B, (decQOnlyHead.rdMask32 & sqBusyReg32) =/= 0.B(32))
+    // Store data is read after launch. A completed stream write will
+    // already be visible then. A masked store also samples v0 at launch.
+    val nativeRows = parameter.hasNativeVectorMemory && !parameter.vectorReadBursts &&
+      parameter.vectorDlen == parameter.vectorMemBits && parameter.vectorDlen == parameter.vectorVlen
+    val storePending = if nativeRows then
+      decQOnlyHead.lsuMasked.?(sqBusyReg32, reduceReg32(sqEffBusyOut))
+    else sqBusyReg32
+    val lsuStoreHaz = lsuFastStChainOk.?(false.B, (decQOnlyHead.rdMask32 & storePending) =/= 0.B(32))
     val lsuStreamHaz = (state === SBeatStream.U(6)) & decQOnlyHead.lsuIsStore.?(lsuStoreHaz, lsuLoadHaz)
     val needPreWait = fast512Burst.B & decQOnlyHead.isFastUnitStore & !preValidForHead
     val laDrainMask32 = reduceReg32(laDrainBeatBusy)
@@ -2311,7 +2325,7 @@ object DitDahA1VectorTop extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
         (((e.rdMask32 & lsuWrReg32) =/= 0.B(32)) | ((e.wrMask32 & (lsuWrReg32 | lsuRdReg32)) =/= 0.B(32)))
       val lsuFastLdIntH = e.isStreamMaskCmp & ((e.wrMask32 & lsuWrReg32) =/= 0.B(32))
       val lsuFastLdFpH = false.B
-      val lsuH = if fast512Burst then
+      val lsuH = if fast512Burst || nativeRows then
         (lsuActive & lsuDisp.isFastUnitLoad).?(
           (e.streamClass === 1.U(2)).?(lsuFastLdIntH, lsuFastLdFpH),
           (lsuActive & lsuDisp.isFastUnitStore & lsu.io.fastWrBurst).?(false.B, lsuFullH))

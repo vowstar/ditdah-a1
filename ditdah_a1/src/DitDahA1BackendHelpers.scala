@@ -166,7 +166,7 @@ object DitDahA1BackendHelpers:
       issuedValid: Referable[Bool], issuedCount: Referable[UInt], execCountRaw: Referable[UInt],
       issuedPacket: Referable[IssuedPacket],
       isVector: Referable[Bool], retryStore: Referable[Bool],
-      resultValid: Referable[Bool], memoryValid: Referable[Bool],
+      resultValid: Referable[Bool], memoryValid: Referable[Bool], memorySafeScalar: Referable[Bool],
       commitValid: Referable[Bool], commitPacket: Referable[ResultPacket], commitSafeScalar: Referable[Bool], retired: Referable[Bool],
       extraValid: Referable[Bool],
       redirect: Referable[Bool], lateRedirect: Referable[Bool],
@@ -283,8 +283,11 @@ object DitDahA1BackendHelpers:
 
       v.io.commit.ready := commitConsume & !redirect & !fl
 
+      // An older, non-faulting ALU group already advancing into commit
+      // retains priority over vector completion and store permission.
+      val passingScalar = memorySafeScalar & !stepping & !debugging & !triggersActive
       val pipeClearForEnqueue = !redirect & !lateRedirect & !robFull & !qSerial &
-        !resultValid & !memoryValid & !extraValid &
+        !resultValid & (!memoryValid | passingScalar) & !extraValid &
         !(commitValid & !commitSafeScalar & !commitIsDirectVset & (!commitPacket.vector.get | commitPacket.instruction.fault)) &
         !interruptEligible &
         (!stepping | robEmpty) & (!debugging | robEmpty)
@@ -627,7 +630,7 @@ object DitDahA1BackendHelpers:
       issuedPacket: Referable[IssuedPacket], isVector: Referable[Bool],
       execution0: Referable[ResultPacket], execDirectCommit: Referable[Bool], earlyRedirect: Referable[Bool],
       vecEnqueue: Referable[Bool], robScalarEnqueue: Referable[Bool], vecCanPipeAfter: Referable[Bool],
-      vecCommitConsume: Referable[Bool], vecCommitResult: Referable[ResultPacket],
+      vecCommitConsume: Referable[Bool], vecCommitCount: Referable[UInt], vecCommitResult: Referable[ResultPacket],
       resultValid: Referable[Bool], memoryValid: Referable[Bool], memorySafeScalar: Referable[Bool], extraValid: Referable[Bool],
       commitValid: Referable[Bool], commitPacket: Referable[ResultPacket], commitSafeScalar: Referable[Bool], retired: Referable[Bool],
       interruptEligible: Referable[Bool], stepping: Referable[Bool], debugging: Referable[Bool])
@@ -672,7 +675,12 @@ object DitDahA1BackendHelpers:
         !resultValid & !memoryValid & !extraValid & !commitVecUnsafe &
         (csr.io.vector.get.view.vstart === 0.U) &
         (!issuedValid | (isVector & vecEnqueue & vecCanPipeAfter) | issuedSafeScalar)
-      val vecLastCleanConsume = (vp.vecQCount.get === 1.U(robCntBits)) & vecCommitConsume & !interruptEligible &
+      // Co-retiring scalar entries remain visible to GPR forwarding for
+      // the whole cycle. Release issue when the entire group leaves.
+      val countBits = parameter.issueCountBits
+      val retiring = if robCntBits > countBits then (0.B(robCntBits - countBits) ## vecCommitCount.asBits).asUInt
+        else vecCommitCount.asBits.bits(robCntBits - 1, 0).asUInt
+      val vecLastCleanConsume = (vp.vecQCount.get === retiring) & vecCommitConsume & !interruptEligible &
         !vecCommitResult.instruction.fault & !vecCommitResult.rdWrite & !vecCommitResult.fpWrite.getOrElse(false.B) &
         !vecCommitResult.vectorCsrUpdate.get.writeVtypeVl & !issuedValid
       val vecBlockScalar = ((!vp.vecQEmpty & !vecLastCleanConsume) | (issuedValid & isVector)) &
