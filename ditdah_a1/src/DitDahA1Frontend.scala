@@ -246,6 +246,18 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       tag: Reg[Vec[UInt]],
       target: Reg[Vec[UInt]]
     )
+    case class RegPredUpdate(
+      valid: Reg[Bool],
+      pc: Reg[UInt],
+      nextPc: Reg[UInt],
+      cond: Reg[Bool],
+      taken: Reg[Bool],
+      mispred: Reg[Bool],
+      isRet: Reg[Bool],
+      isCall: Reg[Bool],
+      compressed: Reg[Bool],
+      hist: Reg[UInt]
+    )
 
     def tageIdx(a: Referable[UInt], h: Referable[UInt], k: Int)(using Block) =
       val hb = h.asBits
@@ -301,6 +313,10 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     def loopTag(a: Referable[UInt])(using Block) =
       loopTagWithOff(loopTagBase(a), a.asBits.bits(3, 1))
 
+    val regPredUpd = Option.when(useTage && io.prediction.isDefined)(RegPredUpdate(
+      RegInit(false.B), Reg(UInt(64)), Reg(UInt(64)), Reg(Bool()), Reg(Bool()),
+      Reg(Bool()), Reg(Bool()), Reg(Bool()), Reg(Bool()), Reg(UInt(64))
+    ))
     val predictor = io.prediction.map { update =>
       val bhtValid = RegInit(0.B(bhtEntries))
       val bhtHigh = RegInit(0.B(bhtEntries))
@@ -342,34 +358,37 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val nextRetGhr = (update.history.asBits.bits(62, 0) ## update.taken.asBits).asUInt
 
       if useTage then
-        // Register table training inputs by 1 cycle to keep Execute off the BPU write path.
-        val updValid = RegInit(false.B)
-        val updPc = Reg(UInt(64))
-        val updNextPc = Reg(UInt(64))
-        val updCond = Reg(Bool())
-        val updTaken = Reg(Bool())
-        val updMispred = Reg(Bool())
-        val updIsRet = Reg(Bool())
-        val updHist = Reg(UInt(64))
+        // Register table training inputs by 1 cycle to keep Execute/LSU off all BPU write paths.
+        val u = regPredUpd.get
+        val updValid = u.valid
+        val updPc = u.pc
+        val updNextPc = u.nextPc
+        val updCond = u.cond
+        val updTaken = u.taken
+        val updMispred = u.mispred
+        val updIsRet = u.isRet
+        val updHist = u.hist
         val allocFlip = RegInit(false.B)
         val ageTick = RegInit(0.U(14))
-        updValid := update.valid & !update.clear
-        when(update.valid & !update.clear) {
+        updValid := update.valid & !update.clear & !io.invalidate.getOrElse(false.B)
+        when(update.valid & !update.clear & !io.invalidate.getOrElse(false.B)) {
           updPc := update.pc
           updNextPc := update.nextPc
           updCond := update.conditional
           updTaken := update.taken
           updMispred := update.mispredicted
           updIsRet := update.isRet
+          u.isCall := update.isCall
+          u.compressed := update.compressed
           updHist := update.history
         }
         when(update.valid & !update.clear & update.conditional) {
           retGhr := nextRetGhr
         }
-        // Loop predictor retired-state update (immediate for exact redirect rollback).
+        // Loop predictor retired-state update (registered 1 cycle; synced on redirect/mispred).
         loopPred.foreach { lp =>
-          val lIdx = loopIdx(update.pc)
-          val lTag = loopTag(update.pc)
+          val lIdx = loopIdx(updPc)
+          val lTag = loopTag(updPc)
           val lMask = (1.U(loopEntries) << lIdx).asBits.bits(loopEntries - 1, 0)
           val lHit = bitAt(lp.valid, loopEntries, lIdx) & (lp.tag.ref(lIdx) === lTag)
           val lDirCur = bitAt(lp.dir, loopEntries, lIdx)
@@ -378,11 +397,12 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           val lConfCur = lp.conf.ref(lIdx)
           val lRetInc = (lRetCur === 1023.U(10)).?(lRetCur, (lRetCur + 1.U(10)).asBits.bits(9, 0).asUInt)
           val lConfInc = (lConfCur === 3.U(2)).?(lConfCur, (lConfCur + 1.U(2)).asBits.bits(1, 0).asUInt)
-          val stayBody = update.taken === lDirCur
+          val stayBody = updTaken === lDirCur
           val nextRet = stayBody.?(lRetInc, 0.U(10))
-          when(update.valid & !update.clear & update.conditional) {
+          when(updValid & !update.clear & updCond) {
             when(lHit) {
               lp.retIter.ref(lIdx) := nextRet
+              when(updMispred) { lp.specIter.ref(lIdx) := nextRet }
               when(stayBody) {
                 when((lPastCur =/= 0.U(10)) & (lRetInc > lPastCur)) { lp.conf.ref(lIdx) := 0.U(2) }
               }.otherwise {
@@ -399,10 +419,10 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
                 }
               }
             }.otherwise {
-              when(update.mispredicted) {
+              when(updMispred) {
                 lp.valid := lp.valid | lMask
                 lp.tag.ref(lIdx) := lTag
-                lp.dir := (lp.dir & ~lMask) | (!update.taken).?(lMask, 0.B(loopEntries))
+                lp.dir := (lp.dir & ~lMask) | (!updTaken).?(lMask, 0.B(loopEntries))
                 lp.past.ref(lIdx) := 0.U(10)
                 lp.retIter.ref(lIdx) := 0.U(10)
                 lp.specIter.ref(lIdx) := 0.U(10)
@@ -412,7 +432,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           }
           when(io.redirect & !update.clear) {
             for r <- 0 until loopEntries do
-              val isUpdRow = update.valid & update.conditional & lHit & (lIdx === r.U(loopIdxBits))
+              val isUpdRow = updValid & updCond & lHit & (lIdx === r.U(loopIdxBits))
               lp.specIter(r) := isUpdRow.?(nextRet, lp.retIter(r))
           }
         }
@@ -1551,16 +1571,16 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       else false.B
       val clrIdx = if wideC then { val r = Reg(UInt(fbtbIndexBits)); when(returned & headPredTaken & !predicted & carryOut) { r := tidx }; r } else tidx
 
-      val update = io.prediction.get
-      val canTrainEx = update.valid & !update.clear & ((update.conditional & update.taken) | !update.conditional) &
-        (update.nextPc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) === update.pc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits)) &
-        (if parameter.enableC then !update.nextPc.asBits.bit(0) else update.nextPc.asBits.bits(1, 0) === 0.B(2))
-      val eidx = update.pc.asBits.bits(fbtbIndexBits + fbtbBlockBits - 1, fbtbBlockBits).asUInt
-      val etag = update.pc.asBits.bits(fbtbTagBits + fbtbIndexBits + fbtbBlockBits - 1, fbtbIndexBits + fbtbBlockBits).asUInt
-      val eoff = update.pc.asBits.bits(fbtbBlockBits - 1, fbtbAlignBits).asUInt
-      val etgt = update.nextPc.asBits.bits(fbtbTargetBits + fbtbAlignBits - 1, fbtbAlignBits).asUInt
-      val ekind = update.isRet.?(2.U(2), update.isCall.?(3.U(2), update.conditional.?(1.U(2), 0.U(2))))
-      val notTrailing = if wideC then (eoff =/= 7.U(3)) | update.compressed else true.B
+      val u = regPredUpd.get
+      val canTrainEx = u.valid & !invalidate & ((u.cond & u.taken) | !u.cond) &
+        (u.nextPc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) === u.pc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits)) &
+        (if parameter.enableC then !u.nextPc.asBits.bit(0) else u.nextPc.asBits.bits(1, 0) === 0.B(2))
+      val eidx = u.pc.asBits.bits(fbtbIndexBits + fbtbBlockBits - 1, fbtbBlockBits).asUInt
+      val etag = u.pc.asBits.bits(fbtbTagBits + fbtbIndexBits + fbtbBlockBits - 1, fbtbIndexBits + fbtbBlockBits).asUInt
+      val eoff = u.pc.asBits.bits(fbtbBlockBits - 1, fbtbAlignBits).asUInt
+      val etgt = u.nextPc.asBits.bits(fbtbTargetBits + fbtbAlignBits - 1, fbtbAlignBits).asUInt
+      val ekind = u.isRet.?(2.U(2), u.isCall.?(3.U(2), u.cond.?(1.U(2), 0.U(2))))
+      val notTrailing = if wideC then (eoff =/= 7.U(3)) | u.compressed else true.B
       val trainEx = canTrainEx & notTrailing
 
       // Unified single-port FBTB write (trValid has priority over trainEx on same-cycle collision).
@@ -1576,8 +1596,8 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val w1V = bitAt(v1, fbtbSets, wIdx)
       val w0Same = w0V & (t0.ref(wIdx) === wTag) & (o0.ref(wIdx) === wOff)
       val w1Same = w1V & (t1.ref(wIdx) === wTag) & (o1.ref(wIdx) === wOff)
-      val w0KeepRet = !useTr & !update.conditional & w0Same & (k0.ref(wIdx) === 2.U(2))
-      val w1KeepRet = !useTr & !update.conditional & w1Same & (k1.ref(wIdx) === 2.U(2))
+      val w0KeepRet = !useTr & !u.cond & w0Same & (k0.ref(wIdx) === 2.U(2))
+      val w1KeepRet = !useTr & !u.cond & w1Same & (k1.ref(wIdx) === 2.U(2))
       val lruBit = bitAt(lru, fbtbSets, wIdx)
       val pickWay1 = w1Same | (!w0Same & (w0V & (!w1V | lruBit)))
       val wrWay0 = wrValid & !pickWay1 & !w0KeepRet

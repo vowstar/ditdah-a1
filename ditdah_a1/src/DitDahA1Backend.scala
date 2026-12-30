@@ -863,7 +863,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       takeInterrupt: Referable[Bool], debugging: Referable[Bool], stepping: Referable[Bool],
       stopDispatch: Referable[Bool], enterDebug: Referable[Bool], haltReq: Referable[Bool],
       resetHaltCause: Referable[Bool],
-      traceStall: Referable[Bool], postTriggerDebug: Referable[Bool],
+      traceStall: Referable[Bool], postTriggerDebug: Referable[Bool], lsuFaultWait: Referable[Bool],
       resumePc: Option[Reg[UInt]], debugBreakPending: Option[Reg[Bool]],
       debugTriggerPending: Option[Reg[Bool]], stepIssued: Option[Reg[Bool]])
       (using Arena, Context, Block, InstanceContext, ClockScope, ResetScope) =
@@ -889,7 +889,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
         elapsed := waitStall.?((elapsed + 1.U(6)).asBits.bits(5, 0).asUInt, 0.U(6))
       }
     val lmbFaultWait = if parameter.hasScoreboardLmb then !lsu.io.lmbEmpty.get & commitPacket.instruction.fault else false.B
-    commit.io.input.valid := commitValid & !takeInterrupt & !waitStall & !traceStall & !lmbFaultWait
+    commit.io.input.valid := commitValid & !takeInterrupt & !waitStall & !traceStall & !lmbFaultWait & !lsuFaultWait
     commit.io.input.bits :<= commitPacket
     when(waitFault) {
       commit.io.input.bits.instruction.fault := true.B
@@ -1334,7 +1334,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
           resLoadWait.get := false.B
         }
     val memoryFreeForExec = !resultValid &
-      ((memoryCount === 0.U) | (memoryAdvance & !extraValid & !laneMemFault & !memoryFault)) &
+      ((memoryCount === 0.U) | (memoryAdvance & !extraValid & !laneMemFault)) &
       !(if parameter.enableVector then vecCommitConsume else false.B)
     val extraFreeForExec = if concurrent then
       !resultValid & (!extraValid | memoryAdvance) & !(extraPending.get & !memoryPending)
@@ -1657,7 +1657,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       isVector: Referable[Bool], execHasMul: Referable[Bool], issLateValid: Option[Reg[Bool]],
       executeOutValid: Referable[Bool], resultValid: Referable[Bool],
       memoryValid: Referable[Bool], memoryAdvance: Referable[Bool], memoryPending: Referable[Bool],
-      memoryClear: Referable[Bool], memoryFault: Referable[Bool],
+      memoryClear: Referable[Bool], memoryFault: Referable[Bool], memoryFaultReg: Referable[Bool],
       memoryLane1Mem: Referable[Bool], memoryLane2Mem: Referable[Bool],
       memoryActiveMem: Referable[ResultPacket], completion: Referable[ResultPacket],
       extraValid: Referable[Bool], commitValid: Referable[Bool], retired: Referable[Bool],
@@ -1684,10 +1684,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val execMemOp = ((execution(0).load | execution(0).store) & !execution(0).instruction.fault) | execLane1Mem | execLane2Mem
     val execMemAppend = (memoryActiveMem.load | memoryActiveMem.store) & !memoryActiveMem.atomic &
       (execActiveMem.load | execActiveMem.store) & !execActiveMem.atomic & !execActiveMem.instruction.fault
-    val execAppend = if !concurrent then false.B else memoryValid & !extraValid & !memoryFault & !memoryClear & execMemAppend
+    val execAppend = if !concurrent then false.B else memoryValid & !extraValid & !memoryFaultReg & !memoryClear & execMemAppend
     val execDirectMem = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & executeOutValid & execMemOp & commitClear & !redirect & !lateRedirect &
       !interruptEligible & !triggersActive &
-      (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFault
+      (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFaultReg
        else !memoryPending & memoryClear)
     val laneMemFault = (memoryLane1Mem | memoryLane2Mem) & completion.instruction.fault
     val execSimpleOk = !execMemOp & !isVector & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
@@ -1906,11 +1906,12 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val rnmiCause64 = if parameter.enableSmrnmi then (1.B(1) ## io.rnmi.get.cause.asBits).asUInt else 0.U(64)
     val interruptCause = if parameter.enableInterrupts then csr.io.interruptCause.get else 0.U(64)
     val effectiveIrqCause = takeRnmi.?(rnmiCause64, interruptCause)
+    val lsuFaultWait = if concurrent then commitPacket.instruction.fault & (memoryPending | extraPending.getOrElse(false.B)) else false.B
     val (retire, retired, retireCount, retirement, breakpoint, triggerFireCommit, debugTriggerBreak, debugBreak, debugReturn, nmiReturn, floatingOperands) =
       connectCommitStage(parameter, commit, csr, lsu, commitCount, commitValid, commitPackets, commitCsr,
         decodedPackets(0), takeAnyInterrupt, debugging, stepping, stopDispatch, enterDebug, haltReq,
         io.debug.flatMap(_.resetHaltCause).getOrElse(false.B),
-        traceStall, postTriggerDebug, resumePc, debugBreakPending, debugTriggerPending, stepIssued)
+        traceStall, postTriggerDebug, lsuFaultWait, resumePc, debugBreakPending, debugTriggerPending, stepIssued)
     triggers.foreach { t =>
       val finalTrap = takeInterrupt | (retired & retire.bits.instruction.fault & !debugging & !debugBreak & !debugTriggerBreak)
       val triggerIrqCause = csr.io.triggerCsr.get.trapDestVirt.?(
@@ -1997,7 +1998,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
       !resultPacket.fenceI & !resultPacket.sfenceVma & !resultPacket.wfi & !isWaitReservation(parameter, resultPacket) & !resultPacket.instruction.fault
     val memAppend = (memoryActiveMem.load | memoryActiveMem.store) & !memoryActiveMem.atomic &
       (resultActiveMem.load | resultActiveMem.store) & !resultActiveMem.atomic & !resultActiveMem.instruction.fault & !resultTrigFire
-    val append = if !concurrent then false.B else memoryValid & !extraValid & !memoryFault & !memoryClear &
+    val append = if !concurrent then false.B else memoryValid & !extraValid & !memoryFaultReg & !memoryClear &
       (memAppend | (memoryPending & nonMemoryAppend))
     val resultLsuValid = Wire(Bool())
     val resLoadWaitActive = resLoadWait.getOrElse(false.B)
@@ -2095,7 +2096,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val (commitClear, execActiveMem, execAppend, execDirectMem, laneMemFault, execSimpleAppend, execDirectSimple, execDirectCommit) =
       computeExecDirect(parameter, concurrent, issuedCount, issuedPackets, execution, resolved, mismatch, resolved1, mismatch1,
         isVector, execHasMul, issLateValid, execute.io.output.valid, resultValid,
-        memoryValid, memoryAdvance, memoryPending, memoryClear, memoryFault,
+        memoryValid, memoryAdvance, memoryPending, memoryClear, memoryFault, memoryFaultReg,
         memoryLane1Mem, memoryLane2Mem, memoryActiveMem, completion,
         extraValid, commitValid, retired, commitPacket, vecCommitConsume, vecQEmpty,
         redirect, lateRedirect, interruptEligible, triggersActive)
@@ -2162,7 +2163,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     }
     resultLsuValid := resultValid & !trigHold & !resLoadWaitActive & memoryOperation & commitClear & !redirect &
       !interruptEligible &
-      (if concurrent then ((memoryClear & !extraValid) | append) & !memoryFault
+      (if concurrent then ((memoryClear & !extraValid) | append) & !memoryFaultReg
        else !memoryPending & memoryClear)
     lsu.io.input.valid := resultLsuValid | execDirectMem
     lsu.io.input.bits :<= execActiveMem
@@ -2172,7 +2173,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     lsu.io.output.ready := (if concurrent then true.B else memoryValid & memoryPending & commitReady) & !redirect
     if parameter.enableJtag then
       when((debugging | stopDispatch) & !memoryPending & !extraPending.getOrElse(false.B) & !redirect) { lsu.io.output.ready := true.B }
-    lsu.io.cancel.foreach(_ := memoryFaultReg | redirect)
+    lsu.io.cancel.foreach(_ := memoryFaultReg | (commitValid & commitPacket.instruction.fault) | redirect)
     connectRetireAndCsr(parameter, io, gpr, csr, lsu, vector, retire, retired, retireCount, retirement,
       debugging, debugBreak, debugTriggerBreak, debugReturn, nmiReturn, enterWfi, enterDebug, takeInterrupt, takeRnmi, interruptCause,
       issued, stepping, sleeping, resumePc, stepIssued, sleep)

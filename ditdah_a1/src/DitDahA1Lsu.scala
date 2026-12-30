@@ -474,6 +474,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     qVirt: Option[Reg[Bool]],
     qDebug: Option[Reg[Bool]],
     activeAddress: Reg[UInt],
+    activeTransAddress: Option[Reg[UInt]],
     activeSize: Reg[UInt],
     activeStore: Reg[Bool],
     activeLoad: Reg[Bool],
@@ -538,6 +539,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(qSlot === 1.U(1)) { qp :<= packets(1) }
       owner := qSlot
       activeAddress := qp.address
+      activeTransAddress.foreach(_ := qp.address)
       activeSize := qp.memorySize
       activeStore := qp.store
       activeLoad := qp.load
@@ -581,6 +583,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     privilege: Option[Reg[UInt]],
     virtualMode: Option[Reg[Bool]],
     currentAddress: Referable[UInt],
+    activeTransAddress: Option[Reg[UInt]],
     serviceAddress: Referable[UInt],
     faultAddress: Referable[UInt],
     reservedAddress: Referable[UInt],
@@ -620,7 +623,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         val m1Active = state === 4.U(stateBits)
         val m1Cancelled = m1Active & !offered.get & (cancelledWire | poisoned.get)
         t.request.valid := m1Active & !m1Cancelled
-        t.request.bits.address := block.?(currentAddress, serviceAddress)
+        t.request.bits.address := activeTransAddress.getOrElse(block.?(currentAddress, serviceAddress))
         t.request.bits.privilege := privilege.get
         t.request.bits.virtualMode.foreach(_ := virtualMode.get)
         t.request.bits.executeRead.foreach(_ := executeRead)
@@ -741,7 +744,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         }
       else
         t.request.valid := state === 4.U(stateBits)
-        t.request.bits.address := block.?(currentAddress, serviceAddress)
+        t.request.bits.address := activeTransAddress.getOrElse(block.?(currentAddress, serviceAddress))
         t.request.bits.privilege := privilege.get
         t.request.bits.virtualMode.foreach(_ := virtualMode.get)
         t.request.bits.executeRead.foreach(_ := executeRead)
@@ -851,7 +854,11 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     zero: Referable[Bool],
     finalFragment: Referable[Bool],
     nextOffset: Option[Referable[UInt]],
-    faultAddress: Referable[UInt]
+    faultAddress: Referable[UInt],
+    baseAddress: Referable[UInt],
+    activeTransAddress: Option[Reg[UInt]],
+    pointerMask: Option[Reg[Bool]],
+    virtualPointers: Option[Reg[Bool]]
   )(using Arena, Context, Block, InstanceContext): Unit =
     val request = io.memory.request
     val response = io.memory.response
@@ -959,6 +966,14 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
             !completed.instruction.fault & !poisoned.getOrElse(false.B) &
             (if concurrent then !killed.get(n) & !io.cancel.get else true.B)) {
             offset.get := nextOffset.get.asBits.bits(offsetBits - 1, 0).asUInt
+            activeTransAddress.foreach { ata =>
+              when(!zero) {
+                val nextOff = nextOffset.get.asBits.bits(offsetBits - 1, 0).asUInt
+                val nextRaw = if parameter.enableMisaligned then (baseAddress + nextOff).asBits.bits(63, 0).asUInt else baseAddress
+                ata := DitDahA1Memory.maskedAddress(parameter, nextRaw,
+                  pointerMask.getOrElse(false.B), virtualPointers.getOrElse(false.B))
+              }
+            }
             state := zero.?(6.U(stateBits), 4.U(stateBits))
             contexts.foreach(_(n) := 1.U(2))
           }
@@ -995,6 +1010,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     tail: Option[Reg[UInt]],
     poisoned: Option[Reg[Bool]],
     activeAddress: Option[Reg[UInt]],
+    activeTransAddress: Option[Reg[UInt]],
     activeSize: Option[Reg[UInt]],
     activeStore: Option[Reg[Bool]],
     activeLoad: Option[Reg[Bool]],
@@ -1058,6 +1074,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val admitToQueue = admitted & canAdmitInM1Wire & !m1DoneWire
     when(admitToActive) {
       activeAddress.foreach(_ := inputAddress)
+      activeTransAddress.foreach(_ := inputAddress)
       activeSize.foreach(_ := io.input.bits.memorySize)
       activeStore.foreach(_ := io.input.bits.store)
       activeLoad.foreach(_ := io.input.bits.load)
@@ -1508,6 +1525,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       when(owner.get === 1.U(1)) { selected :<= packets(1) }
       selected
     val activeAddress = Option.when(concurrent)(Reg(UInt(64)))
+    val activeTransAddress = Option.when(concurrent && parameter.enableTranslation)(Reg(UInt(64)))
     val activeSize = Option.when(concurrent)(Reg(UInt(3)))
     val activeStore = Option.when(concurrent)(Reg(Bool()))
     val activeLoad = Option.when(concurrent)(Reg(Bool()))
@@ -1820,7 +1838,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       parameter, io, fastVipt, hasStoreBuffer, lineRefill, stateBits,
       state, request, offered, poisoned, contexts, pending, owner, address,
       physicalAddress, pbmt, refillSize, scEligible, barePending, privilege, virtualMode,
-      currentAddress, serviceAddress, faultAddress, reservedAddress,
+      currentAddress, activeTransAddress, serviceAddress, faultAddress, reservedAddress,
       currentSize, currentStore, currentLoad, currentAtomic, executeRead, block, split, management,
       pmpAnyLocked, pmpPermitted, denied, initialState, initialGrant,
       cancelledWire, olderStoreLive, stlfFullHitWire, sbDrainBlockingWire,
@@ -1850,7 +1868,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     buildAdmitAndPrepare(
       parameter, io, concurrent, fastBareMode, fastVipt, fragments, checkRefill, lineRefill,
       stateBits, offsetBits, state, incoming, updated, admitted, canAdmitInM1Wire, m1DoneWire,
-      tail, poisoned, activeAddress, activeSize, activeStore, activeLoad, activeAtomic,
+      tail, poisoned, activeAddress, activeTransAddress, activeSize, activeStore, activeLoad, activeAtomic,
       activeZero, activeManagement, activeExecuteRead, activeOperation,
       privileged, debugOrigin, privilege, virtualMode, pointerMask, virtualPointers,
       splitting, offset, refillSize, scEligible, reserved, reservedAddress, reservedDoubleword,
@@ -1889,7 +1907,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       lmbAnyValid, activeLmbDetachWire, activeLmbSlotWire, m1ViptRespWire,
       demandFireWire, demandReqSelected, bareFastIssue, bareCheck,
       stlfPartialIssueWire, stlfShiftedMaskWire, stlfShiftedDataWire, sbDrainRespWire, headRespBypass,
-      currentSize, serviceSize, split, management, zero, finalFragment, nextOffset, faultAddress
+      currentSize, serviceSize, split, management, zero, finalFragment, nextOffset, faultAddress,
+      baseAddress, activeTransAddress, pointerMask, virtualPointers
     )
     scAcceptWait.foreach(_ := admitted & io.input.bits.atomic & (inputOperation === 3.U(5)))
     if hasStoreBuffer then
@@ -1913,7 +1932,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         parameter, io, hasStoreBuffer, lineRefill, stateBits, m1State, offsetBits,
         state, packets, owner.get, head.get, contexts.get, pending.get, killed.get, poisoned.get,
         m1Queued.get, qSlot.get, qPriv, qPrivBool, qVirt, qDebug,
-        activeAddress.get, activeSize.get, activeStore.get, activeLoad.get, activeAtomic.get,
+        activeAddress.get, activeTransAddress, activeSize.get, activeStore.get, activeLoad.get, activeAtomic.get,
         activeZero, activeManagement, activeExecuteRead,
         privilege, privileged, virtualMode, debugOrigin,
         splitting, offset, scEligible, refillSize,
