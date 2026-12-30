@@ -110,11 +110,18 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val demandAddress = io.translation.map(t => (idleData | translating | parcelCheck).?(t.response.bits.address,
       physicalAddress.get)).getOrElse(idleData.?(idleReqPc, parcelAddress))
     val demandPbmt = if parameter.enableSvpbmt then (idleData | translating | parcelCheck).?(io.translation.get.response.bits.pbmt.get, pbmt.get) else 0.U(2)
-    val narrowDemand = if wide then rechecking | (demandPbmt =/= 0.U(2)) | activeSecond.getOrElse(false.B) else false.B
+    // Non-default memory types take the registered, narrow PMP check.
+    // Keep live translation attributes out of the block comparator.
+    val secondParcel = activeSecond.getOrElse(false.B)
+    val narrowDemand = if wide then rechecking | secondParcel else false.B
     val allowDemand = (demandPbmt =/= 2.U(2)) | (cacheEmpty & io.allowNonIdempotent.getOrElse(true.B))
     val pmpDemandAddress = if deferPmp then physicalAddress.get
-      else if fastPmp then (if wide then idleData.?(idleReqPc, translating.?(io.translation.get.response.bits.address, physicalAddress.get))
-        else idleData.?(idleReqPc, parcelCheck.?(parcelAddress, physicalAddress.get))) else demandAddress
+      else if fastPmp then
+        // A bare reply has the original address. Translated requests
+        // use cached execute permission or retry with the saved PA.
+        val useParcel = if wide then translating | parcelCheck else parcelCheck
+        idleData.?(idleReqPc, useParcel.?(parcelAddress, physicalAddress.get))
+      else demandAddress
     val checkedAddress = if wide then narrowDemand.?(demandAddress,
       (demandAddress.asBits.bits(63, bankBits + 2) ## 0.B(bankBits + 2)).asUInt) else demandAddress
     val pmpCheckedAddress = if deferPmp || fastPmp then (if wide then narrowDemand.?(pmpDemandAddress,
@@ -161,7 +168,18 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
     val debugDemand = debugging & DitDahA1Memory.debugWindow(parameter, pmpCheckedAddress, checkedSize)
     val rawDemandPermitted = if cache.isDefined then (permitted & ordinaryDemand) | debugDemand else permitted
     val translatedDemand = if fastPmp then (idleData | translating | parcelCheck) & io.translation.get.response.bits.translated.get & !debugging else false.B
-    val demandPermitted = !localRefillCheck & (if fastPmp then translatedDemand.?(io.translation.get.response.bits.execAllowed.get, (if wide then true.B else !translating) & rawDemandPermitted) else rawDemandPermitted)
+    val permittedNow = if fastPmp then
+      val reply = io.translation.get.response.bits
+      val fastAllowed = translatedDemand.?(reply.execAllowed.get,
+        (if wide then true.B else !translating) & rawDemandPermitted)
+      if wide then
+        val fresh = idleData | translating | parcelCheck
+        val needsPhysical = reply.translated.get & debugging
+        fastAllowed & (!fresh |
+          ((demandPbmt === 0.U(2)) & !needsPhysical))
+      else fastAllowed
+    else rawDemandPermitted
+    val demandPermitted = !localRefillCheck & permittedNow
     val localResponseValid = cache.flatMap(_.io.localResponseValid).getOrElse(response.valid)
     val wideCStraddle = if wideC then
       !io.parcelMode.get & cacheOwned & localResponseValid & !second.get &
@@ -328,11 +346,27 @@ object DitDahA1Fetch extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, Di
       else if fastC then preparedDemand | localNewDemand | (localFastSamePageFire & io.localRequestValid.get)
       else preparedDemand | newDemand
     request.valid := (if wide then localRequestValidToCache & !flush else localRequestValidToCache)
+    if wide then
+      // A probe may read the arrays but cannot allocate a cache owner.
+      val probe = prepared | rechecking | (idle & io.localRequestValid.get)
+      cache.get.io.probe.get := probe
+      DitDahA1Formal.safety(parameter):
+        DitDahA1Formal.assertActive(!request.valid | probe,
+          "fetch_request_has_probe")
+        DitDahA1Formal.assertActive(!request.valid |
+          (demandPbmt === 0.U(2)) | (!idle & !wholeBlock.get & allowDemand),
+          "fetch_typed_request_checked")
     when(state === 0.U(stateBits)) { reqOffered := false.B }
     when(request.valid & !request.ready & !flush) { reqOffered := true.B }
     when(request.valid & request.ready) { reqOffered := false.B }
     val directOrWide = fastDirect || wideUncached
-    request.bits.address := (if wide && pipelined then idleData.?(io.translation.map(_.response.bits.address).getOrElse(io.request.bits.pc), physicalAddress.getOrElse(parcelAddress))
+    // A way can span several pages. Only the offset comes from the PC.
+    val probeAddress = if wide && parameter.enableTranslation then
+      val page = io.translation.get.response.bits.address.asBits.bits(63, 12)
+      (page ## idleReqPc.asBits.bits(11, 0)).asUInt
+    else io.request.bits.pc
+    request.bits.address := (if wide && pipelined then
+      idleData.?(probeAddress, physicalAddress.getOrElse(parcelAddress))
       else if wideUncached then (newDemand.?(lineOk, lineFetch.get)).?(lineBaseAddr, demandAddress)
       else if fastC then localFastSamePageFire.?(samePagePhys, demandAddress)
       else if fastDirect then demandAddress else physicalAddress.getOrElse(parcelAddress))

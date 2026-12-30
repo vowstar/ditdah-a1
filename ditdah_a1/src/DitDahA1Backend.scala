@@ -1015,11 +1015,13 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val rawIcAdded = rawReceived.?(0.B(icBits - countBits) ## io.instruction.bits.count.asBits, 0.B(icBits)).asUInt
     val rawIcTotal = (rawIcRemaining + rawIcAdded).asBits.bits(icBits - 1, 0).asUInt
     when(!redirect) { instructionCount := rawIcTotal }
-    // Write incoming fetch packets directly at pure-FF icTail (completely independent of rawDecodeCount/rawIssueCount).
+    // Admission reserves a full group in the free half of the ring.
+    // Only the reported prefix advances the tail and becomes visible.
+    // The next write replaces any unused suffix before decode can see it.
     for slot <- 0 until icCap do
       for k <- 0 until width do
         val target = wrapAddConst(icTail, k, icCap, icPtrBits)
-        when(rawReceived & (k.U(countBits) < io.instruction.bits.count) & (target === slot.U(icPtrBits))) {
+        when(rawReceived & (target === slot.U(icPtrBits))) {
           instructionRing(slot) :<= io.instruction.bits.packets(k)
         }
     val dcPtr = if countBits > icPtrBits then decodeCount.asBits.bits(icPtrBits - 1, 0).asUInt
@@ -1591,7 +1593,14 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val predK = predictedPc.asBits
     val jalrCout = (jalrG.bits(62, 1) | (jalrP.bits(62, 1) & ~predK.bits(62, 1))) ## jalrG.bits(0, 0)
     val jalrTargetMatch = !predK.bit(0) & ((jalrP.bits(63, 1) ^ jalrCout) === predK.bits(63, 1))
-    val mismatch = conditional.?(execute.io.conditionalRedirect, jalrOp.?(!jalrTargetMatch, execute.io.jumpTarget =/= predictedPc))
+    val d = issuedPacket.decoded
+    val direct = if parameter.branchPredictorEntries != 0 then
+      DitDahA1Alu.directMiss(d.instruction.pc, d.immediate,
+        d.instruction.length, d.instruction.predictedTaken,
+        d.instruction.predictedPc.get)
+    else execute.io.jumpTarget =/= predictedPc
+    val mismatch = conditional.?(execute.io.conditionalRedirect,
+      jalrOp.?(!jalrTargetMatch, direct))
     val (rawResolved1, mismatch1, conditional1, taken1, nextPc1, branchPc1) = if width >= 2 then
       DitDahA1Alu.lane1ControlAndMemory(parameter, issuedCount > 1.U, issuedPackets(1), execution(1), lane1AddImm)
     else (false.B, false.B, false.B, false.B, 0.U(64), 0.U(64))
@@ -2059,7 +2068,10 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val lane0Mispred = executed & lane0MispredRaw
     val lane1Mispred = executed & lane1MispredRaw
     val lane2Mispred = executed & !lane0Mispred & !lane1Mispred & !execution(0).instruction.fault & resolved2 & mismatch2
-    val earlyRedirect = lane0Mispred | lane1Mispred | lane2Mispred
+    // Redirect needs no winner priority. Keep arbitration on the PC path.
+    val earlyRedirect = executed & (lane0MispredRaw |
+      (!execution(0).instruction.fault &
+        ((resolved1 & mismatch1) | (resolved2 & mismatch2))))
     applyEarlyLoadEx(parameter, io, issEarlyValid, issEarlyLane, issEarlyAddr, execution, sbEmpty,
       (resolved & mismatch) | execution(0).instruction.fault, !(resolved & mismatch) & !execution(0).instruction.fault & resolved1 & mismatch1)
     val execLane0Mul = isMulDecoded(issuedPacket.decoded)

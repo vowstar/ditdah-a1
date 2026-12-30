@@ -708,16 +708,17 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val s0 = !cv
       def compose(f: (Referable[Bool], Referable[Bool]), g: (Referable[Bool], Referable[Bool])) =
         (f._1.?(g._2, g._1), f._2.?(g._2, g._1))
-      val step = (0 until 7).map(k => (true.B: Referable[Bool], !is32(k): Referable[Bool]))
-      val p01 = compose(step(0), step(1))
-      val p23 = compose(step(2), step(3))
-      val p45 = compose(step(4), step(5))
-      val q02 = compose(p01, step(2))
+      val transitions = (0 until 7).map(k =>
+        (true.B: Referable[Bool], !is32(k): Referable[Bool]))
+      val p01 = compose(transitions(0), transitions(1))
+      val p23 = compose(transitions(2), transitions(3))
+      val p45 = compose(transitions(4), transitions(5))
+      val q02 = compose(p01, transitions(2))
       val q03 = compose(p01, p23)
-      val q04 = compose(q03, step(4))
+      val q04 = compose(q03, transitions(4))
       val q05 = compose(q03, p45)
-      val q06 = compose(q05, step(6))
-      val fns = Vector(step(0), p01, q02, q03, q04, q05, q06)
+      val q06 = compose(q05, transitions(6))
+      val fns = Vector(transitions(0), p01, q02, q03, q04, q05, q06)
       val starts = Vector(s0) ++ fns.map(f => s0.?(f._2, f._1))
       val comp = (0 until 8).map { k =>
         if k < 7 then starts(k) & (validHalfs >= (k + 1).U(4)) & (!is32(k) | (validHalfs >= (k + 2).U(4)))
@@ -849,6 +850,13 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         incoming(i).implicitRead.foreach(_ := (if i == 0 then fetched.implicitRead.get else false.B))
         incoming(i).gva.foreach(_ := (if i == 0 then fetched.gva.get else false.B))
 
+    // Only branches within the issue group can shorten the bypass.
+    // Compare their positions with queue occupancy before direction
+    // prediction resolves, independently of the full return count.
+    val stopBefore = Option.when(wideC)(Wire(Vec(width, Bool())))
+    stopBefore.foreach { stops =>
+      for lane <- 0 until width do stops(lane) := false.B
+    }
     val returnedCount = Wire(UInt(packetCountBits))
     returnedCount := returned.?(rawUnpackedCount, 0.U(packetCountBits))
     val localReturnedCount = Wire(UInt(packetCountBits))
@@ -1031,6 +1039,12 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
             rIndHit(r) := rIndirect(r) & rIndHit0(r)
             rIndTgt(r) := rIndTgt0(r)
           rTaken(r) := rValid(r) & (rJump(r) | (rBranch(r) & rDir(r)) | rIndHit(r))
+
+        for lane <- 1 until width do
+          stopBefore.get(lane) := balOr((0 until 9).map { r =>
+            val pos = queued + rSlot(r)
+            (pos < lane.U(countBits)) & rTaken(r)
+          })
 
         val rEarlierTaken = (0 until 9).map(r => if r == 0 then false.B else balOr((0 until r).map(j => rTaken(j))))
         val rawFirstHot = (0 until 9).map(r => !rEarlierTaken(r) & rTaken(r))
@@ -1453,8 +1467,21 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         val incIdx = (i.U(countBits) - queued).asBits.bits(2, 0).asUInt
         outPackets(i) :<= incoming.ref(incIdx)
         when(fromBuf) { outPackets(i) :<= buffer(i) }
-      offered := (held =/= 0.U).?(held, (available >= width.U).?(width.U, available))
-        .asBits.bits(31 - Integer.numberOfLeadingZeros(width), 0).asUInt
+      val raw = queued +
+        pipeCanRetire.?(rawUnpackedCount, 0.U(packetCountBits))
+      val live = (0 until width).map { lane =>
+        (raw > lane.U(countBits)) & !(pipeCanRetire & stopBefore.get(lane))
+      }
+      val bypass = balOrBits((0 until width).map { lane =>
+        val last = if lane + 1 == width then live(lane)
+          else live(lane) & !live(lane + 1)
+        last.?((lane + 1).B(held.asBits.width), 0.B(held.asBits.width))
+      })
+      offered := (held =/= 0.U).?(held, bypass.asUInt)
+      DitDahA1Formal.safety(parameter):
+        val capped = (available >= width.U).?(width.U, available)
+        DitDahA1Formal.assertActive((held =/= 0.U) | (offered === capped),
+          "frontend_bypass_prefix")
       // A taken branch always keeps at least one instruction.
       io.output.valid := !flush & ((queued =/= 0.U) | (pipeCanRetire & (rawUnpackedCount =/= 0.U)))
       io.output.bits.count := offered

@@ -10,6 +10,18 @@ import java.lang.foreign.Arena
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 object DitDahA1Alu:
+  // Given a candidate sum, each propagate bit fixes its own carry
+  // input. Check all carries in parallel, including zero at bit 0.
+  def directMiss(pc: Referable[UInt], offset: Referable[UInt],
+      length: Referable[UInt], predicted: Referable[Bool],
+      target: Referable[UInt])
+      (using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val prop = pc.asBits ^ offset.asBits
+    val gen = pc.asBits & offset.asBits
+    val carry = gen | (prop & ~target.asBits)
+    val sum = prop ^ (carry.bits(62, 0) ## 0.B(1))
+    predicted.?(sum =/= target.asBits, offset =/= length)
+
   def resolvedTaken(in: Referable[IssuedPacket])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     import DitDahA1Isa.*
     val op = in.decoded.operation
@@ -208,7 +220,12 @@ object DitDahA1Alu:
     val pK1 = predPc1.asBits
     val jCout1 = (jG1.bits(62, 1) | (jP1.bits(62, 1) & ~pK1.bits(62, 1))) ## jG1.bits(0, 0)
     val jalrMatch1 = !pK1.bit(0) & ((jP1.bits(63, 1) ^ jCout1) === pK1.bits(63, 1))
-    val mis1 = isCond1.?(t1 =/= predT1, isJalr1.?(!jalrMatch1, tgt1 =/= predPc1))
+    val insn = pkt1.decoded.instruction
+    val direct = if parameter.branchPredictorEntries != 0 then
+      directMiss(insn.pc, pkt1.decoded.immediate, insn.length, predT1,
+        insn.predictedPc.get)
+    else !predT1 & (pkt1.decoded.immediate =/= insn.length)
+    val mis1 = isCond1.?(t1 =/= predT1, isJalr1.?(!jalrMatch1, direct))
     (isCtrl1, mis1, isCond1, t1, npc1, pkt1.decoded.instruction.pc)
 
   def lateEval(parameter: DitDahA1Parameter, op: Referable[UInt], insnWord: Referable[UInt], pc: Referable[UInt],
@@ -262,13 +279,8 @@ object DitDahA1Alu:
     val tgt = (pc + imm).asBits.bits(63, 0).asUInt
     val nextPc = brTaken.?(tgt, seqPc)
     val mispred = if parameter.branchPredictorEntries != 0 then
-      // Carry-free target match: (pc + imm) == target without waiting for 64-bit CPA carry propagation.
-      val cmpTgt = predTaken.?(predPc, seqPc).asBits
-      val bP = pc.asBits ^ imm.asBits
-      val bG = pc.asBits & imm.asBits
-      val bCout = (bG.bits(62, 0) | (bP.bits(62, 0) & ~cmpTgt.bits(62, 0))) ## 0.B(1)
-      val tgtMatch = (bP ^ bCout) === cmpTgt
-      brTaken.?(!tgtMatch, predTaken & (predPc =/= seqPc))
+      val miss = directMiss(pc, imm, len, predTaken, predPc)
+      brTaken.?(miss, predTaken & (predPc =/= seqPc))
     else (brTaken =/= predTaken) & (imm =/= len)
     (aluVal, brTaken, mispred, nextPc)
 
@@ -383,7 +395,9 @@ object DitDahA1Execute extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, 
     io.conditionalRedirect := (if parameter.branchPredictorEntries == 0 then
       (taken ^ predictedTaken) & (d.immediate =/= insn.length)
     else
-      taken.?(pcImm =/= predictedTaken.?(insn.predictedPc.get, sequential),
+      val miss = DitDahA1Alu.directMiss(insn.pc, d.immediate,
+        insn.length, predictedTaken, insn.predictedPc.get)
+      taken.?(miss,
         predictedTaken & (insn.predictedPc.get =/= sequential)))
     val fpIllegal = if parameter.floatingPointBits == 0 then false.B else
       val function = encoding.bits(31, 27)

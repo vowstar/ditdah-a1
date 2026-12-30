@@ -17,6 +17,7 @@ class DitDahA1InstructionCacheIO(parameter: DitDahA1Parameter) extends HWBundle(
   val invalidate = Flipped(Bool())
   val localResponseReady = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
   val deferRefill = Option.when(parameter.fetchWords > 1 && (parameter.hartCount > 1 || parameter.clusterInterconnect))(Flipped(Bool()))
+  val probe = Option.when(parameter.fetchWords > 1)(Flipped(Bool()))
   val localRequestReady = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
   val localResponseValid = Option.when(parameter.fastFetchLocal)(Aligned(Bool()))
   val discardedPending = Option.when(parameter.fetchWords > 1)(Aligned(Bool()))
@@ -99,11 +100,15 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
     }.getOrElse(up.request.bits)
     val promote = pendingValid.map(_ => pendingPromote | directAccept).getOrElse(accepted)
     val localLookupHit = Wire(Bool())
-    val readArray = pendingValid.map(pv => (pv | up.request.valid) & (idle | lookup | completeResponse)).getOrElse(
-      up.request.valid & (idle | lookup | completeResponse))
+    // Reserve the physical index before permission and PBMT resolve.
+    // Only an accepted request can promote the synchronous read.
+    val probe = io.probe.getOrElse(up.request.valid)
+    val readArray = (pendingValid.getOrElse(false.B) | probe) &
+      (idle | lookup | completeResponse)
     val cancel = io.cancel | io.invalidate
     val pfStart = if hasPf then
-      pfPending.get & idle & !cancel & !up.request.valid & !pendingValid.getOrElse(false.B)
+      pfPending.get & idle & !cancel & !probe &
+        !pendingValid.getOrElse(false.B)
     else false.B
     io.discardedPending.foreach(_ := pendingValid.get & cancel)
     val pendingWide = pending.map(_ => Reg(Bool()))
@@ -226,6 +231,8 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       }
 
     when(lookup) {
+      // Clear unused refill lanes here, off the request admission path.
+      data := 0.U(32 * banks)
       when(pfActiveVal) {
         when(abort | hit | up.request.valid | pendingValid.getOrElse(false.B)) {
           pfActive.foreach(_ := false.B)
@@ -369,7 +376,6 @@ object DitDahA1InstructionCache extends Generator[DitDahA1Parameter, DitDahA1Uni
       debugOrigin.foreach(_ := offered.debug.get)
       address := offered.address
       tag := offered.tag
-      data := 0.U(32 * banks)
       count.foreach(_ := 1.U(parameter.fetchCountBits))
       wide.foreach(_ := fullRead)
       fault := false.B

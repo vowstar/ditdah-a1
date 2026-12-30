@@ -1993,7 +1993,15 @@ def instruction_cache_contract(parameters):
     base = int(parameters['resetVector'])
     burst = parameters.get('enableBurstRefill')
     banks = 4 if parameters['issueWidth'] >= 2 else 1
-    body = f'''
+    body = '''
+    probe = 1; upstream_request_valid = 0;
+    repeat (3) begin
+      tick();
+      check(!upstream_response_valid && !downstream_request_valid,
+            "An unaccepted probe cannot return data or start a refill");
+    end
+''' if banks > 1 else ''
+    body += f'''
     allowed = 1; upstream_request_valid = 1;
     upstream_request_bits_address = 'h{base:x}; upstream_request_bits_tag = 33;
     upstream_request_bits_fetch = 1; upstream_request_bits_size = {banks.bit_length()+1};
