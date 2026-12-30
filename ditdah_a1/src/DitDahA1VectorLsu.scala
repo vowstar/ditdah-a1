@@ -858,8 +858,29 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     // Only a checked page can authorize fetching the rest of a line.
     io.wideMem.cancel.foreach(_ := io.flush | flushed)
     io.wideMem.request.bits.lineAllowed.foreach { allow =>
-      allow := !reqBuf.isStore & grantedPage & io.storeAllowed
+      // The checked page is readable RAM. For a store refill, also
+      // require every writable PMP entry to grant reads. This leaves
+      // the normal store path available on write-only permissions.
+      val readForMerge = if parameter.hartCount == 1 &&
+          parameter.dCacheWriteAllocate && parameter.dCacheMshrs > 1 then
+        !io.pmp.map { p =>
+          balOr((0 until parameter.pmpEntries).map { i =>
+            val cfg = p.config.asBits
+            cfg.bit(i * 8 + 1) & !cfg.bit(i * 8)
+          })
+        }.getOrElse(false.B)
+      else false.B
+      allow := (!reqBuf.isStore | readForMerge) & grantedPage &
+        io.storeAllowed
       when(!reqBuf.isStore) {
+        // Read data is otherwise unused. Bit zero grants same-page
+        // read-ahead for a contiguous stream at the retirement head.
+        if parameter.enableL1DPrefetch && parameter.dCacheMshrs > 1 then
+          val stream = (state === sWideMemReq) & singleUnitField &
+            !effMasked & !shiftedWindow & (remElems > elemsPerWide) &
+            grantedPage & io.storeAllowed &
+            !reqBuf.debugMode.getOrElse(false.B)
+          io.wideMem.request.bits.data := stream.?(1.U(128), 0.U(128))
         val enables = secondRead.map(_.?(
           secondMask, windowMask.get.bits(wideBytes - 1, 0))
         ).getOrElse(wideMask.get.asBits)
@@ -1392,7 +1413,11 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       val wideVrfAligned = unitElemByteOff.asBits.bits(wideBytesShift - 1, 0) === 0.B(wideBytesShift)
       val wideVaAligned = reqBuf.baseAddr.asBits.bits(wideBytesShift - 1, 0) === 0.B(wideBytesShift)
       val full = !effMasked & (remElems >= elemsPerWide)
-      wideEligible := widePortOnline & singleUnitField & !reqBuf.fof & !retryFragment & !wideBeatFaultActive &
+      // The first active element still performs translation. Only a
+      // uniform page may complete a fault-only-first load as a row.
+      val fofRow = parameter.vectorCacheRows.B & !effMasked & naturallyAligned
+      wideEligible := widePortOnline & singleUnitField &
+        (!reqBuf.fof | fofRow) & !retryFragment & !wideBeatFaultActive &
         wideVrfAligned & (wideVaAligned | (shiftedWindow &
           (naturallyAligned | (parameter.vectorReadBursts && parameter.enableMisaligned).B))) &
         (full | parameter.hasNativeVectorMemory.B)
@@ -1604,7 +1629,8 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
 
     step(sWidePermResult) {
-      when(!translationCurrent | !permOk | !DitDahA1Memory.dataCacheable(parameter, wideBasePa, wideBytes)) {
+      when(!translationCurrent | !permOk | (reqBuf.fof & !uniformChecked) |
+          !DitDahA1Memory.dataCacheable(parameter, wideBasePa, wideBytes)) {
         wideFallback()
       }.otherwise {
         if fast512Burst then
@@ -2813,7 +2839,10 @@ object DitDahA1VectorLsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
       when(io.slowMem.request.valid & io.slowMem.request.ready) {
         wideBeatFault.foreach { pendingFault =>
           val lineMatch = !wideBeatFaultLineValid.get | (lsuPa.asBits.bits(11, wideBytesShift).asUInt === wideBeatFaultLine.get)
-          when(pendingFault & !wideBeatFaultCaptured.get & lineMatch) {
+          // A speculative row fault cannot identify the failing element
+          // of an FOF load. Let the individual replay responses decide.
+          when(pendingFault & !reqBuf.fof &
+              !wideBeatFaultCaptured.get & lineMatch) {
             wideBeatFaultCaptured.get := true.B
             wideBeatFaultElem.get := elem
             wideBeatFaultVa.get := lsuVa

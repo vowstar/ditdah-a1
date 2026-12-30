@@ -1126,6 +1126,21 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
         }
       }
     }
+    // A checked vector read can seed a forward burst without waiting
+    // for two scalar misses. The existing queue clips it at the page
+    // boundary and excludes outstanding refills and writebacks.
+    io.row.foreach { port =>
+      val streamMiss = (state === 1.U(3)) & request.wide.get & !request.write &
+        request.data.asBits.bit(0) & !port.cancel & !hit &
+        (request.address.asBits.bits(5, 0) === 0.B(6))
+      when(streamMiss) {
+        pfBurstRem := 7.U(3)
+        pfBurstPage := request.address.asBits.bits(paHi, 12).asUInt
+        pfBurstLine := request.address.asBits.bits(11, 6).asUInt
+        pfBurstStride := 1.U(7)
+        pfBurstPriv := request.privileged
+      }
+    }
     val pfQEligible = (0 until pfQEntries).map { q =>
       val qSet = pfQAddr(q).asBits.bits(indexBits - 1, 0).asUInt
       val qDisjSet = ((state === 0.U(3)) | (qSet =/= index)) &
@@ -1149,7 +1164,9 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val freeParkedCount = (0 until numParked).map(p => (!parkedValid(p)).?(1.U(4), 0.U(4)))
       .reduce((a, b) => (a + b).asBits.bits(3, 0).asUInt)
     val pfHasHeadroom = (state === 0.U(3) & !anyParkedValid) | (pfParkWire & (freeParkedCount >= 1.U(4)))
-    val pfCanFire = !io.row.map(_.busy).getOrElse(false.B) &
+    // Park only during the latency of a demand refill. The adapter
+    // retains the port until all parked contexts have drained.
+    val pfCanFire = (!io.row.map(_.busy).getOrElse(false.B) | pfParkWire) &
       pfQAnyElig & pfHasHeadroom & pfTagFree & !up.request.valid &
       !io.viptHint.map(_.valid).getOrElse(false.B) & !wbbFull &
       !commitActive &
@@ -1874,7 +1891,12 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val pfTagIdx = pfSelAddrWire.asBits.bits(indexBits + 5, 6).asUInt
     val tagReadIdx = probeTagReading.?(probeIndex, pfInjectWire.?(pfTagIdx, viptFire.?(viptReadIdx, (upSramRead | replayFire | coalReplayFire).?(nextReadAddr.asBits.bits(indexBits + 5, 6).asUInt, earlyReadIdx))))
     val tagRdEn = upSramRead | replayFire | coalReplayFire | probeTagReading | earlyFire | viptFire | pfInjectWire
-    val tagWrEnPerWay = (0 until ways).map(w => (wordFilling | publish) & (if ways == 1 then true.B else selectedWay === w.U(wayBits)))
+    val installRow = Wire(Bool())
+    installRow := false.B
+    val tagWrEnPerWay = (0 until ways).map { w =>
+      (wordFilling | publish | installRow) &
+        (if ways == 1 then true.B else selectedWay === w.U(wayBits))
+    }
     val tagReads = (0 until ways).map { w =>
       StorageArray("dataTags", sets, tagBits,
         tagReadIdx, index, tag, tagWrEnPerWay(w), tagRdEn, io.clock)
@@ -1949,6 +1971,10 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
       Iterator.iterate(hitBits)(_.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g.head).toIndexedSeq)
         .dropWhile(_.size > 1).next().head.asUInt
     storeDataHit := ((hitWord.asBits & ~storeMask) | ((request.data << shift).asBits.bits(63, 0) & storeMask)).asUInt
+    val extendRow = Wire(Bool())
+    val allocateRows = parameter.vectorCacheRows && singleHartWriteback &&
+      parameter.dCacheWriteAllocate
+    extendRow := false.B
     def connectRow()(using Block): (
       Referable[Bool], Referable[Bool], Option[Wire[UInt]], Option[Wire[UInt]]
     ) =
@@ -1983,10 +2009,27 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
           !request.debug.getOrElse(false.B) & !invalidated & !probeActive &
           !invalidating & DitDahA1Memory.vectorSpanAllowed(
             parameter, request, 0.U(3))
-        rowHit := rowLookup & allowed & sectors &
+        // Publish both sectors together. On a private writeback cache
+        // the entire row can be installed without reading its old bytes.
+        // Keep dirty victims until the ordinary eviction path runs.
+        val full = enables === 65535.U(16)
+        val allocate = allocateRows.B & request.write & full &
+          (anyWayTagMatch | !curLineDirty)
+        rowHit := rowLookup & allowed & (sectors | allocate) &
           (!request.write | (canLocalStoreHit & (enables =/= 0.U(16))))
+        extendRow := rowStore & !sectors
+        installRow := extendRow & !anyWayTagMatch
         port.hit := rowHit
-        port.canRefill := allowed & !request.write & !hit &
+        // A sub-word merge needs the old bytes. The adapter requires
+        // a separate page grant and allows only one retry. Keep split
+        // whole-word stores off the blocking refill path.
+        val merge = if allocateRows && hasMultiMshr then
+          val lo = enables.asBits.bits(7, 0)
+          val hi = enables.asBits.bits(15, 8)
+          ((lo =/= 0.B(8)) & (lo =/= 255.B(8))) |
+            ((hi =/= 0.B(8)) & (hi =/= 255.B(8)))
+        else false.B
+        port.canRefill := allowed & (!request.write | merge) & !hit &
           DitDahA1Memory.dataCacheable(parameter,
             (request.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
         port.data := bankData.get
@@ -2177,6 +2220,13 @@ object DitDahA1DataCache extends Generator[DitDahA1Parameter, DitDahA1Layers, Di
     val clearLine = startLine | storeFailed | releaseDone | wbbCopyFinish | wbbSkipCopy
     val nextValid = clearLine.?(valid & ~lineMask, publish.?(valid | lineMask, wordFilling.?(allocated, valid)))
     when(clearLine | publish | wordFilling | invalidating) { valid := invalidating.?(nextValid & ~invalidateMask, nextValid) }
+    if allocateRows then
+      // The commit slot blocks readers and probes through the bank write.
+      // On replacement no untouched sector belongs to the new tag.
+      val pairMask = (3.U(words) << word).asBits.bits(words - 1, 0)
+      when(extendRow) {
+        valid := (installRow.?(valid & ~lineMask, valid) | pairMask)
+      }
     when(up.response.valid & up.response.ready & !coalRespTake & ((state === 4.U(3)) | hitResponse | beat7Direct)) { state := 0.U(3) }
     when(mshrInvalidating) {
       when((state =/= 0.U(3)) & (invalidateIndex === index)) { invalidated := true.B }
