@@ -1750,9 +1750,11 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     val execMemAppend = (memoryActiveMem.load | memoryActiveMem.store) & !memoryActiveMem.atomic &
       (execActiveMem.load | execActiveMem.store) & !execActiveMem.atomic & !execActiveMem.instruction.fault
     val execAppend = if !concurrent then false.B else memoryValid & !extraValid & !memoryFaultReg & !memoryClear & execMemAppend
+    // A fault can arrive while the registered head still looks healthy.
+    // Veto both LSU handshakes on that cycle, before cancellation is visible.
     val execDirectMem = !resultValid & !execHasMul & !issLateValid.getOrElse(false.B) & executeOutValid & execMemOp & commitClear & !redirect & !lateRedirect &
       !interruptEligible & !triggersActive &
-      (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFaultReg
+      (if concurrent then ((memoryClear & !extraValid) | execAppend) & !memoryFault
        else !memoryPending & memoryClear)
     val laneMemFault = (memoryLane1Mem | memoryLane2Mem) & completion.instruction.fault
     val execSimpleOk = !execMemOp & !isVector & !execution(0).instruction.fault & !execution(0).csrWrite & !execution(0).fenceI &
@@ -2233,7 +2235,7 @@ object DitDahA1Backend extends Generator[DitDahA1Parameter, DitDahA1Layers, DitD
     }
     resultLsuValid := resultValid & !trigHold & !resLoadWaitActive & memoryOperation & commitClear & !redirect &
       !interruptEligible &
-      (if concurrent then ((memoryClear & !extraValid) | append) & !memoryFaultReg
+      (if concurrent then ((memoryClear & !extraValid) | append) & !memoryFault
        else !memoryPending & memoryClear)
     lsu.io.input.valid := resultLsuValid | execDirectMem
     lsu.io.input.bits :<= execActiveMem
