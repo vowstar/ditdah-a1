@@ -867,7 +867,6 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val localPredMatchedTarget = Wire(Bool()); localPredMatchedTarget := false.B
     val predSlotOff = Wire(UInt(fbtbOffBits)); predSlotOff := 0.U(fbtbOffBits)
     val predKind = Wire(UInt(2)); predKind := 0.U(2)
-    val predIsCarry = Wire(Bool()); predIsCarry := false.B
     val rasPush = Wire(Bool()); rasPush := false.B
     val rasPop = Wire(Bool()); rasPop := false.B
     val rasPushAddr = Wire(UInt(64)); rasPushAddr := 0.U(64)
@@ -1075,14 +1074,16 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
             "frontend_parallel_target_match")
         val firstRet = balOr((0 until 9).map(r => rawFirstHot(r) & rRet(r)))
         val firstCall = balOr((0 until 9).map(r => rawFirstHot(r) & rCall(r)))
-        val firstBranch = balOr((0 until 9).map(r => rawFirstHot(r) & rBranch(r)))
+        // A straddling branch consumes the first halfword of this packet.
+        // Cache a taken hint at offset zero. Its direction table belongs
+        // to the preceding block, so the unpacker checks the actual PC.
+        val firstBranch = balOr((1 until 9).map(r => rawFirstHot(r) & rBranch(r)))
         val takenCount = balOrBits((0 until 9).map(r => rawFirstHot(r).?((rSlot(r) + 1.U(4)).asBits.bits(packetCountBits - 1, 0), 0.B(packetCountBits)))).asUInt
         predicted := retTaken
         localPredicted := locTaken
         predMatchedTarget := targetMatchesHead & retTaken
         localPredMatchedTarget := targetMatchesHead & locTaken
-        predIsCarry := rawFirstHot(0)
-        predSlotOff := balOrBits((0 until 9).map(r => rawFirstHot(r).?(rOff3(r).asBits, 0.B(fbtbOffBits)))).asUInt
+        predSlotOff := balOrBits((1 until 9).map(r => rawFirstHot(r).?(rOff3(r).asBits, 0.B(fbtbOffBits)))).asUInt
         predKind := firstRet.?(2.U(2), firstCall.?(3.U(2), firstBranch.?(1.U(2), 0.U(2))))
         when(retTaken) {
           returnedCount := takenCount
@@ -1307,7 +1308,6 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         localPredicted := locTaken
         predMatchedTarget := targetMatchesHead & retTaken
         localPredMatchedTarget := targetMatchesHead & locTaken
-        predIsCarry := false.B
         if fbtbBlockBits > fbtbAlignBits then
           predSlotOff := balOrBits((0 until words).map(i => firstHot(i).?((fetched.pc.asBits.bits(fbtbBlockBits - 1, fbtbAlignBits).asUInt + i.U(fbtbOffBits)).asBits.bits(fbtbOffBits - 1, 0), 0.B(fbtbOffBits)))).asUInt
         predKind := firstRet.?(2.U(2), firstCall.?(3.U(2), firstBranch.?(1.U(2), 0.U(2))))
@@ -1410,48 +1410,62 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       val off1 = o1.ref(idx)
       val hit0 = bitAt(v0, fbtbSets, idx) & (t0.ref(idx) === tag) & (off0 >= pcOff)
       val hit1 = bitAt(v1, fbtbSets, idx) & (t1.ref(idx) === tag) & (off1 >= pcOff)
-      val pick0 = hit0 & (!hit1 | (off0 <= off1))
-      val hit = hit0 | hit1
-      val off = pick0.?(off0, off1)
-      val kind = pick0.?(k0.ref(idx), k1.ref(idx))
-      val tgtField = pick0.?(tg0.ref(idx), tg1.ref(idx))
-      val brOff3 = if fbtbOffBits == 3 then off.asBits else (off.asBits ## 0.B(1))
-      val brPc = (pc.asBits.bits(63, fbtbBlockBits) ## off.asBits ## 0.B(fbtbAlignBits)).asUInt
+      def direction(off: Referable[UInt]) =
+        val brOff3 = if fbtbOffBits == 3 then off.asBits else (off.asBits ## 0.B(1))
+        val brPc = (pc.asBits.bits(63, fbtbBlockBits) ## off.asBits ## 0.B(fbtbAlignBits)).asUInt
 
-      // Parallel block-indexed TAGE + BHT + Loop direction lookup (indices independent of FBTB off!).
-      val condTaken = predictor.map { (bhtValid, bhtHigh, specGhr, _, _, _, _, _, _, tageTables, loopPred, _) =>
-        val (bHit, bHigh) = if wideC then
-          val bhtBlkIdx = pc.asBits.bits(bhtIndexBits + alignBits - 1, 4).asUInt
-          val v8 = slice8At(bhtValid, bhtEntries, bhtBlkIdx)
-          val h8 = slice8At(bhtHigh, bhtEntries, bhtBlkIdx)
-          (bitAt(v8, 8, off), bitAt(h8, 8, off))
-        else
-          val bhtIdx = brPc.asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
-          (bitAt(bhtValid, bhtEntries, bhtIdx), bitAt(bhtHigh, bhtEntries, bhtIdx))
-        val baseP = bHit.?(bHigh, true.B)
-        val tabs = tageTables.get
-        val tRes = (0 until 4).map { k =>
-          val ti = tageIdx(pc, specGhr, k)
-          val tb = tageTagBase(pc, specGhr, k)
-          val tg = tageTagWithOff(tb, brOff3)
-          val th = bitAt(tabs(k).v, tageEntries, ti) & (tabs(k).tag.ref(ti) === tg)
-          val tp = bitAt(tabs(k).c2, tageEntries, ti)
-          (th, tp)
-        }
-        val tageP = tRes(3)._1.?(tRes(3)._2, tRes(2)._1.?(tRes(2)._2, tRes(1)._1.?(tRes(1)._2, tRes(0)._1.?(tRes(0)._2, baseP))))
-        loopPred.map { lp =>
-          val li = loopIdx(pc)
-          val lHit = bitAt(lp.valid, loopEntries, li) & (lp.past.ref(li) =/= 0.U(10)) &
-            (lp.conf.ref(li) === 3.U(2)) & (lp.tag.ref(li) === loopTagWithOff(loopTagBase(pc), brOff3))
-          val lDir = bitAt(lp.dir, loopEntries, li)
-          val lExit = lp.specIter.ref(li) === lp.past.ref(li)
-          lHit.?(lExit.?(!lDir, lDir), tageP)
-        }.getOrElse(tageP)
-      }.getOrElse(true.B)
+        // Parallel block-indexed TAGE + BHT + Loop direction lookup (indices independent of FBTB off!).
+        predictor.map { (bhtValid, bhtHigh, specGhr, _, _, _, _, _, _, tageTables, loopPred, _) =>
+          val (bHit, bHigh) = if wideC then
+            val bhtBlkIdx = pc.asBits.bits(bhtIndexBits + alignBits - 1, 4).asUInt
+            val v8 = slice8At(bhtValid, bhtEntries, bhtBlkIdx)
+            val h8 = slice8At(bhtHigh, bhtEntries, bhtBlkIdx)
+            (bitAt(v8, 8, off), bitAt(h8, 8, off))
+          else
+            val bhtIdx = brPc.asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
+            (bitAt(bhtValid, bhtEntries, bhtIdx), bitAt(bhtHigh, bhtEntries, bhtIdx))
+          val baseP = bHit.?(bHigh, true.B)
+          val tabs = tageTables.get
+          val tRes = (0 until 4).map { k =>
+            val ti = tageIdx(pc, specGhr, k)
+            val tb = tageTagBase(pc, specGhr, k)
+            val tg = tageTagWithOff(tb, brOff3)
+            val th = bitAt(tabs(k).v, tageEntries, ti) & (tabs(k).tag.ref(ti) === tg)
+            val tp = bitAt(tabs(k).c2, tageEntries, ti)
+            (th, tp)
+          }
+          val tageP = tRes(3)._1.?(tRes(3)._2, tRes(2)._1.?(tRes(2)._2, tRes(1)._1.?(tRes(1)._2, tRes(0)._1.?(tRes(0)._2, baseP))))
+          loopPred.map { lp =>
+            val li = loopIdx(pc)
+            val lHit = bitAt(lp.valid, loopEntries, li) & (lp.past.ref(li) =/= 0.U(10)) &
+              (lp.conf.ref(li) === 3.U(2)) & (lp.tag.ref(li) === loopTagWithOff(loopTagBase(pc), brOff3))
+            val lDir = bitAt(lp.dir, loopEntries, li)
+            val lExit = lp.specIter.ref(li) === lp.past.ref(li)
+            lHit.?(lExit.?(!lDir, lDir), tageP)
+          }.getOrElse(tageP)
+        }.getOrElse(true.B)
 
-      val tgtFull = (pc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) ## tgtField.asBits ## 0.B(fbtbAlignBits)).asUInt
-      fbtbPredTaken := hit & ((kind =/= 1.U(2)) | condTaken)
-      fbtbNextPc := ((kind === 2.U(2)) & curRasHas).?(curRasTop, tgtFull)
+      // In a packet with two targets, an earlier not-taken branch should
+      // not hide a later taken one. Compare both offsets in parallel using
+      // the same block-indexed tables.
+      val take0 = if wideC then hit0 & ((k0.ref(idx) =/= 1.U(2)) | direction(off0)) else hit0
+      val take1 = if wideC then hit1 & ((k1.ref(idx) =/= 1.U(2)) | direction(off1)) else hit1
+      val pick0 = take0 & (!take1 | (off0 <= off1))
+      if wideC then
+        fbtbPredTaken := take0 | take1
+        // Select target fragments with independent way enables.
+        val pick1 = take1 & (!take0 | (off1 < off0))
+        val useRas = curRasHas & ((pick0 & (k0.ref(idx) === 2.U(2))) | (pick1 & (k1.ref(idx) === 2.U(2))))
+        val tgt = pick0.?(tg0.ref(idx).asBits, 0.B(fbtbTargetBits)) |
+          pick1.?(tg1.ref(idx).asBits, 0.B(fbtbTargetBits))
+        val high = pc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits)
+        fbtbNextPc := useRas.?(curRasTop, (high ## tgt ## 0.B(fbtbAlignBits)).asUInt)
+      else
+        val kind = pick0.?(k0.ref(idx), k1.ref(idx))
+        fbtbPredTaken := (hit0 | hit1) & ((kind =/= 1.U(2)) | direction(pick0.?(off0, off1)))
+        val tgtField = pick0.?(tg0.ref(idx), tg1.ref(idx))
+        val tgtFull = (pc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) ## tgtField.asBits ## 0.B(fbtbAlignBits)).asUInt
+        fbtbNextPc := ((kind === 2.U(2)) & curRasHas).?(curRasTop, tgtFull)
     }
 
     // Decoupled I-Queue with 0-cycle empty/near-empty bypass for BOTH wideC and !wideC!
@@ -1590,7 +1604,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       }
       when(flush | stop) { headTaken := false.B; tailTaken := false.B }
 
-      val canTrainIf1 = returned & !flush & !activeFault & predicted & !predMatch & !predIsCarry &
+      val canTrainIf1 = returned & !flush & !activeFault & predicted & !predMatch &
         (predictedPc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits) === activePc.asBits.bits(63, fbtbTargetBits + fbtbAlignBits)) &
         (if parameter.enableC then !predictedPc.asBits.bit(0) else predictedPc.asBits.bits(1, 0) === 0.B(2))
       val tidx = activePc.asBits.bits(fbtbIndexBits + fbtbBlockBits - 1, fbtbBlockBits).asUInt

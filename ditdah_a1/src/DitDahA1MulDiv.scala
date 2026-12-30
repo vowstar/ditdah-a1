@@ -13,6 +13,8 @@ class DitDahA1MulDivIO(parameter: DitDahA1Parameter) extends HWBundle(parameter)
   val reset = Flipped(Reset())
   val input = Flipped(new Decoupled(new IssuedPacket(parameter)))
   val output = Aligned(new Decoupled(UInt(64)))
+  val wordSum = Option.when(parameter.issueWidth >= 2)(Aligned(UInt(32)))
+  val wordCarry = Option.when(parameter.issueWidth >= 2)(Aligned(UInt(32)))
 
 @generator
 object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitDahA1MulDivIO, DitDahA1UnitProbe]:
@@ -38,6 +40,9 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     val divLzB = Reg(UInt(6))
     val mulSum = Reg(UInt(128))
     val mulCarry = Reg(UInt(128))
+    // Both rows stay live through output backpressure, until the next input.
+    io.wordSum.foreach(_ := mulSum.asBits.bits(31, 0).asUInt)
+    io.wordCarry.foreach(_ := mulCarry.asBits.bits(31, 0).asUInt)
     val mulStage2 = busy & !functionCode.asBits.bit(2)
     def prefixAdd(a: Referable[Bits], b: Referable[Bits], cin: Referable[Bool], width: Int)(using Block): (Referable[Bits], Referable[Bool]) =
       val p0 = a ^ b
@@ -63,14 +68,17 @@ object DitDahA1MulDiv extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, D
     val mulProd = (mulProdHi ## mulProdLo).asUInt
     io.output.valid := valid | mulStage2
     io.input.ready := (!busy & !valid) | (io.output.valid & io.output.ready)
-    val mulOut = (functionCode === 0.U(3)).?(mulProdLo.asUInt, mulProdHi.asUInt)
+    val lowProduct = functionCode === 0.U(3)
     val workLo = work.asBits.bits(63, 0).asUInt
     val workHi = work.asBits.bits(127, 64).asUInt
     val divided = functionCode.asBits.bit(1).?(workHi, workLo)
     val (negDivided, _) = prefixAdd(0.B(64), ~divided.asBits, true.B, 64)
     val corrected = negateResult.?(negDivided.asUInt, divided)
     val heldOut = functionCode.asBits.bit(2).?(corrected, (functionCode === 0.U(3)).?(workLo, workHi))
-    val value = mulStage2.?(mulOut, heldOut)
+    // Select the two fresh product halves in parallel with the held result.
+    val value = ((mulStage2 & lowProduct).?(mulProdLo, 0.B(64)) |
+      (mulStage2 & !lowProduct).?(mulProdHi, 0.B(64)) |
+      (!mulStage2).?(heldOut.asBits, 0.B(64))).asUInt
     io.output.bits := wordOperation.?((value.asBits.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## value.asBits.bits(31, 0)).asUInt, value)
 
     def clzTree(bits: Referable[Bits], width: Int)(using Block): (Referable[Bool], Referable[Bits]) =

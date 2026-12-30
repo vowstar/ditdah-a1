@@ -1045,6 +1045,32 @@ def compressed_cases(base, protection=False, sv39=False, config=None):
     p.expected_registers = {8: 7, 10: 0, 12: 0, 13: 1, 14: 1, 15: 0}
     yield 'compressed_late_dep', p.finish()
 
+    p = Program(base)
+    p.address(8, 0x3000)
+    p.emit(addi(9, 0, -17), sd(9, 8), muldiv(22, 20, 21, 5))
+    p.half(0x8522)  # c.mv a0, s0
+    p.emit(ld(11, 10), addi(12, 11, 0), add(13, 12, 11),
+           addi(14, 0, 7), add(15, 0, 14), add(16, 15, 14))
+    p.emit(alu(17, 14, 16, 6), alu(18, 17, 14, 4), alu(19, 17, 16, 7),
+           alu(20, 14, 16, 7), add(21, 20, 14), alu(22, 14, 16, 4),
+           add(23, 22, 16))
+    p.expected_registers = {10: base + 0x3000, 11: (1 << 64) - 17,
+                            13: (1 << 64) - 34, 16: 14, 18: 8, 19: 14,
+                            21: 13, 23: 23}
+    yield 'compressed_copy', p.finish()
+
+    p = Program(base)
+    p.emit(addi(8, 0, 9), addi(9, 0, 0))
+    # The first branch exits, the second crosses a fetch packet and loops.
+    # The final exit must override the trained back edge.
+    while p.offset % 16:
+        p.half(0x0001)
+    p.emit(addi(8, 8, -1), beq(8, 0, 14), addi(9, 9, 1))
+    p.half(0x0001)
+    p.emit(beq(0, 0, -14), addi(10, 9, 1))
+    p.expected_registers = {8: 0, 9: 8, 10: 9}
+    yield 'compressed_packet', p.finish()
+
     if sv39:
         virtual = 0x40000000
         for kind in ('page', 'success', 'pma', *(('pmp',) if protection else ())):
@@ -1490,6 +1516,14 @@ def integer_cases(base, misaligned=False):
                     p.memory.update((base + 0x3000 + 16 * index + offset + byte, (number >> (8 * byte)) & 255) for byte in range(8))
                 p.emit(ld(1, 10, 16 * index), ld(2, 10, 16 * index + 8),
                        muldiv(3, 1, 2, function, word), addi(4, 3, 1), muldiv(0, 1, 2, function, word))
+                if function == 0:
+                    # Check both architectural results, operand order, and
+                    # the cases where the two sources or destinations alias.
+                    p.emit(muldiv(5, 1, 2, word=word), alu(6, 5, 1, 0, word=True),
+                           add(7, 5, 6), muldiv(8, 2, 1, word=word),
+                           alu(9, 2, 8, 0, word=True), add(11, 8, 9),
+                           muldiv(12, 1, 2, word=word), alu(13, 12, 12, 0, word=True),
+                           muldiv(14, 2, 1, word=word), alu(14, 14, 2, 0, word=True))
             yield f'muldiv_{function}{"w" if word else ""}', p.finish()
     for size in (2, 3):
         for operation in (0, 1, 4, 8, 12, 16, 20, 24, 28):
