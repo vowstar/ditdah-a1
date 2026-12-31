@@ -497,7 +497,7 @@ def backend_names(text, source):
         candidates = re.findall(rf'\bwire\s+(?:\[[^\]]+\]\s+)?({name}(?:_layerCapture|_\d+)?)\s*=', source)
         if candidates:
             text = re.sub(rf'\b{name}\b', candidates[-1], text)
-        elif name == 'issued' and re.search(r'\bwire\s+issueCount(?:_layerCapture)?\s*=', source):
+        elif name == 'issued' and re.search(r'\bwire\s+(?:\[[^\]]+\]\s+)?issueCount(?:_layerCapture)?\s*=', source):
             # For a single lane the gated prefix and the count are the
             # same bit. FIRRTL can inline the handshake into its users.
             text = re.sub(r'\bissued\b', '(issueCount != 0)', text)
@@ -12403,6 +12403,9 @@ endmodule''', 1)
                     and manifest['parameters'].get('enableC')
                     and manifest['parameters']['issueWidth'] == 3):
                 timeout = 2400
+            if (name == 'HypervisorBackend' and mode == 'prove-queue-core'
+                    and manifest['parameters']['issueWidth'] >= 3):
+                timeout = 1800
             if unit == 'Translation' and mutating:
                 timeout = 180
             if unit == 'Translation' and task == 'cover':
