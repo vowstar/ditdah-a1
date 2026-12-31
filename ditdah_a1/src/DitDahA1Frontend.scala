@@ -857,6 +857,10 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     stopBefore.foreach { stops =>
       for lane <- 0 until width do stops(lane) := false.B
     }
+    val wcRawFirstHot = Option.when(wideC)(Wire(Vec(9, Bool())))
+    wcRawFirstHot.foreach { v =>
+      for r <- 0 until 9 do v(r) := false.B
+    }
     val returnedCount = Wire(UInt(packetCountBits))
     returnedCount := returned.?(rawUnpackedCount, 0.U(packetCountBits))
     val localReturnedCount = Wire(UInt(packetCountBits))
@@ -910,6 +914,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         val rBasePred = Wire(Vec(9, Bool()))
         val rIndHit0 = Wire(Vec(9, Bool())); val rIndHit1G0 = Wire(Vec(9, Bool())); val rIndHit1G1 = Wire(Vec(9, Bool()))
         val rIndTgt0 = Wire(Vec(9, UInt(64))); val rIndTgt1G0 = Wire(Vec(9, UInt(64))); val rIndTgt1G1 = Wire(Vec(9, UInt(64)))
+        val rIndEq0 = Wire(Vec(9, Bool())); val rIndEq1G0 = Wire(Vec(9, Bool())); val rIndEq1G1 = Wire(Vec(9, Bool()))
         val rLoopIdxMain = Wire(UInt(loopIdxBits)); rLoopIdxMain := 0.U(loopIdxBits)
         val rLoopIdxCarry = Wire(UInt(loopIdxBits)); rLoopIdxCarry := 0.U(loopIdxBits)
         for r <- 0 until 9 do
@@ -919,6 +924,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
           rBasePred(r) := rStaticDir(r)
           rIndHit0(r) := false.B; rIndHit1G0(r) := false.B; rIndHit1G1(r) := false.B
           rIndTgt0(r) := 0.U(64); rIndTgt1G0(r) := 0.U(64); rIndTgt1G1(r) := 0.U(64)
+          rIndEq0(r) := false.B; rIndEq1G0(r) := false.B; rIndEq1G1(r) := false.B
 
         predictor.foreach { (bhtValid, bhtHigh, _, _, _, btbValid, tags, targets, ittage1, tageTables, loopPred, btbCond) =>
           if useTage then
@@ -986,16 +992,21 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
             val i1Tag1 = it1.tag.ref(i1M1); val i1Tgt1 = it1.target.ref(i1M1); val i1Base1 = ittageTag1Base(pPktPc, ghrSh1)
             val b0C = btbIdxFn(cPc); val b0CHit = bitAt(btbValid, btbEntries, b0C) & (tags.ref(b0C) === btbTagFn(cPc))
             val i1C = ittageIdx1(cPc, curGhr); val i1CHit = bitAt(it1.valid, btbEntries, i1C) & (it1.tag.ref(i1C) === ittageTag1(cPc, curGhr))
-            rIndHit0(0) := b0CHit; rIndTgt0(0) := targets.ref(b0C)
-            rIndHit1G0(0) := i1CHit; rIndTgt1G0(0) := it1.target.ref(i1C)
+            val b0CTgt = targets.ref(b0C)
+            val i1CTgt = it1.target.ref(i1C)
+            val b0Eq = headPredPc === b0Tgt
+            val i1Eq0 = headPredPc === i1Tgt0
+            val i1Eq1 = headPredPc === i1Tgt1
+            rIndHit0(0) := b0CHit; rIndTgt0(0) := b0CTgt; rIndEq0(0) := headPredPc === b0CTgt
+            rIndHit1G0(0) := i1CHit; rIndTgt1G0(0) := i1CTgt; rIndEq1G0(0) := headPredPc === i1CTgt
             for k <- 0 until 8 do
               val o = rOff3(k + 1).asBits
               rIndHit0(k + 1) := b0V & (b0Tag === btbTagWithOff(b0Base, o))
-              rIndTgt0(k + 1) := b0Tgt
+              rIndTgt0(k + 1) := b0Tgt; rIndEq0(k + 1) := b0Eq
               rIndHit1G0(k + 1) := i1V0 & (i1Tag0 === ittageTag1WithOff(i1Base0, o))
-              rIndTgt1G0(k + 1) := i1Tgt0
+              rIndTgt1G0(k + 1) := i1Tgt0; rIndEq1G0(k + 1) := i1Eq0
               rIndHit1G1(k + 1) := i1V1 & (i1Tag1 === ittageTag1WithOff(i1Base1, o))
-              rIndTgt1G1(k + 1) := i1Tgt1
+              rIndTgt1G1(k + 1) := i1Tgt1; rIndEq1G1(k + 1) := i1Eq1
           else
             for r <- 0 until 9 do
               val bhtIdx = rPc(r).asBits.bits(bhtIndexBits + alignBits - 1, alignBits).asUInt
@@ -1003,9 +1014,11 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
               val bhtHit = bitAt(bhtValid, bhtEntries, bhtIdx)
               val learnedDir = bitAt(bhtHigh, bhtEntries, bhtIdx)
               val fullHit = bhtHit & (tags.ref(btbIdx) === rPc(r).asBits.bits(63, btbIndexBits + alignBits).asUInt)
+              val btbTgt = targets.ref(btbIdx)
               rBasePred(r) := (fullHit & btbCond.get.ref(btbIdx)).?(learnedDir, rStaticDir(r))
               rIndHit0(r) := fullHit & !btbCond.get.ref(btbIdx)
-              rIndTgt0(r) := targets.ref(btbIdx)
+              rIndTgt0(r) := btbTgt
+              rIndEq0(r) := headPredPc === btbTgt
         }
 
         // Raw-position branch ordering (no slotIdx / compaction dependency!).
@@ -1022,7 +1035,9 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         val rDir = Wire(Vec(9, Bool()))
         val rIndHit = Wire(Vec(9, Bool()))
         val rIndTgt = Wire(Vec(9, UInt(64)))
+        val rIndEq = Wire(Vec(9, Bool()))
         val rTaken = Wire(Vec(9, Bool()))
+        val rasEq = headPredPc === curRasTop
         for r <- 0 until 9 do
           if useTage then
             val tPred1 = rLpHit(r).?(rLpPred(r), rT1Hit(r).?(rT1Pred(r), rBasePred(r)))
@@ -1031,12 +1046,15 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
             val rasHit = rRet(r) & curRasHas
             val w1Hit = rEarlierBr(r).?(rIndHit1G1(r), rIndHit1G0(r))
             val w1Tgt = rEarlierBr(r).?(rIndTgt1G1(r), rIndTgt1G0(r))
+            val w1Eq = rEarlierBr(r).?(rIndEq1G1(r), rIndEq1G0(r))
             rIndHit(r) := rIndirect(r) & (rasHit | w1Hit | rIndHit0(r))
             rIndTgt(r) := rasHit.?(curRasTop, w1Hit.?(w1Tgt, rIndTgt0(r)))
+            rIndEq(r) := rasHit.?(rasEq, w1Hit.?(w1Eq, rIndEq0(r)))
           else
             rDir(r) := rBasePred(r)
             rIndHit(r) := rIndirect(r) & rIndHit0(r)
             rIndTgt(r) := rIndTgt0(r)
+            rIndEq(r) := rIndEq0(r)
           rTaken(r) := rValid(r) & (rJump(r) | (rBranch(r) & rDir(r)) | rIndHit(r))
 
         for lane <- 1 until width do
@@ -1047,20 +1065,22 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
 
         val rEarlierTaken = (0 until 9).map(r => if r == 0 then false.B else balOr((0 until r).map(j => rTaken(j))))
         val rawFirstHot = (0 until 9).map(r => !rEarlierTaken(r) & rTaken(r))
+        for r <- 0 until 9 do wcRawFirstHot.get(r) := rawFirstHot(r)
         val anyTaken = balOr((0 until 9).map(r => rTaken(r)))
         val retTaken = returned & !activeFault & anyTaken
         val locTaken = localReturned & !activeFault & anyTaken
 
-        // Compute candidates in parallel with direction prediction. Only the
-        // one-hot select depends on which halfword wins, including the carry.
+        // Compute candidates and head-target equality in parallel with direction
+        // prediction so 64-bit compares stay off the predictor-to-PC path.
         val slots = 0 until 9
-        val targets = slots.map { r =>
-          val direct = fastAddOff21(rPc(r), rOff21(r),
+        val directTargets = slots.map { r =>
+          fastAddOff21(rPc(r), rOff21(r),
             if r == 0 then wcCHi43.get else wcHi43.get,
             if r == 0 then wcCHi43Inc.get else wcHi43Inc.get,
             if r == 0 then wcCHi43Dec.get else wcHi43Dec.get)
-          rIndirect(r).?(rIndTgt(r), direct)
         }
+        val targets = slots.map(r => rIndirect(r).?(rIndTgt(r), directTargets(r)))
+        val slotTargetEq = slots.map(r => rIndirect(r).?(rIndEq(r), headPredPc === directTargets(r)))
         val links = slots.map { r =>
           fastAddLen(rPc(r), rLen(r),
             if r == 0 then wcCHi52.get else wcHi52.get,
@@ -1068,7 +1088,7 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         }
         val finalTarget = balOrBits(slots.map(r => rawFirstHot(r).?(targets(r).asBits, 0.B(64)))).asUInt
         val firstLinkAddr = balOrBits(slots.map(r => rawFirstHot(r).?(links(r).asBits, 0.B(64)))).asUInt
-        val targetMatchesHead = balOr(slots.map(r => rawFirstHot(r) & (headPredPc === targets(r))))
+        val targetMatchesHead = balOr(slots.map(r => rawFirstHot(r) & slotTargetEq(r)))
         DitDahA1Formal.safety(parameter):
           DitDahA1Formal.assertActive(!anyTaken | (targetMatchesHead === (finalTarget === headPredPc)),
             "frontend_parallel_target_match")
@@ -1108,12 +1128,15 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
         for i <- 0 until words do
           val sm = wcSlotSels.get(i)
           val isWin = !activeFault & balOr((0 until 9).map(r => sm.bit(r) & rawFirstHot(r)))
-          val isCallI = balOr((0 until 9).map(r => sm.bit(r) & rCall(r)))
-          val isRetI = balOr((0 until 9).map(r => sm.bit(r) & rRet(r)))
+          // Live calls and returns precede any earlier taken branch, so their RAS
+          // updates depend only on their own jump or indirect hit, not TAGE.
+          val callTakenI = !activeFault & balOr((0 until 9).map(r => sm.bit(r) & rCall(r) & (rJump(r) | rIndHit(r))))
+          val retTakenI = !activeFault & balOr((0 until 9).map(r => sm.bit(r) & rRet(r) & !rCall(r) & rIndHit(r)))
+          val slotTargetI = balOrBits((0 until 9).map(r => sm.bit(r).?(targets(r).asBits, 0.B(64)))).asUInt
           incoming(i).predictedTaken := isWin
-          if entries != 0 then incoming(i).predictedPc.get := isWin.?(finalTarget, 0.U(64))
-          val postSp = (isWin & isCallI).?(pushRasSp, (isWin & isRetI & !isCallI).?(popRasSp, curRasSp))
-          val postCnt = (isWin & isCallI).?(pushRasCnt, (isWin & isRetI & !isCallI).?(popRasCnt, curRasCnt))
+          if entries != 0 then incoming(i).predictedPc.get := slotTargetI
+          val postSp = callTakenI.?(pushRasSp, retTakenI.?(popRasSp, curRasSp))
+          val postCnt = callTakenI.?(pushRasCnt, retTakenI.?(popRasCnt, curRasCnt))
           incoming(i).rasSp.get := postSp
           incoming(i).rasCnt.get := postCnt
           incoming(i).predictedHistory.get := balOrBits((0 until 9).map(r => sm.bit(r).?(rGhrPre(r).asBits, 0.B(64)))).asUInt
@@ -1472,14 +1495,16 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
     val available = (queued + (if wideC then localReturnedCount else returnedCount)).asBits.bits(countBits - 1, 0).asUInt
     val offered = Wire(UInt(32 - Integer.numberOfLeadingZeros(width)))
     val take = Wire(UInt(countBits))
+    val wcShift = Option.when(wideC)(Wire(UInt(countBits)))
     val remaining = Wire(UInt(countBits))
     val outPackets = Wire(Vec(width, new FetchPacket(hypervisor = parameter.enableHypervisorMode)))
     val view = Option.when(!wideC)(Wire(Vec(capacity + words, new FetchPacket(hypervisor = parameter.enableHypervisorMode))))
     if wideC then
       for i <- 0 until width do
         val fromBuf = i.U(countBits) < queued
-        val incIdx = (i.U(countBits) - queued).asBits.bits(2, 0).asUInt
-        outPackets(i) :<= incoming.ref(incIdx)
+        outPackets(i) :<= incoming(i)
+        for q <- 1 to i do
+          when(queued === q.U(countBits)) { outPackets(i) :<= incoming(i - q) }
         when(fromBuf) { outPackets(i) :<= buffer(i) }
       val raw = queued +
         pipeCanRetire.?(rawUnpackedCount, 0.U(packetCountBits))
@@ -1499,12 +1524,31 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       // A taken branch always keeps at least one instruction.
       io.output.valid := !flush & ((queued =/= 0.U) | (pipeCanRetire & (rawUnpackedCount =/= 0.U)))
       io.output.bits.count := offered
-      for i <- 0 until width do io.output.bits.packets(i) :<= outPackets(i)
+      for i <- 0 until width do
+        io.output.bits.packets(i) :<= outPackets(i)
+        if entries != 0 then
+          io.output.bits.packets(i).predictedPc.get := outPackets(i).predictedTaken.?(outPackets(i).predictedPc.get, 0.U(64))
       // A short, unheld transfer empties the queue. Its shift amount
       // cannot affect a live entry, so select the sources before prediction.
       val shift = (held =/= 0.U).?(held, width.U(countBits))
+      wcShift.get := shift
       take := io.output.ready.?(shift, 0.U(countBits))
-      remaining := (available > take).?((available - take).asBits.bits(countBits - 1, 0).asUInt, 0.U(countBits))
+      // Precompute shifted and unshifted occupancies in parallel with direction
+      // prediction so output.ready only drives the final 2:1 select.
+      def remFor(cnt: Referable[UInt], tk: Referable[UInt]) =
+        val av = (queued + cnt).asBits.bits(countBits - 1, 0).asUInt
+        (av > tk).?((av - tk).asBits.bits(countBits - 1, 0).asUInt, 0.U(countBits))
+      val baseCnt = pipeCanRetire.?(rawUnpackedCount, 0.U(packetCountBits))
+      val remNoShiftBase = (queued + baseCnt).asBits.bits(countBits - 1, 0).asUInt
+      val remShiftBase = remFor(baseCnt, shift)
+      if parameter.enableBranchPrediction then
+        val remNoShiftSlots = (0 until 9).map(r => (queued + (wcRawSlot.get(r) + 1.U(4)).asBits.bits(packetCountBits - 1, 0).asUInt).asBits.bits(countBits - 1, 0).asUInt)
+        val remShiftSlots = (0 until 9).map(r => remFor((wcRawSlot.get(r) + 1.U(4)).asBits.bits(packetCountBits - 1, 0).asUInt, shift))
+        val remNoShiftTaken = balOrBits((0 until 9).map(r => wcRawFirstHot.get(r).?(remNoShiftSlots(r).asBits, 0.B(countBits)))).asUInt
+        val remShiftTaken = balOrBits((0 until 9).map(r => wcRawFirstHot.get(r).?(remShiftSlots(r).asBits, 0.B(countBits)))).asUInt
+        remaining := io.output.ready.?(localPredicted.?(remShiftTaken, remShiftBase), localPredicted.?(remNoShiftTaken, remNoShiftBase))
+      else
+        remaining := io.output.ready.?(remShiftBase, remNoShiftBase)
       DitDahA1Formal.safety(parameter):
         val consumed = (io.output.valid & io.output.ready).?(offered, 0.U(countBits))
         DitDahA1Formal.assertActive(flush | (remaining === (available - consumed).asBits.bits(countBits - 1, 0).asUInt),
@@ -1676,15 +1720,22 @@ object DitDahA1Frontend extends Generator[DitDahA1Parameter, DitDahA1UnitLayers,
       queued := remaining
       held := (io.output.valid & !io.output.ready).?(offered, 0.U)
       if wideC then
+        val shift = wcShift.get
         for i <- 0 until capacity do
-          val pos = (take + i.U(countBits)).asBits.bits(countBits - 1, 0).asUInt
-          val fromBuf = pos < queued
-          val bufSrc = buffer.ref(pos.asBits.bits(3, 0).asUInt)
-          val incIdx = (pos - queued).asBits.bits(2, 0).asUInt
-          val incSrc = incoming.ref(incIdx)
-          when(i.U(countBits) < remaining) {
-            when(fromBuf) { buffer(i) :<= bufSrc }.otherwise { buffer(i) :<= incSrc }
-          }
+          // Precompute indices and shift source from registers so output.ready
+          // only drives a 2:1 index select and final write enables.
+          val fromBuf0 = i.U(countBits) < queued
+          val incIdx0 = (i.U(countBits) - queued).asBits.bits(2, 0).asUInt
+          val append0 = !fromBuf0 & pipeCanRetire
+          val pos1 = (shift + i.U(countBits)).asBits.bits(countBits - 1, 0).asUInt
+          val fromBuf1 = pos1 < queued
+          val bufSrc1 = buffer.ref(pos1.asBits.bits(3, 0).asUInt)
+          val incIdx1 = (pos1 - queued).asBits.bits(2, 0).asUInt
+          val shiftQueued1 = fromBuf1 & (shift =/= 0.U)
+          val append1 = !fromBuf1 & pipeCanRetire
+          val incSrc = incoming.ref(io.output.ready.?(incIdx1, incIdx0))
+          when(io.output.ready & shiftQueued1) { buffer(i) :<= bufSrc1 }
+          when(io.output.ready.?(append1, append0)) { buffer(i) :<= incSrc }
       else
         for i <- 0 until capacity do
           when(i.U(countBits) < remaining) { buffer(i) :<= view.get.ref((take + i.U(countBits)).asBits.bits(countBits - 1, 0).asUInt) }

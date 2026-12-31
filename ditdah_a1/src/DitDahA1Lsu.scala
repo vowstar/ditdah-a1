@@ -167,9 +167,22 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     }
     val ldReqMask = ldReqBits.reverse.map[Referable[Bits]](_.asBits).reduce(_ ## _).asUInt
 
+    def balOr(items: Seq[Referable[Bool]]): Referable[Bool] =
+      if items.isEmpty then false.B
+      else if items.length == 1 then items.head
+      else
+        val mid = items.length / 2
+        balOr(items.take(mid)) | balOr(items.drop(mid))
+    def balAnd(items: Seq[Referable[Bool]]): Referable[Bool] =
+      if items.isEmpty then true.B
+      else if items.length == 1 then items.head
+      else
+        val mid = items.length / 2
+        balAnd(items.take(mid)) & balAnd(items.drop(mid))
+
     val slotHit = (0 until sbN).map(i => vArr(i) & (aArr(i) === ldDw))
     val slotByteHit = (0 until sbN).map(i => (0 until 8).map(b => slotHit(i) & mArr(i).asBits.bit(b)))
-    val fwdByteMasks = (0 until 8).map(b => (0 until sbN).map(i => slotByteHit(i)(b)).reduce(_ | _))
+    val fwdByteMasks = (0 until 8).map(b => balOr((0 until sbN).map(i => slotByteHit(i)(b))))
     val fwdMask = fwdByteMasks.reverse.map[Referable[Bits]](_.asBits).reduce(_ ## _).asUInt
 
     val ageHit = (0 until sbN).map { age =>
@@ -180,7 +193,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val youngestAge = (0 until sbN).map { age =>
       (0 until 8).map { b =>
         if age == sbN - 1 then ageHit(age)(b)
-        else ageHit(age)(b) & !(age + 1 until sbN).map(k => ageHit(k)(b)).reduce(_ | _)
+        else ageHit(age)(b) & !balOr((age + 1 until sbN).map(k => ageHit(k)(b)))
       }
     }
     val ageData = (0 until sbN).map { age =>
@@ -192,8 +205,8 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
       (0 until sbN).map(age => youngestAge(age)(b).?(ageData(age)(b), 0.B(8))).reduce(_ | _)
     }
     val fwdData = fwdByteDatas.reverse.reduce(_ ## _).asUInt
-    val stlfAnyHit = (0 until 8).map(b => ldReqBits(b) & fwdByteMasks(b)).reduce(_ | _)
-    val stlfFullHit = (0 until 8).map(b => !ldReqBits(b) | fwdByteMasks(b)).reduce(_ & _)
+    val stlfAnyHit = balOr((0 until 8).map(b => ldReqBits(b) & fwdByteMasks(b)))
+    val stlfFullHit = balAnd((0 until 8).map(b => !ldReqBits(b) | fwdByteMasks(b)))
     val stlfPartialHit = stlfAnyHit & !stlfFullHit
 
     val curAligned8 = (sbBaseAddr.asBits.bits(63, 3) ## 0.B(3)).asUInt
@@ -208,9 +221,11 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val m1StoreCommitOk = if concurrent then (owner.get === head.get) & allowedWire else true.B
     val curNotCancelled = if concurrent then !cancelledWire & !poisoned.get else true.B
     val curReady = (state === 1.U(stateBits)) & bareCanIssueWire & curNotCancelled & !demandLocked
+    // Full-SB coalescing uses state 1 so fast M1 store bypass avoids SB CAM delay.
+    val m1StBufEligible = m1FastStoreReady & !sbDrainFault & !lmbStoreBlock & m1StoreCommitOk & !sbFull
     val stBufEligible = ((curReady & !sbDrainFault & !lmbStoreBlock & currentStore & !currentLoad & !currentAtomic & !block & !split &
       (currentSize <= 3.U(3)) & (curPbmt === 0.U(2)) & !curDevice & !curDebugWin & curWritableCacheable & curStoreCommitOk) |
-      (m1FastStoreReady & !sbDrainFault & !lmbStoreBlock & m1StoreCommitOk))
+      m1StBufEligible)
     val ldIsOrdinaryCacheable = ((state === 1.U(stateBits)) & bareCanIssueWire & curNotCancelled &
       currentLoad & !currentStore & !currentAtomic & !block & !split & !executeRead &
       (currentSize <= 3.U(3)) & (curPbmt === 0.U(2)) & !curDevice & !curDebugWin & !aliasWire &
@@ -250,9 +265,9 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     }
     val youngestMatchAge = (0 until sbN).map { age =>
       if age == sbN - 1 then ageSlotHit(age)
-      else ageSlotHit(age) & !(age + 1 until sbN).map(ageSlotHit).reduce(_ | _)
+      else ageSlotHit(age) & !balOr((age + 1 until sbN).map(ageSlotHit))
     }
-    val anyCoalHit = (1 until sbN).map(age => youngestMatchAge(age) & agePrivMatch(age)).reduce(_ | _)
+    val anyCoalHit = balOr((1 until sbN).map(age => youngestMatchAge(age) & agePrivMatch(age)))
     val coalSlot = (0 until sbN).map { i =>
       muxTreeBool(headIdx, (0 until sbN).map { h =>
         val age = (i - h + sbN) % sbN
@@ -265,7 +280,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val sbAllocNew = sbEnqFire & !canCoalesce
     val sbCoalesceFire = sbEnqFire & canCoalesce
     sbEnqFireWire := sbEnqFire
-    m1FastStoreFireWire := m1FastStoreReady & !sbDrainFault & !lmbStoreBlock & m1StoreCommitOk & (canCoalesce | !sbFull)
+    m1FastStoreFireWire := m1StBufEligible
     m1FastStlfFireWire := m1FastLoadReady & !demandLocked & stlfFullHit
 
     val stMask8 = ldReqMask
@@ -652,9 +667,21 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
           val wr = parameter.copy(memoryRegions = parameter.memoryRegions.filter(_.writable))
           DitDahA1Memory.dataCacheable(wr, (m1Pa.asBits.bits(63, 6) ## 0.B(6)).asUInt, 64)
         }
-        val m1BarePmpOk = ((privilege.get === 3.U(2)) & !pmpAnyLocked) | pmpPermitted
-        val m1ReadOk = m1Translated.?(m1DataReadOk, m1BarePmpOk & (m1Pbmt === 0.U(2)) & m1Cache64)
-        val m1WriteOk = m1Translated.?(m1DataWriteOk, m1BarePmpOk & (m1Pbmt === 0.U(2)) & m1WrCache64)
+        // Bypass PMP combinational check when bare M-mode has no active entries or entry 0 covers all physical space.
+        val pmpEntry0AllMem = if parameter.pmpEntries == 0 then false.B else
+          val cfg0 = io.pmp.get.config.asBits.bits(7, 0)
+          val mask0 = io.pmp.get.napotMask.asBits.bits(parameter.physicalAddressBits - 2, 0)
+          (cfg0.bits(4, 3) === 3.B(2)) & (mask0 === 0.B(parameter.physicalAddressBits - 1))
+        val pmpEntry0Read = if parameter.pmpEntries == 0 then false.B else
+          val cfg0 = io.pmp.get.config.asBits.bits(7, 0)
+          pmpEntry0AllMem & (((privilege.get === 3.U(2)) & !cfg0.bit(7)) | cfg0.bit(0))
+        val pmpEntry0Write = if parameter.pmpEntries == 0 then false.B else
+          val cfg0 = io.pmp.get.config.asBits.bits(7, 0)
+          pmpEntry0AllMem & (((privilege.get === 3.U(2)) & !cfg0.bit(7)) | (cfg0.bit(0) & cfg0.bit(1)))
+        val m1BareReadOk = ((privilege.get === 3.U(2)) & !pmpAnyLocked) | pmpEntry0Read
+        val m1BareWriteOk = ((privilege.get === 3.U(2)) & !pmpAnyLocked) | pmpEntry0Write
+        val m1ReadOk = m1Translated.?(m1DataReadOk, m1BareReadOk & (m1Pbmt === 0.U(2)) & m1Cache64)
+        val m1WriteOk = m1Translated.?(m1DataWriteOk, m1BareWriteOk & (m1Pbmt === 0.U(2)) & m1WrCache64)
         if parameter.enableL1DPrefetch && lineRefill then
           val m1PagePfSafe = m1Translated.?(m1DataReadOk, (privilege.get === 3.U(2)) & !pmpAnyLocked)
           m1FastGrantWire := m1PagePfSafe.?(7.U(3), 6.U(3))

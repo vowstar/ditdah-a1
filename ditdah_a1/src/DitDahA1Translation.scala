@@ -340,7 +340,15 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         (entry.guest.getOrElse(false.B) === guest) & (entry.vsPaged.getOrElse(true.B) === paged) &
         (entry.gPaged.getOrElse(false.B) === guestPaged) & entryMatches(entry, incoming.address) &
           (entry.asid.map(_ === asid).getOrElse(true.B) | entry.pte.asBits.bit(5)) }
-      val hit = balOr(hits)
+      val localHits = hits.take(localCount)
+      val sharedHits = hits.drop(localCount)
+      val localHit = balOr(localHits)
+      val sharedHit = balOr(sharedHits)
+      val sharedFirstHot = sharedHits.indices.map { m =>
+        val noEarlier = (0 until m).foldLeft[Referable[Bool]](true.B)((acc, k) => acc & !sharedHits(k))
+        noEarlier & sharedHits(m)
+      }
+      val hit = localHit | sharedHit
       val entry = Wire(new TranslationEntry(parameter.asidBits, parameter.enableHypervisorMode, fastExec, fastData, vpnBits))
       entry.vpn := 0.U(vpnBits); entry.pte := 0.U(64); entry.level := 0.U(2)
       entry.asid.foreach(_ := asid)
@@ -382,9 +390,8 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
       result.cause := failed.?(guestPageFault.?(incomingGuestCause, ordinaryCause), 0.U(64))
       result.guestValue.foreach(_ := guestPageFault.?(gpa.asBits.bits(63, 2).asUInt, 0.U(62)))
       result.implicitRead.foreach(_ := false.B)
-      val promote = (paged | guestPaged) & !failed & !hits.take(localCount).reduceOption(_ | _).getOrElse(false.B) &
-        hits.drop(localCount).reduceOption(_ | _).getOrElse(false.B)
-      ((!paged & !guestPaged) | invalid | invalidGuest | hit, result, promote, entry, asid)
+      val promote = (paged | guestPaged) & !failed & !localHit & sharedHit
+      ((!paged & !guestPaged) | invalid | invalidGuest | hit, result, promote, sharedFirstHot, asid)
     }
     val misses = (0 until 2).map(i => io.ports(i).request.valid & available(i) & !lookups(i)._1)
     val selected = misses(1) & (!misses(0) | next)
@@ -429,8 +436,31 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
         }
       when(held(i) & port.response.ready) { held(i) := false.B }
       when(port.request.valid & port.request.ready & lookups(i)._3) {
-        for bank <- Seq(i + 1) ++ Option.when(i == 1)(3) do
-          update(bank, lookups(i)._4, (bank != 3).B | port.request.bits.atomic)
+        val sharedFirstHot = lookups(i)._4
+        for sharedEntries <- banks(0) do
+          val candidate = selectEntryTree(sharedFirstHot, (0 until capacities(0)).map(sharedEntries(_)))
+          for bank <- Seq(i + 1) ++ Option.when(i == 1)(3) do
+            banks(bank).foreach { entries =>
+              val allocate = (bank != 3).B | port.request.bits.atomic
+              val bits = Integer.numberOfTrailingZeros(capacities(bank)).max(1)
+              val retained = (0 until capacities(bank)).reverse.map { n =>
+                val selected = allocate & positions(bank).map(_ === n.U(bits)).getOrElse(true.B)
+                // Precompute register-only overlap between bank 0 entries and slot n.
+                val overlap = balOr((0 until capacities(0)).map { m =>
+                  val cand = sharedEntries(m)
+                  val sameSpace = (entries(n).guest.getOrElse(false.B) === cand.guest.getOrElse(false.B)) &
+                    (entries(n).asid.map(_ === cand.asid.getOrElse(currentAsid)).getOrElse(true.B) |
+                      entries(n).pte.asBits.bit(5) | cand.pte.asBits.bit(5))
+                  sharedFirstHot(m) & sameSpace & matches(entries(n).vpn, cand.vpn, effectiveMask(entries(n)) | effectiveMask(cand))
+                })
+                when(selected) { copyEntry(entries(n), candidate) }
+                (selected | (valid(bank).get.bit(n) & !overlap)).asBits
+              }.reduce(_ ## _)
+              when(allocate) {
+                valid(bank).get := retained
+                positions(bank).foreach(position => position := (position + 1.U(bits)).asBits.bits(bits - 1, 0).asUInt)
+              }
+            }
       }
       when(port.request.valid & port.request.ready & !fast) {
         val incoming = port.request.bits
@@ -949,7 +979,6 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           (e.asid.map(_ === walkAsid.get).getOrElse(true.B) | e.pte.asBits.bit(5))
       }
       val allHits = sramHits ++ superHits
-      val allEntries = sramEntries ++ superEntries
       val anyHit = balOr(allHits)
       val stlbRootFault = stlbWalkRootFault.getOrElse(false.B)
       stlbMissFire := ((state === 5.U(3)) & !cancelled & (!anyHit | stlbRootFault | maintaining | !refillAllowed.get)) |
@@ -959,6 +988,13 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           (!stlbRdValidWays.get.bit(2)).?(2.U(2),
             (!stlbRdValidWays.get.bit(3)).?(3.U(2), stlbSramRepl.get))))
       when(state === 5.U(3)) {
+        // The following state consumes the entry only on a valid hit.
+        // Match the two banks independently, with SRAM taking priority.
+        val small = selectEntryTree(sramHits, sramEntries)
+        val large = selectEntryTree(superHits, superEntries)
+        val picked = selectEntryTree(Seq(balOr(sramHits), balOr(superHits)),
+          Seq(small, large))
+        copyEntry(stlbHitEntry.get, picked)
         stlbFillWay.get := firstInvWay
         when(cancelled) {
           address := request.address
@@ -966,8 +1002,6 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           state := 4.U(3)
         }.otherwise {
           when(anyHit & !stlbRootFault & !maintaining & refillAllowed.get) {
-            val picked = selectEntryTree(allHits, allEntries)
-            copyEntry(stlbHitEntry.get, picked)
             state := 6.U(3)
           }.otherwise {
             when(stlbRootFault) {
@@ -1014,21 +1048,38 @@ object DitDahA1Translation extends Generator[DitDahA1Parameter, DitDahA1UnitLaye
           (translatingGuest | e.asid.map(_ === walkAsid.get).getOrElse(true.B) | e.global) &
           (e.level <= level) & (e.level =/= 0.U(2))
       }
-      val hitsL1 = (0 until pwcN).map(n => baseMatches(n) & (entries(n).level === 1.U(2)) & pwcPrefixMatch(entries(n), activeVa, 1.U(2)))
-      val hitsL2 = (0 until pwcN).map(n => baseMatches(n) & (entries(n).level === 2.U(2)) & pwcPrefixMatch(entries(n), activeVa, 2.U(2)))
-      val hitsL3 = (0 until pwcN).map(n => if sv48 then baseMatches(n) & (entries(n).level === 3.U(2)) & pwcPrefixMatch(entries(n), activeVa, 3.U(2)) else false.B)
+      val pwcMatches = (0 until pwcN).map(n => baseMatches(n) & pwcPrefixMatch(entries(n), activeVa, entries(n).level))
+      val hitsL1 = (0 until pwcN).map(n => pwcMatches(n) & (entries(n).level === 1.U(2)))
+      val hitsL2 = (0 until pwcN).map(n => pwcMatches(n) & (entries(n).level === 2.U(2)))
+      val hitsL3 = (0 until pwcN).map(n => if sv48 then pwcMatches(n) & (entries(n).level === 3.U(2)) else false.B)
       val anyL1 = balOr(hitsL1)
-      val anyL2 = !anyL1 & balOr(hitsL2)
-      val anyL3 = if sv48 then !anyL1 & !anyL2 & balOr(hitsL3) else false.B
+      val anyL2 = balOr(hitsL2)
+      val anyL3 = if sv48 then balOr(hitsL3) else false.B
       val anyPwcHit = anyL1 | anyL2 | anyL3
-      val winBits = (0 until pwcN).map(n => anyL1.?(hitsL1(n), anyL2.?(hitsL2(n), hitsL3(n))))
-      val hitNextPpn = {
-        var cur: Seq[(Referable[Bool], Referable[UInt])] = winBits.zipWithIndex.map { case (h, n) => (h, entries(n).nextPpn) }
-        while cur.size > 1 do
-          cur = cur.grouped(2).map(g => if g.size == 2 then (g(0)._1 | g(1)._1, g(0)._1.?(g(0)._2, g(1)._2)) else g(0)).toSeq
-        cur.head._2
-      }
-      val hitGlobal = balOr((0 until pwcN).map(n => winBits(n) & entries(n).global))
+      // Insertion clears duplicate keys, so each level's hits are one-hot.
+      def balOrBits(items: Seq[Referable[Bits]]): Referable[Bits] =
+        if items.length == 1 then items.head
+        else
+          val mid = items.length / 2
+          balOrBits(items.take(mid)) | balOrBits(items.drop(mid))
+      def pick(hits: Seq[Referable[Bool]])(using Block): Referable[UInt] =
+        balOrBits(hits.zipWithIndex.map { case (h, n) => h.?(entries(n).nextPpn.asBits, 0.B(44)) }).asUInt
+      def globalHit(hits: Seq[Referable[Bool]])(using Block) =
+        balOr(hits.indices.map(n => hits(n) & entries(n).global))
+      DitDahA1Formal.safety(parameter):
+        def atMostOne(hits: Seq[Referable[Bool]]): Referable[Bool] =
+          val cnt = hits.map(h => (0.B(5) ## h.asBits).asUInt).reduce((a, b) => (a + b).asBits.bits(5, 0).asUInt)
+          cnt <= 1.U(6)
+        DitDahA1Formal.assertActive((state =/= 7.U(3)) | atMostOne(hitsL1), "translation_pwc_l1_onehot")
+        DitDahA1Formal.assertActive((state =/= 7.U(3)) | atMostOne(hitsL2), "translation_pwc_l2_onehot")
+        if sv48 then DitDahA1Formal.assertActive((state =/= 7.U(3)) | atMostOne(hitsL3), "translation_pwc_l3_onehot")
+      val upperPpn = if sv48 then anyL2.?(pick(hitsL2), pick(hitsL3))
+        else pick(hitsL2)
+      val upperGlobal = if sv48 then
+        anyL2.?(globalHit(hitsL2), globalHit(hitsL3))
+        else globalHit(hitsL2)
+      val hitNextPpn = anyL1.?(pick(hitsL1), upperPpn)
+      val hitGlobal = anyL1.?(globalHit(hitsL1), upperGlobal)
       val hitLevel = anyL1.?(1.U(2), anyL2.?(2.U(2), 3.U(2)))
       val nextLvl = (hitLevel - 1.U(2)).asBits.bits(1, 0).asUInt
       val nextVpn = if sv48 then (nextLvl === 2.U(2)).?(activeVa.asBits.bits(38, 30),
