@@ -253,7 +253,7 @@ object DitDahA1RasFormal:
           DitDahA1Formal.assumeActive(!valid | issued | (count =/= 0.U(5)), s"reset_fence_assume_no_unsolicited_${name}_resp")
         DitDahA1Formal.safety(parameter):
           DitDahA1Formal.assertActive(count === (0.B(1) ## dut.asBits).asUInt, s"reset_fence_${name}_accounting")
-          DitDahA1Formal.assertActive(!issued | done | (dut =/= 15.U(4)), s"reset_fence_${name}_no_overflow")
+          DitDahA1Formal.assertActive(!issued | (dut =/= 15.U(4)), s"reset_fence_${name}_no_overflow")
           DitDahA1Formal.assertActive(!done | issued | (dut =/= 0.U(4)), s"reset_fence_${name}_no_underflow")
       for (name, port, count) <- Seq(("inst", io.downInst, instInflight), ("data", io.downData, dataInflight)) do
         checkOutstanding(name, count, port.request.valid & port.request.ready,

@@ -253,8 +253,8 @@ object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitL
     val coreInReset = inDrain | enterDrainNow
     val wantFence = !inRun | io.hartResetReq
 
-    def allowHeader(inflight: Reg[UInt], stalled: Reg[Bool], done: Referable[Bool]): Referable[Bool] =
-      ((inRun & !io.hartResetReq) | (wantFence & !coreInReset & stalled)) & ((inflight =/= 15.U(4)) | done)
+    def allowHeader(inflight: Reg[UInt], stalled: Reg[Bool]): Referable[Bool] =
+      ((inRun & !io.hartResetReq) | (wantFence & !coreInReset & stalled)) & (inflight =/= 15.U(4))
 
     def account(inflight: Reg[UInt], issued: Referable[Bool], done: Referable[Bool]): Unit =
       when(issued & !done) { inflight := (inflight + 1.U(4)).asBits.bits(3, 0).asUInt }
@@ -267,7 +267,7 @@ object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitL
       stalled: Reg[Bool]
     ): Unit =
       val respDone = down.response.valid & down.response.ready & down.response.bits.last
-      val allowReq = allowHeader(inflight, stalled, respDone)
+      val allowReq = allowHeader(inflight, stalled)
       down.request.valid := allowReq & up.request.valid
       down.request.bits :<= up.request.bits
       up.request.ready := allowReq & down.request.ready
@@ -290,7 +290,7 @@ object DitDahA1HartResetFence extends Generator[DitDahA1Parameter, DitDahA1UnitL
       val inf = wideInflight.get
       val st = wideStalled.get
       val respDone = down.response.valid & down.response.ready & down.response.bits.last.getOrElse(true.B)
-      val allowReq = !wideWritePending & allowHeader(inf, st, respDone)
+      val allowReq = !wideWritePending & allowHeader(inf, st)
       down.request.valid := allowReq & up.request.valid
       down.request.bits :<= up.request.bits
       up.request.ready := allowReq & down.request.ready
