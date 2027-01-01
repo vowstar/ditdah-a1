@@ -1677,7 +1677,7 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
     val translatedAddress = translationReply.map(r => block.?((r.address.asBits.bits(63, 6) ## 0.B(6)).asUInt, r.address))
     val m1PmpCheckBare = if fastVipt && parameter.enableTranslation then state === 4.U(stateBits) else false.B
     val demandAddress = translatedAddress.map(a =>
-      (bareCheck | preparing).?(heldAddress, (if fastVipt then m1PmpCheckBare.?(currentAddress, a) else a))
+      (bareCheck | preparing).?(heldAddress, (if fastVipt then m1PmpCheckBare.?(activeTransAddress.get, a) else a))
     ).getOrElse(split.?(serviceAddress, inputAddress))
     val demandPbmt = if parameter.enableSvpbmt then
       (bareCheck | preparing | refilling | exact).?(pbmt.get, (if fastVipt then m1PmpCheckBare.?(0.U(2), translationReply.get.pbmt.get) else translationReply.get.pbmt.get))
@@ -1968,6 +1968,16 @@ object DitDahA1Lsu extends Generator[DitDahA1Parameter, DitDahA1UnitLayers, DitD
         DitDahA1Formal.coverActive(valid & m1FastMemFireWire & reply.translated.get, "lsu_vipt_translated_load")
         DitDahA1Formal.coverActive(valid & cancelledWire, "lsu_cancel_staged_translation")
     }
+    if fastVipt && parameter.enableTranslation && parameter.enableMisaligned && parameter.pmpEntries >= 2 then
+      val otherSlotLive = (owner.get === 1.U(1)).?(live.get(0), live.get(1))
+      DitDahA1CoreFormal.lsuBareSplitPmp(
+        parameter, io.pmp.get, split & !block, m1BareCheck,
+        state, stateBits, offset.get, offsetBits,
+        serviceAddress, activeTransAddress.get, demandAddress, checkedAddress, checkedSize,
+        currentStore, executeRead, privilege.get, pmpPermitted, denied,
+        debugging & !executeRead & DitDahA1Memory.debugWindow(parameter, checkedAddress, checkedSize),
+        currentAtomic, pending.get.reduce(_ | _), otherSlotLive
+      )
     if fastVipt then
       buildFastViptTail(
         parameter, io, hasStoreBuffer, lineRefill, stateBits, m1State, offsetBits,

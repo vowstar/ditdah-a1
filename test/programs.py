@@ -1347,6 +1347,47 @@ def scalar_cases(base, config):
         p.emit(instruction, csr(0, 0x300, 0))
         p.expected_registers = {20: 7, 21: base + 0x603f, 23: 1}
         yield 'pointer_cbo_fault', p.finish()
+    if config.get('enableMisaligned') and config.get('pmpEntries') and config.get('enableSupervisorMode'):
+        p = Program(base)
+        for byte in range(8):
+            p.memory[base + 0x2ff8 + byte] = (0x80f7e6d5c4b3a291 >> (byte * 8)) & 255
+            p.memory[base + 0x3000 + byte] = (0x8877665544332211 >> (byte * 8)) & 255
+        p.address(12, 0x3000)
+        p.emit(
+            csr(0, 0x180, 0),
+            alu(12, 12, 2, 5, immediate=True), csr(0, 0x3b0, 12),
+            addi(12, 0, -1), csr(0, 0x3b1, 12),
+            addi(12, 0, 0x18), alu(12, 12, 8, 1, immediate=True), addi(12, 12, 0x0f), csr(0, 0x3a0, 12),
+            addi(2, 0, 0x41), alu(2, 2, 11, 1, immediate=True),
+        )
+        p.address(11, 0x2ffe)
+        p.emit(addi(3, 0, 93), addi(4, 0, -147), csr(0, 0x300, 2))
+        read_s = lw(3, 11)
+        p.required_memory = [(base + p.offset, read_s, True)]
+        p.emit(read_s, addi(14, 20, 0), addi(15, 21, 0))
+        write_s = sw(4, 11)
+        p.required_memory.append((base + p.offset, write_s, True))
+        p.emit(write_s, addi(16, 20, 0), addi(17, 21, 0), csr(0, 0x300, 0))
+        p.address(12, 0x3000)
+        p.emit(
+            load(8, 12, size=0, unsigned=True),
+            addi(12, 0, 0x98), alu(12, 12, 8, 1, immediate=True), addi(12, 12, 0x0f), csr(0, 0x3a0, 12),
+            addi(5, 0, 77),
+        )
+        read_m = lw(5, 11)
+        p.required_memory.append((base + p.offset, read_m, True))
+        p.emit(read_m, addi(18, 20, 0), addi(19, 21, 0))
+        write_m = sw(4, 11)
+        p.required_memory.append((base + p.offset, write_m, True))
+        p.emit(write_m)
+        p.expected_registers = {
+            3: 93, 5: 77, 8: 0x11,
+            14: 5, 15: base + 0x3000,
+            16: 7, 17: base + 0x3000,
+            18: 5, 19: base + 0x3000,
+            20: 7, 21: base + 0x3000, 23: 4,
+        }
+        yield 'bare_misaligned_pmp', p.finish()
     for instruction in (0x00d00073, 0x01d00073):
         for reservation in ('none', 'valid', 'cleared') if config.get('enableZawrs') else ('none',):
             p = Program(base)

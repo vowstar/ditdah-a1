@@ -2226,11 +2226,16 @@ def check_memory_outcome(values, allowed):
 
 
 def direct_machine_access(config, model, word, privilege):
-    # The queued hypervisor LSU uses the fast VIPT path. A machine
-    # instruction may still target a guest or use MPRV for this access.
-    return (config.get('enableHypervisorMode', False)
-            and config.get('dCacheBytes', 0) > 0
-            and config.get('loadQueueEntries', 1) >= 2
+    # The fast VIPT LSU bypasses translation for direct machine accesses.
+    # A machine instruction may still target a guest or use MPRV for this access.
+    dcache = config.get('dCacheBytes', 0) > 0
+    lq = config.get('loadQueueEntries', 1)
+    early_load = (dcache and config.get('dCacheWays', 1) == 1 and lq == 2
+                  and config.get('storeBufferEntries', 0) == 0 and config.get('dCacheMshrs', 1) == 1
+                  and not config.get('enableHypervisorMode', False) and not config.get('enableC', False)
+                  and config.get('hartCount', 1) == 1 and not config.get('enableCoherentDmaPort', False)
+                  and not config.get('clusterInterconnect', False))
+    return (dcache and lq >= 2 and not early_load
             and privilege == 3 and model.data_privilege(word) == 3
             and not model.data_virtual_mode(word))
 

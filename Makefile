@@ -124,7 +124,7 @@ verify-hypervisor-formal: verify-hypervisor-software
 SUPERVISOR_MEMORY_OUTPUT ?= result/supervisor-memory
 SUPERVISOR_MEMORY_CASES = pbmt_nc_device pbmt_io_device pbmt_nc_atomic pbmt_io_atomic pbmt_nc_integer_stream pbmt_io_integer_stream svinval_context svinval_asid svinval_working_set pointer_pmm0_prv0_mxr0_tagaa pointer_pmm2_prv0_mxr0_tagaa pointer_pmm2_prv0_mxr1_tagaa pointer_pmm2_prv1_mxr0_tagaa pointer_pmm2_prv3_mxr0_tagaa pointer_pmm2_prv0_mxr0_tagab pointer_pmm2_prv0_mxr0_tag0 pointer_order_prv0_fiom00 pointer_order_prv0_fiom01 pointer_order_prv0_fiom10 pointer_order_prv0_fiom11 pointer_order_prv1_fiom00 pointer_order_prv1_fiom10
 SUPERVISOR_MEMORY_CASES += sv39_high_fetch pointer_cbo_fault $(foreach kind,success missing pmp,pointer_sv39_misaligned_$(kind) $(foreach bits,32 64,pointer_floating_sv39_$(bits)_misaligned_$(kind)))
-SUPERVISOR_MEMORY_CASES += pbmt_io_fetch_success pbmt_io_fetch_fault pointer_user_select
+SUPERVISOR_MEMORY_CASES += pbmt_io_fetch_success pbmt_io_fetch_fault pointer_user_select bare_misaligned_pmp
 SUPERVISOR_MEMORY_ARGS = --svpbmt --svnapot --svinval --ssnpm --no-m --width 64 --pmp-entries 16 --issue-width 3 --load-queue-entries 2 --fabric-read-slots 2 --floating-point-bits 64 --scalar Zicbom --misaligned --tlb-entries 4 --i-tlb-entries 4 --d-tlb-entries 4 --asid-bits 4 --icache-bytes 8192 --burst-refill --dcache-bytes 8192 --dcache-ways 2 --dcache-refill-bytes 64 --dcache-writeback --l2-cache-bytes 131072
 .PHONY: verify-supervisor-memory
 verify-supervisor-memory:

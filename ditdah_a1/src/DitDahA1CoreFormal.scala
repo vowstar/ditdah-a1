@@ -1221,6 +1221,93 @@ object DitDahA1CoreFormal:
           "lsu_cover_pmp_misaligned_cross_page_p1"
         )
 
+  def lsuBareSplitPmp(
+    parameter: DitDahA1Parameter,
+    pmpState: Referable[PmpState],
+    isMisalignedSplit: Referable[Bool],
+    m1BareCheck: Referable[Bool],
+    state: Referable[UInt],
+    stateBits: Int,
+    offset: Referable[UInt],
+    offsetBits: Int,
+    serviceAddress: Referable[UInt],
+    activeTransAddress: Referable[UInt],
+    demandAddress: Referable[UInt],
+    checkedAddress: Referable[UInt],
+    checkedSize: Referable[UInt],
+    isWrite: Referable[Bool],
+    executeRead: Referable[Bool],
+    privilege: Referable[UInt],
+    pmpAllowed: Referable[Bool],
+    denied: Referable[Bool],
+    debugBypass: Referable[Bool],
+    currentAtomic: Referable[Bool],
+    pendingAny: Referable[Bool],
+    otherLive: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    if parameter.pmpEntries >= 2 && parameter.enableMisaligned then
+      DitDahA1Formal.safety(parameter):
+        val bareSplitCheck = m1BareCheck & isMisalignedSplit
+        val (fragFits, fragSpecAllowed, _, _) = specPmpAllowed(
+          parameter, pmpState, serviceAddress, checkedSize, isWrite, privilege, Some(executeRead)
+        )
+        val bareSplitMustDeny = bareSplitCheck & fragFits & !fragSpecAllowed & !debugBypass
+        val prevBareSplitDenied = RegInit(false.B)
+        prevBareSplitDenied := bareSplitCheck & !pmpAllowed & !debugBypass
+        DitDahA1Formal.assertActive(
+          !isMisalignedSplit | !currentAtomic,
+          "lsu_bare_split_not_atomic"
+        )
+        DitDahA1Formal.assertActive(
+          !isMisalignedSplit | !otherLive,
+          "lsu_bare_split_other_slot_idle"
+        )
+        DitDahA1Formal.assertActive(
+          !(isMisalignedSplit & (state =/= 2.U(stateBits))) | !pendingAny,
+          "lsu_bare_split_no_pending_outside_wait"
+        )
+        DitDahA1Formal.assertActive(
+          !isMisalignedSplit | (activeTransAddress === serviceAddress),
+          "lsu_bare_split_trans_addr_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !bareSplitCheck | ((demandAddress === serviceAddress) & (checkedAddress === serviceAddress)),
+          "lsu_pmp_bare_split_addr_exact"
+        )
+        DitDahA1Formal.assertActive(
+          !bareSplitMustDeny | (!pmpAllowed & denied),
+          "lsu_pmp_bare_split_denied_blocks"
+        )
+        DitDahA1Formal.assertActive(
+          !prevBareSplitDenied | (state === 3.U(stateBits)),
+          "lsu_pmp_bare_split_denied_traps"
+        )
+      DitDahA1Formal.cover(parameter):
+        val bareSplitCheck = m1BareCheck & isMisalignedSplit
+        val (fragFits, fragSpecAllowed, _, _) = specPmpAllowed(
+          parameter, pmpState, serviceAddress, checkedSize, isWrite, privilege, Some(executeRead)
+        )
+        val atPage1 = (offset =/= 0.U(offsetBits)) & (serviceAddress.asBits.bits(11, 0) === 0.B(12))
+        DitDahA1Formal.coverActive(
+          bareSplitCheck & !isWrite & atPage1 & fragFits & !fragSpecAllowed & denied,
+          "lsu_cover_pmp_bare_split_load_page1_denied"
+        )
+        DitDahA1Formal.coverActive(
+          bareSplitCheck & isWrite & atPage1 & fragFits & !fragSpecAllowed & denied,
+          "lsu_cover_pmp_bare_split_store_page1_denied"
+        )
+        DitDahA1Formal.coverActive(
+          bareSplitCheck & atPage1 & fragFits & fragSpecAllowed & !denied,
+          "lsu_cover_pmp_bare_split_page1_allowed"
+        )
+        DitDahA1Formal.coverActive(
+          bareSplitCheck & (privilege === 3.U(2)) & (offset =/= 0.U(offsetBits)) & fragFits & !fragSpecAllowed & denied,
+          "lsu_cover_pmp_bare_split_mmode_locked_denied"
+        )
+
   def readQueue(
     parameter: DitDahA1Parameter,
     io: Interface[DitDahA1ReadQueueIO],

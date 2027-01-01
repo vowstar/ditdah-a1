@@ -279,6 +279,8 @@ object DitDahA1ParameterCheck:
       assert(DitDahA1Config.parameter(manifest) == wide)
       assert(manifest("implementation")("translation").str ==
         (if hypervisor then "Sv39/Sv48/Sv39x4/Sv48x4/Svade" else "Sv39/Sv48/Svade"))
+      val exts = manifest("implementation")("extensions").arr.map(_.str).toSet
+      assert(exts.contains("Smstateen") == hypervisor && exts.contains("Ssstateen") == hypervisor)
     val device = MemoryRegion(base = 0x2000000, size = 65536, executable = false, device = true)
     val platform = rtl.copy(enableInterrupts = true, localInterruptBase = Some(device.base), memoryRegions = rtl.memoryRegions :+ device)
     platform.validateRtl()
