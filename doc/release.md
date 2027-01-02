@@ -9,7 +9,7 @@ All six non-minimal profiles implement the full RVA23S64 mandatory ISA set with 
 | Profile | Harts | Scenario |
 | --- | ---: | --- |
 | `minimal` | 1 | Single-issue RV64IMA bare-metal baseline without caches, PMP, or interrupts |
-| `embedded-linux` | 1 | 3-issue RVA23S64 + Sv48, RVV 128/128, 256 KiB L2, coherent DMA, JTAG/SBA |
+| `embedded-linux` | 1 | 3-issue RVA23S64 + Sv48, RVV 128/128, 256 KiB L2, 2 MiB L3, coherent DMA, JTAG/SBA |
 | `quad-linux` | 4 | RVA23S64 + Sv48 CHI-E cluster, RVV 256/128, 256 KiB L2, AXI5, coherent DMA |
 | `edge-ai` | 4 | RVA23S64 + Sv48 CHI-E AI cluster, RVV 512/512, 2x FMA, FP16/BF16, 512 KiB L2 |
 | `noc-cluster` | 4 | RVA23S64 + Sv48 CHI-E RN-F cluster with SYSCO for an external coherent NoC |

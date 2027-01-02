@@ -31,7 +31,7 @@ External software and model runs record their actual versions and inputs; unavai
 | `make verify-supervisor-memory` | Page attributes, maintenance, pointer masking and 1/2/16-hart software | `result/supervisor-memory` |
 | `make verify-hypervisor` | Guest software/console on 1/2/16 harts, unit contracts and module formal checks | `result/hypervisor` |
 | `make verify-jtag` | JTAG transport and DMI crossing simulation/formal | `result/jtag-signoff` |
-| `make verify-signoff` | Complete hardware campaign, including external debug and platform software | `result/` |
+| `make verify-signoff` | Complete 24-gate hardware campaign, including external debug and platform software | `result/signoff` |
 | `make verify-width-software` | Same loaded software across 1–3 issue and 1/2/16 harts | `result/software/widths` |
 | `make verify-zephyr-long` | Long RTOS workloads on 1/2/16 harts | `result/software` |
 | `make verify-vector-diff` | Commit-trace RVV 1.0 differential checks against Spike/Sail plus negative controls | `result/vector-diff` |
@@ -55,6 +55,8 @@ Standalone Python runners exercise individual subsystems with formal proofs, log
 | `test/debug_triggers_verify.py` | Sdtrig triggers, Debug 1.0 SBA, hardware trace ingress and formal checks |
 | `test/platform_sim.py`, `test/irq_dma_torture.py` | PLIC/ACLINT SSWI/CDC platform bring-up and 4/8-hart concurrent IRQ + coherent DMA torture |
 | `test/syntheke_fpga_uart_verify.py` | Syntheke protocol negotiation, FPGA memory replacement, Verilator lint and UART/PLIC E2E |
+| `test/fpu_diff.py` | Cycle-by-cycle scalar and vector IEEE 754 differential checks and negative controls |
+| `test/test_release.py` | Unit tests for the seven release profiles, zero-leak archive audits and publication checks |
 | `test/test_chi_e_*.py` | AMBA 5 CHI Issue E link, RN-F, HN-F/ICN (DCT/DMT), RN-I/SN-F, external CHI-E/AXI5 L1 and system suites |
 
 Full campaigns and software matrices are separate from the initial RTL build and can take hours.

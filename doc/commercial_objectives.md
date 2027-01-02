@@ -13,8 +13,8 @@ DitDah-A1 is a high-efficiency, 2- to 3-wide in-order superscalar RV64GC/RVA23 a
 
 ## Architectural Priorities
 
-1. **Performance density and energy efficiency**: preserve compact core area (~0.05 mm2 per cached scalar core on advanced nodes) and high CoreMark/mW.
-2. **Zero CoreMark/MHz regression**: protect the 2-cycle load-to-use and 0-cycle simple-ALU bypass contract (`>= 5.80` CoreMark/MHz on cached 3-wide configurations) during every timing improvement.
+1. **Performance density and energy efficiency**: preserve compact cached scalar core area and high efficiency per mW on advanced nodes.
+2. **Zero IPC regression**: protect the 2-cycle load-to-use and 0-cycle simple-ALU bypass contract on cached 3-wide configurations during every timing improvement.
 3. **Balanced frequency sweet spot**: eliminate deep serial control, arbitration, PMP, decode, bypass, and FMA cones to reach high-frequency operating points cleanly without inflating leakage or verification complexity.
 4. **Memory-system and vector throughput**: use native single-port-compatible L1/L2/directory cache contracts, byte-masked writeback store buffers, non-blocking MSHRs, CHI-E DCT/DMT, and sustained RVV 1.0 memory bandwidth.
 5. **Dual operating profiles from one RTL**: support both a low-leakage efficiency profile and a high-frequency profile through standard synthesis library and memory-macro selection rather than diverging RTL architectures.
