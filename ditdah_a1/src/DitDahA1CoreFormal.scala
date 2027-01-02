@@ -1317,6 +1317,10 @@ object DitDahA1CoreFormal:
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
+    DitDahA1Formal.safety(parameter):
+      DitDahA1Formal.assertActive(io.r.valid | !io.r.ready, "read_queue_r_ready_requires_valid")
+    DitDahA1Formal.cover(parameter):
+      DitDahA1Formal.coverActive(io.r.valid & io.r.ready, "read_queue_cover_r_handshake")
     for (lockOpt, i) <- portLocks.zipWithIndex do
       val port = io.ports(i)
       DitDahA1Formal.safety(parameter):

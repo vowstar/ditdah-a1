@@ -154,9 +154,10 @@ object DitDahA1ReadQueue extends Generator[DitDahA1Parameter, DitDahA1UnitLayers
     }
     val matches = (0 until depth).map(n => inflight(n) & (io.r.bits.id === n.U(parameter.axiIdBits)))
     val known = matches.reduce(_ | _)
-    io.r.ready := (!known & inflight.reduce(_ | _)) | (0 until depth).map(n =>
+    val rReadySelected = (!known & inflight.reduce(_ | _)) | (0 until depth).map(n =>
       matches(n) & ((waiting(n) & (!line(n) | (!blockBusy & !portLockedOther(n)) | (state(n) === 6.U(3)))) |
         rStreamTake(n))).reduce(_ | _)
+    io.r.ready := io.r.valid & rReadySelected
     val unexpected = io.r.valid & io.r.ready & !known
     when(unexpected) { poisoned := true.B }
     val capturedOrdinary = !DitDahA1Memory.device(parameter, captured.address, captured.pbmt.getOrElse(0.U(2)))

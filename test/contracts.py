@@ -2503,7 +2503,7 @@ def burst_axi_contract(parameters, fetch=True):
             terminal = error == 'early' or (beat == beats - 1 and error != 'missing')
             bad = error in ('response', 'id', 'early') or error == 'missing' and beat == beats - 1
             body += f"""    axi_r_bits_data = {width}'h{data:x}; axi_r_bits_id = {int(error == 'id')}; axi_r_bits_resp = {2 if error == 'response' else 0}; axi_r_bits_last = {int(terminal)};
-    axi_r_valid = 1; while (!axi_r_ready) tick(); tick(); axi_r_valid = 0;
+    axi_r_valid = 1; #1; while (!axi_r_ready) tick(); tick(); axi_r_valid = 0;
 """
             for part in range(slices):
                 body += f"""    while (!memory_response_valid) tick();
@@ -3491,7 +3491,7 @@ def line_read_contract(parameters):
     ports_{port}_request_valid = 1; #1;
     while (!ports_{port}_request_ready) tick(); tick(); ports_{port}_request_valid = 0;
     while (!ar_valid) tick(); ar_ready = 1; tick(); ar_ready = 0;
-    r_bits_id = 0; r_bits_resp = 0; r_bits_last = 0; r_bits_data = 0; r_valid = 1;
+    r_bits_id = 0; r_bits_resp = 0; r_bits_last = 0; r_bits_data = 0; r_valid = 1; #1;
     while (!r_ready) tick(); tick(); r_valid = 0;
 '''
         for beat in range(1, beats):
@@ -3653,8 +3653,9 @@ def read_queue_contract(parameters):
         tick(); ports_{last}_request_valid = 0;
         while (!ar_valid) tick(); first_id = ar_bits_id; ar_ready = 1; tick(); ar_ready = 0;
         r_bits_id = first_id; r_bits_last = 0; r_valid = 1; tick(); r_valid = 0;
-        check(!ports_{last}_response_valid && r_ready, "Malformed response drains");
-        r_bits_last = 1; r_valid = 1; tick(); r_valid = 0;
+        check(!ports_{last}_response_valid && !r_ready, "Idle RREADY requires RVALID");
+        r_bits_last = 1; r_valid = 1;
+        check(!ports_{last}_response_valid && r_ready, "Malformed response drains"); tick(); r_valid = 0;
         check(ports_{last}_response_valid && ports_{last}_response_bits_fault, "Malformed response reports fault");
         ports_{last}_response_ready = 1; tick();
         check(empty, "Final ownership release");
@@ -3726,7 +3727,7 @@ def coherent_fabric_contract(parameters):
             body += f'''      check(axi_ar_valid && axi_ar_bits_addr == 64'h{address:x} && axi_ar_bits_id == 0 && !data_0_response_valid, "Read follows required coherence service");
       axi_ar_ready = 1; tick(); axi_ar_ready = 0;
       axi_r_bits_data = {parameters['axiDataBits']}'h{value:x}; axi_r_bits_id = 0;
-      axi_r_bits_resp = 0; axi_r_bits_last = 1; axi_r_valid = 1;
+      axi_r_bits_resp = 0; axi_r_bits_last = 1; axi_r_valid = 1; #1;
       while (!axi_r_ready) tick(); tick(); axi_r_valid = 0;
       while (!data_0_response_valid) tick();
 '''
@@ -4006,7 +4007,7 @@ def fabric_exclusive_contract(parameters):
 '''
         for beat in range(64 // bus_bytes):
             body += f'''    axi_r_bits_id = 0; axi_r_bits_data = '1; axi_r_bits_last = {int(beat == 64 // bus_bytes - 1)};
-    axi_r_valid = 1; while (!axi_r_ready) tick(); tick(); axi_r_valid = 0;
+    axi_r_valid = 1; #1; while (!axi_r_ready) tick(); tick(); axi_r_valid = 0;
 '''
             for part in range(bus_bytes // 8):
                 body += f'''    while (!data_0_response_valid) tick();
